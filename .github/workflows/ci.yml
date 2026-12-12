@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable, "1.89"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Test (default features)
+        run: cargo test
+      - name: Test (all features)
+        run: cargo test --all-features
+      - name: Test (no default features)
+        run: cargo test --no-default-features
+      - name: Build examples
+        run: cargo build --examples
+      - name: Doc (all features)
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  crash:
+    name: Crash suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # A power cut at every operation of the ledger's workload, on the outage
+      # kit's simulated disk, and a second cut during recovery. outage is a
+      # dev-dependency only under `cfg(outage)`, so no other build sees it.
+      - name: Clippy (outage)
+        run: cargo clippy --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: "-D warnings --cfg outage"
+      - name: Crash suite
+        run: cargo test --lib crash -- --nocapture
+        env:
+          RUSTFLAGS: "-D warnings --cfg outage"
+
+  fuzz:
+    name: Ledger fuzz smoke run (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # One minute of libFuzzer on the ledger record decoder. The prebuilt
+      # cargo-fuzz is a musl binary and defaults to its own target, which the
+      # address sanitizer refuses; name the host target.
+      - name: Fuzz ledger_decode for 60 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode -- -max_total_time=60
+
+  security:
+    name: Security (audit + deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Generate lockfile
+        run: cargo generate-lockfile
+      - name: Audit
+        run: cargo audit
+      - name: Deny
+        run: cargo deny check
+      # No third-party crate in the normal dependency tree (dev/PLAN.md 5.8):
+      # every runtime dependency is one of the portfolio's own crates.
+      - name: First-party dependencies only
+        shell: bash
+        run: |
+          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive) v'
+          for flags in "" "--all-features" "--no-default-features"; do
+            tree=$(cargo tree -e normal --prefix none $flags)
+            other=$(printf '%s\n' "$tree" | awk -v re="$allowed" '$0 !~ re' | sort -u)
+            if [ -n "$other" ]; then
+              echo "unexpected runtime dependencies ($flags):"
+              echo "$other"
+              exit 1
+            fi
+          done

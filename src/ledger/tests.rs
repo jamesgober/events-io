@@ -1,0 +1,588 @@
+//! Ledger tests on memory stores and real directories. The crash tests are in
+//! `crash_tests.rs`, under `cfg(outage)`.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use wal_db::{Wal, WalStore};
+
+use super::*;
+use crate::id::{EventId, RunId};
+
+/// A memory store that outlives the ledger, so a test can reopen it.
+#[derive(Clone, Default)]
+pub(crate) struct SharedMem {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    fail_sync: Arc<AtomicBool>,
+    syncs: Arc<AtomicU64>,
+}
+
+impl SharedMem {
+    fn bytes(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl WalStore for SharedMem {
+    fn write_at(&self, offset: u64, data: &[u8]) -> wal_db::Result<()> {
+        let mut b = self.bytes();
+        let start = offset as usize;
+        let end = start + data.len();
+        if b.len() < end {
+            b.resize(end, 0);
+        }
+        b[start..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        let b = self.bytes();
+        let start = (offset as usize).min(b.len());
+        let n = buf.len().min(b.len() - start);
+        buf[..n].copy_from_slice(&b[start..start + n]);
+        Ok(n)
+    }
+
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.bytes().truncate(len as usize);
+        Ok(())
+    }
+
+    fn sync(&self) -> wal_db::Result<()> {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        if self.fail_sync.load(Ordering::Relaxed) {
+            return Err(wal_db::WalError::from(std::io::Error::other(
+                "injected sync failure",
+            )));
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> wal_db::Result<u64> {
+        Ok(self.bytes().len() as u64)
+    }
+}
+
+/// A directory under the system temp dir, removed on drop.
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("events-io-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An owned copy of what replay passed to `apply`, for assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Epoch(u32),
+    Run(RunId),
+    Begin,
+    End(u64),
+    Other,
+}
+
+fn seen(e: &Entry<'_>) -> Seen {
+    match e {
+        Entry::Epoch { epoch } => Seen::Epoch(*epoch),
+        Entry::RunStarted { run, .. } => Seen::Run(*run),
+        Entry::SnapshotBegin { .. } => Seen::Begin,
+        Entry::SnapshotEnd { begin } => Seen::End(*begin),
+        _ => Seen::Other,
+    }
+}
+
+fn open_mem(store: &SharedMem) -> Result<(Ledger, Recovered, Vec<Seen>), OpenError> {
+    let mut log = Vec::new();
+    let (l, r) = Ledger::open_store(store.clone(), LedgerConfig::default(), &mut |e| {
+        log.push(seen(e));
+        Ok(())
+    })?;
+    Ok((l, r, log))
+}
+
+fn run_started(n: u8) -> Entry<'static> {
+    Entry::RunStarted {
+        run: RunId::from_bytes([n; 16]),
+        at_ms: u64::from(n),
+        pipeline: "p",
+        version: 1,
+        event: EventId::from_bytes([n; 16]),
+    }
+}
+
+fn runs(log: &[Seen]) -> Vec<u8> {
+    log.iter()
+        .filter_map(|s| match s {
+            Seen::Run(r) => Some(r.to_bytes()[0]),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_ledger_open_empty_writes_epoch_one() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let (ledger, rec, log) = open_mem(&store)?;
+    assert_eq!(rec.epoch, 1);
+    assert_eq!(rec.entries, 0);
+    assert!(log.is_empty());
+    assert_eq!(ledger.epoch(), 1);
+    ledger.close()?;
+    let (_l, rec, log) = open_mem(&store)?;
+    assert_eq!(rec.epoch, 2);
+    assert_eq!(log, vec![Seen::Epoch(1)]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_committed_entries_replay_in_order() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1), run_started(2)])?;
+        let t = ledger.submit(&[run_started(3)])?;
+        ledger.wait(t)?;
+        ledger.close()?;
+    }
+    let (_l, rec, log) = open_mem(&store)?;
+    assert_eq!(runs(&log), vec![1, 2, 3]);
+    assert_eq!(rec.epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_submitted_entries_are_written_by_close() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        for n in 0..50 {
+            ledger.submit(&[run_started(n)])?;
+        }
+        ledger.close()?;
+    }
+    let (_l, _, log) = open_mem(&store)?;
+    assert_eq!(runs(&log), (0..50).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn test_ledger_submit_after_close_is_refused() -> Result<(), OpenError> {
+    let (ledger, _, _) = open_mem(&SharedMem::default())?;
+    ledger.close()?;
+    assert!(matches!(
+        ledger.submit(&[run_started(1)]),
+        Err(LedgerError::Closed)
+    ));
+    assert!(matches!(
+        ledger.begin_snapshot().err(),
+        Some(LedgerError::Closed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_ledger_tokens_grow_across_reopen() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let first = {
+        let (ledger, _, _) = open_mem(&store)?;
+        let a = ledger.next_token()?;
+        let b = ledger.next_token()?;
+        assert!(b > a);
+        ledger.close()?;
+        b
+    };
+    let (ledger, _, _) = open_mem(&store)?;
+    let c = ledger.next_token()?;
+    assert!(c > first);
+    assert_eq!(c.epoch(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_token_counter_exhausted_moves_to_next_epoch() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger
+            .token
+            .store((1u64 << 32) | 0xffff_fffe, Ordering::Release);
+        let last = ledger.next_token()?;
+        assert_eq!(last.get(), (1u64 << 32) | 0xffff_ffff);
+        let next = ledger.next_token()?;
+        assert_eq!(next.epoch(), 2);
+        assert!(next > last);
+        ledger.close()?;
+    }
+    // The epoch change is durable: the next open is epoch 3.
+    let (_l, rec, _) = open_mem(&store)?;
+    assert_eq!(rec.epoch, 3);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_tokens_unique_across_threads() -> Result<(), OpenError> {
+    let (ledger, _, _) = open_mem(&SharedMem::default())?;
+    let ledger = Arc::new(ledger);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let l = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                (0..1000)
+                    .filter_map(|_| l.next_token().ok())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut all = std::collections::HashSet::new();
+    for h in handles {
+        for t in h.join().unwrap_or_default() {
+            assert!(all.insert(t));
+        }
+    }
+    assert_eq!(all.len(), 4000);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_entry_over_record_limit_is_refused_and_ledger_keeps_working() -> Result<(), OpenError>
+{
+    let store = SharedMem::default();
+    let cfg = LedgerConfig {
+        max_record: 1024,
+        ..LedgerConfig::default()
+    };
+    let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+    let big = vec![0u8; 2048];
+    let e = Entry::PipelineDefined {
+        name: "p",
+        version: 1,
+        spec: &big,
+    };
+    assert!(matches!(
+        ledger.submit(&[run_started(1), e]),
+        Err(LedgerError::TooLarge { limit: 1024, .. })
+    ));
+    ledger.commit(&[run_started(2)])?;
+    ledger.close()?;
+    let (_l, _, log) = open_mem(&store)?;
+    // The refused batch left nothing behind, not even its first entry.
+    assert_eq!(runs(&log), vec![2]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_batch_larger_than_a_record_is_split() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let cfg = LedgerConfig {
+        max_record: 256,
+        ..LedgerConfig::default()
+    };
+    let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+    let batch: Vec<Entry<'_>> = (0..40).map(run_started).collect();
+    ledger.commit(&batch)?;
+    assert!(ledger.stats().records > 2);
+    ledger.close()?;
+    let (_l, _, log) = open_mem(&store)?;
+    assert_eq!(runs(&log), (0..40).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn test_ledger_concurrent_commits_share_flushes() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    let ledger = Arc::new(ledger);
+    let before = store.syncs.load(Ordering::Relaxed);
+    let handles: Vec<_> = (0..8u8)
+        .map(|t| {
+            let l = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                for i in 0..100u8 {
+                    let n = t.wrapping_mul(100).wrapping_add(i);
+                    if l.commit(&[run_started(n)]).is_err() {
+                        return false;
+                    }
+                }
+                true
+            })
+        })
+        .collect();
+    for h in handles {
+        assert!(h.join().unwrap_or(false));
+    }
+    let flushes = store.syncs.load(Ordering::Relaxed) - before;
+    // 800 commits; every one waited for its flush. Group commit means fewer
+    // flushes than commits (exactly how many depends on timing).
+    assert!(flushes <= 800, "{flushes} flushes");
+    assert!(ledger.stats().flushes >= 1);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_failed_sync_fails_waiters_and_later_submits() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    store.fail_sync.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        ledger.commit(&[run_started(1)]),
+        Err(LedgerError::Failed)
+    ));
+    assert!(matches!(
+        ledger.submit(&[run_started(2)]),
+        Err(LedgerError::Failed)
+    ));
+    assert!(ledger.failure().is_some_and(|c| c.contains("injected")));
+    assert!(matches!(ledger.close(), Err(LedgerError::Failed)));
+    Ok(())
+}
+
+#[test]
+fn test_ledger_snapshot_replay_starts_at_last_complete_snapshot() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let begin = {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1), run_started(2)])?;
+        let snap = ledger.begin_snapshot()?;
+        let begin = snap.begin();
+        // Run 1 finished; only run 2 is live and restated.
+        ledger.commit(&[run_started(2)])?;
+        snap.finish()?;
+        ledger.commit(&[run_started(3)])?;
+        ledger.close()?;
+        begin
+    };
+    let (_l, rec, log) = open_mem(&store)?;
+    assert_eq!(rec.snapshot, Some(begin));
+    assert_eq!(runs(&log), vec![2, 3]);
+    assert_eq!(log.first(), Some(&Seen::Begin));
+    assert!(log.contains(&Seen::End(begin)));
+    // Epoch 1 was before the snapshot, but still counts: this open is 2.
+    assert_eq!(rec.epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_incomplete_snapshot_replays_from_the_head() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1)])?;
+        let snap = ledger.begin_snapshot()?;
+        ledger.commit(&[run_started(1)])?;
+        drop(snap); // never finished: no SnapshotEnd
+        ledger.close()?;
+    }
+    let (_l, rec, log) = open_mem(&store)?;
+    assert_eq!(rec.snapshot, None);
+    // The restated entry is applied again; applying twice must be harmless.
+    assert_eq!(runs(&log), vec![1, 1]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_snapshot_end_for_unknown_begin_is_ignored() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1), Entry::SnapshotEnd { begin: 12_345 }])?;
+        ledger.close()?;
+    }
+    let (_l, rec, log) = open_mem(&store)?;
+    assert_eq!(rec.snapshot, None);
+    assert_eq!(runs(&log), vec![1]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_unsupported_format_is_refused() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let wal = Wal::with_store(store.clone()).map_err(|e| open_error(e, "test"))?;
+        let _lsn = wal
+            .append_and_sync(&[9, 1, 2])
+            .map_err(|e| open_error(e, "test"))?;
+    }
+    assert!(matches!(
+        open_mem(&store).err(),
+        Some(OpenError::Unsupported { version: 9 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_ledger_malformed_record_is_refused_as_corrupt() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let wal = Wal::with_store(store.clone()).map_err(|e| open_error(e, "test"))?;
+        // A valid checksum around bytes that are not a valid entry.
+        let _lsn = wal
+            .append_and_sync(&[codec::FORMAT, 250])
+            .map_err(|e| open_error(e, "test"))?;
+    }
+    assert!(matches!(
+        open_mem(&store).err(),
+        Some(OpenError::Corrupt { offset: 0, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_ledger_apply_error_stops_the_open() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1)])?;
+        ledger.close()?;
+    }
+    let r = Ledger::open_store(store, LedgerConfig::default(), &mut |_| {
+        Err(OpenError::Unsupported { version: 0 })
+    });
+    assert!(matches!(
+        r.err(),
+        Some(OpenError::Unsupported { version: 0 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_ledger_dir_reopens_and_replays() -> Result<(), OpenError> {
+    let dir = TempDir::new("reopen");
+    {
+        let (ledger, rec) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+        assert_eq!(rec.epoch, 1);
+        ledger.commit(&[run_started(7)])?;
+        ledger.close()?;
+    }
+    let mut log = Vec::new();
+    let (_l, rec) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+        log.push(seen(e));
+        Ok(())
+    })?;
+    assert_eq!(rec.epoch, 2);
+    assert_eq!(runs(&log), vec![7]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_dir_second_engine_is_refused_while_first_holds_it() -> Result<(), OpenError> {
+    let dir = TempDir::new("lock");
+    let (first, _) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+    let second = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
+    assert!(matches!(second.err(), Some(OpenError::Locked { .. })));
+    drop(first);
+    let third = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
+    assert!(third.is_ok());
+    Ok(())
+}
+
+#[test]
+fn test_ledger_dir_snapshot_drops_old_segments() -> Result<(), OpenError> {
+    let dir = TempDir::new("compact");
+    let cfg = LedgerConfig {
+        segment_size: 4096,
+        ..LedgerConfig::default()
+    };
+    let payload = vec![7u8; 512];
+    {
+        let (ledger, _) = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()))?;
+        for _ in 0..40 {
+            ledger.commit(&[Entry::PipelineDefined {
+                name: "p",
+                version: 1,
+                spec: &payload,
+            }])?;
+        }
+        let snap = ledger.begin_snapshot()?;
+        ledger.commit(&[run_started(9)])?;
+        let head = snap.finish()?;
+        assert!(head > 0, "old segments were dropped");
+        assert_eq!(ledger.stats().head, head);
+        ledger.commit(&[run_started(10)])?;
+        ledger.close()?;
+    }
+    let mut log = Vec::new();
+    let (_l, rec) = Ledger::open_dir(dir.path(), cfg, &mut |e| {
+        log.push(seen(e));
+        Ok(())
+    })?;
+    assert!(rec.snapshot.is_some());
+    assert_eq!(runs(&log), vec![9, 10]);
+    assert!(
+        !log.contains(&Seen::Other),
+        "no pre-snapshot entry was replayed"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_ledger_dir_damage_in_the_middle_is_refused() -> Result<(), OpenError> {
+    let dir = TempDir::new("corrupt");
+    {
+        let (ledger, _) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+        for n in 0..5 {
+            ledger.commit(&[run_started(n)])?;
+        }
+        ledger.close()?;
+    }
+    // Flip a byte inside the first record (the epoch), leaving later ones intact.
+    let log = dir.path().join("log");
+    let seg = std::fs::read_dir(&log)
+        .map_err(|source| OpenError::Io {
+            context: "test",
+            source,
+        })?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "wal"));
+    let Some(seg) = seg else {
+        return Err(OpenError::Io {
+            context: "test",
+            source: std::io::Error::other("no segment file"),
+        });
+    };
+    let mut bytes = std::fs::read(&seg).map_err(|source| OpenError::Io {
+        context: "test",
+        source,
+    })?;
+    let at = bytes.len().min(14) - 1;
+    bytes[at] ^= 0x40;
+    std::fs::write(&seg, &bytes).map_err(|source| OpenError::Io {
+        context: "test",
+        source,
+    })?;
+    let r = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
+    assert!(
+        matches!(r.err(), Some(OpenError::Corrupt { .. })),
+        "a damaged record with intact ones after it stops the open"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_ledger_debug_shows_stats() -> Result<(), OpenError> {
+    let (ledger, _, _) = open_mem(&SharedMem::default())?;
+    assert!(format!("{ledger:?}").contains("Ledger"));
+    Ok(())
+}

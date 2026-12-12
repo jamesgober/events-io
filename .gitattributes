@@ -1,0 +1,14 @@
+# Normalize line endings to LF in the repository and on checkout for every
+# platform, so `cargo fmt --check` agrees with `newline_style = "Unix"`.
+* text=auto eol=lf
+
+# Keep development-only paths out of `git archive` source tarballs.
+/.dev             export-ignore
+/.github          export-ignore
+/dev              export-ignore
+/docs             export-ignore
+/tests            export-ignore
+/benches          export-ignore
+/fuzz             export-ignore
+/.gitignore       export-ignore
+/.editorconfig    export-ignore

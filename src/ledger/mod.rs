@@ -1,0 +1,746 @@
+//! The ledger: the durable log every event, run, task, checkpoint and result
+//! is written to before anything depends on it (dev/PLAN.md section 6.4).
+//!
+//! # How writes reach the disk
+//!
+//! One committer thread owns the wal-db log. Callers hand it entries
+//! ([`Ledger::submit`]); it gathers everything handed to it since its last
+//! write into one wal-db record, appends it, flushes it, and wakes the callers
+//! waiting on it ([`Ledger::wait`]). So many callers share one flush (group
+//! commit), and the log is written one record at a time, each on stable
+//! storage before the next is appended. That second property is what lets the
+//! log open under wal-db's strict policy: a damaged record followed by intact
+//! ones can only be real damage, never a crash, so the open refuses it instead
+//! of cutting acknowledged entries (D-005, D-017).
+//!
+//! Order: entries reach the log in the order `submit` was called. A caller
+//! that submits under a lock and applies the change under the same lock gets
+//! log order equal to apply order, which recovery depends on (PLAN 6.3).
+//!
+//! # Epochs and tokens
+//!
+//! Every open appends `Epoch { n }`, one above the highest epoch in the log,
+//! and waits for it before handing out a token. Tokens are the epoch in the
+//! high 32 bits and a counter in the low 32, so they only grow across
+//! restarts without a durable write per token (PLAN X-1).
+//!
+//! # Compaction
+//!
+//! A snapshot is written into the log itself: `SnapshotBegin` as its own
+//! record, then the caller restates its live state as ordinary entries, then
+//! `SnapshotEnd { begin }`, then the head of the log is cut at `begin`. On
+//! open, the last complete snapshot is found and replay starts at its
+//! `SnapshotBegin`; an incomplete snapshot is replayed like any other entries,
+//! which is safe because applying an entry twice changes nothing (D-006).
+
+pub(crate) mod codec;
+pub(crate) mod entry;
+
+#[cfg(all(test, outage))]
+mod crash_tests;
+#[cfg(all(test, outage))]
+pub(crate) mod outage_store;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+pub(crate) use entry::Entry;
+use wal_db::{Lsn, OpenPolicy, Wal, WalConfig, WalError, WalStore};
+
+use crate::{
+    error::{LedgerError, OpenError},
+    id::Token,
+};
+
+/// Ledger settings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LedgerConfig {
+    /// Size of one segment file of a ledger directory.
+    pub(crate) segment_size: u64,
+    /// Largest record, in bytes. One entry may use all of it but the format
+    /// byte; the committer splits a larger batch into several records.
+    pub(crate) max_record: usize,
+    /// Bytes of entries waiting for the committer before `submit` waits for
+    /// room.
+    pub(crate) pending_limit: usize,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            segment_size: 64 * 1024 * 1024,
+            max_record: 32 * 1024 * 1024,
+            pending_limit: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// What opening found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Recovered {
+    /// The epoch this open wrote.
+    pub(crate) epoch: u32,
+    /// Records read in the replay pass.
+    pub(crate) records: u64,
+    /// Entries passed to the apply function.
+    pub(crate) entries: u64,
+    /// Where the last complete snapshot began, if replay started there.
+    pub(crate) snapshot: Option<u64>,
+    /// Bytes of a torn tail cut at open.
+    pub(crate) cut_on_open: u64,
+}
+
+/// Counters for monitoring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LedgerStats {
+    /// Log position after the last record written.
+    pub(crate) end: u64,
+    /// Lowest position still in the log.
+    pub(crate) head: u64,
+    /// Records written by this open.
+    pub(crate) records: u64,
+    /// Flushes made by this open.
+    pub(crate) flushes: u64,
+}
+
+/// A position in the submission order. Every ticket at or below the
+/// committer's durable mark is on stable storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Ticket(u64);
+
+enum Command {
+    SnapshotBegin { epoch: u32 },
+    Truncate { at: u64 },
+}
+
+struct State {
+    /// Encoded entries waiting for the committer (no format byte).
+    pending: Vec<u8>,
+    /// Start offset of each entry in `pending`.
+    bounds: Vec<usize>,
+    submitted: u64,
+    durable: u64,
+    command: Option<Command>,
+    command_result: Option<u64>,
+    failed: bool,
+    cause: Option<String>,
+    closing: bool,
+    closed: bool,
+    stats: LedgerStats,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// The committer waits here for work.
+    work: Condvar,
+    /// Callers wait here for durability, room, or a command's result.
+    done: Condvar,
+    max_record: usize,
+    pending_limit: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A poisoned lock means a thread panicked while holding it. Nothing
+        // here panics while holding it, and the state stays consistent at
+        // every step, so the data is usable.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait_done<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.done
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The exclusive lock on a ledger directory, held for the engine's life.
+#[derive(Debug)]
+pub(crate) struct DirLock {
+    _file: fs::File,
+}
+
+impl DirLock {
+    /// Takes the lock on `dir/LOCK`, or fails at once with
+    /// [`OpenError::Locked`] when another process (or another engine in this
+    /// one) holds it.
+    pub(crate) fn acquire(dir: &Path) -> Result<Self, OpenError> {
+        let path = dir.join("LOCK");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| OpenError::Io {
+                context: "open the ledger lock file",
+                source,
+            })?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(OpenError::Locked {
+                dir: dir.to_path_buf(),
+            }),
+            Err(fs::TryLockError::Error(source)) => Err(OpenError::Io {
+                context: "lock the ledger directory",
+                source,
+            }),
+        }
+    }
+}
+
+/// The durable log.
+pub(crate) struct Ledger {
+    shared: Arc<Shared>,
+    committer: Mutex<Option<JoinHandle<()>>>,
+    /// The next token to hand out, minus one.
+    token: AtomicU64,
+    /// Serialises the rare epoch change when a token counter runs out.
+    epoch_change: Mutex<()>,
+    /// One snapshot at a time.
+    snapshot: Mutex<()>,
+    _lock: Option<DirLock>,
+}
+
+impl std::fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ledger")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+fn wal_config(cfg: &LedgerConfig) -> WalConfig {
+    let max = u32::try_from(cfg.max_record).unwrap_or(u32::MAX);
+    WalConfig::new()
+        .with_max_record_size(max)
+        .with_open_policy(OpenPolicy::Strict)
+}
+
+fn open_error(e: WalError, context: &'static str) -> OpenError {
+    match e {
+        WalError::Corruption { offset, reason } => OpenError::Corrupt {
+            offset,
+            reason: reason.to_string(),
+        },
+        WalError::Io { context: _, source } => OpenError::Io { context, source },
+        other => OpenError::Io {
+            context,
+            source: std::io::Error::other(other.to_string()),
+        },
+    }
+}
+
+impl Ledger {
+    /// Opens (or creates) the ledger in directory `dir`: takes the directory
+    /// lock, replays the log into `apply`, writes the new epoch, and starts
+    /// the committer.
+    pub(crate) fn open_dir(
+        dir: &Path,
+        cfg: LedgerConfig,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        fs::create_dir_all(dir).map_err(|source| OpenError::Io {
+            context: "create the ledger directory",
+            source,
+        })?;
+        let lock = DirLock::acquire(dir)?;
+        let log: PathBuf = dir.join("log");
+        let wal = Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg))
+            .map_err(|e| open_error(e, "open the log"))?;
+        Self::open_wal(wal, cfg, Some(lock), apply)
+    }
+
+    /// Opens a ledger on any wal-db store (memory, a custom backend, the crash
+    /// suite's simulated disk). No directory lock is taken.
+    pub(crate) fn open_store<S: WalStore + 'static>(
+        store: S,
+        cfg: LedgerConfig,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        let wal = Wal::with_store_and_config(store, wal_config(&cfg))
+            .map_err(|e| open_error(e, "open the log"))?;
+        Self::open_wal(wal, cfg, None, apply)
+    }
+
+    fn open_wal<S: WalStore + 'static>(
+        wal: Wal<S>,
+        cfg: LedgerConfig,
+        lock: Option<DirLock>,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        let mut recovered = Recovered {
+            cut_on_open: wal.truncated_on_open(),
+            ..Recovered::default()
+        };
+
+        // Pass 1: the highest epoch, and where the last complete snapshot
+        // began. Every record is decoded, so damage the checksum missed is
+        // found here, before anything is applied.
+        let mut max_epoch: u32 = 0;
+        let mut begins: Vec<u64> = Vec::new();
+        let mut last_complete: Option<u64> = None;
+        for record in wal.iter().map_err(|e| open_error(e, "read the log"))? {
+            let record = record.map_err(|e| open_error(e, "read the log"))?;
+            let lsn = record.lsn().get();
+            for (i, item) in decoder(&record, lsn)?.enumerate() {
+                match item? {
+                    Entry::Epoch { epoch } => max_epoch = max_epoch.max(epoch),
+                    Entry::SnapshotBegin { epoch } => {
+                        max_epoch = max_epoch.max(epoch);
+                        // A snapshot begins in a record of its own, so its
+                        // position is the record's.
+                        if i == 0 {
+                            begins.push(lsn);
+                        }
+                    }
+                    Entry::SnapshotEnd { begin } if begins.contains(&begin) => {
+                        last_complete = Some(begin);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Pass 2: replay from the last complete snapshot, or from the head.
+        let from = match last_complete {
+            Some(begin) => Lsn::new(begin),
+            None => Lsn::new(0),
+        };
+        recovered.snapshot = last_complete;
+        for record in wal
+            .iter_from(from)
+            .map_err(|e| open_error(e, "read the log"))?
+        {
+            let record = record.map_err(|e| open_error(e, "read the log"))?;
+            recovered.records += 1;
+            let lsn = record.lsn().get();
+            for item in decoder(&record, lsn)? {
+                let entry = item?;
+                apply(&entry)?;
+                recovered.entries += 1;
+            }
+        }
+
+        let epoch = max_epoch
+            .checked_add(1)
+            .ok_or(OpenError::Ledger(LedgerError::EpochsExhausted))?;
+        recovered.epoch = epoch;
+
+        let stats = LedgerStats {
+            end: wal.len(),
+            head: 0,
+            records: 0,
+            flushes: 0,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                pending: Vec::new(),
+                bounds: Vec::new(),
+                submitted: 0,
+                durable: 0,
+                command: None,
+                command_result: None,
+                failed: false,
+                cause: None,
+                closing: false,
+                closed: false,
+                stats,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            max_record: cfg.max_record.max(64),
+            pending_limit: cfg.pending_limit.max(cfg.max_record),
+        });
+        let worker = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("events-io-ledger".into())
+            .spawn(move || committer(wal, &worker))
+            .map_err(|source| OpenError::Io {
+                context: "start the ledger thread",
+                source,
+            })?;
+
+        let ledger = Self {
+            shared,
+            committer: Mutex::new(Some(handle)),
+            token: AtomicU64::new(u64::from(epoch) << 32),
+            epoch_change: Mutex::new(()),
+            snapshot: Mutex::new(()),
+            _lock: lock,
+        };
+        ledger.commit(&[Entry::Epoch { epoch }])?;
+        Ok((ledger, recovered))
+    }
+
+    /// Hands `entries` to the committer and returns at once. They reach the
+    /// log as one unit, in submission order. Wait on the ticket for
+    /// durability.
+    pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
+        let shared = &*self.shared;
+        let mut st = shared.lock();
+        while st.pending.len() > shared.pending_limit && !st.failed && !st.closing {
+            st = shared.wait_done(st);
+        }
+        if st.failed {
+            return Err(LedgerError::Failed);
+        }
+        if st.closing {
+            return Err(LedgerError::Closed);
+        }
+        let mark = st.pending.len();
+        let marks = st.bounds.len();
+        for e in entries {
+            let start = st.pending.len();
+            st.bounds.push(start);
+            let st_ref = &mut *st;
+            let result = codec::encode(e, &mut st_ref.pending);
+            let size = st.pending.len() - start;
+            let too_large = size + 1 > shared.max_record;
+            if result.is_err() || too_large {
+                st.pending.truncate(mark);
+                st.bounds.truncate(marks);
+                return Err(LedgerError::TooLarge {
+                    size,
+                    limit: shared.max_record,
+                });
+            }
+        }
+        st.submitted += 1;
+        let ticket = Ticket(st.submitted);
+        drop(st);
+        shared.work.notify_one();
+        Ok(ticket)
+    }
+
+    /// Waits until everything up to `ticket` is on stable storage.
+    pub(crate) fn wait(&self, ticket: Ticket) -> Result<(), LedgerError> {
+        let shared = &*self.shared;
+        let mut st = shared.lock();
+        loop {
+            if st.durable >= ticket.0 {
+                return Ok(());
+            }
+            if st.failed {
+                return Err(LedgerError::Failed);
+            }
+            if st.closed {
+                return Err(LedgerError::Closed);
+            }
+            st = shared.wait_done(st);
+        }
+    }
+
+    /// Submits `entries` and waits until they are durable.
+    pub(crate) fn commit(&self, entries: &[Entry<'_>]) -> Result<(), LedgerError> {
+        let t = self.submit(entries)?;
+        self.wait(t)
+    }
+
+    /// Hands out the next token. Tokens only grow, across restarts.
+    pub(crate) fn next_token(&self) -> Result<Token, LedgerError> {
+        loop {
+            let cur = self.token.load(Ordering::Acquire);
+            if cur & 0xffff_ffff == 0xffff_ffff {
+                self.change_epoch(cur)?;
+                continue;
+            }
+            if self
+                .token
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Token::from_u64(cur + 1));
+            }
+        }
+    }
+
+    /// The current epoch's counter ran out: write the next epoch durably,
+    /// then start counting in it.
+    fn change_epoch(&self, seen: u64) -> Result<(), LedgerError> {
+        let _guard = self
+            .epoch_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.token.load(Ordering::Acquire) != seen {
+            return Ok(()); // another thread changed it
+        }
+        let epoch = ((seen >> 32) as u32)
+            .checked_add(1)
+            .ok_or(LedgerError::EpochsExhausted)?;
+        self.commit(&[Entry::Epoch { epoch }])?;
+        self.token.store(u64::from(epoch) << 32, Ordering::Release);
+        Ok(())
+    }
+
+    /// The epoch tokens are being handed out in.
+    pub(crate) fn epoch(&self) -> u32 {
+        (self.token.load(Ordering::Acquire) >> 32) as u32
+    }
+
+    /// Starts a snapshot: writes `SnapshotBegin` as its own durable record
+    /// and returns a guard that knows its position. The caller then submits
+    /// its live state and calls [`Snapshot::finish`].
+    pub(crate) fn begin_snapshot(&self) -> Result<Snapshot<'_>, LedgerError> {
+        let guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let begin = self.run_command(Command::SnapshotBegin {
+            epoch: self.epoch(),
+        })?;
+        Ok(Snapshot {
+            ledger: self,
+            begin,
+            _guard: guard,
+        })
+    }
+
+    fn run_command(&self, command: Command) -> Result<u64, LedgerError> {
+        let shared = &*self.shared;
+        let mut st = shared.lock();
+        if st.failed {
+            return Err(LedgerError::Failed);
+        }
+        if st.closing {
+            return Err(LedgerError::Closed);
+        }
+        st.command = Some(command);
+        st.command_result = None;
+        shared.work.notify_one();
+        loop {
+            if let Some(result) = st.command_result.take() {
+                return Ok(result);
+            }
+            if st.failed {
+                return Err(LedgerError::Failed);
+            }
+            if st.closed {
+                return Err(LedgerError::Closed);
+            }
+            st = shared.wait_done(st);
+        }
+    }
+
+    /// Counters for monitoring.
+    pub(crate) fn stats(&self) -> LedgerStats {
+        self.shared.lock().stats
+    }
+
+    /// What made the ledger fail, if it failed.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.shared.lock().cause.clone()
+    }
+
+    /// Writes everything submitted, stops the committer and joins it.
+    pub(crate) fn close(&self) -> Result<(), LedgerError> {
+        {
+            let mut st = self.shared.lock();
+            st.closing = true;
+        }
+        self.shared.work.notify_all();
+        self.shared.done.notify_all();
+        let handle = self
+            .committer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = handle {
+            // The committer does not panic; if it did, report it as a failure.
+            if h.join().is_err() {
+                return Err(LedgerError::Failed);
+            }
+        }
+        if self.shared.lock().failed {
+            Err(LedgerError::Failed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // Errors were already reported to whoever waited; nothing more to say.
+        let _ = self.close();
+    }
+}
+
+/// A snapshot in progress (see [`Ledger::begin_snapshot`]).
+pub(crate) struct Snapshot<'a> {
+    ledger: &'a Ledger,
+    begin: u64,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Snapshot<'_> {
+    /// Where the snapshot began.
+    pub(crate) fn begin(&self) -> u64 {
+        self.begin
+    }
+
+    /// Marks the snapshot complete (durably), then cuts the log's head at its
+    /// beginning. Returns the new head, which a segmented log rounds down to a
+    /// segment boundary and a single-file log leaves at 0.
+    pub(crate) fn finish(self) -> Result<u64, LedgerError> {
+        self.ledger
+            .commit(&[Entry::SnapshotEnd { begin: self.begin }])?;
+        self.ledger
+            .run_command(Command::Truncate { at: self.begin })
+    }
+}
+
+/// A decoder over one record, with errors mapped to [`OpenError`].
+fn decoder(
+    record: &wal_db::Record,
+    lsn: u64,
+) -> Result<impl Iterator<Item = Result<Entry<'_>, OpenError>>, OpenError> {
+    let d = codec::Decoder::new(record.data()).map_err(|e| map_decode(e, lsn))?;
+    Ok(d.map(move |r| r.map_err(|e| map_decode(e, lsn))))
+}
+
+fn map_decode(e: codec::DecodeError, lsn: u64) -> OpenError {
+    match e {
+        codec::DecodeError::Unsupported { version } => OpenError::Unsupported { version },
+        other => OpenError::Corrupt {
+            offset: lsn,
+            reason: other.describe(),
+        },
+    }
+}
+
+/// The committer thread: writes what callers submitted, one durable record at
+/// a time, then runs any command.
+fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut bounds: Vec<usize> = Vec::new();
+    let mut record: Vec<u8> = Vec::new();
+    loop {
+        let (upto, command) = {
+            let mut st = shared.lock();
+            while st.pending.is_empty() && st.command.is_none() && !st.closing {
+                st = shared
+                    .work
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if st.pending.is_empty() && st.command.is_none() {
+                st.closed = true;
+                drop(st);
+                shared.done.notify_all();
+                return;
+            }
+            buf.clear();
+            bounds.clear();
+            std::mem::swap(&mut buf, &mut st.pending);
+            std::mem::swap(&mut bounds, &mut st.bounds);
+            (st.submitted, st.command.take())
+        };
+        // Room was freed for callers waiting on the pending limit.
+        shared.done.notify_all();
+
+        let mut written = (0u64, 0u64);
+        let mut result = write_batch(
+            &wal,
+            &buf,
+            &bounds,
+            shared.max_record,
+            &mut record,
+            &mut written,
+        );
+        let mut command_result = None;
+        if result.is_ok()
+            && let Some(cmd) = command
+        {
+            let truncated = matches!(cmd, Command::Truncate { .. });
+            match run(&wal, cmd, &mut record) {
+                Ok(v) => command_result = Some((v, truncated)),
+                Err(e) => result = Err(e),
+            }
+        }
+
+        let mut st = shared.lock();
+        st.stats.records += written.0;
+        st.stats.flushes += written.1;
+        match result {
+            Ok(()) => {
+                st.durable = upto;
+                st.stats.end = wal.len();
+                if let Some((v, truncated)) = command_result {
+                    if truncated {
+                        st.stats.head = v;
+                    }
+                    st.command_result = Some(v);
+                }
+            }
+            Err(e) => {
+                st.failed = true;
+                st.cause = Some(e.to_string());
+                st.closed = true;
+                drop(st);
+                shared.done.notify_all();
+                return;
+            }
+        }
+        drop(st);
+        shared.done.notify_all();
+    }
+}
+
+fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Result<u64, WalError> {
+    match command {
+        Command::SnapshotBegin { epoch } => {
+            record.clear();
+            record.push(codec::FORMAT);
+            // A two-field entry cannot exceed any limit.
+            let _ = codec::encode(&Entry::SnapshotBegin { epoch }, record);
+            wal.append_and_sync(record).map(Lsn::get)
+        }
+        Command::Truncate { at } => wal.truncate_before(Lsn::new(at)).map(Lsn::get),
+    }
+}
+
+/// Writes the entries in `buf` (split at `bounds`) as records of at most
+/// `max_record` bytes, each appended and flushed before the next.
+fn write_batch<S: WalStore>(
+    wal: &Wal<S>,
+    buf: &[u8],
+    bounds: &[usize],
+    max_record: usize,
+    record: &mut Vec<u8>,
+    written: &mut (u64, u64),
+) -> Result<(), WalError> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    record.clear();
+    record.push(codec::FORMAT);
+    for (i, start) in bounds.iter().enumerate() {
+        let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
+        let entry = &buf[*start..end];
+        if record.len() > 1 && record.len() + entry.len() > max_record {
+            let _lsn = wal.append_and_sync(record)?;
+            written.0 += 1;
+            written.1 += 1;
+            record.clear();
+            record.push(codec::FORMAT);
+        }
+        record.extend_from_slice(entry);
+    }
+    let _lsn = wal.append_and_sync(record)?;
+    written.0 += 1;
+    written.1 += 1;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

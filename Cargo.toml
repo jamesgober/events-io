@@ -1,0 +1,100 @@
+# =============================================================================
+#  R E P S   ·   events-io
+# =============================================================================
+[package]
+name    = "events-io"
+version = "0.1.0"
+
+# Minimum Supported Rust Version (MSRV). 1.89 for std's File::try_lock, the
+# ledger's single-writer lock (dev/PLAN.md D-003).
+rust-version = "1.89"
+edition = "2024"
+
+# License
+license = "Apache-2.0 OR MIT"
+
+# Readme
+readme = "README.md"
+
+# Description
+description = "Event and task pipeline engine: durable ledger, ordered and DAG pipelines, task monitor with heartbeats, checkpoints and worker replacement, sagas, exactly-once effects, single process or remote workers. No async runtime."
+
+# Keywords (5 max)
+keywords = ["events", "pipeline", "workflow", "saga", "durable"]
+
+# Categories
+categories = ["concurrency"]
+
+# Links
+homepage      = "https://github.com/jamesgober/events-io#readme"
+repository    = "https://github.com/jamesgober/events-io"
+documentation = "https://docs.rs/events-io"
+
+# Authors
+authors = ["James Gober <me@jamesgober.com>"]
+
+# Keep development-only paths out of the published package.
+exclude = [
+    "/.dev",
+    "/.claude",
+    "/.github",
+    "/dev",
+    "/docs",
+    "/benches",
+    "/tests",
+    "/fuzz",
+    "/proptest-regressions",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+name = "events_io"
+path = "src/lib.rs"
+
+
+# FEATURE FLAGS
+# #################################
+[features]
+default = []
+
+
+# DEPENDENCIES
+# #################################
+# First-party crates only, by published version (dev/PLAN.md section 5.8).
+[dependencies]
+# The ledger: lock-free appends, group commit, segmented files, head truncation.
+wal-db = "1.7"
+# Random id prefixes and jitter.
+mod-rand = "1.1"
+
+
+# DEV DEPENDENCIES
+# #################################
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+
+# The crash-consistency kit, only under `--cfg outage`, so it never reaches a
+# normal or test build (dev/PLAN.md section 11).
+[target.'cfg(outage)'.dev-dependencies]
+outage = "0.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(loom)', 'cfg(fuzzing)'] }
+
+
+# RELEASE PROFILE
+# #################################
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+panic         = "abort"
+strip         = "symbols"
+
+[profile.bench]
+inherits      = "release"
+strip         = "none"
+debug         = "line-tables-only"

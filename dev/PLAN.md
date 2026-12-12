@@ -1,0 +1,871 @@
+# events-io - Project Plan
+
+> The specification for `events-io`, written to the portfolio's library specification standard. Read order: `REPS.md` (root, authoritative), then this plan, then [`ROADMAP.md`](./ROADMAP.md) (phases and exit criteria) and [`DIRECTIVES.md`](./DIRECTIVES.md) (engineering law and definition of done). The public API is drafted in [`../docs/API.md`](../docs/API.md).
+
+| | |
+|---|---|
+| Crate | `events-io` (library name `events_io`) |
+| Collection folder | `io-collection/events-io` |
+| Repository | `jamesgober/events-io` (private until visibility is decided) |
+| State | 0.1.0 in development: plan, scaffold, durable ledger |
+| Owner | James Gober |
+| Read order | REPS.md, this plan, ROADMAP.md, DIRECTIVES.md, docs/API.md |
+
+## Contents
+
+1. [Purpose](#1-purpose)
+2. [Position in the stack](#2-position-in-the-stack)
+3. [Scope](#3-scope)
+4. [Requirements](#4-requirements)
+5. [Standards](#5-standards)
+6. [Design and architecture](#6-design-and-architecture)
+7. [API specification](#7-api-specification)
+8. [Parity matrix](#8-parity-matrix)
+9. [Security](#9-security)
+10. [Performance](#10-performance)
+11. [Testing plan](#11-testing-plan)
+12. [Documentation deliverables](#12-documentation-deliverables)
+13. [Version roadmap](#13-version-roadmap)
+14. [Release routine](#14-release-routine)
+15. [Definition of done](#15-definition-of-done)
+16. [Gaps in other crates](#16-gaps-in-other-crates)
+17. [Open decisions](#17-open-decisions)
+18. [Decision log](#18-decision-log)
+19. [Ideas](#19-ideas)
+20. [References](#20-references)
+
+---
+
+## 1. Purpose
+
+### 1.1 What it is
+
+events-io is the event and task pipeline engine. Something happens (a listing is published, a user signs up, a payment clears, a clock reaches 03:00), the application **emits an event**, and events-io runs the **pipelines** that event triggers: ordered or branching series of **steps**, each one a local handler, a remote service, or a built-in action (send an email, raise a notification, write a database record, call an HTTP endpoint, wait, wait for a schedule).
+
+It makes four promises:
+
+1. **Nothing is lost or forgotten.** An event is in a durable log before `emit` returns. Every run, every step attempt, every completed sub-task and every result is recorded before anything depends on it. A crash, a dead worker, or a frozen remote service never makes a task disappear: the engine knows every task that exists, who holds it, and how far it got.
+2. **Nothing happens twice for effect.** Steps are delivered at least once and their effects are applied once, through idempotency keys that stay the same across retries, worker replacements and restarts, and through completions fenced by lease tokens so a late result from a replaced worker is refused.
+3. **Fire on touch.** Work is pushed the moment it is ready: an emit starts its runs, a completed step dispatches its successors, a remote worker is sent its task over a connection it already holds. Nothing polls. An idle engine makes no wake-ups at all.
+4. **Same pipelines, one process or many.** In single-node mode every step runs in one process on one machine. The same pipeline definitions move steps to remote services by configuration alone.
+
+### 1.2 What it is not
+
+- Not a general pub/sub bus. In-process typed callbacks are `mod-events`; a topic bus with subscribers is `event-distro`. events-io's triggers route an event to pipelines, durably.
+- Not a worker pool library. Generic job dispatch with lanes and a self-sizing controller is `task-io`. events-io runs step attempts on workers and monitors them, and uses task-io for local execution once task-io is published (section 6.9, D-007).
+- Not a storage engine. The durable log is `wal-db`.
+- Not a cryptography library. Every cipher, MAC and hash comes from `crypt-io`.
+- Not a scripting engine. Step logic is Rust code (local handlers) or another service (remote steps). Pipeline files describe structure and policy, never code.
+- Not a replicated consensus system before 1.0. One engine owns one ledger at a time; a standby takes over through the ledger lock (section 6.12). A replicated ledger over `raft-io` is planned with the dist crates (O-3).
+
+---
+
+## 2. Position in the stack
+
+### 2.1 Who uses it
+
+| Consumer | What it needs |
+|---|---|
+| WASP (gateway-io and its services) | pipelines for content and features: listing publication, media processing, search indexing, moderation, notifications, emails; a dashboard view of every running task |
+| Fast Boats (first site on WASP) | the above, in closed beta about a month from 2026-12-12: email on signup and listing events, image processing, DB writes, seller notifications |
+| Hive and later services | the same engine, with steps on remote services by configuration |
+| Any Rust service | a durable workflow engine with no external server, no tokio, and no lock-in |
+
+### 2.2 What it uses
+
+| Crate | Use | Published |
+|---|---|---|
+| `wal-db` 1.7 | the ledger: lock-free appends, group commit, segmented files, head truncation for compaction | yes |
+| `crypt-io` 1.11 | sealing payloads at rest (`seal_with_aad`/`open_with_aad`), authenticating remote frames (ChaCha20-Poly1305 with a pre-shared key, HKDF), constant-time tag checks, wiping | yes |
+| `mod-rand` 1.1 | random ids, nonces for tokens, jitter | yes |
+| `net-io` 0.8 | the remote transport: connections in and out, limits, drain (feature `remote`) | yes |
+| `smtp-net` 0.8 | the email step, with its temporary, permanent and possibly-delivered classification (feature `email`) | yes |
+| `http-net` 0.10 | the HTTP step's request and response codec (feature `http`) | yes |
+| `tls-net` 0.11 | TLS for the HTTP step and optional TLS for remote links (feature `tls`) | yes |
+| `outage` 0.9 | crash tests only, under `cfg(outage)`, never in a normal build | yes |
+| `task-io` | local execution of step attempts once it is published (D-007) | **no** (gap G-T1) |
+| `event-distro` | its topic matcher, if it ships one (D-008) | **no** (gap G-E1) |
+| `mod-events` | not used: it depends on `parking_lot`, a third-party crate (D-008, gap G-M1) | yes |
+
+### 2.3 Where it sits in WASP
+
+```
+ WASP service code ──emit──▶ events-io engine ──▶ ledger (wal-db)
+                                 │
+              ┌──────────────────┼───────────────────────┐
+              ▼                  ▼                       ▼
+        local handlers     built-in steps          remote services
+        (worker threads)   email, notify, db,      (workers on other hosts,
+                           http, delay, cron        connected over net-io)
+                                 │
+                       monitoring API ──▶ WASP dashboard (gateway-io)
+```
+
+---
+
+## 3. Scope
+
+### 3.1 In scope
+
+- Events: `emit` with topic, payload, optional dedupe key and headers; triggers that map topics (with wildcards) and cron schedules to pipelines.
+- Pipelines: ordered or DAG; steps with a handler or service name, timeout, retry policy, compensation step, condition, effect policy; defined in code or in a pipeline file; versioned, with in-flight runs pinned to the version they started on.
+- The ledger: every accepted event, run, attempt, checkpoint, sub-task, result, timer and outbox entry, durable before anything depends on it; recovery; compaction.
+- The task monitor: a durable copy of every pending task and a record of each completed sub-task; leases and heartbeats; deadline-driven health scans that tell frozen, crashed, dead and misbehaving workers apart; replacement of a bad worker and resumption from the last checkpoint.
+- Engine heartbeats: a timed health check of every primary component while work is in flight.
+- Sagas: compensation of completed steps in reverse order when a run fails for good.
+- Idempotency and exactly-once effects: dedupe on emit; stable per-step and per-sub-task keys; fenced completions; an outbox written atomically with step results; effect policies per step.
+- Built-in steps: email (smtp-net), notify, DB write, HTTP call, delay, wait for a cron tick.
+- Single-node in-process mode and remote mode, chosen by configuration.
+- The monitoring API for the WASP dashboard: live tasks, stuck tasks, dead-letter queue with replay and discard, audit trail, per-step latency, component health, a JSON export, a live event feed.
+- Security: authenticated and encrypted remote links, payloads sealed at rest, limits before allocation, fuzzed decoders.
+
+### 3.2 Out of scope, and where it goes
+
+| Not here | Where it lives | Why |
+|---|---|---|
+| Generic job queue, lanes, self-sizing worker controller | `task-io` | single purpose; events-io uses it for local execution (D-007) |
+| In-process typed callbacks | `mod-events` | different job |
+| Topic pub/sub with subscribers and replay | `event-distro` | different job; events-io routes events to pipelines, not to subscribers |
+| A replicated ledger, consensus, membership | `raft-io` and the dist crates (O-3) | events-io keeps the ledger behind `wal_db::WalStore`, so a replicated store can slot in |
+| Message templates | the application or `luminess` | the email step sends what a previous step produced |
+| Push notification delivery (web push, APNs, SMS) | the application, through the `Notifier` seam | provider-specific |
+| Database drivers | the application or an adapter, through the `Database` seam | many databases, one contract |
+| An HTTP client library | `fetch-net` (planned, does not exist yet) | events-io's HTTP step is a narrow client on `http-net`; it moves to fetch-net when that ships (D-012) |
+
+---
+
+## 4. Requirements
+
+### 4.1 Functional
+
+**Events and triggers**
+- FR-1 `emit(topic, payload)` appends the event and the runs it starts to the ledger and returns only after they are durable (durable mode) or applied (memory mode). It returns the ids of the runs it started.
+- FR-2 Topics are 1 to 128 bytes of `[a-z0-9_.-]` in dot-separated segments. Triggers match a literal topic, `*` for exactly one segment, and a trailing `#` for one or more segments.
+- FR-3 An emit with a dedupe key is accepted once per key within the dedupe window (default 24 h); a repeat returns the runs of the first.
+- FR-4 A pipeline may be triggered by a cron schedule. Each tick is recorded with the run it starts, so a restart never fires a tick twice; a tick missed while the engine was down runs once at start (policy `catch_up = "one"`, default) or not at all (`"none"`).
+- FR-5 An emit with no matching trigger is recorded (audit) and returns no runs; it is not an error unless the caller asks with `emit_strict`.
+
+**Pipelines**
+- FR-6 A pipeline is a named, versioned list of up to 256 steps. Each step names what runs it and, optionally, the steps it comes after. A pipeline with no `after` on any step is ordered: each step comes after the previous one. Otherwise it is a DAG, checked acyclic at definition.
+- FR-7 A step runs when every step it comes after has completed or been skipped. Steps with no unmet dependency run concurrently.
+- FR-8 A step has a timeout (default 5 min), a retry policy (default 5 attempts, exponential backoff with full jitter from 1 s to 10 min), an optional compensation step, an optional condition, and an effect policy.
+- FR-9 A condition is a named predicate registered in code, or a test on an event header or a previous step's output (`equals`, `not_equals`, `exists`). A false condition skips the step; skipped steps satisfy their dependents.
+- FR-10 A step's output (up to 64 KiB, 1 MiB per run in total by default) is recorded with its completion and readable by later steps.
+- FR-11 Pipelines are defined in code (builder) or loaded from a pipeline file (section 6.10). Both produce the same `PipelineSpec`, recorded in the ledger. Redefining a pipeline creates a new version; runs in flight finish on the version they started on.
+- FR-12 A run can be cancelled. A cancelled run dispatches nothing more; attempts in flight are fenced; completed steps are compensated if the pipeline asks for it (`compensate_on_cancel`).
+
+**Task monitor**
+- FR-13 Every dispatched step attempt is a **task** with a lease and a fencing token. The engine keeps the task (its run, step, attempt, input and last checkpoint) in memory and the ledger until the step is complete.
+- FR-14 A worker sends heartbeats (`Ctx::heartbeat`, or automatically from `Ctx::progress` and `Ctx::checkpoint`). Each heartbeat extends the lease. Local heartbeats cost one atomic store; nothing about a heartbeat is written to disk.
+- FR-15 `Ctx::checkpoint(state)` records the step's progress durably and returns once it is durable. `Ctx::subtask(name, f)` runs `f` once per run: its output is recorded, and a later attempt gets the recorded output back without running `f` again.
+- FR-16 When a task's lease lapses (no heartbeat for `heartbeat_timeout`, default 15 s) or its step timeout passes, the monitor runs a health scan on its worker and classifies it: **frozen** (alive, no heartbeat, no progress), **stalled** (heartbeats arrive but progress has not moved for `stall_timeout`), **crashed** (the worker thread or process ended outside its handler), **dead** (a remote worker does not answer a probe, or its connection is gone), **lost** (the worker answers but no longer holds the task), or **misbehaving** (output or checkpoints fail validation, checkpoints go backwards, or the worker keeps failing tasks that succeed elsewhere).
+- FR-17 After the scan the monitor fences the task (its token is no longer current, so any late completion is refused), retires the bad worker (a local thread is abandoned and replaced; a remote worker is disconnected and marked unhealthy; a supervised worker process is killed and restarted), and dispatches the task again to a healthy worker, resuming from the last checkpoint with every completed sub-task kept.
+- FR-18 A task that has caused `max_replacements` (default 3) worker replacements is a poison task: its run goes to the dead-letter queue with every scan verdict, instead of taking down more workers.
+- FR-19 The engine, the dispatcher, the monitor and each runner expose a health check. While any work is in flight, the monitor calls each one every `health_every` (default 5 s) and records the result; a component that fails its check is restarted where it can be (dispatcher, monitor thread, runner threads) and reported in every case. When no work is in flight, the timer parks; health is still answered on demand from live counters.
+
+**Failure handling and sagas**
+- FR-20 A handler returns `StepError::retry` (temporary), `StepError::retry_after(d)`, or `StepError::permanent`. Any `std::error::Error` converts to a retry. A panic is caught and counts as a retry with the panic message.
+- FR-21 A step that fails permanently or runs out of attempts fails its run. If any completed step of the run has a compensation step, the run compensates: each compensation runs in reverse order of completion, with the original step's idempotency key and output, under its own retry policy. The run ends `Compensated`, or `Failed` with the reason if nothing needed compensating.
+- FR-22 A compensation that fails for good puts the run in the dead-letter queue as `CompensationFailed`; nothing more runs for it until an operator replays or discards it.
+- FR-23 The dead-letter queue lists failed runs with every attempt, reason and scan verdict; `replay` restarts a run from its first incomplete step (a new attempt series, history kept); `discard` removes it, recorded in the audit trail.
+
+**Idempotency and effects**
+- FR-24 Every step attempt carries an idempotency key made of the run id and the step's number in its pipeline version (`<run>.<step>`, 18 bytes in binary), identical across retries, replacements and restarts; `Ctx::subtask` keys add the sub-task name (`<run>.<step>.<name>`). Remote calls and built-in steps pass it on (for HTTP as the `Idempotency-Key` header).
+- FR-25 A step completion is recorded only if its token is current. At most one completion per step per run is ever recorded.
+- FR-26 Follow-up events (`Ctx::emit`) and built-in effects requested by a handler are written to the outbox in the same ledger record as the step's completion, so a step's result and its follow-ups are recorded together or not at all.
+- FR-27 Each step has an effect policy: `at_least_once` (default; retried until acknowledged; exactly once where the target honours the idempotency key) or `at_most_once` (a durable "effect started" mark comes first; after a crash between the mark and the result the step is not repeated and the run goes to the dead-letter queue as `EffectUnknown` for an operator to settle).
+
+**Built-in steps**
+- FR-28 Email: sends a message produced by the previous step's output (events-io's `Email` value) through smtp-net with the engine's configured server; temporary failures retry, permanent ones fail the step, `possibly_delivered` follows the effect policy.
+- FR-29 Notify: hands a notification (channel, recipient, title, body, data) to the application's `Notifier` with the idempotency key; also available as an in-process event on a topic.
+- FR-30 DB write: hands a write (table, key, operation, bytes) to the application's `Database` with the idempotency key; the contract requires the database to apply each key once (`Applied` or `AlreadyApplied`). A reference in-memory database ships for tests.
+- FR-31 HTTP call: method, URL, headers, body from the step's input or a previous output; `Idempotency-Key` header always sent; response status classes map to retry (408, 425, 429, 5xx, network errors) or permanent (other 4xx); TLS through tls-net.
+- FR-32 Delay: waits a fixed duration (up to 365 days) on a durable timer that survives restarts.
+- FR-33 Wait for cron: waits until the next tick of a cron expression (UTC), durable the same way.
+
+**Modes**
+- FR-34 Single-node mode runs every step in one process: local handlers on local workers, built-in steps on local workers, remote steps refused at definition unless a remote route is configured.
+- FR-35 Remote mode routes a step's handler name to a remote service by configuration. The same pipeline file runs in either mode; only the deployment configuration changes.
+- FR-36 Remote workers connect to the engine (outbound from the worker, so they work behind NAT), authenticate, advertise the handler names they serve and their capacity, and receive tasks pushed over the connection. Heartbeats, checkpoints, sub-task records, completions and failures travel the same connection.
+
+**Monitoring**
+- FR-37 `Monitor::snapshot` returns, without blocking dispatch: runs in flight by pipeline and state; every live task (run, pipeline, step, attempt, worker, age, last heartbeat, progress, checkpoint sequence); stuck tasks with their verdicts; workers (local and remote) with their state and counters; the dead-letter queue size; ledger size and compaction state; component health; per-step latency percentiles.
+- FR-38 `Monitor::run(id)` returns a run's full detail and audit trail. `Monitor::watch(sink)` streams monitor events as they happen. `Snapshot::write_json` renders a snapshot as JSON for the dashboard with no dependency.
+
+### 4.2 Non-functional
+
+- NFR-1 **No lost tasks.** Every acknowledged event's runs reach a terminal state (completed, compensated, failed, cancelled, or in the dead-letter queue with its reason) in every crash state the outage kit can produce, and in every seeded fault run.
+- NFR-2 **No duplicate effects.** No step completion is recorded twice; no effect with an idempotency-honouring target is applied twice, across every crash state and fault run.
+- NFR-3 **Durability before acknowledgement.** `emit`, `checkpoint`, `subtask` and step completions return only once durable; a failed sync is never acknowledged and stops the engine (fail-stop, D-005).
+- NFR-4 **Zero idle CPU.** With no work in flight and no timer due, every engine thread is parked with no timeout.
+- NFR-5 **Bounded memory.** Runs in flight, tasks, outputs, payloads, timers, dedupe keys, dead letters, audit entries and connections all have configured limits, checked before memory is committed.
+- NFR-6 **Throughput, latency and recovery** as in section 10, measured and published.
+- NFR-7 **No panics** in library code; every error typed and actionable.
+- NFR-8 **Cross-platform**: Linux, macOS and Windows on stable and the MSRV.
+
+### 4.3 Enterprise and distributed
+
+events-io is a **stateful** crate (spec standard 2.16, second row). How each point is met:
+
+| Point | How |
+|---|---|
+| state behind a trait | the ledger sits on `wal_db::WalStore`: a file, a directory of segments, memory, or any store an adapter provides (a replicated log later) |
+| no design that only works in one process | remote mode runs steps in other processes and hosts; the ledger lock lets a standby engine on shared storage take over |
+| clock skew tolerated | leases and timers use the monotonic clock in-process; durable times are wall-clock milliseconds compared only on one host; remote workers never compare clocks with the engine (lease time is the engine's) |
+| idempotent operations | every ledger entry is idempotent on replay; every step has a stable idempotency key; completions are fenced |
+| partition behaviour | a remote worker cut off from the engine loses its lease when its heartbeats stop reaching the engine; its late result is refused by the token; the engine keeps running every other task |
+| multi-node tests | remote-mode suites with several worker processes, killed and partitioned, before 0.7 exits |
+| observable | `EventSink`-style monitor events, health, stable error codes, audit trail |
+| operable | every limit configurable with a safe default; overload refused cleanly (`EmitError::Busy`) |
+| compliant | audit trail of every step; payload sealing; no payloads in events or logs |
+
+---
+
+## 5. Standards
+
+Copied from the portfolio standard (LIBRARY-SPEC-STANDARD section 2) and adapted where events-io differs. The adaptations are marked **(adapted)**.
+
+### 5.1 The bar
+- Best of its kind, measured against the best existing engines in any language, at least 20% faster than the best Rust competitor at equal or stronger guarantees, numbers measured and published, never asserted.
+- Production-ready from the first line. No placeholders in shipped code; no hard task deferred unless the roadmap records the move and the reason.
+- Whole classes of failure made impossible by design; the rest proven by tests.
+
+### 5.2 Performance
+- No allocation on the dispatch, heartbeat and completion paths for small payloads; proven by a counting allocator in tests.
+- Zero-copy where the data allows; bounded work per call; nothing quadratic on any input.
+- No locks on hot paths where sharding or atomics do the job; measured **(adapted: the engine core is sharded by run id behind short critical sections, D-010; heartbeats are lock-free)**.
+- criterion benchmarks for every hot path, with baselines; a regression over 5% blocks the change.
+
+### 5.3 Efficiency
+- Zero CPU when idle; no polling loops; timers wake only when something is due.
+- Memory bounded by configuration, never by input. Buffers reused where measured to matter.
+
+### 5.4 Security
+- Fail closed. Every budget checked before allocation or work. Every decoder fuzzed; every threat has an attack test.
+- Constant-time comparison for secrets; secrets wiped; no secret in `Debug`, `Display`, errors or logs.
+- Checked arithmetic on untrusted values. Every security measure states its cost. At least one new defence idea per version (section 19).
+
+### 5.5 Stability and durability
+- No panics in library code (`unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!` only in tests).
+- Every error variant documented, tested and actionable; error enums `#[non_exhaustive]`.
+- Deterministic behaviour; graceful degradation under overload.
+- Crash-safe writes, checksums, tested by cutting power at every point with the outage kit.
+
+### 5.6 Concurrency
+- `Send` and `Sync` checked at compile time; no global mutable state; bounded queues; explicit back-pressure; loom models of every concurrency protocol; soak tests before 1.0.
+
+### 5.7 Cross-platform
+- Linux, macOS and Windows on stable and MSRV in CI. No `cfg(unix)` path without a Windows counterpart or a documented reason.
+
+### 5.8 Dependencies and runtime **(adapted)**
+- Zero third-party runtime dependencies in events-io's own code. First-party crates by published version only: `wal-db`, `mod-rand` (always); `crypt-io`, `net-io`, `smtp-net`, `http-net`, `tls-net` behind features. Third-party crates reached through first-party ones are the recorded exceptions: audited cryptography inside `crypt-io`, `rustls` inside `tls-net`, and `error-forge` inside `wal-db` (first-party, with no third-party crate in the features wal-db uses).
+- No async runtime. Workers are threads; remote links run on net-io.
+- Dev-dependencies (`proptest`, `criterion`, `loom` under `cfg(loom)`, `outage` under `cfg(outage)`) are allowed.
+
+### 5.9 Unsafe code
+- `#![forbid(unsafe_code)]`. Nothing in events-io needs an OS call that `std` and its dependencies do not provide (D-004).
+
+### 5.10 API design
+- A simple API is a hard requirement. Tier 1: `Engine::open`, `on`, `emit`, `shutdown`, four lines for the common case. Tier 2: builders and pipeline files. Tier 3: seams (`Database`, `Notifier`, `Transport`, `LedgerStore`) for other libraries.
+- `#[non_exhaustive]`, `#[must_use]`, `pub(crate)` by default; plain names; every public item documented with a runnable example.
+
+### 5.11 Testing
+- Unit tests at the bottom of each file; integration tests in `tests/`; names `test_<subject>_<condition>_<expected>`.
+- Edge cases for every input; proptest for every invariant; fuzz targets for every decoder; counting-allocator tests; loom for every concurrency protocol; crash tests at every step boundary.
+
+### 5.12 Documentation
+- README from the template, every section; `docs/API.md` in the metrics-lib format; `docs/README.md`; by 1.0 `ARCHITECTURE.md`, `PERFORMANCE.md`, `SECURITY.md`, `PLATFORM-NOTES.md`, `STABILITY-1.0.md`; Keep a Changelog; release notes per version. Plain prose, no banned words, no em dash, no emoji.
+
+### 5.13 Repository and tooling
+- customs-sec layout; `Cargo.toml` edition 2024, MSRV 1.89 **(adapted, D-003)**, `Apache-2.0 OR MIT`, release profile as standard.
+- CI matrix Linux, macOS, Windows by stable and MSRV; fmt; clippy in three feature modes; tests in three modes; examples; docs with `-D warnings`; audit and deny; loom; fuzz smoke; crash suite under `cfg(outage)`.
+- Local gate before every push: fmt, clippy (stable and MSRV), tests, docs. Build output under `D:\build\events-io` with `-j 6`.
+
+### 5.14 Git and authorship
+- Commits as `James Gober <me@jamesgober.com>`; no co-author lines and no tool attribution anywhere. Explicit paths when staging; never `--no-verify`; never force-push. Every design decision recorded in section 18 in the same change.
+
+---
+
+## 6. Design and architecture
+
+### 6.1 Vocabulary
+
+| Term | Meaning |
+|---|---|
+| event | `(topic, payload, headers, optional dedupe key)`, accepted once, durable |
+| trigger | a rule that maps a topic pattern or a cron schedule to a pipeline |
+| pipeline | a named, versioned set of steps with dependencies |
+| run | one execution of one pipeline version for one event or tick |
+| step | one node of a pipeline: what runs it, its policies |
+| task | one attempt of one step of one run, given to one worker under a lease |
+| worker | whatever runs a task: a local thread, a remote worker process, the built-in step runner |
+| token | the fencing token of a task; a completion is recorded only with the current token |
+| checkpoint | durable progress inside a step; a replacement worker resumes from it |
+| sub-task | a named unit inside a step whose result is recorded once per run |
+| outbox | follow-up events and effects recorded with a step's completion |
+
+### 6.2 Module map
+
+```
+src/
+  lib.rs              Tier 1 re-exports, VERSION
+  error.rs            every public error type
+  id.rs               RunId, EventId, Token, IdempotencyKey
+  topic.rs            topic validation and the trigger matcher
+  ledger/
+    mod.rs            Ledger: lock, committer, epochs, recovery, snapshot compaction
+    codec.rs          entry encoding and the bounded decoder (fuzzed)
+    entry.rs          the Entry enum: every durable fact
+    outage_store.rs   a WalStore over outage::fs, for the crash suite only
+    crash_tests.rs    the ledger's crash suite, under cfg(outage)
+  core/
+    mod.rs            the sans-IO state machine: apply(entry), decide(command) -> entries
+    run.rs            run and step state, DAG readiness, saga order
+    shard.rs          the core split by run id
+    timers.rs         the deadline heap: leases, retries, delays, cron
+    dedupe.rs         time-bucketed dedupe index
+  pipeline/
+    spec.rs           PipelineSpec, StepSpec, policies, validation
+    builder.rs        Tier 2 builder
+    file.rs           the pipeline file parser (fuzzed)
+    cron.rs           cron parser and next tick (fuzzed; see G-T3)
+  engine/
+    mod.rs            Engine, Builder, emit, on, handler, pipeline, shutdown
+    ctx.rs            Ctx: input, outputs, heartbeat, checkpoint, subtask, emit
+    dispatch.rs       turns ready tasks into work for runners
+    monitor.rs        leases, health scans, replacement, component heartbeats
+    runner.rs         the Runner seam and the local thread runner
+  steps/              built-in steps: email, notify, db, http, delay, cron
+  remote/             wire protocol, transport on net-io, worker side, supervisor
+  observe/            Monitor, Snapshot, RunDetail, JSON writer, histograms
+```
+
+### 6.3 The core: one state machine, one code path
+
+All engine state is a deterministic function of the ledger. The core has two operations:
+
+- `decide(command) -> Result<Vec<Entry>, E>`: checks a command (emit, complete, fail, checkpoint, expire, cancel, replay) against the current state and returns the entries it would write, without changing anything.
+- `apply(entry)`: changes the state. Used for live commands after their entries are appended, and for recovery when the ledger is replayed.
+
+Because recovery and live operation share `apply`, the state after a restart is the state before the crash, minus whatever was never durable. A property test drives random command sequences through the core and through a plain reference model and checks they agree after every step, and after a replay of the log at every prefix (section 11).
+
+Live write path for any command, per shard:
+
+1. Lock the shard. `decide`. Submit the entries to the ledger, which encodes them into its pending batch and returns a ticket (D-017). `apply`, marking the state change as pending durability. Unlock.
+2. Wait on the ticket. The ledger's committer thread writes whatever is pending as one wal-db record and syncs it, so concurrent commands share one flush (group commit).
+3. Only then act on it: acknowledge the caller, dispatch successor tasks, fire outbox effects.
+
+Why this is safe: any later command that reads the pending state was decided under the same shard lock after it, so its entries were submitted later and sit at a higher log position, and its own durability wait covers the earlier entries. If a sync fails, wal-db fails every later sync covering it, so nothing that depended on undurable state is ever acted on (D-005).
+
+Entries that need no durability before acting are appended without waiting: a task's dispatch (`TaskStarted`). After a crash the run's state shows the step as ready again, and the new attempt uses a fresh token from the new epoch, so a worker still holding the old attempt is fenced (section 6.6).
+
+### 6.4 The ledger
+
+- One wal-db log per engine, as a directory of segments (`SegmentedStore`, 64 MiB segments by default) so compaction can drop whole segments. Any `WalStore` works (Tier 3), including `MemStore` for memory mode tests and the crash suite's store over `outage::fs`.
+- Each wal-db record is one **batch**: a format byte, then the entries to the end of the record. events-io's own codec: tag byte per entry, minimal LEB128 lengths and integers, every length and list count checked against its limit and against the bytes left before any allocation.
+- **One committer** (D-017). Callers submit encoded entries into a pending buffer; one thread writes the buffer as one record with `append_and_sync`, one record at a time, and wakes the callers whose entries it covered. Every record is durable before the next is written, so a damaged record followed by an intact one can only be real damage, and wal-db's strict open refuses it exactly. A failed sync stops the ledger: every waiter and every later submit gets `LedgerError::Failed` (D-005). wal-db's CRC protects the record; the decoder still treats every byte as hostile (fuzz target `ledger_decode`).
+- **Epochs.** At open the engine appends `Epoch { n }` (one more than the highest epoch in the log) and syncs before dispatching anything. Tokens are `(epoch << 32) | counter`; a counter that would overflow writes the next epoch. So tokens only grow, across restarts, without a durable counter write per task.
+- **Lock.** The engine takes an exclusive OS lock on `LOCK` in the ledger directory (`std::fs::File::try_lock`, stable since Rust 1.89, D-003) before opening the log, and holds it for its life. A second engine on the same directory fails with `OpenError::Locked`. A standby waits on the lock (section 6.12).
+- **Compaction.** When the log exceeds `compact_after` (default 256 MiB) and at least half of it is dead (entries of finished runs past retention), the engine writes a snapshot into the log itself: `SnapshotBegin` as a record of its own, then each shard's live state restated as ordinary entries (pipeline versions, dedupe keys, cron positions, the entries of every live run, dead letters), then `SnapshotEnd { begin }`, synced; then `truncate_before(begin)`. Recovery finds the last complete snapshot (a `SnapshotBegin` with its `SnapshotEnd` after it) and replays from its `SnapshotBegin`, skipping everything before it, whether or not the head was cut yet; with no complete snapshot it replays from the head. A snapshot without its `SnapshotEnd` is replayed as ordinary entries, which restate state already in the log, so apply must be idempotent and must ignore entries for runs it does not know (D-006, D-018). No second file and no rename, so nothing depends on directory syncs that Windows cannot make.
+- **Retention.** Finished runs stay in the log, readable by the monitor's audit queries, for `retention` (default 7 days), then drop at the next compaction. Dead letters stay until replayed or discarded.
+
+### 6.5 Entries
+
+| Entry | Written when | Durable before acting |
+|---|---|---|
+| `Epoch { n }` | open, counter overflow | yes |
+| `PipelineDefined { name, version, spec }` | define or redefine | yes |
+| `EventAccepted { id, topic, headers, payload, key, at }` | emit | yes, with the run starts in the same record |
+| `RunStarted { run, pipeline, version, event, at }` | emit, cron tick, replay | yes |
+| `CronTick { pipeline, tick }` | cron tick, with its `RunStarted` | yes |
+| `TaskStarted { run, step, attempt, token, worker, lease }` | dispatch | no (D-009) |
+| `EffectStarted { run, step, token }` | `at_most_once` steps, before the effect | yes |
+| `Checkpoint { run, step, token, seq, state }` | `Ctx::checkpoint` | yes |
+| `SubtaskDone { run, step, token, name, output }` | `Ctx::subtask` | yes |
+| `StepCompleted { run, step, token, output, outbox }` | completion | yes |
+| `StepFailed { run, step, token, reason, retry_at \| permanent }` | failure | yes |
+| `StepSkipped { run, step }` | condition false | yes, with the record that made the step ready |
+| `TaskFenced { run, step, token, verdict }` | health scan replaces a worker | yes |
+| `OutboxDone { run, step, index }` | an outbox effect acknowledged | yes |
+| `RunFinished { run, state, reason }` | completed, compensated, failed, cancelled, dead-lettered | yes |
+| `Compensating { run }`, `CompensationDone { run, step, token }` | sagas | yes |
+| `DeadLetterReplayed { run, new_run }`, `DeadLetterDiscarded { run }` | operator | yes |
+| `SnapshotBegin { epoch }`, restated entries, `SnapshotEnd { begin }` | compaction | yes |
+
+### 6.6 Tasks, leases and fencing
+
+A dispatched task holds a slot in the shard's lease table:
+
+```
+LeaseSlot {
+    token:     AtomicU64,   // current token; 0 = free
+    deadline:  AtomicU64,   // monotonic ms when the lease lapses
+    beat:      AtomicU64,   // monotonic ms of the last heartbeat
+    progress:  AtomicU64,   // last value from Ctx::progress / checkpoint seq
+    worker:    AtomicU32,   // worker id
+}
+```
+
+- A heartbeat is a load of `token` (to check the task is still current) and two relaxed stores. No lock, no allocation, no disk.
+- Completion takes the shard lock and compares the token: only the current token completes. The monitor's fence also takes the shard lock and replaces the token. Both are linearised by the lock; the lock-free part (heartbeat against fence) is covered by a loom model: a heartbeat that races a fence never revives a fenced task, and a fenced task's late completion is always refused.
+- Remote tasks carry the token and a 64-bit random lease secret; a remote completion must present both, compared in constant time, so an authenticated worker cannot complete another worker's task by guessing tokens.
+
+### 6.7 The task monitor
+
+The monitor is one thread per engine. It sleeps on a condition variable until the earliest deadline in its timer heap (lease lapses, step timeouts, retry backoffs, delays, cron ticks, health checks while busy), or until a command changes the earliest deadline. With an empty heap it waits with no timeout.
+
+On a lease lapse or step timeout it runs a **health scan** on the task's worker:
+
+| Worker | Probe | Verdicts |
+|---|---|---|
+| local thread | reads the worker's slot: state (idle, running token T since S, exited), its heartbeat and progress atomics | thread ended outside a handler: **crashed**; running T, no heartbeat: **frozen**; running T, heartbeats but no progress for `stall_timeout`: **stalled**; running another token or idle: **lost** |
+| remote worker | sends `Probe { token }` on its connection, waits `probe_timeout` (default 2 s) | no answer or connection closed: **dead**; answers busy on T with old progress: **frozen** or **stalled**; answers not holding T: **lost** |
+| any | validation history | output or checkpoint rejected by validation, checkpoint sequence going backwards, or N consecutive failures on tasks that later succeed on another worker: **misbehaving** |
+
+Then, in one ledger record, `TaskFenced { verdict }`; then the actions:
+
+| Verdict | Worker action | Task action |
+|---|---|---|
+| frozen, stalled | local: abandon the thread (it exits when its handler returns; its result is refused), start a replacement; remote: send `Cancel { token }`, mark the worker suspect, stop sending it tasks until it heartbeats cleanly again; supervised process: kill and restart | dispatch again from the last checkpoint |
+| crashed | local: start a replacement thread; supervised process: restart | dispatch again from the last checkpoint |
+| dead | remote: close the connection, drop the worker; supervised: restart | dispatch again from the last checkpoint |
+| lost | none | dispatch again at once |
+| misbehaving | quarantine the worker (no tasks for `quarantine_for`, default 10 min); supervised: restart | dispatch again from the last checkpoint |
+
+A replacement does not count as one of the step's retry attempts, since the step did not fail; it counts toward `max_replacements` (FR-18). Abandoned local threads count against a zombie cap (default 16); at the cap the monitor stops starting replacements for that handler, fails its tasks with `StepError::permanent("zombie cap")`, and reports it, so a handler that hangs every thread cannot grow the thread count without limit.
+
+**Component heartbeats** (FR-19): while any work is in flight, a `health_every` entry in the timer heap makes the monitor call `check()` on the dispatcher, each runner, the ledger (last sync result, size), and itself (its own loop counter, which a watchdog in the dispatcher reads to restart a stuck monitor thread). Results go to the monitor's health table and to `watch` sinks.
+
+### 6.8 Dispatch
+
+- A command that makes steps ready (emit, completion, skip, retry timer, delay expiry) returns the ready tasks after the record is durable; the dispatcher sends each to its runner at once. There is no ready-queue scan.
+- Each step's handler name resolves at definition time to a route: a local handler, a built-in step, or a remote service. Unresolvable names are refused at definition in single-node mode (`DefineError::UnknownHandler`) and accepted in remote mode only when a route for them is configured.
+- Back-pressure: each runner has a bounded queue. When it is full, ready tasks wait in the shard's ready list (bounded by `max_in_flight`, default 100,000 runs); when that is full, `emit` returns `EmitError::Busy`. Nothing grows without a limit.
+
+### 6.9 Runners
+
+```rust
+pub trait Runner: Send + Sync + 'static {
+    fn submit(&self, task: Task) -> Result<(), RunnerFull>;
+    fn probe(&self, worker: WorkerId, token: Token) -> Probe;
+    fn retire(&self, worker: WorkerId, verdict: Verdict);
+    fn health(&self) -> ComponentHealth;
+}
+```
+
+- **Local runner** (built in): a fixed set of worker threads (default: available parallelism, at least 2), each with a slot the monitor can read, pulling from a bounded queue and parking when it is empty. Deliberately small (D-007): no self-sizing controller, because that is task-io's job.
+- **task-io runner** (feature `task-io`, when task-io is published, G-T1): each task becomes a task-io job; task-io sizes and repairs the pool, events-io keeps the lease, checkpoint and fencing. Becomes the default local runner once its gaps (G-T2) are closed.
+- **Inline runner** (Tier 3, tests and simulation): runs tasks on the caller's thread in `Engine::run_until_idle`, deterministically. The crash suite uses it.
+- **Remote runner**: section 6.11.
+
+### 6.10 Pipeline files
+
+A pipeline file is a strict subset of TOML, so editors highlight it and people can read it on sight. The subset: comments; `[table]` and `[[array.of.tables]]` headers with bare or quoted keys; `key = value` where a value is a basic string, a literal string, an integer, a boolean, or a one-line array of these. No floats, dates, inline tables or multi-line strings. Duplicate keys and unknown keys are errors with line and column. Limits: 1 MiB per file, 4,096 keys, 256 steps per pipeline, 128 bytes per name.
+
+```toml
+[pipeline.listing_published]
+on = "listing.published"          # or: cron = "0 3 * * *"
+version = 3
+sealed = true                     # payloads sealed at rest
+
+[[pipeline.listing_published.step]]
+name = "thumbnails"
+run = "media.thumbnails"          # local handler or remote service, by deployment config
+timeout = "2m"
+retries = 5
+backoff = "1s..10m"
+compensate = "media.delete_thumbnails"
+
+[[pipeline.listing_published.step]]
+name = "index"
+run = "search.index"
+after = ["thumbnails"]
+
+[[pipeline.listing_published.step]]
+name = "tell_seller"
+kind = "email"
+after = ["index"]
+input = "compose_email"           # the step whose output is the message
+effect = "at_most_once"
+```
+
+The deployment file (same format) says where handlers live and holds no secrets inline (secrets come from the environment or the application, D-014):
+
+```toml
+[node]
+mode = "single"                   # or "remote"
+
+[service."media.thumbnails"]
+remote = "media-workers"          # this handler runs on the media-workers service
+```
+
+### 6.11 Remote mode
+
+- **Transport**: net-io connections. Remote workers dial the engine's listener; the engine pushes tasks over the open connection (fire on touch, no polling).
+- **Wire protocol** `EIO/1`: length-prefixed frames, the length checked against `max_frame` (default 1 MiB plus overhead) before reading. Frames: `Hello`, `Welcome`, `Serve { handlers, capacity }`, `Task`, `Heartbeat`, `Checkpoint`, `Subtask`, `Complete`, `Fail`, `Probe`, `ProbeReply`, `Cancel`, `Ack`, `Bye`. Decoder fuzzed (`wire_decode`).
+- **Authentication and encryption**: each service has a 32-byte pre-shared key with a key id. The handshake exchanges random nonces; both sides derive per-direction session keys with HKDF-SHA256 over the key and both nonces; every frame after the handshake is sealed with ChaCha20-Poly1305 (crypt-io) with the frame header as associated data and a per-direction counter as the nonce, so frames cannot be replayed, reordered, or moved between connections. A wrong key fails the handshake in constant time. Optional TLS from tls-net underneath for deployments that want certificates (feature `tls`).
+- **Supervisor** (Tier 2): starts worker processes from a command line, restarts them when they exit, and kills them when the monitor retires them, so "delete the bad worker and start a new one" is literal for process workers.
+- **Standby engine**: a second engine pointed at the same ledger directory on shared storage blocks on the ledger lock; when the first dies, the lock is released by the OS, the standby opens the ledger, writes a new epoch (fencing every task of the old engine), and carries on. Workers reconnect to it (they hold a list of engine addresses).
+
+### 6.12 Single-node mode
+
+The default. Local runner, built-in steps, no listener. `Engine::open(dir)` gives a durable engine; `Engine::memory()` gives a memory one for tests and for work that may be lost. The same pipelines run unchanged in remote mode.
+
+### 6.13 Built-in steps
+
+Built-in steps run on the local runner as handlers the engine provides; they implement the effect policies:
+
+| Step | Seam or crate | Effect | Exactly once when |
+|---|---|---|---|
+| email | smtp-net (feature `email`) | outbox entry, then send | never strictly: SMTP has no idempotency; `at_least_once` resends after a crash in the window between the server's reply and the record (microseconds to a millisecond); `at_most_once` never resends and dead-letters `EffectUnknown`; `possibly_delivered` from smtp-net is treated the same way |
+| notify | `Notifier` trait | call with the idempotency key | the notifier honours the key |
+| DB write | `Database` trait | call with the idempotency key | always, by contract (`Applied` / `AlreadyApplied`) |
+| HTTP | http-net + tls-net (feature `http`) | request with `Idempotency-Key` | the endpoint honours the header |
+| delay | engine timers | none | always |
+| wait for cron | engine timers | none | always |
+
+### 6.14 Payload sealing at rest
+
+With the feature `seal` and a key configured, payloads, outputs, checkpoints and outbox entries of pipelines marked `sealed` are sealed with crypt-io's `seal_with_aad` (ChaCha20-Poly1305 by default) before they reach the ledger, with the entry kind, run id and step as associated data, so a sealed value cannot be moved to another entry. The sealed form carries a key id; old keys stay configured for opening until no live entry uses them. A pipeline marked `sealed` without a key configured is refused at definition (fail closed).
+
+### 6.15 Memory strategy
+
+- Run state is a compact struct per run: step states in a fixed-size array indexed by step number (at most 256), outputs held as `Arc<[u8]>` shared with tasks, not copied.
+- Tasks carry `Arc`s to the input and the outputs they need; small payloads (up to 64 bytes) inline.
+- Shard maps use the standard library's `HashMap` with a per-engine random hasher.
+- Timers in a binary heap with lazy deletion (cancelled entries skipped when popped), bounded by the run limit.
+
+---
+
+## 7. API specification
+
+Signatures are the 0.2 design-lock draft; `docs/API.md` carries the full text with examples. Grades per the standard (P0 required to P3 nice to have).
+
+### 7.1 Tier 1
+
+| Item | Grade | Version |
+|---|---|---|
+| `Engine::open(dir) -> Result<Engine, OpenError>` durable single-node engine | P0 | 0.2 |
+| `Engine::memory() -> Engine` in-memory engine | P0 | 0.2 |
+| `Engine::on(topic, handler) -> Result<(), DefineError>` one-step pipeline on a topic | P0 | 0.2 |
+| `Engine::emit(topic, payload) -> Result<Emitted, EmitError>` | P0 | 0.2 |
+| `Engine::shutdown(deadline) -> Result<ShutdownReport, ShutdownError>` | P0 | 0.2 |
+| handler: `Fn(&mut Ctx) -> Result<(), StepError> + Send + Sync + 'static` | P0 | 0.2 |
+| `Ctx::input`, `topic`, `run_id`, `step`, `attempt`, `idempotency_key`, `set_output`, `output_of` | P0 | 0.2 |
+| `StepError::retry`, `retry_after`, `permanent`, `From<E: Error>` | P0 | 0.2 |
+
+```rust
+let engine = events_io::Engine::open("data/events")?;
+engine.on("user.signed_up", |ctx| send_welcome(ctx.input()))?;
+engine.emit("user.signed_up", br#"{"id":42}"#)?;
+engine.shutdown(std::time::Duration::from_secs(10))?;
+```
+
+### 7.2 Tier 2
+
+| Item | Grade | Version |
+|---|---|---|
+| `Engine::builder()` with `dir`, `memory`, `workers`, `heartbeat_timeout`, `stall_timeout`, `health_every`, `max_in_flight`, `dedupe_window`, `retention`, `compact_after`, `seal_key`, `notifier`, `database`, `smtp`, `listen`, `routes` | P0 | 0.2 to 0.6 |
+| `Engine::handler(name, handler)` | P0 | 0.2 |
+| `Engine::pipeline(Pipeline)`; `Pipeline::new(name).on(topic).cron(expr).step(..)` | P0 | 0.2 / 0.4 |
+| `Step::new(name).run(handler).after([..]).timeout(d).retries(Retry).compensate(name).when(Condition).effect(Effect)` | P0 | 0.2 / 0.4 |
+| `Step::email`, `Step::notify`, `Step::db`, `Step::http`, `Step::delay`, `Step::wait_cron` | P0 | 0.4 / 0.5 |
+| `Engine::load(path)` / `Engine::load_str(text)` pipeline and deployment files | P0 | 0.4 |
+| `Engine::emit_with(topic, payload).key(k).header(n, v).strict()` | P0 | 0.2 |
+| `Ctx::heartbeat`, `progress(n)`, `checkpoint(state)`, `resume()`, `subtask(name, f)`, `emit(topic, payload)`, `is_fenced()` | P0 | 0.3 |
+| `Engine::cancel(run)` | P1 | 0.4 |
+| `Engine::monitor() -> Monitor`; `snapshot`, `run(id)`, `tasks(filter)`, `dead_letters()`, `watch(sink)`; `Snapshot::write_json` | P0 | 0.3 |
+| `DeadLetters::list`, `replay`, `discard` | P0 | 0.2 / 0.3 |
+| `Supervisor::new(command).instances(n)` | P1 | 0.6 |
+| `events_io::worker::connect(addr, key).handler(..).serve()` remote worker side | P0 | 0.6 |
+
+### 7.3 Tier 3
+
+| Item | Grade | Version |
+|---|---|---|
+| `Builder::ledger_store(impl wal_db::WalStore)` any log store | P0 | 0.2 (the ledger takes any store from 0.1, internally) |
+| `Runner` trait; `Builder::runner` | P2 | 0.3 |
+| `Builder::inline()` and `Engine::run_until_idle()` deterministic driving for tests | P0 | 0.2 |
+| `Database`, `Notifier` traits with reference implementations | P0 | 0.5 |
+| `Transport` trait under remote mode (net-io default; in-memory for tests) | P1 | 0.6 |
+| `MonitorSink` trait for `watch` | P0 | 0.3 |
+
+### 7.4 Errors
+
+Every error enum is `#[non_exhaustive]`, implements `std::error::Error`, and says what to do.
+
+| Type | Variants (draft) |
+|---|---|
+| `OpenError` | `Locked { dir }` (another engine owns this ledger; stop it or point a standby at it), `Io { context, source }`, `Corrupt { offset, reason }` (damage in the middle of the log, or a record that does not decode; the log is not opened, D-005), `Unsupported { version }` (written by a newer events-io), `Ledger(LedgerError)` (shipped in 0.1) |
+| `DefineError` | `InvalidName`, `UnknownHandler { name }`, `Cycle { steps }`, `UnknownStep { name }`, `TooManySteps { limit }`, `SealedWithoutKey`, `UnknownRoute`, `Duplicate`, `File(FileError)` |
+| `EmitError` | `InvalidTopic`, `TooLarge { size, limit }`, `NoPipeline` (strict only), `Busy` (the in-flight limit is reached; retry later or raise `max_in_flight`), `ShuttingDown`, `Ledger(LedgerError)` |
+| `StepError` | constructed by handlers: `retry`, `retry_after`, `permanent`; carries a reason up to 1 KiB |
+| `CtxError` | `Fenced` (this task was given to another worker; return now), `TooLarge`, `Ledger` |
+| `LedgerError` | `Io { context, source }`, `Failed` (a sync failed earlier; the engine has stopped, restart the process), `TooLarge { size, limit }`, `EpochsExhausted`, `Closed` (shipped in 0.1) |
+| `FileError` | `Syntax { line, column, reason }`, `UnknownKey`, `Duplicate`, `Limit` |
+| `ShutdownError` | `FromHandler`, `Ledger` |
+
+---
+
+## 8. Parity matrix
+
+Against the engines people use for this job today. "Yes" means the feature exists and works as described in its documentation; for events-io the column is the plan.
+
+| Feature | events-io | Temporal | Restate | Inngest | BullMQ | Sidekiq | NATS JetStream | apalis (Rust) | underway (Rust) |
+|---|---|---|---|---|---|---|---|---|---|
+| no external server | yes | no | no | no | no (Redis) | no (Redis) | no | no (Redis/SQL) | no (Postgres) |
+| durable before ack | yes | yes | yes | yes | Redis AOF dependent | Redis dependent | yes | backend | yes |
+| ordered pipelines | yes | yes (code) | yes (code) | yes (code) | flows | batches (Pro) | no | layers | yes |
+| DAG pipelines | yes | yes (code) | yes (code) | partial | flows | no | no | no | no |
+| pipelines as config | yes | no | no | no | partial | no | no | no | no |
+| sub-task checkpoints | yes | activities, history | journaled steps | step memo | no | no | no | no | no |
+| heartbeats | yes | yes | n/a | no | lock renew | no | ack wait | no | no |
+| stuck-worker classification | yes (6 verdicts) | timeout only | timeout only | timeout only | stalled check | no | redelivery | no | no |
+| worker replacement | yes | no (restart is external) | no | no | no | no | no | no | no |
+| sagas with compensation | yes | by hand | by hand | by hand | no | no | no | no | no |
+| exactly-once effects (stated contract) | per step, with policy | activity idempotency by hand | journaled side effects | step memo | no | no | dedupe window | no | no |
+| fire on touch (no polling) | yes | long poll | push | push (HTTP) | blocking pop | polling | push | polling | LISTEN/NOTIFY |
+| single process and remote by config | yes | no | no | no | no | no | no | no | no |
+| monitoring API | yes | yes (UI) | yes (UI) | yes (UI) | yes (UI) | yes (UI) | yes | partial | partial |
+
+---
+
+## 9. Security
+
+### 9.1 Threats, defences, tests, costs
+
+| Id | Threat | Defence | Test | Cost |
+|---|---|---|---|---|
+| T-1 | a corrupt or hostile ledger record makes recovery allocate without bound or panic | wal-db checksum, then a bounded decoder: every length checked before allocation; typed errors | fuzz `ledger_decode`; truncate-at-every-byte and flip-every-bit tests | about 1 ns per byte decoded (estimate) |
+| T-2 | a flipped bit in the middle of the log silently drops later entries | `OpenPolicy::Strict`: a bad record in the middle stops the open with `OpenError::Corrupt` rather than cutting acknowledged entries; only a torn tail is cut | corruption suite | none on the hot path |
+| T-3 | two engines write one ledger | exclusive OS lock on `LOCK` before open | two-process test | one syscall at open |
+| T-4 | a replaced worker's late result overwrites the replacement's | fencing token compared under the shard lock | lease suite, loom model | one compare |
+| T-5 | an authenticated remote worker completes another worker's task | token plus 64-bit random lease secret, constant-time compare | attack test | 8 bytes per task |
+| T-6 | an unauthenticated peer connects to the listener | PSK handshake with HKDF session keys; nothing but `Hello` decoded before authentication; handshake timeout; connection limit | attack tests: wrong key, no key, slowloris | one HKDF and two AEAD operations per connection (estimate under 10 us) |
+| T-7 | frames replayed, reordered or moved between connections | per-direction counters as AEAD nonces; header as associated data; session keys bound to both nonces | replay and splice tests | 16-byte tag per frame |
+| T-8 | an oversized frame or payload exhausts memory | length checked against the limit before reading; per-connection buffer cap | fuzz `wire_decode`, oversize tests | none |
+| T-9 | personal data readable in the ledger files or backups | `sealed` pipelines seal payloads, outputs, checkpoints and outbox entries with crypt-io AEAD bound to the entry | test that sealed bytes never appear in the files; AAD swap test | about 1 GB/s ChaCha20-Poly1305 (crypt-io's figure, to be measured) |
+| T-10 | secrets in logs, errors, events or the dashboard | events and snapshots carry ids, names and reasons only; payloads never; keys never `Debug`; reasons capped at 1 KiB and stripped of control characters | tests over every event and error | none |
+| T-11 | a hostile pipeline file (deep nesting, huge strings, cycles) | strict subset parser with limits; DAG checked acyclic; step count capped | fuzz `pipeline_file`; limit tests | none |
+| T-12 | a hostile cron expression never fires or loops | parser refuses never-firing expressions; next-tick search bounded (at most 4 years scanned in field-sized jumps) | fuzz `cron` | bounded |
+| T-13 | an emit flood or one tenant fills memory | `max_in_flight` and per-tenant quotas checked before the ledger write; `EmitError::Busy` | flood test | one counter check |
+| T-14 | a handler that hangs every thread grows threads without limit | zombie cap; poison-task limit | hang test | none |
+| T-15 | a poison task crashes every worker it reaches | `max_replacements`, then dead-letter | crash-loop test | none |
+| T-16 | an HTTP step is pointed at internal addresses (SSRF) from event data | URLs come from pipeline definitions, not payloads, unless the step allows a template; a deny list for loopback, link-local and private ranges unless the deployment allows them | SSRF tests | one address check per call |
+| T-17 | a DLQ replay or cancel by someone without the right | the monitoring API is a Rust API; the application decides who may call it; every operator action is in the audit trail with the actor name the caller passes | audit test | none |
+
+### 9.2 Rules
+
+- Hostile input is the default for every decoder: ledger, wire, pipeline files, cron, email values, HTTP responses.
+- Fail closed: a sealed pipeline without a key, an unauthenticated transport, an unknown entry tag, a ledger with corruption in the middle: all refuse.
+- No cryptography of our own; crypt-io only.
+- One new defence idea per version in section 19.
+
+---
+
+## 10. Performance
+
+### 10.1 Target metrics
+
+Provisional until the 0.7 baselines are measured; the commitment is at least 1.20 times the best measured alternative on each primary metric, and every absolute figure below. Hardware is recorded with every result: R1 is the Windows development machine, R2 a Linux machine, both named in `docs/PERFORMANCE.md`.
+
+| Metric | Target | Measured by |
+|---|---|---|
+| emit to durable acknowledgement, single emitter | p50 at most the device's flush latency plus 20 us | B-1 |
+| emit throughput, durable, 64 emitters | at least 100,000 events/s on NVMe (group commit) | B-2 |
+| emit throughput, memory | at least 1,000,000 events/s on 8 cores | B-3 |
+| engine overhead per step (dispatch plus completion, handler excluded), memory | p50 at most 2 us, p99 at most 20 us | B-4 |
+| engine overhead per step, durable | one flush share, at least 50,000 step completions/s on NVMe | B-5 |
+| heartbeat cost | at most 20 ns, no allocation, no lock | B-6 |
+| checkpoint | one flush share | B-7 |
+| 3-step ordered pipeline, durable, end to end | at least 30,000 runs/s on NVMe | B-8 |
+| recovery: open and replay | at most 1 s per 1,000,000 live entries; first task dispatched at most 50 ms after the replay | R-1 |
+| stuck detection | verdict at most `heartbeat_timeout` + `probe_timeout` after the last heartbeat (17 s default); replacement started at most 10 ms after the verdict | R-2 |
+| resume | zero completed sub-tasks repeated after a replacement or a crash | R-3 |
+| lost tasks | 0, in every crash state explored and every seeded fault run | C-1 |
+| duplicate effects | 0 with an idempotency-honouring target | C-2 |
+| idle | 0 wake-ups per minute with no work and no timers | I-1 |
+| memory per run in flight | at most 1 KiB plus payloads and outputs | M-1 |
+
+### 10.2 Alternatives benchmarked
+
+- Rust, in process or library form: apalis (SQLite and Redis), underway (Postgres), fang, effectum (SQLite).
+- Servers, each at its documented best configuration: Temporal, Restate, NATS JetStream (as a work queue), BullMQ (Redis), Sidekiq (Redis).
+- The harness lives in `compare/`, its own workspace, never in events-io's dependency graph. Servers run where Docker is available; where it is not, the write-up says which were not run and why. Results are written up honestly, including where events-io loses, in `docs/PERFORMANCE.md` with method, hardware, versions and raw numbers.
+
+---
+
+## 11. Testing plan
+
+### 11.1 Layers
+
+| Layer | What | Where |
+|---|---|---|
+| unit | every function, every `Ok` and `Err` path | bottom of each file |
+| model | the core against a plain reference model under random command sequences; replay at every prefix equals live state | `tests/model.rs` (proptest) |
+| crash | outage kit: the engine on a `WalStore` over `outage::fs`, power cut at every operation of a workload covering every step boundary (emit, dispatch, checkpoint, sub-task, complete, fail, retry, compensate, delay, outbox, compaction), recovery run on each state, then run to completion; second crash during recovery on | `tests/crash.rs` under `cfg(outage)` |
+| failpoints | `outage::failpoint::hit` at every step boundary in the engine (before and after each ledger write, before and after each effect); armed to fail or to abort the workload | same |
+| loom | lease slot protocol (heartbeat, fence, complete), runner queue hand-off and parking, monitor wake-up (no lost wake-ups) | `cfg(loom)` tests |
+| fuzz | `ledger_decode`, `pipeline_file`, `cron`, `wire_decode`, `email_decode`, `http_response` | `fuzz/` |
+| property | codec round trips; DAG order respects dependencies; saga order is reverse completion order; dedupe never accepts twice in the window | proptest |
+| fault | seeded runs with random handler failures, panics, hangs, slow workers, remote disconnects, ledger I/O errors; checks C-1 and C-2 | `tests/fault.rs` |
+| integration | email against smtp-net's `TestServer`; HTTP against a local http-net server; remote workers as child processes | `tests/` |
+| allocation | counting allocator on emit (memory), heartbeat, dispatch | `tests/alloc.rs` |
+| soak | 24 h and 7 d runs with faults, flat memory and threads | 0.8, 0.9 |
+
+### 11.2 The crash invariant, stated exactly
+
+For every crash state: open the engine on it, run until idle with handlers that always succeed, then check:
+
+1. every event whose `emit` returned `Ok` before the crash has all its runs in a terminal state;
+2. every step completion recorded is recorded once;
+3. the effect sink (a durable keyed store on the same simulated disk) holds each idempotency key at most once, and holds every key whose step completion was acknowledged;
+4. every sub-task acknowledged before the crash was not run again after it;
+5. every checkpoint acknowledged before the crash is the one a resumed task received (or a later one).
+
+### 11.3 Edge cases (each has a named test)
+
+Empty payload; payload at the limit and one byte over; zero steps (refused); one step; 256 steps and 257; a DAG with a diamond, a wide fan-out (255 parallel steps), a deep chain; a cycle of one, two and 256 steps; a step after itself; unknown `after`; emit during shutdown; shutdown during a checkpoint; checkpoint after fence; completion after fence; heartbeat after completion; two completions racing; a retry timer that fires after the run was cancelled; a delay of zero and of 365 days; a cron expression that never fires; a cron tick during downtime with each catch-up policy; clock steps backwards and forwards during a delay; ledger at exactly the compaction threshold; compaction interrupted at every record; corrupt record at the head, middle and tail; a sealed pipeline with the wrong key; a remote worker that disconnects mid-checkpoint; a remote worker that reconnects with the same id; frames split at every byte.
+
+---
+
+## 12. Documentation deliverables
+
+| File | By |
+|---|---|
+| `README.md` from the template | 0.1 |
+| `docs/README.md`, `docs/API.md` (metrics-lib format) | 0.1 draft, 0.2 locked |
+| `CHANGELOG.md`, `docs/release/vX.Y.Z.md` | every version |
+| `docs/ARCHITECTURE.md` | 0.3 |
+| `docs/PIPELINE-FILES.md` (the file format, every key) | 0.4 |
+| `docs/SECURITY.md` (threat model, section 9) | 0.6 |
+| `docs/PERFORMANCE.md` (method, hardware, results, alternatives) | 0.7 |
+| `docs/PLATFORM-NOTES.md` | 0.8 |
+| `docs/STABILITY-1.0.md` | 0.9 (draft; 1.0 is out of scope here) |
+
+---
+
+## 13. Version roadmap
+
+Summary; the exit criteria are in [`ROADMAP.md`](./ROADMAP.md). Every version is crash-tested at every step boundary it introduces, fmt and clippy clean on stable and MSRV, and tested locally before it is pushed.
+
+| Version | Name | Delivers |
+|---|---|---|
+| 0.1.0 | Scaffold and ledger | repository, CI, this plan, API draft; ids; the ledger (codec, epochs, lock, recovery, compaction); crash suite and fuzz target for the ledger |
+| 0.2.0 | Design lock and local engine | API approved; the core state machine; ordered and DAG pipelines in code; local and inline runners; emit, on, handlers, outputs, retries, permanent failures, dead letters; dedupe keys; outbox for `Ctx::emit`; crash suite at every step boundary; model test |
+| 0.3.0 | Task monitor | leases, heartbeats, progress, checkpoints, sub-tasks; health scans and verdicts; replacement and resume; zombie cap and poison tasks; component heartbeats; the monitoring API with JSON; loom models |
+| 0.4.0 | Pipeline files and sagas | the pipeline and deployment file parser; conditions; compensation; cancel; delay; cron triggers and wait-for-cron; pipeline versioning |
+| 0.5.0 | Built-in steps and effects | email, notify, DB write, HTTP; effect policies; sealing at rest; tenant quotas; feature complete for single-node |
+| 0.6.0 | Remote mode | wire protocol, PSK authentication, net-io transport, remote workers, probes, supervisor, routes, standby engine |
+| 0.7.0 | Optimisation and benchmarks | `compare/` harness, baselines, tuning, `docs/PERFORMANCE.md` |
+| 0.8.0 | Hardening (alpha) | long fuzz runs, attack tests, chaos, 24 h soak |
+| 0.9.0 | Beta | API freeze, audit, 7-day soak, release candidates; stop before 1.0 |
+
+---
+
+## 14. Release routine
+
+As LIBRARY-SPEC-STANDARD section 3, with two changes for now: the repository is private, and nothing is published to crates.io until the coordinator says so. Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes. `cargo publish` waits for approval.
+
+---
+
+## 15. Definition of done
+
+As [`DIRECTIVES.md`](./DIRECTIVES.md) section 3.
+
+---
+
+## 16. Gaps in other crates
+
+Sent to the coordinator; events-io does not edit these crates.
+
+### task-io
+
+| Id | Gap | API events-io needs | Blocking? |
+|---|---|---|---|
+| G-T1 | not on crates.io, and portfolio crates depend on published versions only | `task-io` 0.3.0 published (the local pipeline: `Pool`, `register`, `job`, `JobBuilder::key`) | no: events-io ships a small local runner until then (D-007) |
+| G-T2 | no way to see running jobs or to repair a worker on outside evidence | `Pool::running() -> Vec<RunningJob { id, handler, worker, started, lease_until }>`; `Pool::abandon(id, reason) -> Result<(), AbandonError>` (fence the job's lease and replace its worker now, as the controller does for a stuck one) | yes, for the task-io runner to replace the local runner |
+| G-T3 | the cron parser (`time::cron::Cron`, on task-io's main branch since its PR 44) is crate-private | `task_io::cron::Schedule::parse(&str) -> Result<Schedule, CronError>`; `Schedule::next_after(SystemTime) -> Option<SystemTime>` | no: events-io keeps its own until then, and drops it when this ships |
+
+### event-distro
+
+| Id | Gap | API events-io needs | Blocking? |
+|---|---|---|---|
+| G-E1 | a placeholder: not published, no implementation, edition 2021, package name differs from the repository's (`event-io`) | a topic matcher: `Pattern::parse(&str) -> Result<Pattern, PatternError>`, `Pattern::matches(&self, topic: &str) -> bool`, ideally a trie `Router<T>` returning every match for a topic | no: events-io has its own matcher (about 150 lines) and will switch if one ships |
+
+### wal-db
+
+| Id | Gap | API events-io needs | Blocking? |
+|---|---|---|---|
+| G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | no: events-io's crash suite uses its own `WalStore` over `outage::fs` meanwhile, so the real segment code is not crash-tested from events-io until this ships |
+| G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | no: events-io locks its own directory (D-003); every other wal-db user still has the hazard |
+
+### mod-events
+
+| Id | Gap | Note |
+|---|---|---|
+| G-M1 | depends on `parking_lot`, a third-party runtime crate | events-io does not use mod-events for that reason. Not blocking. |
+
+---
+
+## 17. Open decisions
+
+| Id | Question | Proposed answer |
+|---|---|---|
+| O-1 | Repository visibility and crates.io name | private for now; the coordinator asks James |
+| O-2 | Default features | `[]` (durable single-node engine with local handlers); WASP turns on `email`, `http`, `seal` |
+| O-3 | Replicated ledger for cluster mode | after 1.0, over raft-io, behind `WalStore`; the standby engine covers failover before then |
+| O-4 | Whether the task-io runner becomes the default local runner | yes, once G-T1 and G-T2 are closed and the task-io runner passes every suite |
+| O-5 | Name of the deployment-file section for remote routes (`service`) | as written |
+
+---
+
+## 18. Decision log
+
+| Id | Date | Decision | Reason |
+|---|---|---|---|
+| D-001 | 2026-12-12 | Template as the portfolio: edition 2024, `Apache-2.0 OR MIT`, `dev/` committed, `.dev/` ignored, no committed lockfile, `#![forbid(unsafe_code)]` | portfolio consistency |
+| D-002 | 2026-12-12 | events-io is the pipeline and orchestration layer: ledger, core state machine, task monitor, pipelines, sagas, built-in steps, remote mode, monitoring. It reuses wal-db, crypt-io, net-io, smtp-net, http-net, tls-net and (when published) task-io | the plan in the strategy notes: build on what exists |
+| D-003 | 2026-12-12 | MSRV 1.89, not 1.85, for `std::fs::File::try_lock` (the ledger's single-writer lock) | two engines on one ledger destroy it; 1.89 gives an OS lock with no unsafe code and no FFI; every dependency supports 1.89 |
+| D-004 | 2026-12-12 | No unsafe code in events-io | nothing it does needs an OS call that std and its dependencies lack |
+| D-005 | 2026-12-12 | Fail-stop on a failed sync, and strict open: a corrupt record in the middle of the ledger stops the open | wal-db's own rule after a failed sync; cutting acknowledged entries silently would break NFR-1 |
+| D-006 | 2026-12-12 | Compaction writes a snapshot into the log and then cuts the head, instead of a separate snapshot file | no rename and no directory sync, which Windows cannot do from std; recovery stays one replay |
+| D-007 | 2026-12-12 | Local execution goes through a `Runner` seam. events-io ships a small fixed local runner now; the task-io runner replaces it as the default when task-io is published with G-T2 | task-io is unpublished, and the standard forbids path dependencies; a fixed pool is not a duplicate of task-io's controller, and the seam keeps the switch cheap |
+| D-008 | 2026-12-12 | No dependency on mod-events (third-party `parking_lot`) or event-distro (unpublished). events-io has its own trigger matcher | the dependency rules; the matcher is small; switch if event-distro ships one |
+| D-009 | 2026-12-12 | `TaskStarted` is appended without waiting for durability | after a crash the step is ready again and is dispatched with a token from a new epoch, so the old attempt is fenced; waiting would add a flush to every dispatch for nothing |
+| D-010 | 2026-12-12 | The core is sharded by run id; each shard has a short lock around decide, append and apply; heartbeats are lock-free atomics | appends must be ordered with state changes per run, which a lock gives cheaply; the durable path is bound by flushes anyway; heartbeats are the hottest path and need no lock |
+| D-011 | 2026-12-12 | Delivery is at least once; effects are once per idempotency key where the target honours it; email is stated honestly as at least once or at most once by policy | exactly once cannot be promised for effects outside the ledger |
+| D-012 | 2026-12-12 | The HTTP step uses http-net's client codec over std TCP with tls-net; it moves to fetch-net when that exists | there is no first-party HTTP client yet |
+| D-013 | 2026-12-12 | Pipeline files are a strict subset of TOML, parsed by events-io | config-lib and noml pull third-party crates; a familiar format with a small fuzzed parser beats a new syntax |
+| D-014 | 2026-12-12 | No secrets in pipeline or deployment files: keys and credentials come from the application (environment, key store) through the builder | files get committed and copied |
+| D-015 | 2026-12-12 | A worker replacement is not a retry attempt; it counts toward `max_replacements` | the step did not fail; a frozen worker should not use up the step's retries, but a task that breaks every worker must stop |
+| D-016 | 2026-12-12 | Remote links authenticate with a pre-shared key per service (HKDF session keys, ChaCha20-Poly1305 frames); TLS is optional underneath | no certificate infrastructure needed for a first deployment; crypt-io provides every primitive; TLS stays available |
+| D-017 | 2026-12-12 | The ledger has one committer thread: callers submit encoded entries and wait on a ticket; the committer writes all pending entries as one record and syncs it before writing the next | wal-db's strict open is exact only if no record is written before the one before it is durable; concurrent `append_and_sync` calls would let a torn record sit before an intact one after a crash and make a clean crash look like damage. One thread still gives group commit |
+| D-018 | 2026-12-12 | Compaction restates live state as ordinary entries between `SnapshotBegin` and `SnapshotEnd`, and recovery replays from the last complete snapshot's `SnapshotBegin`, skipping what is before it | no second set of entry types to keep in step with the first; a crash after `SnapshotEnd` and before the head is cut recovers the same state as one after; apply is idempotent and ignores entries for unknown runs, so an incomplete snapshot replayed in full is harmless |
+
+---
+
+## 19. Ideas
+
+New defence and design ideas, one or more per version, each with a hypothesis, a method, and an expected cost.
+
+| Id | Version | Idea | Hypothesis | Method | Expected cost |
+|---|---|---|---|---|---|
+| X-1 | 0.1 | epoch-fenced tokens with no durable counter | tokens can grow across restarts with one durable write per restart instead of one per task | crash suite: no token ever reused across 10,000 crash states | one record per open |
+| X-2 | 0.3 | stall verdict from progress, not only liveness | a worker that heartbeats but makes no progress (a livelock, a retry loop inside a handler) is caught, which heartbeats alone miss | fault test with a spinning handler that heartbeats | one atomic per `progress` call |
+| X-3 | 0.3 | misbehaving verdict by cross-worker evidence | a worker whose failures succeed elsewhere is the problem, not the task | fault test with one broken worker among four | a small counter per worker |
+| X-4 | 0.6 | lease secret per remote task | an authenticated but compromised worker cannot complete tasks it was not given | attack test | 8 bytes per task |
+
+---
+
+## 20. References
+
+- Strategy notes for events-io (the coordinator's plan from James's description, 2026-12-12).
+- LIBRARY-SPEC-STANDARD, REPS, UNIVERSAL_PROMPT (portfolio standards).
+- task-io `dev/PLAN.md` and `docs/API.md` (leases, fencing, controller, failure model).
+- wal-db 1.7 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
+- outage 0.9 README and `docs/CRASH-MODEL.md`.
+- Garcia-Molina and Salem, "Sagas", SIGMOD 1987.
+- Kleppmann, "How to do distributed locking" (fencing tokens), 2016.
+- RFC 5869 (HKDF), RFC 8439 (ChaCha20-Poly1305), the IETF draft on the `Idempotency-Key` HTTP header.
+- Temporal, Restate, Inngest, BullMQ, Sidekiq, NATS JetStream documentation (parity matrix).
