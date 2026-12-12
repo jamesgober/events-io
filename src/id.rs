@@ -398,10 +398,10 @@ fn parse_hex16(s: &str) -> Result<[u8; 16], ParseIdError> {
         return Err(ParseIdError);
     }
     let mut out = [0u8; 16];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let hi = hex_value(pair[0]).ok_or(ParseIdError)?;
-        let lo = hex_value(pair[1]).ok_or(ParseIdError)?;
-        out[i] = (hi << 4) | lo;
+    for (i, byte) in out.iter_mut().enumerate() {
+        let hi = hex_value(bytes[2 * i]).ok_or(ParseIdError)?;
+        let lo = hex_value(bytes[2 * i + 1]).ok_or(ParseIdError)?;
+        *byte = (hi << 4) | lo;
     }
     Ok(out)
 }

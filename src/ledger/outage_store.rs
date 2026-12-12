@@ -239,6 +239,10 @@ impl WalStore for OutageStore {
         // The log is contiguous: it ends in the first segment that is not
         // full. Segments after a short one hold the rest of a write that a
         // crash tore, and are not part of the log (truncate removes them).
+        // This would also hide real damage (a middle segment cut short with
+        // intact records after it) instead of refusing it, which the outage
+        // kit never produces; wal-db's own segmented store reads such a gap
+        // as zeros so strict open refuses it.
         let inner = self.lock();
         let mut end = inner.head;
         let first = inner.head / self.segment;

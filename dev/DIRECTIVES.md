@@ -38,7 +38,7 @@ events-io is the event and task pipeline engine: a durable ledger, a core state 
 9. `README.md`, `docs/API.md`, `CHANGELOG.md` updated; release notes before a tag.
 10. Every design decision in PLAN section 18 in the same change.
 
-Local build output goes to `D:\build\events-io` with `-j 6`; long jobs stop if C: falls below 50 GB free.
+Local build output goes to `D:\build\events-io` with `-j 6`; long jobs stop if C: falls below 50 GB free. Clippy runs locally on the same stable version CI installs (pinned by number, for example `cargo +1.100.1 clippy`), since a newer clippy adds lints.
 
 ## 4. Invariants
 
