@@ -66,7 +66,7 @@ default = []
 # First-party crates only, by published version (dev/PLAN.md section 5.8).
 [dependencies]
 # The ledger: lock-free appends, group commit, segmented files, head truncation.
-wal-db = "1.7"
+wal-db = "1.8"
 # Random id prefixes and jitter.
 mod-rand = "1.1"
 
@@ -93,7 +93,7 @@ name = "engine"
 harness = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(events_io_loom)', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(events_io_loom)', 'cfg(fuzzing)', 'cfg(windows_path)'] }
 
 
 # RELEASE PROFILE

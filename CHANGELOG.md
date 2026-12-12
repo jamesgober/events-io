@@ -54,6 +54,13 @@
 
 ### Changed
 
+- Requires wal-db 1.8, which fixes a Windows durability bug in
+  `truncate_before` (compaction calls it). The ledger also opens its log
+  with wal-db's lock, inside its own directory lock.
+- The crash suites run through the real directory ledger on wal-db's
+  segmented store, on outage's simulated disk, with the disk model of each
+  platform; the stand-in store is removed. The failed-sync tests fail syncs
+  spread over every sync the workload makes.
 - A ledger submission is now one unit, always written in one record, so
   after a crash all of its entries are present or none is. 0.1.0 could split
   a large batch across records.

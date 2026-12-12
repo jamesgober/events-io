@@ -38,8 +38,6 @@ pub(crate) mod entry;
 
 #[cfg(all(test, outage))]
 pub(crate) mod crash_tests;
-#[cfg(all(test, outage))]
-pub(crate) mod outage_store;
 
 use std::{
     fs,
@@ -169,6 +167,7 @@ pub(crate) struct DirLock {
     _file: fs::File,
 }
 
+#[cfg(not(all(test, outage)))]
 impl DirLock {
     /// Takes the lock on `dir/LOCK`, or fails at once with
     /// [`OpenError::Locked`] when another process (or another engine in this
@@ -233,6 +232,9 @@ fn open_error(e: WalError, context: &'static str) -> OpenError {
             reason: reason.to_string(),
         },
         WalError::Io { context: _, source } => OpenError::Io { context, source },
+        // wal-db's own lock, inside the directory events-io already locked:
+        // only another program opening the log directly can hold it.
+        WalError::Locked { path } => OpenError::Locked { dir: path },
         other => OpenError::Io {
             context,
             source: std::io::Error::other(other.to_string()),
@@ -249,15 +251,25 @@ impl Ledger {
         cfg: LedgerConfig,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
-        fs::create_dir_all(dir).map_err(|source| OpenError::Io {
+        // The crash suite runs this path on outage's simulated disk, which
+        // wal-db's stores also use under `--cfg outage`. That disk has no
+        // locks, so there the directory lock is left out, as wal-db leaves
+        // out its own.
+        #[cfg(all(test, outage))]
+        let (made, lock) = (outage::fs::create_dir_all(dir), None);
+        #[cfg(not(all(test, outage)))]
+        let made = fs::create_dir_all(dir);
+        made.map_err(|source| OpenError::Io {
             context: "create the ledger directory",
             source,
         })?;
-        let lock = DirLock::acquire(dir)?;
+        #[cfg(not(all(test, outage)))]
+        let lock = Some(DirLock::acquire(dir)?);
         let log: PathBuf = dir.join("log");
-        let wal = Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg))
-            .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, Some(lock), apply)
+        let wal =
+            Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg).with_lock(true))
+                .map_err(|e| open_error(e, "open the log"))?;
+        Self::open_wal(wal, cfg, lock, apply)
     }
 
     /// Opens a ledger on any wal-db store (memory, a custom backend, the crash

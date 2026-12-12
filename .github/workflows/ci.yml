@@ -70,7 +70,7 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       - name: Crash suite
-        run: cargo test --lib crash -- --nocapture
+        run: cargo test --release --lib crash -- --nocapture
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       # The full model run: 10,000 random operation sequences, each recovered

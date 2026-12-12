@@ -75,7 +75,7 @@ It makes four promises:
 
 | Crate | Use | Published |
 |---|---|---|
-| `wal-db` 1.7 | the ledger: lock-free appends, group commit, segmented files, head truncation for compaction | yes |
+| `wal-db` 1.8 | the ledger: lock-free appends, group commit, segmented files, head truncation for compaction | yes |
 | `crypt-io` 1.11 | sealing payloads at rest (`seal_with_aad`/`open_with_aad`), authenticating remote frames (ChaCha20-Poly1305 with a pre-shared key, HKDF), constant-time tag checks, wiping | yes |
 | `mod-rand` 1.1 | random ids, nonces for tokens, jitter | yes |
 | `net-io` 0.8 | the remote transport: connections in and out, limits, drain (feature `remote`) | yes |
@@ -316,7 +316,6 @@ src/
     mod.rs            Ledger: lock, committer, epochs, recovery, snapshot compaction
     codec.rs          entry encoding and the bounded decoder (fuzzed)
     entry.rs          the Entry enum: every durable fact
-    outage_store.rs   a WalStore over outage::fs, for the crash suite only
     crash_tests.rs    the ledger's crash suite, under cfg(outage)
   core.rs             state and apply: events, runs and steps, DAG readiness, shards,
                       the pipeline registry, the dedupe window, snapshot restatement
@@ -794,8 +793,8 @@ Sent to the coordinator; events-io does not edit these crates.
 
 | Id | Gap | API events-io needs | Blocking? |
 |---|---|---|---|
-| G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | no: events-io's crash suite uses its own `WalStore` over `outage::fs` meanwhile, so the real segment code is not crash-tested from events-io until this ships |
-| G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | no: events-io locks its own directory (D-003); every other wal-db user still has the hazard |
+| G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | closed in wal-db 1.8.0 (`--cfg outage`); since events-io 0.2.0 both crash suites run on the real `SegmentedStore` through `Engine::open` and `Ledger::open_dir` (D-031) |
+| G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | closed in wal-db 1.8.0 (`WalConfig::with_lock`); events-io turns it on for its log directory as well as its own lock (D-031) |
 
 ### mod-events
 
@@ -851,6 +850,7 @@ Sent to the coordinator; events-io does not edit these crates.
 | D-028 | 2026-12-12 | loom models run under `--cfg events_io_loom`, not `--cfg loom` | `--cfg loom` reaches every crate in the build, and wal-db hides its segmented store under it, so events-io would not compile |
 | D-029 | 2026-12-12 | 0.2.0 measures with plain timing loops (`benches/engine.rs`, B-0 device flush, B-1 to B-4, B-8, R-1); criterion, baselines and the comparison harness stay with 0.7.0 | the 0.2 numbers are a first look at where the engine stands against 10.1, not a baseline to gate on; no third-party dependency is added for them |
 | D-030 | 2026-12-12 | `DeadLetter` carries the failed step, its attempt count and the last reason; the history of every attempt comes with the monitor's run detail in 0.3.0 | a snapshot keeps only each step's last reason (D-026), so a full history from the dead-letter list would be true only until the next compaction |
+| D-031 | 2026-12-12 | events-io 0.2.0 requires wal-db 1.8. The ledger opens its log with `with_lock(true)` inside its own directory lock, and maps `WalError::Locked` to `OpenError::Locked`. Both crash suites open the real directory ledger, wal-db's `SegmentedStore` on outage's simulated disk, and the stand-in store over `outage::fs` is removed. The suites use the disk model of the code path built: strict on Unix, ordered names on Windows (or `--cfg windows_path`), as wal-db's own suite does. The failed-sync tests count the workload's syncs, fail syncs spread over all of them, and arm the failure for the workload only | 1.8 fixes a Windows durability bug in `truncate_before`, which compaction calls, and a strict-open refusal after a torn cross-segment append; testing through the real store is what finds bugs of that kind, and the stand-in could not. Windows cannot flush a directory, so the strict model there would test a platform that does not exist. A failed sync armed across the checks fired in a checker's committer thread on Windows CI, where fewer syncs happen, and failed the run for the wrong reason |
 
 ---
 
@@ -872,7 +872,7 @@ New defence and design ideas, one or more per version, each with a hypothesis, a
 - Strategy notes for events-io (the coordinator's plan from James's description, 2026-12-12).
 - LIBRARY-SPEC-STANDARD, REPS, UNIVERSAL_PROMPT (portfolio standards).
 - task-io `dev/PLAN.md` and `docs/API.md` (leases, fencing, controller, failure model).
-- wal-db 1.7 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
+- wal-db 1.8 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
 - outage 0.9 README and `docs/CRASH-MODEL.md`.
 - Garcia-Molina and Salem, "Sagas", SIGMOD 1987.
 - Kleppmann, "How to do distributed locking" (fencing tokens), 2016.

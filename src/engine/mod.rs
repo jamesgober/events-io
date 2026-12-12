@@ -252,6 +252,7 @@ pub struct Builder {
     dedupe_window: Duration,
     compact_after: u64,
     policy: Policy,
+    ledger: LedgerConfig,
 }
 
 impl fmt::Debug for Builder {
@@ -279,6 +280,7 @@ impl Default for Builder {
             max_in_flight: 100_000,
             dedupe_window: Duration::from_secs(24 * 3600),
             compact_after: 256 * 1024 * 1024,
+            ledger: LedgerConfig::default(),
             policy: Policy::new(),
         }
     }
@@ -421,6 +423,14 @@ impl Builder {
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Segments of `bytes` for a directory ledger, so a test reaches
+    /// segment boundaries and drops whole segments at compaction.
+    #[cfg(all(test, outage))]
+    pub(crate) fn segment_size(mut self, bytes: u64) -> Self {
+        self.ledger.segment_size = bytes;
         self
     }
 
@@ -1056,7 +1066,7 @@ impl Inner {
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
             replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
         };
-        let cfg = LedgerConfig::default();
+        let cfg = b.ledger;
         let (ledger, _recovered) = match b.backend {
             Backend::Memory => Ledger::open_store(wal_db::MemStore::new(), cfg, &mut apply)?,
             Backend::Dir(dir) => Ledger::open_dir(&dir, cfg, &mut apply)?,
