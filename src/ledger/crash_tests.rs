@@ -37,7 +37,7 @@ const SEGMENT: u64 = 256;
 /// of crash tests running beside it; every crash test takes this lock.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -133,6 +133,12 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
                 ));
             }
             _ => {}
+        }
+    }
+    // A unit is one record: its entries survive together or not at all.
+    for pair in [[4u8, 5], [100, 101]] {
+        if runs.contains(&pair[0]) != runs.contains(&pair[1]) {
+            return Err(format!("only part of the unit {pair:?} was replayed"));
         }
     }
     let submitted: BTreeSet<u8> = (0..8).chain([100, 101]).collect();

@@ -161,6 +161,426 @@ impl From<LedgerError> for OpenError {
     }
 }
 
+/// A pipeline or handler definition was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::DefineError;
+/// let e = DefineError::UnknownHandler { name: "media.thumbnails".into() };
+/// assert!(e.to_string().contains("register"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DefineError {
+    /// A pipeline, step or handler name is empty, longer than 128 bytes, or
+    /// has a byte other than ASCII letters, digits and `_ . - : * #`.
+    InvalidName {
+        /// The name as given.
+        name: String,
+    },
+    /// The pipeline has no trigger, so nothing would ever start it. Add
+    /// [`Pipeline::on`](crate::Pipeline::on).
+    NoTrigger {
+        /// The pipeline.
+        pipeline: String,
+    },
+    /// More trigger patterns than one pipeline may have.
+    TooManyTriggers {
+        /// The limit.
+        limit: usize,
+    },
+    /// A trigger pattern is not valid.
+    InvalidPattern {
+        /// The pattern as given.
+        pattern: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// The pipeline has no steps.
+    NoSteps {
+        /// The pipeline.
+        pipeline: String,
+    },
+    /// More steps than one pipeline may have.
+    TooManySteps {
+        /// The limit.
+        limit: usize,
+    },
+    /// Two steps of one pipeline share a name.
+    DuplicateStep {
+        /// The name.
+        name: String,
+    },
+    /// A step's `after` or `input` names a step the pipeline does not have.
+    UnknownStep {
+        /// The name.
+        name: String,
+    },
+    /// A step's input is a step that does not come before it.
+    InputNotBefore {
+        /// The step.
+        step: String,
+        /// The input it names.
+        input: String,
+    },
+    /// The steps' `after` lists form a cycle, so none of them could start.
+    Cycle {
+        /// The steps on or behind the cycle.
+        steps: Vec<String>,
+    },
+    /// A step runs a handler that is not registered. Register it with
+    /// [`Engine::handler`](crate::Engine::handler) before defining the
+    /// pipeline.
+    UnknownHandler {
+        /// The handler name.
+        name: String,
+    },
+    /// A handler of this name is already registered.
+    DuplicateHandler {
+        /// The handler name.
+        name: String,
+    },
+    /// A step's policy is out of range.
+    InvalidPolicy {
+        /// The step.
+        step: String,
+        /// What is out of range.
+        reason: &'static str,
+    },
+    /// The engine is shutting down.
+    ShuttingDown,
+    /// The definition could not be recorded.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for DefineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName { name } => write!(
+                f,
+                "the name {name:?} is not valid: use 1 to 128 bytes of ASCII letters, digits and _ . - : * #"
+            ),
+            Self::NoTrigger { pipeline } => {
+                write!(f, "pipeline {pipeline:?} has no trigger; add one with `on`")
+            }
+            Self::TooManyTriggers { limit } => {
+                write!(f, "a pipeline may have at most {limit} triggers")
+            }
+            Self::InvalidPattern { pattern, reason } => {
+                write!(f, "the trigger pattern {pattern:?} is not valid: {reason}")
+            }
+            Self::NoSteps { pipeline } => write!(f, "pipeline {pipeline:?} has no steps"),
+            Self::TooManySteps { limit } => write!(f, "a pipeline may have at most {limit} steps"),
+            Self::DuplicateStep { name } => {
+                write!(f, "two steps are named {name:?}; step names must be unique")
+            }
+            Self::UnknownStep { name } => {
+                write!(f, "no step named {name:?} in this pipeline")
+            }
+            Self::InputNotBefore { step, input } => write!(
+                f,
+                "step {step:?} reads the output of {input:?}, which does not come before it; add it to `after`"
+            ),
+            Self::Cycle { steps } => {
+                write!(f, "these steps wait on each other in a cycle: {steps:?}")
+            }
+            Self::UnknownHandler { name } => write!(
+                f,
+                "no handler named {name:?}; register it with `handler` before defining the pipeline"
+            ),
+            Self::DuplicateHandler { name } => {
+                write!(f, "a handler named {name:?} is already registered")
+            }
+            Self::InvalidPolicy { step, reason } => {
+                write!(f, "the policy of step {step:?} is out of range: {reason}")
+            }
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DefineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// An event was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::EmitError;
+/// let e = EmitError::Busy { limit: 10 };
+/// assert!(e.to_string().contains("max_in_flight"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EmitError {
+    /// The topic is not valid: 1 to 128 bytes of `[a-z0-9_-]` segments
+    /// joined by dots.
+    InvalidTopic {
+        /// The topic as given.
+        topic: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// The payload, a header or the key is over its limit.
+    TooLarge {
+        /// What is too large.
+        what: &'static str,
+        /// Its size in bytes.
+        size: usize,
+        /// The limit in bytes.
+        limit: usize,
+    },
+    /// A header name is not valid, or there are too many headers.
+    InvalidHeader {
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// `strict` was asked for and no pipeline matches the topic.
+    NoPipeline {
+        /// The topic.
+        topic: String,
+    },
+    /// The topic matches more pipelines than one event may start.
+    TooManyRuns {
+        /// The limit.
+        limit: usize,
+    },
+    /// The in-flight limit is reached. Retry later, or raise
+    /// `Builder::max_in_flight`.
+    Busy {
+        /// The limit.
+        limit: usize,
+    },
+    /// The engine is shutting down.
+    ShuttingDown,
+    /// The event could not be recorded.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for EmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTopic { topic, reason } => {
+                write!(f, "the topic {topic:?} is not valid: {reason}")
+            }
+            Self::TooLarge { what, size, limit } => {
+                write!(f, "the {what} is {size} bytes, over its {limit}-byte limit")
+            }
+            Self::InvalidHeader { reason } => write!(f, "a header is not valid: {reason}"),
+            Self::NoPipeline { topic } => {
+                write!(f, "no pipeline matches the topic {topic:?}")
+            }
+            Self::TooManyRuns { limit } => {
+                write!(f, "the topic matches more than {limit} pipelines")
+            }
+            Self::Busy { limit } => write!(
+                f,
+                "{limit} runs are in flight; retry later or raise `max_in_flight`"
+            ),
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Ledger(e) => write!(f, "the event could not be recorded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EmitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// A call on a step's context was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::CtxError;
+/// let e = CtxError::TooLarge { what: "output", size: 70_000, limit: 65_536 };
+/// assert!(e.to_string().contains("70000"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CtxError {
+    /// The output, or a follow-up event, is over its limit.
+    TooLarge {
+        /// What is too large.
+        what: &'static str,
+        /// Its size in bytes.
+        size: usize,
+        /// The limit in bytes.
+        limit: usize,
+    },
+    /// A follow-up event's topic is not valid.
+    InvalidTopic {
+        /// The topic as given.
+        topic: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// The step asked for more follow-up events than one step may send.
+    TooManyEmits {
+        /// The limit.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for CtxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { what, size, limit } => {
+                write!(f, "the {what} is {size} bytes, over its {limit}-byte limit")
+            }
+            Self::InvalidTopic { topic, reason } => {
+                write!(f, "the topic {topic:?} is not valid: {reason}")
+            }
+            Self::TooManyEmits { limit } => {
+                write!(f, "a step may send at most {limit} follow-up events")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CtxError {}
+
+/// A dead-letter operation was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{DeadLetterError, RunId};
+/// let e = DeadLetterError::UnknownRun { run: RunId::from_bytes([0; 16]) };
+/// assert!(e.to_string().contains("dead-letter"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DeadLetterError {
+    /// No run with this id is in the dead-letter queue.
+    UnknownRun {
+        /// The run.
+        run: crate::RunId,
+    },
+    /// The in-flight limit is reached, so the run cannot be replayed now.
+    Busy {
+        /// The limit.
+        limit: usize,
+    },
+    /// The engine is shutting down.
+    ShuttingDown,
+    /// The operation could not be recorded.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for DeadLetterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownRun { run } => {
+                write!(f, "run {run} is not in the dead-letter queue")
+            }
+            Self::Busy { limit } => write!(
+                f,
+                "{limit} runs are in flight; retry later or raise `max_in_flight`"
+            ),
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DeadLetterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// `run_until_idle` was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::RunError;
+/// assert!(RunError::NotInline.to_string().contains("inline"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RunError {
+    /// The engine runs steps on its own workers; `run_until_idle` is for an
+    /// engine built with `Builder::inline`.
+    NotInline,
+    /// The ledger failed; the engine has stopped. Restart the process.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInline => f.write_str(
+                "`run_until_idle` drives an engine built with `Builder::inline`; this one has its own workers",
+            ),
+            Self::Ledger(e) => write!(f, "the engine stopped: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            Self::NotInline => None,
+        }
+    }
+}
+
+/// Shutdown did not finish cleanly. Everything acknowledged is still in the
+/// ledger and resumes at the next open.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{LedgerError, ShutdownError};
+/// let e = ShutdownError::Ledger(LedgerError::Failed);
+/// assert!(e.to_string().contains("next open"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ShutdownError {
+    /// The ledger failed while closing.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ledger(e) => write!(
+                f,
+                "the ledger failed while closing ({e}); what was acknowledged resumes at the next open"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;

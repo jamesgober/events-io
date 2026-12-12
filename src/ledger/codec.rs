@@ -29,6 +29,8 @@ pub(crate) const BYTES_MAX: usize = 16 * 1024 * 1024;
 pub(crate) const HEADERS_MAX: usize = 64;
 /// Most outbox entries on one step completion.
 pub(crate) const OUTBOX_MAX: usize = 256;
+/// The most runs one dedupe key can name (the runs one event started).
+pub(crate) const RUNS_MAX: usize = 256;
 
 const TAG_EPOCH: u8 = 1;
 const TAG_PIPELINE_DEFINED: u8 = 2;
@@ -51,6 +53,7 @@ const TAG_DEAD_LETTER_REPLAYED: u8 = 18;
 const TAG_DEAD_LETTER_DISCARDED: u8 = 19;
 const TAG_SNAPSHOT_BEGIN: u8 = 20;
 const TAG_SNAPSHOT_END: u8 = 21;
+const TAG_DEDUPE_KEPT: u8 = 22;
 
 /// Why a record could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +83,7 @@ pub(crate) struct EncodeError {
 
 // ---------------------------------------------------------------- encoding
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -88,7 +91,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_bytes(
+pub(crate) fn put_bytes(
     out: &mut Vec<u8>,
     bytes: &[u8],
     limit: usize,
@@ -354,30 +357,54 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             out.push(TAG_SNAPSHOT_END);
             put_varint(out, *begin);
         }
+        Entry::DedupeKept {
+            key,
+            event,
+            at_ms,
+            runs,
+        } => {
+            out.push(TAG_DEDUPE_KEPT);
+            put_bytes(out, key, KEY_MAX, "dedupe key over its limit")?;
+            out.extend_from_slice(&event.to_bytes());
+            put_varint(out, *at_ms);
+            if runs.len() > RUNS_MAX {
+                return Err(EncodeError {
+                    reason: "too many runs for one dedupe key",
+                });
+            }
+            put_varint(out, runs.len() as u64);
+            for run in runs {
+                put_run(out, *run);
+            }
+        }
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------- decoding
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn err<T>(&self, reason: &'static str) -> Result<T, DecodeError> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, at: 0 }
+    }
+
+    pub(crate) fn err<T>(&self, reason: &'static str) -> Result<T, DecodeError> {
         Err(DecodeError::Malformed {
             at: self.at,
             reason,
         })
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.at >= self.buf.len()
     }
 
-    fn u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
         match self.buf.get(self.at) {
             Some(b) => {
                 self.at += 1;
@@ -387,7 +414,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn varint(&mut self) -> Result<u64, DecodeError> {
+    pub(crate) fn varint(&mut self) -> Result<u64, DecodeError> {
         let mut value: u64 = 0;
         for i in 0..10u32 {
             let b = self.u8()?;
@@ -406,17 +433,17 @@ impl<'a> Reader<'a> {
         self.err("integer longer than 64 bits")
     }
 
-    fn u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {
         let v = self.varint()?;
         u32::try_from(v).or_else(|_| self.err("value above 32 bits"))
     }
 
-    fn u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {
         let v = self.varint()?;
         u16::try_from(v).or_else(|_| self.err("value above 16 bits"))
     }
 
-    fn fixed16(&mut self) -> Result<[u8; 16], DecodeError> {
+    pub(crate) fn fixed16(&mut self) -> Result<[u8; 16], DecodeError> {
         let end = self.at.checked_add(16).filter(|e| *e <= self.buf.len());
         match end {
             Some(end) => {
@@ -429,7 +456,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn bytes(&mut self, limit: usize, what: &'static str) -> Result<&'a [u8], DecodeError> {
+    pub(crate) fn bytes(
+        &mut self,
+        limit: usize,
+        what: &'static str,
+    ) -> Result<&'a [u8], DecodeError> {
         let len = self.varint()?;
         // Both checks before any slicing, so a hostile length costs nothing.
         let len = usize::try_from(len).ok().filter(|l| *l <= limit);
@@ -447,7 +478,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn str(&mut self, limit: usize, what: &'static str) -> Result<&'a str, DecodeError> {
+    pub(crate) fn str(&mut self, limit: usize, what: &'static str) -> Result<&'a str, DecodeError> {
         let at = self.at;
         let bytes = self.bytes(limit, what)?;
         std::str::from_utf8(bytes).map_err(|_| DecodeError::Malformed {
@@ -456,7 +487,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn opt_bytes(
+    pub(crate) fn opt_bytes(
         &mut self,
         limit: usize,
         what: &'static str,
@@ -479,7 +510,7 @@ impl<'a> Reader<'a> {
     /// Reads the count of a list and checks it against its limit and against
     /// the bytes left (each item takes at least `min_item` bytes), so a hostile
     /// count cannot reserve memory the record does not back.
-    fn count(
+    pub(crate) fn count(
         &mut self,
         limit: usize,
         min_item: usize,
@@ -691,6 +722,22 @@ impl<'a> Decoder<'a> {
             },
             TAG_SNAPSHOT_BEGIN => Entry::SnapshotBegin { epoch: r.u32()? },
             TAG_SNAPSHOT_END => Entry::SnapshotEnd { begin: r.varint()? },
+            TAG_DEDUPE_KEPT => {
+                let key = r.bytes(KEY_MAX, "dedupe key over its limit")?;
+                let event = EventId::from_bytes(r.fixed16()?);
+                let at_ms = r.varint()?;
+                let n = r.count(RUNS_MAX, 16, "too many runs for one dedupe key")?;
+                let mut runs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    runs.push(r.run()?);
+                }
+                Entry::DedupeKept {
+                    key,
+                    event,
+                    at_ms,
+                    runs,
+                }
+            }
             _ => return r.err("unknown entry tag"),
         })
     }
@@ -712,11 +759,13 @@ impl<'a> Iterator for Decoder<'a> {
 }
 
 /// Decodes a whole record into a list, for tests and the fuzz target.
+#[cfg(any(test, fuzzing))]
 pub(crate) fn decode_all(record: &[u8]) -> Result<Vec<Entry<'_>>, DecodeError> {
     Decoder::new(record)?.collect()
 }
 
 /// Encodes `entries` as one record, for tests and the fuzz target.
+#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_record(entries: &[Entry<'_>]) -> Result<Vec<u8>, EncodeError> {
     let mut out = vec![FORMAT];
     for e in entries {
@@ -727,6 +776,7 @@ pub(crate) fn encode_record(entries: &[Entry<'_>]) -> Result<Vec<u8>, EncodeErro
 
 /// The fuzz target's body: decoding never panics, and whatever decodes
 /// encodes back to the same bytes (the format has one form per value).
+#[cfg(any(test, fuzzing))]
 pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     let Ok(entries) = decode_all(data) else {
         return Ok(());
@@ -930,6 +980,18 @@ pub(crate) mod tests {
             (run(), name()).prop_map(|(run, actor)| Entry::DeadLetterDiscarded { run, actor }),
             any::<u32>().prop_map(|epoch| Entry::SnapshotBegin { epoch }),
             any::<u64>().prop_map(|begin| Entry::SnapshotEnd { begin }),
+            (
+                bytes(16),
+                any::<[u8; 16]>(),
+                any::<u64>(),
+                prop::collection::vec(run(), 0..4)
+            )
+                .prop_map(|(key, e, at_ms, runs)| Entry::DedupeKept {
+                    key,
+                    event: EventId::from_bytes(e),
+                    at_ms,
+                    runs,
+                }),
         ]
     }
 

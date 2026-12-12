@@ -175,6 +175,7 @@ impl Token {
     }
 
     /// The ledger epoch the token was issued in.
+    #[cfg(test)]
     pub(crate) const fn epoch(self) -> u32 {
         (self.0 >> 32) as u32
     }

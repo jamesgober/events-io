@@ -1,5 +1,5 @@
 # Fuzz targets for events-io's decoders (dev/PLAN.md section 11). Run with
-# `cargo +nightly fuzz run ledger_decode` from the repository root. Its own
+# `cargo +nightly fuzz run ledger_decode` (or `spec_decode`) from the repository root. Its own
 # workspace, never a dependency of events-io, and not published.
 [package]
 name = "events-io-fuzz"
@@ -17,6 +17,13 @@ events-io = { path = ".." }
 [[bin]]
 name = "ledger_decode"
 path = "fuzz_targets/ledger_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spec_decode"
+path = "fuzz_targets/spec_decode.rs"
 test = false
 doc = false
 bench = false

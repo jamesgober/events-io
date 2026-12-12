@@ -1,0 +1,1194 @@
+//! The engine's state, and the one function that changes it: `apply`.
+//!
+//! Every change goes through `apply`, for a live command once its entries are
+//! submitted to the ledger and for recovery as the ledger is replayed, so the
+//! state after a restart is the state before the crash minus whatever was
+//! never durable (dev/PLAN.md 6.3). `apply` records facts and never refuses
+//! one: whether a command may happen is decided before its entries are
+//! written (in `engine`), and an entry for a run this state does not know is
+//! ignored, which makes replaying a snapshot over what came before it
+//! harmless (D-018).
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use crate::{
+    id::{EventId, RunId, Token},
+    ledger::entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
+    pipeline::Spec,
+    topic::{ListIndex, TopicIndex},
+};
+
+/// The most failures kept per step (attempts are capped at 100 per series;
+/// replays start new series).
+const FAILURES_KEPT: usize = 256;
+
+/// An event's headers: (name, value) pairs.
+pub(crate) type Headers = Box<[(Box<str>, Box<[u8]>)]>;
+
+/// An accepted event, shared by the runs it started.
+#[derive(Debug)]
+pub(crate) struct Event {
+    pub(crate) id: EventId,
+    pub(crate) at_ms: u64,
+    pub(crate) topic: Box<str>,
+    pub(crate) key: Option<Box<[u8]>>,
+    pub(crate) headers: Headers,
+    pub(crate) payload: Arc<[u8]>,
+}
+
+impl Event {
+    pub(crate) fn from_entry(e: &Entry<'_>) -> Option<Self> {
+        let Entry::EventAccepted {
+            id,
+            at_ms,
+            topic,
+            key,
+            headers,
+            payload,
+        } = e
+        else {
+            return None;
+        };
+        Some(Self {
+            id: *id,
+            at_ms: *at_ms,
+            topic: (*topic).into(),
+            key: key.map(Into::into),
+            headers: headers
+                .iter()
+                .map(|h| (h.name.into(), h.value.into()))
+                .collect(),
+            payload: (*payload).into(),
+        })
+    }
+
+    /// The entry that records this event.
+    pub(crate) fn entry(&self) -> Entry<'_> {
+        Entry::EventAccepted {
+            id: self.id,
+            at_ms: self.at_ms,
+            topic: &self.topic,
+            key: self.key.as_deref(),
+            headers: self.headers(),
+            payload: &self.payload,
+        }
+    }
+
+    pub(crate) fn headers(&self) -> Vec<Header<'_>> {
+        self.headers
+            .iter()
+            .map(|(n, v)| Header { name: n, value: v })
+            .collect()
+    }
+
+    pub(crate) fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers
+            .iter()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, v)| &**v)
+    }
+
+    /// Approximate memory held, for the compaction estimate.
+    pub(crate) fn weight(&self) -> u64 {
+        let h: usize = self.headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+        (self.payload.len() + self.topic.len() + h + 64) as u64
+    }
+}
+
+/// Where one step of one run stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepState {
+    /// Some step it comes after is not complete.
+    Waiting,
+    /// Every step it comes after is complete; it may be dispatched.
+    Ready,
+    /// Given to a worker under this token.
+    Running { token: Token },
+    /// Failed; runs again at this wall-clock time.
+    Retry { at_ms: u64 },
+    /// Completed.
+    Done,
+    /// Failed for good (its run is in the dead-letter queue).
+    Failed,
+}
+
+/// One recorded failure.
+#[derive(Debug, Clone)]
+pub(crate) struct Failure {
+    pub(crate) at_ms: u64,
+    pub(crate) reason: Box<str>,
+    pub(crate) retry_at_ms: Option<u64>,
+}
+
+/// One follow-up a completed step asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct OutItem {
+    pub(crate) kind: OutboxKind,
+    pub(crate) target: Box<str>,
+    pub(crate) key: Option<Box<[u8]>>,
+    pub(crate) body: Arc<[u8]>,
+    pub(crate) done: bool,
+}
+
+/// One step of one run.
+#[derive(Debug, Clone)]
+pub(crate) struct StepRun {
+    pub(crate) state: StepState,
+    pub(crate) failures: Vec<Failure>,
+    /// Failures before this index belong to earlier attempt series (before a
+    /// dead-letter replay).
+    pub(crate) series: usize,
+    pub(crate) output: Option<Arc<[u8]>>,
+    pub(crate) done_at_ms: u64,
+    pub(crate) outbox: Vec<OutItem>,
+}
+
+impl StepRun {
+    fn new() -> Self {
+        Self {
+            state: StepState::Waiting,
+            failures: Vec::new(),
+            series: 0,
+            output: None,
+            done_at_ms: 0,
+            outbox: Vec::new(),
+        }
+    }
+
+    /// The number of the next attempt in the current series (1 for the
+    /// first).
+    pub(crate) fn attempt(&self) -> u32 {
+        u32::try_from(self.failures.len() - self.series)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    }
+}
+
+/// How a run that left the live set ended, while it sits in the dead-letter
+/// queue.
+#[derive(Debug, Clone)]
+pub(crate) struct End {
+    pub(crate) kind: RunEnd,
+    pub(crate) reason: Box<str>,
+    pub(crate) at_ms: u64,
+}
+
+/// One run of one pipeline version.
+#[derive(Debug, Clone)]
+pub(crate) struct Run {
+    pub(crate) id: RunId,
+    pub(crate) spec: Arc<Spec>,
+    pub(crate) version: u32,
+    pub(crate) event: Arc<Event>,
+    pub(crate) started_ms: u64,
+    pub(crate) steps: Box<[StepRun]>,
+    /// Steps not yet done.
+    pub(crate) remaining: usize,
+    /// Outbox items not yet acknowledged.
+    pub(crate) outbox_pending: usize,
+    pub(crate) end: Option<End>,
+}
+
+impl Run {
+    fn new(id: RunId, spec: Arc<Spec>, version: u32, event: Arc<Event>, at_ms: u64) -> Self {
+        let n = spec.steps.len();
+        let mut run = Self {
+            id,
+            version,
+            event,
+            started_ms: at_ms,
+            steps: (0..n).map(|_| StepRun::new()).collect(),
+            remaining: n,
+            outbox_pending: 0,
+            end: None,
+            spec,
+        };
+        for i in 0..n {
+            run.refresh(i);
+        }
+        run
+    }
+
+    /// Makes step `i` ready if it waits and every step it comes after is
+    /// done.
+    fn refresh(&mut self, i: usize) {
+        if self.steps[i].state == StepState::Waiting
+            && self.spec.steps[i]
+                .deps
+                .iter()
+                .all(|d| self.steps[usize::from(*d)].state == StepState::Done)
+        {
+            self.steps[i].state = StepState::Ready;
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        for i in 0..self.steps.len() {
+            self.refresh(i);
+        }
+    }
+
+    /// Every step done and every follow-up acknowledged.
+    #[cfg(test)]
+    pub(crate) fn complete(&self) -> bool {
+        self.remaining == 0 && self.outbox_pending == 0
+    }
+
+    /// Steps ready to dispatch.
+    pub(crate) fn ready(&self) -> impl Iterator<Item = u16> + '_ {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == StepState::Ready)
+            .map(|(i, _)| u16::try_from(i).unwrap_or(u16::MAX))
+    }
+
+    /// Approximate memory held, for the compaction estimate.
+    pub(crate) fn weight(&self) -> u64 {
+        let outputs: usize = self
+            .steps
+            .iter()
+            .map(|s| s.output.as_ref().map_or(0, |o| o.len()) + s.failures.len() * 64)
+            .sum();
+        self.event.weight() + outputs as u64 + 128
+    }
+
+    fn step_mut(&mut self, step: u16) -> Option<&mut StepRun> {
+        self.steps.get_mut(usize::from(step))
+    }
+
+    /// The entries that restate this run, for a snapshot: replaying them on
+    /// an empty state rebuilds the run as it is now (except a running step,
+    /// which recovery makes ready again in any case).
+    pub(crate) fn restate(&self) -> Vec<Entry<'_>> {
+        let mut out = vec![
+            self.event.entry_without_key(),
+            Entry::RunStarted {
+                run: self.id,
+                at_ms: self.started_ms,
+                pipeline: &self.spec.name,
+                version: self.version,
+                event: self.event.id,
+            },
+        ];
+        // A run is restated as one unit, so its size is kept down: only the
+        // last failure of each step keeps its reason (the count is what the
+        // state needs), and an acknowledged follow-up keeps no body.
+        // A run is restated as one unit, so its size is kept down: only the
+        // last failure of each step keeps its reason (the count is what the
+        // state needs), and an acknowledged follow-up keeps no body.
+        fn failed<'a>(
+            out: &mut Vec<Entry<'a>>,
+            run: RunId,
+            i: usize,
+            all: &'a [Failure],
+            f: &'a [Failure],
+        ) {
+            let last = all.len().checked_sub(1);
+            let base = all.len() - f.len();
+            for (k, x) in f.iter().enumerate() {
+                let keep = Some(base + k) == last;
+                out.push(Entry::StepFailed {
+                    run,
+                    step: u16::try_from(i).unwrap_or(u16::MAX),
+                    token: Token::from_u64(0),
+                    at_ms: x.at_ms,
+                    reason: if keep { &x.reason } else { "" },
+                    retry_at_ms: x.retry_at_ms,
+                });
+            }
+        }
+        // Failures of earlier attempt series, then the replay that ended
+        // them, so the attempt count of the current series is kept.
+        let replayed = self.steps.iter().any(|s| s.series > 0);
+        if replayed {
+            for (i, s) in self.steps.iter().enumerate() {
+                let old = &s.failures[..s.series];
+                failed(&mut out, self.id, i, old, old);
+            }
+            out.push(Entry::RunFinished {
+                run: self.id,
+                at_ms: self.started_ms,
+                end: RunEnd::DeadLettered,
+                reason: "",
+            });
+            out.push(Entry::DeadLetterReplayed {
+                run: self.id,
+                new_run: self.id,
+            });
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let from = if replayed { s.series } else { 0 };
+            failed(&mut out, self.id, i, &s.failures, &s.failures[from..]);
+            if s.state == StepState::Done {
+                let step = u16::try_from(i).unwrap_or(u16::MAX);
+                out.push(Entry::StepCompleted {
+                    run: self.id,
+                    step,
+                    token: Token::from_u64(0),
+                    at_ms: s.done_at_ms,
+                    output: s.output.as_deref().unwrap_or(&[]),
+                    outbox: s
+                        .outbox
+                        .iter()
+                        .map(|o| Outbox {
+                            kind: o.kind,
+                            target: &o.target,
+                            key: o.key.as_deref(),
+                            body: if o.done { &[] } else { &o.body },
+                        })
+                        .collect(),
+                });
+                for (k, o) in s.outbox.iter().enumerate() {
+                    if o.done {
+                        out.push(Entry::OutboxDone {
+                            run: self.id,
+                            step,
+                            index: u16::try_from(k).unwrap_or(u16::MAX),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(end) = &self.end {
+            out.push(Entry::RunFinished {
+                run: self.id,
+                at_ms: end.at_ms,
+                end: end.kind,
+                reason: &end.reason,
+            });
+        }
+        out
+    }
+}
+
+impl Event {
+    /// The event's entry without its dedupe key: a restated run must not
+    /// re-register a key (keys are restated on their own, with their runs).
+    fn entry_without_key(&self) -> Entry<'_> {
+        let mut e = self.entry();
+        if let Entry::EventAccepted { key, .. } = &mut e {
+            *key = None;
+        }
+        e
+    }
+}
+
+/// The runs whose ids fall in one shard.
+#[derive(Debug, Default)]
+pub(crate) struct Shard {
+    pub(crate) live: HashMap<RunId, Run>,
+    pub(crate) dead: HashMap<RunId, Run>,
+}
+
+/// What applying one entry did to the counts the engine keeps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Delta {
+    /// Change in live runs.
+    pub(crate) live: i64,
+    /// Change in dead-lettered runs.
+    pub(crate) dead: i64,
+}
+
+impl Shard {
+    /// Finds a run, live or dead.
+    pub(crate) fn run(&self, id: &RunId) -> Option<&Run> {
+        self.live.get(id).or_else(|| self.dead.get(id))
+    }
+
+    fn run_mut(&mut self, id: &RunId) -> Option<&mut Run> {
+        match self.live.get_mut(id) {
+            Some(r) => Some(r),
+            None => self.dead.get_mut(id),
+        }
+    }
+
+    /// Starts a run (or, for a snapshot's restatement, replaces it).
+    pub(crate) fn start(
+        &mut self,
+        id: RunId,
+        spec: Arc<Spec>,
+        version: u32,
+        event: Arc<Event>,
+        at_ms: u64,
+    ) -> Delta {
+        let mut d = Delta::default();
+        if self.dead.remove(&id).is_some() {
+            d.dead -= 1;
+        }
+        if self
+            .live
+            .insert(id, Run::new(id, spec, version, event, at_ms))
+            .is_none()
+        {
+            d.live += 1;
+        }
+        d
+    }
+
+    /// Applies an entry about a run in this shard. `RunStarted` goes through
+    /// [`start`](Self::start) instead.
+    pub(crate) fn apply(&mut self, e: &Entry<'_>) -> Delta {
+        let mut d = Delta::default();
+        match e {
+            Entry::TaskStarted {
+                run, step, token, ..
+            } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && matches!(
+                        s.state,
+                        StepState::Ready | StepState::Running { .. } | StepState::Retry { .. }
+                    )
+                {
+                    s.state = StepState::Running { token: *token };
+                }
+            }
+            Entry::StepCompleted {
+                run,
+                step,
+                at_ms,
+                output,
+                outbox,
+                ..
+            } => {
+                if let Some(r) = self.run_mut(run)
+                    && let Some(s) = r.step_mut(*step)
+                    && s.state != StepState::Done
+                {
+                    s.state = StepState::Done;
+                    s.output = Some((*output).into());
+                    s.done_at_ms = *at_ms;
+                    s.outbox = outbox
+                        .iter()
+                        .map(|o| OutItem {
+                            kind: o.kind,
+                            target: o.target.into(),
+                            key: o.key.map(Into::into),
+                            body: o.body.into(),
+                            done: false,
+                        })
+                        .collect();
+                    r.outbox_pending += outbox.len();
+                    r.remaining -= 1;
+                    let deps: Vec<u16> = r.spec.steps[usize::from(*step)].dependents.to_vec();
+                    for i in deps {
+                        r.refresh(usize::from(i));
+                    }
+                }
+            }
+            Entry::StepFailed {
+                run,
+                step,
+                at_ms,
+                reason,
+                retry_at_ms,
+                ..
+            } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && s.state != StepState::Done
+                {
+                    if s.failures.len() >= FAILURES_KEPT {
+                        s.failures.remove(0);
+                        s.series = s.series.saturating_sub(1);
+                    }
+                    s.failures.push(Failure {
+                        at_ms: *at_ms,
+                        reason: (*reason).into(),
+                        retry_at_ms: *retry_at_ms,
+                    });
+                    s.state = match retry_at_ms {
+                        Some(at_ms) => StepState::Retry { at_ms: *at_ms },
+                        None => StepState::Failed,
+                    };
+                }
+            }
+            Entry::OutboxDone { run, step, index } => {
+                if let Some(r) = self.run_mut(run)
+                    && let Some(o) = r
+                        .steps
+                        .get_mut(usize::from(*step))
+                        .and_then(|s| s.outbox.get_mut(usize::from(*index)))
+                    && !o.done
+                {
+                    o.done = true;
+                    r.outbox_pending -= 1;
+                }
+            }
+            Entry::RunFinished {
+                run,
+                at_ms,
+                end,
+                reason,
+            } => {
+                if let Some(mut r) = self.live.remove(run) {
+                    d.live -= 1;
+                    if *end != RunEnd::Completed {
+                        r.end = Some(End {
+                            kind: *end,
+                            reason: (*reason).into(),
+                            at_ms: *at_ms,
+                        });
+                        self.dead.insert(*run, r);
+                        d.dead += 1;
+                    }
+                }
+            }
+            Entry::DeadLetterReplayed { run, .. } => {
+                if let Some(mut r) = self.dead.remove(run) {
+                    d.dead -= 1;
+                    r.end = None;
+                    for s in r.steps.iter_mut() {
+                        s.series = s.failures.len();
+                        if matches!(s.state, StepState::Failed | StepState::Retry { .. }) {
+                            s.state = StepState::Waiting;
+                        }
+                    }
+                    r.refresh_all();
+                    self.live.insert(*run, r);
+                    d.live += 1;
+                }
+            }
+            Entry::DeadLetterDiscarded { run, .. } if self.dead.remove(run).is_some() => {
+                d.dead -= 1;
+            }
+            _ => {}
+        }
+        d
+    }
+
+    /// After recovery: every step that was running has no worker any more,
+    /// so it is ready again (with a fresh token when dispatched, which fences
+    /// the old attempt).
+    pub(crate) fn after_recovery(&mut self) {
+        for r in self.live.values_mut().chain(self.dead.values_mut()) {
+            for s in r.steps.iter_mut() {
+                if matches!(s.state, StepState::Running { .. }) {
+                    s.state = StepState::Ready;
+                }
+            }
+        }
+    }
+}
+
+/// The run an entry is about, if it is about one.
+pub(crate) fn run_of(e: &Entry<'_>) -> Option<RunId> {
+    Some(match e {
+        Entry::RunStarted { run, .. }
+        | Entry::TaskStarted { run, .. }
+        | Entry::EffectStarted { run, .. }
+        | Entry::Checkpoint { run, .. }
+        | Entry::SubtaskDone { run, .. }
+        | Entry::StepCompleted { run, .. }
+        | Entry::StepFailed { run, .. }
+        | Entry::StepSkipped { run, .. }
+        | Entry::TaskFenced { run, .. }
+        | Entry::OutboxDone { run, .. }
+        | Entry::RunFinished { run, .. }
+        | Entry::Compensating { run, .. }
+        | Entry::CompensationDone { run, .. }
+        | Entry::DeadLetterReplayed { run, .. }
+        | Entry::DeadLetterDiscarded { run, .. } => *run,
+        _ => return None,
+    })
+}
+
+/// One recorded pipeline version.
+#[derive(Debug, Clone)]
+pub(crate) struct Version {
+    pub(crate) version: u32,
+    pub(crate) spec: Arc<Spec>,
+    pub(crate) encoded: Arc<[u8]>,
+}
+
+/// Every pipeline version, and the trigger index of the latest ones.
+pub(crate) struct Registry {
+    pipelines: HashMap<Arc<str>, Vec<Version>>,
+    /// Pipeline names in the order they were first defined. A snapshot
+    /// restates them in this order, so the trigger index (and the order of
+    /// an emit's runs) is the same after a compaction and a restart.
+    order: Vec<Arc<str>>,
+    index: Box<dyn TopicIndex>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("pipelines", &self.pipelines.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            pipelines: HashMap::new(),
+            order: Vec::new(),
+            index: Box::new(ListIndex::default()),
+        }
+    }
+}
+
+impl Registry {
+    /// Records a version (again, idempotently, if it is already known). The
+    /// highest version of a pipeline owns its triggers.
+    pub(crate) fn define(&mut self, version: u32, spec: Arc<Spec>, encoded: Arc<[u8]>) {
+        let name = Arc::clone(&spec.name);
+        if !self.pipelines.contains_key(&name) {
+            self.order.push(Arc::clone(&name));
+        }
+        let versions = self.pipelines.entry(Arc::clone(&name)).or_default();
+        match versions.iter_mut().find(|v| v.version == version) {
+            Some(v) => {
+                v.spec = Arc::clone(&spec);
+                v.encoded = encoded;
+            }
+            None => {
+                versions.push(Version {
+                    version,
+                    spec: Arc::clone(&spec),
+                    encoded,
+                });
+                versions.sort_by_key(|v| v.version);
+            }
+        }
+        // Rebuild the index in first-defined order, whatever was redefined:
+        // the same order replay and a restatement produce.
+        for n in &self.order {
+            self.index.remove(n);
+        }
+        for n in &self.order {
+            if let Some(latest) = self.pipelines.get(n).and_then(|v| v.last()) {
+                for t in &latest.spec.triggers {
+                    self.index.insert(t.clone(), Arc::clone(n));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn latest(&self, name: &str) -> Option<&Version> {
+        self.pipelines.get(name).and_then(|v| v.last())
+    }
+
+    pub(crate) fn get(&self, name: &str, version: u32) -> Option<Arc<Spec>> {
+        self.pipelines
+            .get(name)?
+            .iter()
+            .find(|v| v.version == version)
+            .map(|v| Arc::clone(&v.spec))
+    }
+
+    pub(crate) fn matching(&self, topic: &str, out: &mut Vec<Arc<str>>) {
+        self.index.matching(topic, out);
+    }
+
+    /// Every version, for a snapshot: pipelines in the order they were
+    /// first defined, each one's versions in order.
+    pub(crate) fn versions(&self) -> impl Iterator<Item = &Version> {
+        self.order
+            .iter()
+            .filter_map(|n| self.pipelines.get(n))
+            .flatten()
+    }
+}
+
+/// One dedupe key inside its window.
+#[derive(Debug, Clone)]
+pub(crate) struct Kept {
+    pub(crate) event: EventId,
+    pub(crate) at_ms: u64,
+    pub(crate) runs: Vec<RunId>,
+    /// The ledger ticket the key's event waits on while it is not yet
+    /// durable; a repeat waits on it before answering.
+    pub(crate) ticket: Option<crate::ledger::Ticket>,
+}
+
+/// The dedupe keys of the window, oldest first.
+#[derive(Debug)]
+pub(crate) struct Dedupe {
+    window_ms: u64,
+    limit: usize,
+    keys: HashMap<Box<[u8]>, Kept>,
+    order: VecDeque<(u64, Box<[u8]>)>,
+}
+
+impl Dedupe {
+    pub(crate) fn new(window_ms: u64, limit: usize) -> Self {
+        Self {
+            window_ms,
+            limit: limit.max(1),
+            keys: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Drops keys older than the window, and the oldest keys past the limit.
+    pub(crate) fn prune(&mut self, now_ms: u64) {
+        while let Some((at, key)) = self.order.front() {
+            let expired = now_ms.saturating_sub(*at) > self.window_ms;
+            if !expired && self.order.len() <= self.limit {
+                break;
+            }
+            // A key re-inserted later has a newer `at`; only drop the entry
+            // this queue slot belongs to.
+            if self.keys.get(key).is_some_and(|k| k.at_ms == *at) {
+                self.keys.remove(key);
+            }
+            self.order.pop_front();
+        }
+    }
+
+    pub(crate) fn get(&self, key: &[u8], now_ms: u64) -> Option<&Kept> {
+        self.keys
+            .get(key)
+            .filter(|k| now_ms.saturating_sub(k.at_ms) <= self.window_ms)
+    }
+
+    pub(crate) fn insert(&mut self, key: &[u8], kept: Kept) {
+        self.order.push_back((kept.at_ms, key.into()));
+        self.keys.insert(key.into(), kept);
+    }
+
+    pub(crate) fn add_run(&mut self, key: &[u8], event: EventId, run: RunId) {
+        if let Some(k) = self.keys.get_mut(key)
+            && k.event == event
+            && !k.runs.contains(&run)
+        {
+            k.runs.push(run);
+        }
+    }
+
+    pub(crate) fn settle(&mut self, key: &[u8], event: EventId) {
+        if let Some(k) = self.keys.get_mut(key)
+            && k.event == event
+        {
+            k.ticket = None;
+        }
+    }
+
+    /// Every key, for a snapshot.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (&[u8], &Kept)> {
+        self.keys.iter().map(|(k, v)| (&**k, v))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{Pipeline, Policy, Step};
+
+    fn spec() -> Arc<Spec> {
+        let p = Pipeline::new("p")
+            .on("x")
+            .step(Step::new("a"))
+            .step(Step::new("b"))
+            .step(Step::new("c").after(["a", "b"]));
+        Arc::new(
+            p.resolve(&Policy::new(), &|_| true)
+                .unwrap_or_else(|_| unreachable!()),
+        )
+    }
+
+    fn event() -> Arc<Event> {
+        Arc::new(Event {
+            id: EventId::from_bytes([1; 16]),
+            at_ms: 5,
+            topic: "x".into(),
+            key: None,
+            headers: vec![("h".into(), b"v".to_vec().into_boxed_slice())].into(),
+            payload: b"pay".to_vec().into(),
+        })
+    }
+
+    fn rid(n: u8) -> RunId {
+        RunId::from_bytes([n; 16])
+    }
+
+    fn completed(run: RunId, step: u16, outbox: Vec<Outbox<'static>>) -> Entry<'static> {
+        Entry::StepCompleted {
+            run,
+            step,
+            token: Token::from_u64(1),
+            at_ms: 9,
+            output: b"out",
+            outbox,
+        }
+    }
+
+    fn failed(run: RunId, step: u16, retry: Option<u64>) -> Entry<'static> {
+        Entry::StepFailed {
+            run,
+            step,
+            token: Token::from_u64(1),
+            at_ms: 3,
+            reason: "boom",
+            retry_at_ms: retry,
+        }
+    }
+
+    #[test]
+    fn test_dag_readiness_follows_completions() {
+        let mut sh = Shard::default();
+        let d = sh.start(rid(1), spec(), 1, event(), 7);
+        assert_eq!(d, Delta { live: 1, dead: 0 });
+        let r = sh.run(&rid(1)).map(|r| r.ready().collect::<Vec<_>>());
+        assert_eq!(r, Some(vec![0, 1]));
+        sh.apply(&completed(rid(1), 0, vec![]));
+        assert_eq!(
+            sh.run(&rid(1)).map(|r| r.ready().collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+        sh.apply(&completed(rid(1), 1, vec![]));
+        assert_eq!(
+            sh.run(&rid(1)).map(|r| r.ready().collect::<Vec<_>>()),
+            Some(vec![2])
+        );
+        // A repeat completion changes nothing.
+        sh.apply(&completed(rid(1), 1, vec![]));
+        sh.apply(&completed(rid(1), 2, vec![]));
+        assert!(sh.run(&rid(1)).is_some_and(Run::complete));
+        let d = sh.apply(&Entry::RunFinished {
+            run: rid(1),
+            at_ms: 10,
+            end: RunEnd::Completed,
+            reason: "",
+        });
+        assert_eq!(d, Delta { live: -1, dead: 0 });
+        assert!(sh.run(&rid(1)).is_none());
+    }
+
+    #[test]
+    fn test_failures_count_attempts_and_replay_starts_a_new_series() {
+        let mut sh = Shard::default();
+        sh.start(rid(2), spec(), 1, event(), 7);
+        sh.apply(&failed(rid(2), 0, Some(100)));
+        let s = |sh: &Shard| {
+            sh.run(&rid(2))
+                .map(|r| (r.steps[0].state, r.steps[0].attempt()))
+        };
+        assert_eq!(s(&sh), Some((StepState::Retry { at_ms: 100 }, 2)));
+        sh.apply(&failed(rid(2), 0, None));
+        assert_eq!(s(&sh), Some((StepState::Failed, 3)));
+        let d = sh.apply(&Entry::RunFinished {
+            run: rid(2),
+            at_ms: 11,
+            end: RunEnd::DeadLettered,
+            reason: "boom",
+        });
+        assert_eq!(d, Delta { live: -1, dead: 1 });
+        assert!(sh.dead.contains_key(&rid(2)));
+        let d = sh.apply(&Entry::DeadLetterReplayed {
+            run: rid(2),
+            new_run: rid(2),
+        });
+        assert_eq!(d, Delta { live: 1, dead: -1 });
+        assert_eq!(s(&sh), Some((StepState::Ready, 1)));
+        assert_eq!(sh.run(&rid(2)).map(|r| r.steps[0].failures.len()), Some(2));
+        sh.apply(&Entry::RunFinished {
+            run: rid(2),
+            at_ms: 12,
+            end: RunEnd::DeadLettered,
+            reason: "again",
+        });
+        let d = sh.apply(&Entry::DeadLetterDiscarded {
+            run: rid(2),
+            actor: "op",
+        });
+        assert_eq!(d, Delta { live: 0, dead: -1 });
+        assert!(sh.run(&rid(2)).is_none());
+    }
+
+    #[test]
+    fn test_unknown_runs_and_bad_steps_are_ignored() {
+        let mut sh = Shard::default();
+        assert_eq!(sh.apply(&completed(rid(9), 0, vec![])), Delta::default());
+        assert_eq!(sh.apply(&failed(rid(9), 0, None)), Delta::default());
+        sh.start(rid(3), spec(), 1, event(), 7);
+        assert_eq!(sh.apply(&completed(rid(3), 77, vec![])), Delta::default());
+        assert_eq!(
+            sh.apply(&Entry::OutboxDone {
+                run: rid(3),
+                step: 0,
+                index: 5
+            }),
+            Delta::default()
+        );
+        assert_eq!(
+            sh.apply(&Entry::DeadLetterReplayed {
+                run: rid(3),
+                new_run: rid(3)
+            }),
+            Delta::default()
+        );
+        assert_eq!(sh.apply(&Entry::Epoch { epoch: 1 }), Delta::default());
+    }
+
+    #[test]
+    fn test_outbox_keeps_run_open_until_acknowledged() {
+        let mut sh = Shard::default();
+        sh.start(rid(4), spec(), 1, event(), 7);
+        let ob = Outbox {
+            kind: OutboxKind::Emit,
+            target: "next.topic",
+            key: None,
+            body: b"b",
+        };
+        sh.apply(&completed(rid(4), 0, vec![ob, ob]));
+        sh.apply(&completed(rid(4), 1, vec![]));
+        sh.apply(&completed(rid(4), 2, vec![]));
+        let open = |sh: &Shard| sh.run(&rid(4)).map(|r| (r.complete(), r.outbox_pending));
+        assert_eq!(open(&sh), Some((false, 2)));
+        sh.apply(&Entry::OutboxDone {
+            run: rid(4),
+            step: 0,
+            index: 1,
+        });
+        sh.apply(&Entry::OutboxDone {
+            run: rid(4),
+            step: 0,
+            index: 1,
+        });
+        assert_eq!(open(&sh), Some((false, 1)));
+        sh.apply(&Entry::OutboxDone {
+            run: rid(4),
+            step: 0,
+            index: 0,
+        });
+        assert_eq!(open(&sh), Some((true, 0)));
+    }
+
+    #[test]
+    fn test_task_started_and_recovery_make_running_steps_ready() {
+        let mut sh = Shard::default();
+        sh.start(rid(5), spec(), 1, event(), 7);
+        sh.apply(&Entry::TaskStarted {
+            run: rid(5),
+            step: 0,
+            attempt: 1,
+            token: Token::from_u64(42),
+            worker: 0,
+            at_ms: 8,
+        });
+        assert_eq!(
+            sh.run(&rid(5)).map(|r| r.steps[0].state),
+            Some(StepState::Running {
+                token: Token::from_u64(42)
+            })
+        );
+        sh.after_recovery();
+        assert_eq!(
+            sh.run(&rid(5)).map(|r| r.steps[0].state),
+            Some(StepState::Ready)
+        );
+    }
+
+    /// Replaying a run's restatement on an empty shard gives the same run.
+    fn same(a: &Run, b: &Run) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.version, b.version);
+        assert_eq!(a.remaining, b.remaining);
+        assert_eq!(a.outbox_pending, b.outbox_pending);
+        assert_eq!(
+            a.end.as_ref().map(|e| e.kind),
+            b.end.as_ref().map(|e| e.kind)
+        );
+        for (x, y) in a.steps.iter().zip(b.steps.iter()) {
+            let norm = |s: StepState| match s {
+                StepState::Running { .. } => StepState::Ready,
+                o => o,
+            };
+            assert_eq!(norm(x.state), norm(y.state));
+            assert_eq!(x.attempt(), y.attempt());
+            assert_eq!(x.failures.len(), y.failures.len());
+            assert_eq!(x.output, y.output);
+            assert_eq!(
+                x.outbox.iter().map(|o| o.done).collect::<Vec<_>>(),
+                y.outbox.iter().map(|o| o.done).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    fn replay_restatement(run: &Run, sp: &Arc<Spec>) -> Shard {
+        let mut back = Shard::default();
+        let entries = run.restate();
+        let mut last: Option<Arc<Event>> = None;
+        for e in &entries {
+            match e {
+                Entry::EventAccepted { .. } => last = Event::from_entry(e).map(Arc::new),
+                Entry::RunStarted {
+                    run,
+                    at_ms,
+                    version,
+                    ..
+                } => {
+                    if let Some(ev) = &last {
+                        back.start(*run, Arc::clone(sp), *version, Arc::clone(ev), *at_ms);
+                    }
+                }
+                other => {
+                    back.apply(other);
+                }
+            }
+        }
+        back
+    }
+
+    #[test]
+    fn test_restatement_rebuilds_live_dead_and_replayed_runs() {
+        let sp = spec();
+        let ob = Outbox {
+            kind: OutboxKind::Emit,
+            target: "t",
+            key: Some(b"k"),
+            body: b"b",
+        };
+        let mut sh = Shard::default();
+        // Live, part done, one outbox acknowledged, a failure pending retry.
+        sh.start(rid(6), Arc::clone(&sp), 3, event(), 7);
+        sh.apply(&completed(rid(6), 0, vec![ob, ob]));
+        sh.apply(&Entry::OutboxDone {
+            run: rid(6),
+            step: 0,
+            index: 1,
+        });
+        sh.apply(&failed(rid(6), 1, Some(50)));
+        // Dead.
+        sh.start(rid(7), Arc::clone(&sp), 3, event(), 7);
+        sh.apply(&failed(rid(7), 0, None));
+        sh.apply(&Entry::RunFinished {
+            run: rid(7),
+            at_ms: 1,
+            end: RunEnd::DeadLettered,
+            reason: "x",
+        });
+        // Replayed, then failed once more.
+        sh.start(rid(8), Arc::clone(&sp), 3, event(), 7);
+        sh.apply(&failed(rid(8), 0, Some(1)));
+        sh.apply(&failed(rid(8), 0, None));
+        sh.apply(&Entry::RunFinished {
+            run: rid(8),
+            at_ms: 1,
+            end: RunEnd::DeadLettered,
+            reason: "x",
+        });
+        sh.apply(&Entry::DeadLetterReplayed {
+            run: rid(8),
+            new_run: rid(8),
+        });
+        sh.apply(&failed(rid(8), 0, Some(9)));
+        for id in [rid(6), rid(7), rid(8)] {
+            let run = sh.run(&id).cloned().unwrap_or_else(|| unreachable!());
+            let back = replay_restatement(&run, &sp);
+            let again = back.run(&id).unwrap_or_else(|| unreachable!());
+            same(&run, again);
+            assert_eq!(back.dead.contains_key(&id), sh.dead.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn test_registry_latest_version_owns_triggers() {
+        let mut reg = Registry::default();
+        let v1 = spec();
+        let v2 = Arc::new(
+            Pipeline::new("p")
+                .on("y")
+                .step(Step::new("a"))
+                .resolve(&Policy::new(), &|_| true)
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        reg.define(1, Arc::clone(&v1), v1.encode().into());
+        let mut out = Vec::new();
+        reg.matching("x", &mut out);
+        assert_eq!(out.len(), 1);
+        reg.define(2, Arc::clone(&v2), v2.encode().into());
+        out.clear();
+        reg.matching("x", &mut out);
+        assert!(out.is_empty());
+        reg.matching("y", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(reg.latest("p").map(|v| v.version), Some(2));
+        assert!(reg.get("p", 1).is_some());
+        assert!(reg.get("p", 3).is_none());
+        // Defining v1 again (a replayed snapshot) keeps v2 as latest.
+        reg.define(1, Arc::clone(&v1), v1.encode().into());
+        assert_eq!(reg.latest("p").map(|v| v.version), Some(2));
+        assert_eq!(reg.versions().count(), 2);
+        // A second pipeline on the same topic comes after the first, and
+        // stays after it when the first is redefined.
+        let q = Arc::new(
+            Pipeline::new("q")
+                .on("y")
+                .step(Step::new("a"))
+                .resolve(&Policy::new(), &|_| true)
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        reg.define(1, Arc::clone(&q), q.encode().into());
+        let v3 = Arc::new(
+            Pipeline::new("p")
+                .on("y")
+                .step(Step::new("z"))
+                .resolve(&Policy::new(), &|_| true)
+                .unwrap_or_else(|_| unreachable!()),
+        );
+        reg.define(3, Arc::clone(&v3), v3.encode().into());
+        out.clear();
+        reg.matching("y", &mut out);
+        let names: Vec<&str> = out.iter().map(|n| &**n).collect();
+        assert_eq!(names, ["p", "q"]);
+        let order: Vec<(&str, u32)> = reg.versions().map(|v| (&*v.spec.name, v.version)).collect();
+        assert_eq!(order, [("p", 1), ("p", 2), ("p", 3), ("q", 1)]);
+        assert!(format!("{reg:?}").contains("Registry"));
+    }
+
+    #[test]
+    fn test_dedupe_window_and_limit() {
+        let mut d = Dedupe::new(100, 2);
+        let k = |at| Kept {
+            event: EventId::from_bytes([at as u8; 16]),
+            at_ms: at,
+            runs: vec![],
+            ticket: None,
+        };
+        d.insert(b"a", k(0));
+        assert!(d.get(b"a", 50).is_some());
+        assert!(d.get(b"a", 101).is_none());
+        d.add_run(b"a", EventId::from_bytes([0; 16]), rid(1));
+        d.add_run(b"a", EventId::from_bytes([9; 16]), rid(2));
+        assert_eq!(d.get(b"a", 1).map(|k| k.runs.clone()), Some(vec![rid(1)]));
+        d.insert(b"b", k(10));
+        d.insert(b"c", k(20));
+        d.prune(20);
+        assert_eq!(d.len(), 2);
+        assert!(d.get(b"a", 20).is_none());
+        d.prune(500);
+        assert_eq!(d.len(), 0);
+        // Re-inserting a key keeps only the newer entry alive.
+        d.insert(b"x", k(1));
+        d.insert(b"x", k(90));
+        d.prune(150);
+        assert!(d.get(b"x", 150).is_some());
+        d.settle(b"x", EventId::from_bytes([90; 16]));
+        assert_eq!(d.keys().count(), 1);
+    }
+
+    #[test]
+    fn test_event_round_trips_through_its_entry() {
+        let e = event();
+        let back = Event::from_entry(&e.entry()).unwrap_or_else(|| unreachable!());
+        assert_eq!(back.id, e.id);
+        assert_eq!(&*back.payload, &*e.payload);
+        assert_eq!(back.header("h"), Some(&b"v"[..]));
+        assert_eq!(back.header("nope"), None);
+        assert!(back.weight() > 0);
+        assert!(Event::from_entry(&Entry::Epoch { epoch: 1 }).is_none());
+        assert_eq!(run_of(&Entry::Epoch { epoch: 1 }), None);
+        assert_eq!(run_of(&failed(rid(1), 0, None)), Some(rid(1)));
+    }
+}

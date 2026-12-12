@@ -1,0 +1,666 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use super::*;
+use crate::{
+    error::CtxError,
+    ledger::tests::TempDir,
+    pipeline::{Retry, Step},
+};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+fn inline() -> Result<Engine, OpenError> {
+    Engine::builder().inline().build()
+}
+
+fn at_dir(dir: &TempDir) -> Result<Engine, OpenError> {
+    Engine::builder().inline().dir(dir.path()).build()
+}
+
+fn now_retry() -> Retry {
+    Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO)
+}
+
+#[test]
+fn test_on_runs_a_handler_with_the_event_in_its_context() -> R {
+    let engine = inline()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    engine.on("user.*", move |ctx| {
+        let mut s = s.lock().map_err(|_| StepError::permanent("poisoned"))?;
+        s.push((
+            ctx.topic().to_owned(),
+            ctx.input().to_vec(),
+            ctx.header("tenant").map(<[u8]>::to_vec),
+            ctx.step().to_owned(),
+            ctx.attempt(),
+            ctx.idempotency_key().step(),
+            ctx.run_id(),
+            ctx.event_id(),
+        ));
+        Ok(())
+    })?;
+    let e = engine
+        .emit_with("user.signed_up", b"{\"id\":1}")
+        .header("tenant", b"acme")
+        .send()?;
+    assert_eq!(e.runs.len(), 1);
+    assert_eq!(engine.run_until_idle()?, 1);
+    let s = seen.lock().map_err(|_| "poisoned")?;
+    assert_eq!(s.len(), 1);
+    let (topic, input, tenant, step, attempt, key_step, run, event) = s[0].clone();
+    assert_eq!(topic, "user.signed_up");
+    assert_eq!(input, b"{\"id\":1}");
+    assert_eq!(tenant.as_deref(), Some(&b"acme"[..]));
+    assert_eq!(step, "run");
+    assert_eq!(attempt, 1);
+    assert_eq!(key_step, 0);
+    assert_eq!(run, e.runs[0]);
+    assert_eq!(event, e.event);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    // A topic no pipeline matches is recorded with no runs.
+    assert!(engine.emit("other", b"")?.runs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_a_dag_runs_each_step_once_in_dependency_order() -> R {
+    let engine = inline()?;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for name in ["fetch", "thumbs", "index", "notify"] {
+        let o = Arc::clone(&order);
+        engine.handler(name, move |ctx| {
+            o.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(ctx.step().to_owned());
+            match ctx.step() {
+                "fetch" => ctx.set_output(b"listing-42")?,
+                "thumbs" => {
+                    // Its input is fetch's output.
+                    let out = [ctx.input(), b"/thumbs"].concat();
+                    ctx.set_output(&out)?;
+                }
+                "index" => ctx.set_output(b"indexed")?,
+                _ => {
+                    assert_eq!(ctx.output_of("thumbs"), Some(&b"listing-42/thumbs"[..]));
+                    assert_eq!(ctx.output_of("index"), Some(&b"indexed"[..]));
+                    assert_eq!(ctx.output_of("nope"), None);
+                    assert_eq!(ctx.input(), b"payload");
+                }
+            }
+            Ok(())
+        })?;
+    }
+    engine.pipeline(
+        Pipeline::new("listing")
+            .on("listing.published")
+            .step(Step::new("fetch").run("fetch"))
+            .step(
+                Step::new("thumbs")
+                    .run("thumbs")
+                    .after(["fetch"])
+                    .input("fetch"),
+            )
+            .step(Step::new("index").run("index").after(["fetch"]))
+            .step(Step::new("notify").run("notify").after(["thumbs", "index"])),
+    )?;
+    engine.emit("listing.published", b"payload")?;
+    assert_eq!(engine.run_until_idle()?, 4);
+    let o = order.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(o.first().map(String::as_str), Some("fetch"));
+    assert_eq!(o.last().map(String::as_str), Some("notify"));
+    assert_eq!(o.len(), 4);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_temporary_failures_retry_then_succeed_and_panics_count_as_temporary() -> R {
+    let engine = Engine::builder()
+        .inline()
+        .policy(Policy::new().retries(now_retry()))
+        .build()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.on("flaky", move |ctx| {
+        let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(ctx.attempt(), n);
+        match n {
+            1 => Err(StepError::retry("timeout")),
+            2 => panic!("boom"),
+            _ => Ok(()),
+        }
+    })?;
+    engine.emit("flaky", b"")?;
+    let ran = engine.run_until_idle()?;
+    assert_eq!(ran, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(engine.dead_letters().list().is_empty());
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_exhausted_retries_and_permanent_failures_dead_letter_then_replay_and_discard() -> R {
+    let engine = Engine::builder()
+        .inline()
+        .policy(Policy::new().retries(now_retry()))
+        .build()?;
+    let fixed = Arc::new(AtomicU32::new(0));
+    let f = Arc::clone(&fixed);
+    engine.on("always", move |_ctx| {
+        if f.load(Ordering::SeqCst) == 1 {
+            Ok(())
+        } else {
+            Err(StepError::retry("down"))
+        }
+    })?;
+    engine.on("bad", |_ctx| Err(StepError::permanent("bad input")))?;
+    let a = engine.emit("always", b"")?.runs[0];
+    let b = engine.emit("bad", b"")?.runs[0];
+    assert_eq!(engine.run_until_idle()?, 4);
+    let dead = engine.dead_letters().list();
+    assert_eq!(dead.len(), 2);
+    let da = dead.iter().find(|d| d.run == a).ok_or("a not dead")?;
+    assert_eq!(da.attempts, 3);
+    assert_eq!(da.step, "run");
+    assert_eq!(da.pipeline, "on:always");
+    assert!(da.reason.contains("down") && da.reason.contains("3 attempts"));
+    let db = dead.iter().find(|d| d.run == b).ok_or("b not dead")?;
+    assert_eq!(db.attempts, 1);
+    assert_eq!(engine.inner().counts(), (0, 2));
+
+    fixed.store(1, Ordering::SeqCst);
+    engine.dead_letters().replay(a)?;
+    assert_eq!(engine.run_until_idle()?, 1);
+    engine.dead_letters().discard(b)?;
+    assert!(engine.dead_letters().list().is_empty());
+    assert_eq!(engine.inner().counts(), (0, 0));
+    assert!(matches!(
+        engine.dead_letters().replay(b),
+        Err(DeadLetterError::UnknownRun { .. })
+    ));
+    assert!(matches!(
+        engine.dead_letters().discard(a),
+        Err(DeadLetterError::UnknownRun { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_retry_after_waits_for_its_time() -> R {
+    let engine = inline()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.on("later", move |_ctx| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(StepError::retry_after(
+            Duration::from_secs(3600),
+            "rate limited",
+        ))
+    })?;
+    engine.emit("later", b"")?;
+    assert_eq!(engine.run_until_idle()?, 1);
+    assert_eq!(engine.run_until_idle()?, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.inner().counts(), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn test_dedupe_key_starts_runs_once_and_survives_a_restart() -> R {
+    let dir = TempDir::new("eng-dedupe");
+    let first = {
+        let engine = at_dir(&dir)?;
+        engine.on("pay", |_ctx| Ok(()))?;
+        let first = engine.emit_with("pay", b"1").key(b"k1").send()?;
+        let again = engine.emit_with("pay", b"2").key(b"k1").send()?;
+        assert!(!first.duplicate && again.duplicate);
+        assert_eq!((again.event, &again.runs), (first.event, &first.runs));
+        let other = engine.emit_with("pay", b"3").key(b"k2").send()?;
+        assert_ne!(other.event, first.event);
+        assert_eq!(engine.run_until_idle()?, 2);
+        engine.shutdown(Duration::from_secs(1))?;
+        first
+    };
+    let engine = at_dir(&dir)?;
+    engine.on("pay", |_ctx| Ok(()))?;
+    let again = engine.emit_with("pay", b"").key(b"k1").send()?;
+    assert!(again.duplicate);
+    assert_eq!((again.event, again.runs), (first.event, first.runs));
+    assert_eq!(engine.run_until_idle()?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_dedupe_window_expires() -> R {
+    let engine = Engine::builder()
+        .inline()
+        .dedupe_window(Duration::ZERO)
+        .build()?;
+    let first = engine.emit_with("t", b"").key(b"k").send()?;
+    std::thread::sleep(Duration::from_millis(5));
+    let second = engine.emit_with("t", b"").key(b"k").send()?;
+    assert!(!second.duplicate);
+    assert_ne!(first.event, second.event);
+    Ok(())
+}
+
+#[test]
+fn test_follow_up_events_are_sent_once_and_keep_the_run_open_until_sent() -> R {
+    let engine = inline()?;
+    let got = Arc::new(AtomicUsize::new(0));
+    let g = Arc::clone(&got);
+    engine.on("order.placed", |ctx| {
+        let body = ctx.input().to_vec();
+        ctx.emit("order.ship", &body)?;
+        ctx.emit("order.bill", b"x")?;
+        Ok(())
+    })?;
+    engine.on("order.*", move |ctx| {
+        if ctx.topic() != "order.placed" {
+            g.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    })?;
+    engine.emit("order.placed", b"o1")?;
+    // order.placed matches both pipelines; the follow-ups match order.*.
+    assert_eq!(engine.run_until_idle()?, 4);
+    assert_eq!(got.load(Ordering::SeqCst), 2);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_ctx_limits() -> R {
+    let engine = inline()?;
+    engine.on("lim", |ctx| {
+        assert!(matches!(
+            ctx.set_output(&vec![0; MAX_OUTPUT + 1]),
+            Err(CtxError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            ctx.emit("Bad Topic", b""),
+            Err(CtxError::InvalidTopic { .. })
+        ));
+        for _ in 0..MAX_EMITS {
+            ctx.emit("sink", b"")?;
+        }
+        assert!(matches!(
+            ctx.emit("sink", b""),
+            Err(CtxError::TooManyEmits { .. })
+        ));
+        Err(StepError::permanent("discard the follow-ups"))
+    })?;
+    engine.emit("lim", b"")?;
+    engine.run_until_idle()?;
+    assert_eq!(engine.inner().counts(), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn test_emit_refusals() -> R {
+    let engine = Engine::builder().inline().max_in_flight(1).build()?;
+    engine.on("x", |_ctx| Ok(()))?;
+    assert!(matches!(
+        engine.emit("Bad", b""),
+        Err(EmitError::InvalidTopic { .. })
+    ));
+    assert!(matches!(
+        engine.emit("x", &vec![0; MAX_PAYLOAD + 1]),
+        Err(EmitError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        engine.emit_with("x", b"").key(&[0; MAX_KEY + 1]).send(),
+        Err(EmitError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        engine.emit_with("x", b"").header("bad name", b"").send(),
+        Err(EmitError::InvalidHeader { .. })
+    ));
+    assert!(matches!(
+        engine
+            .emit_with("x", b"")
+            .header("h", &vec![0; MAX_HEADER_VALUE + 1])
+            .send(),
+        Err(EmitError::TooLarge { .. })
+    ));
+    let mut b = engine.emit_with("x", b"");
+    for _ in 0..=MAX_HEADERS {
+        b = b.header("h", b"");
+    }
+    assert!(matches!(b.send(), Err(EmitError::InvalidHeader { .. })));
+    assert!(matches!(
+        engine.emit_with("none", b"").strict().send(),
+        Err(EmitError::NoPipeline { .. })
+    ));
+    engine.emit("x", b"")?;
+    assert!(matches!(
+        engine.emit("x", b""),
+        Err(EmitError::Busy { limit: 1 })
+    ));
+    engine.run_until_idle()?;
+    engine.emit("x", b"")?;
+    assert!(matches!(
+        Engine::memory()?.run_until_idle(),
+        Err(RunError::NotInline)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_define_errors_and_versions() -> R {
+    let engine = inline()?;
+    engine.handler("h", |_ctx| Ok(()))?;
+    assert!(matches!(
+        engine.handler("h", |_ctx| Ok(())),
+        Err(DefineError::DuplicateHandler { .. })
+    ));
+    assert!(matches!(
+        engine.handler("bad name", |_ctx| Ok(())),
+        Err(DefineError::InvalidName { .. })
+    ));
+    assert!(matches!(
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a").run("missing"))
+        ),
+        Err(DefineError::UnknownHandler { .. })
+    ));
+    let p1 = Pipeline::new("p").on("x").step(Step::new("a").run("h"));
+    assert_eq!(engine.pipeline(p1.clone())?.version, 1);
+    let same = engine.pipeline(p1)?;
+    assert_eq!(
+        (same.version, same.new, same.name.as_str()),
+        (1, false, "p")
+    );
+    let p2 = Pipeline::new("p")
+        .on("x")
+        .step(Step::new("a").run("h"))
+        .step(Step::new("b").run("h").after(["a"]));
+    assert_eq!(engine.pipeline(p2)?.version, 2);
+    assert!(matches!(
+        engine
+            .on("x", |_ctx| Ok(()))
+            .and_then(|()| engine.on("x", |_ctx| Ok(()))),
+        Err(DefineError::DuplicateHandler { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_a_restart_resumes_unfinished_runs_without_repeating_completed_steps() -> R {
+    let dir = TempDir::new("eng-resume");
+    let calls: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+    let handler = |calls: &Arc<Mutex<HashMap<String, u32>>>| {
+        let c = Arc::clone(calls);
+        move |ctx: &mut Ctx<'_>| -> Result<(), StepError> {
+            *c.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .entry(ctx.step().to_owned())
+                .or_default() += 1;
+            Ok(())
+        }
+    };
+    let pipeline = || {
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a").run("h"))
+            .step(Step::new("b").run("h"))
+    };
+    {
+        let engine = at_dir(&dir)?;
+        engine.handler("h", handler(&calls))?;
+        engine.pipeline(pipeline())?;
+        engine.emit("go", b"")?;
+        // Run one step, then stop with the other dispatched but not run.
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        engine.inner().execute(&task);
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    {
+        // Reopened without the handler: the step waits for it.
+        let engine = at_dir(&dir)?;
+        assert_eq!(engine.inner().counts(), (1, 0));
+        assert_eq!(engine.run_until_idle()?, 0);
+        engine.handler("h", handler(&calls))?;
+        assert!(!engine.pipeline(pipeline())?.new);
+        assert_eq!(engine.run_until_idle()?, 1);
+        assert_eq!(engine.inner().counts(), (0, 0));
+    }
+    let c = calls.lock().map_err(|_| "poisoned")?;
+    assert_eq!(
+        c.get("a").copied().unwrap_or(0) + c.get("b").copied().unwrap_or(0),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_stale_attempt_is_fenced() -> R {
+    let engine = inline()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.on("f", move |_ctx| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    let run = engine.emit("f", b"")?.runs[0];
+    let stale = engine.inner().queue.try_pop().ok_or("no task")?;
+    // The step is handed out again (as after a worker is replaced).
+    {
+        let mut sh = engine.inner().shard(&run);
+        if let Some(r) = sh.live.get_mut(&run) {
+            r.steps[0].state = StepState::Ready;
+        }
+    }
+    engine.inner().dispatch(run, &[0]);
+    let fresh = engine.inner().queue.try_pop().ok_or("no task")?;
+    assert_ne!(stale.token, fresh.token);
+    engine.inner().execute(&stale);
+    assert_eq!(
+        engine.inner().counts(),
+        (1, 0),
+        "a fenced completion is not recorded"
+    );
+    engine.inner().execute(&fresh);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
+    let dir = TempDir::new("eng-compact");
+    let open = || {
+        Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .policy(Policy::new().retries(Retry::attempts(5)))
+            .build()
+    };
+    let (dead_run, kept) = {
+        let engine = open()?;
+        engine.on("ok", |_ctx| Ok(()))?;
+        engine.on("bad", |_ctx| Err(StepError::permanent("no")))?;
+        engine.on("wait", |_ctx| {
+            Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+        })?;
+        for i in 0..200u32 {
+            engine.emit("ok", &i.to_le_bytes())?;
+        }
+        let dead_run = engine.emit("bad", b"")?.runs[0];
+        let kept = engine.emit_with("ok", b"").key(b"key").send()?;
+        engine.emit_with("wait", b"").send()?;
+        engine.run_until_idle()?;
+        let before = engine.inner().ledger.stats();
+        engine.inner().compact()?;
+        let after = engine.inner().ledger.stats();
+        assert!(after.head >= before.head);
+        assert_eq!(engine.inner().counts(), (1, 1));
+        engine.shutdown(Duration::from_secs(1))?;
+        (dead_run, kept)
+    };
+    let engine = open()?;
+    assert_eq!(engine.inner().counts(), (1, 1));
+    let dead = engine.dead_letters().list();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].run, dead_run);
+    assert!(dead[0].reason.contains("no"));
+    let again = engine.emit_with("ok", b"").key(b"key").send()?;
+    assert!(again.duplicate);
+    assert_eq!(again.runs, kept.runs);
+    // The pipelines were restated: defining them again records nothing.
+    engine.on("ok", |_ctx| Ok(()))?;
+    let v = engine.pipeline(
+        Pipeline::new("on:bad")
+            .on("bad")
+            .step(Step::new("run").run("on:bad")),
+    );
+    assert!(matches!(v, Err(DefineError::UnknownHandler { .. })));
+    Ok(())
+}
+
+#[test]
+fn test_workers_run_every_event_once() -> R {
+    let engine = Engine::builder().workers(4).build()?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let (c, s) = (Arc::clone(&count), Arc::clone(&seen));
+    engine.on("w", move |ctx| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let fresh = s
+            .lock()
+            .map_err(|_| StepError::permanent("poisoned"))?
+            .insert(ctx.run_id());
+        assert!(fresh);
+        Ok(())
+    })?;
+    for i in 0..1000u32 {
+        engine.emit("w", &i.to_le_bytes())?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while count.load(Ordering::SeqCst) < 1000 || engine.inner().counts().0 > 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let report = engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(report.busy_workers, 0);
+    assert_eq!(count.load(Ordering::SeqCst), 1000);
+    Ok(())
+}
+
+#[test]
+fn test_workers_retry_on_the_timer_thread() -> R {
+    let engine = Engine::builder()
+        .workers(2)
+        .policy(Policy::new().retries(
+            Retry::attempts(3).backoff(Duration::from_millis(5), Duration::from_millis(20)),
+        ))
+        .build()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.on("t", move |_ctx| {
+        if c.fetch_add(1, Ordering::SeqCst) < 2 {
+            Err(StepError::retry("not yet"))
+        } else {
+            Ok(())
+        }
+    })?;
+    engine.emit("t", b"")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.inner().counts().0 > 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_second_engine_cannot_open_a_held_directory() -> R {
+    let dir = TempDir::new("eng-lock");
+    let _engine = at_dir(&dir)?;
+    assert!(matches!(at_dir(&dir), Err(OpenError::Locked { .. })));
+    Ok(())
+}
+
+#[test]
+fn test_debug_output_names_the_types() -> R {
+    let engine = inline()?;
+    assert!(format!("{engine:?}").contains("Engine"));
+    assert!(format!("{:?}", Engine::builder().workers(2)).contains("Builder"));
+    assert!(format!("{:?}", engine.emit_with("t", b"")).contains("EmitBuilder"));
+    assert!(format!("{:?}", engine.dead_letters()).contains("DeadLetters"));
+    Ok(())
+}
+
+#[test]
+fn test_workers_on_disk_run_pipelines_and_follow_ups_once_and_shut_down_clean() -> R {
+    let dir = TempDir::new("eng-workers-disk");
+    let steps = Arc::new(Mutex::new(HashMap::<(RunId, String), u32>::new()));
+    let follow = Arc::new(AtomicUsize::new(0));
+    let open = |steps: &Arc<Mutex<HashMap<(RunId, String), u32>>>,
+                follow: &Arc<AtomicUsize>|
+     -> Result<Engine, Box<dyn std::error::Error>> {
+        let engine = Engine::builder().dir(dir.path()).workers(4).build()?;
+        let s = Arc::clone(steps);
+        engine.handler("h", move |ctx| {
+            *s.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .entry((ctx.run_id(), ctx.step().to_owned()))
+                .or_default() += 1;
+            if ctx.step() == "c" {
+                ctx.emit("done.c", ctx.run_id().to_string().as_bytes())?;
+            }
+            Ok(())
+        })?;
+        let f = Arc::clone(follow);
+        engine.on("done.*", move |_ctx| {
+            f.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("go")
+                .step(Step::new("a").run("h"))
+                .step(Step::new("b").run("h").after(["a"]))
+                .step(Step::new("c").run("h").after(["a", "b"])),
+        )?;
+        Ok(engine)
+    };
+    {
+        let engine = open(&steps, &follow)?;
+        for i in 0..200u32 {
+            engine.emit("go", &i.to_le_bytes())?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while engine.inner().counts().0 > 0 || follow.load(Ordering::SeqCst) < 200 {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.shutdown(Duration::from_secs(5))?.busy_workers, 0);
+    }
+    {
+        let s = steps.lock().map_err(|_| "poisoned")?;
+        assert_eq!(s.len(), 600);
+        assert!(s.values().all(|n| *n == 1), "a step ran twice");
+    }
+    assert_eq!(follow.load(Ordering::SeqCst), 200);
+    // Reopened: nothing left to run, nothing runs again.
+    let engine = open(&steps, &follow)?;
+    assert_eq!(engine.inner().counts(), (0, 0));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(follow.load(Ordering::SeqCst), 200);
+    engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}

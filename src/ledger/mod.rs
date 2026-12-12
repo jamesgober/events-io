@@ -37,7 +37,7 @@ pub(crate) mod codec;
 pub(crate) mod entry;
 
 #[cfg(all(test, outage))]
-mod crash_tests;
+pub(crate) mod crash_tests;
 #[cfg(all(test, outage))]
 pub(crate) mod outage_store;
 
@@ -383,8 +383,10 @@ impl Ledger {
     }
 
     /// Hands `entries` to the committer and returns at once. They reach the
-    /// log as one unit, in submission order. Wait on the ticket for
-    /// durability.
+    /// log in submission order and as one unit: always in the same record,
+    /// so after a crash either all of them are there or none is. A unit that
+    /// cannot fit in one record is refused with `TooLarge`. Wait on the
+    /// ticket for durability.
     pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
         let mut st = shared.lock();
@@ -397,24 +399,27 @@ impl Ledger {
         if st.closing {
             return Err(LedgerError::Closed);
         }
+        // One bound per submit: the committer splits records only between
+        // units, never inside one.
         let mark = st.pending.len();
-        let marks = st.bounds.len();
         for e in entries {
-            let start = st.pending.len();
-            st.bounds.push(start);
             let st_ref = &mut *st;
             let result = codec::encode(e, &mut st_ref.pending);
-            let size = st.pending.len() - start;
-            let too_large = size + 1 > shared.max_record;
-            if result.is_err() || too_large {
+            let size = st.pending.len() - mark;
+            if result.is_err() || size + 1 > shared.max_record {
                 st.pending.truncate(mark);
-                st.bounds.truncate(marks);
                 return Err(LedgerError::TooLarge {
                     size,
                     limit: shared.max_record,
                 });
             }
         }
+        if st.pending.len() == mark {
+            // Nothing to write: the ticket is durable once everything
+            // submitted before it is.
+            return Ok(Ticket(st.submitted));
+        }
+        st.bounds.push(mark);
         st.submitted += 1;
         let ticket = Ticket(st.submitted);
         drop(st);
@@ -584,6 +589,7 @@ pub(crate) struct Snapshot<'a> {
 
 impl Snapshot<'_> {
     /// Where the snapshot began.
+    #[cfg(test)]
     pub(crate) fn begin(&self) -> u64 {
         self.begin
     }
@@ -743,4 +749,4 @@ fn write_batch<S: WalStore>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

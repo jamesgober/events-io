@@ -1,0 +1,2250 @@
+//! The engine: emit, dispatch, completion, failure, retries, the outbox,
+//! dead letters, recovery, compaction and shutdown.
+//!
+//! Every command follows one path (dev/PLAN.md 6.3): lock the state it
+//! touches, decide, submit its entries to the ledger as one unit, apply them,
+//! unlock, wait for durability, and only then act on it (answer the caller,
+//! dispatch, arm a timer, send follow-ups). Because entries are submitted
+//! while the lock of the state they change is held, the log order matches
+//! the order of the changes, and a snapshot that restates that state under
+//! the same lock sees each change either before it or after it.
+
+mod ctx;
+mod queue;
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub use ctx::{Ctx, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON, StepError};
+use ctx::{ErrorKind, FollowUp, HandlerFn, Task, panic_message};
+use mod_rand::tier1::Xoshiro256;
+use queue::{Queue, Timers};
+use wal_db::WalStore;
+
+use crate::{
+    core::{Dedupe, Delta, Event, Kept, Registry, Shard, StepState, run_of},
+    error::{
+        DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError, ShutdownError,
+    },
+    id::{EventId, IdSource, IdempotencyKey, RunId},
+    ledger::{
+        Ledger, LedgerConfig, Recovered, Ticket,
+        codec::{KEY_MAX, RUNS_MAX},
+        entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
+    },
+    pipeline::{Pipeline, Policy, Spec, Step, name_ok},
+    topic::check_topic,
+};
+
+/// The largest event payload: 1 MiB.
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
+/// The most headers one event may carry.
+pub const MAX_HEADERS: usize = 64;
+/// The largest header value: 4 KiB.
+pub const MAX_HEADER_VALUE: usize = 4 * 1024;
+/// The largest dedupe key: 256 bytes.
+pub const MAX_KEY: usize = KEY_MAX;
+
+const SHARDS: usize = 16;
+const DEDUPE_LIMIT: usize = 1_000_000;
+
+const RUNNING: u8 = 0;
+const STOPPING: u8 = 1;
+const STOPPED: u8 = 2;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Applies `f` to `a` atomically; `false` (and no change) when `f` refuses.
+/// (`fetch_update` is deprecated from Rust 1.100 and its replacement is
+/// newer than the MSRV.)
+fn update(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> bool {
+    let mut cur = a.load(Ordering::Acquire);
+    loop {
+        let Some(next) = f(cur) else {
+            return false;
+        };
+        match a.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+fn shard_of(run: &RunId) -> usize {
+    let b = run.to_bytes();
+    usize::from(b[15] ^ b[7]) % SHARDS
+}
+
+fn header_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// What `emit` did.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = events_io::Engine::builder().inline().build()?;
+/// engine.on("user.signed_up", |_ctx| Ok(()))?;
+/// let emitted = engine.emit("user.signed_up", b"{}")?;
+/// assert_eq!(emitted.runs.len(), 1);
+/// assert!(!emitted.duplicate);
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Emitted {
+    /// The event's id.
+    pub event: EventId,
+    /// The runs the event started (empty when no pipeline matched).
+    pub runs: Vec<RunId>,
+    /// `true` when a dedupe key matched an earlier event inside the window:
+    /// nothing new was started, and `event` and `runs` are the first one's.
+    pub duplicate: bool,
+}
+
+/// The pipeline version a definition produced.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use events_io::{Engine, Pipeline, Step};
+/// let engine = Engine::builder().inline().build()?;
+/// engine.handler("work", |_ctx| Ok(()))?;
+/// let p = Pipeline::new("p").on("x").step(Step::new("a").run("work"));
+/// let v1 = engine.pipeline(p.clone())?;
+/// assert_eq!((v1.version, v1.new), (1, true));
+/// // The same definition again (as at every start) is the same version.
+/// let again = engine.pipeline(p)?;
+/// assert_eq!((again.version, again.new), (1, false));
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PipelineVersion {
+    /// The pipeline's name.
+    pub name: String,
+    /// Its version, from 1.
+    pub version: u32,
+    /// `false` when the definition was identical to the latest version, so
+    /// nothing new was recorded.
+    pub new: bool,
+}
+
+/// A run in the dead-letter queue.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use events_io::{Engine, StepError};
+/// let engine = Engine::builder().inline().build()?;
+/// engine.on("job", |_ctx| Err(StepError::permanent("bad input")))?;
+/// engine.emit("job", b"")?;
+/// engine.run_until_idle()?;
+/// let dead = engine.dead_letters().list();
+/// assert_eq!(dead.len(), 1);
+/// assert!(dead[0].reason.contains("bad input"));
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadLetter {
+    /// The run.
+    pub run: RunId,
+    /// The event that started it.
+    pub event: EventId,
+    /// Its pipeline.
+    pub pipeline: String,
+    /// The pipeline version it runs on.
+    pub version: u32,
+    /// The step that failed.
+    pub step: String,
+    /// Why.
+    pub reason: String,
+    /// The failed step's attempts in its last series.
+    pub attempts: u32,
+    /// When the run was dead-lettered (milliseconds since the Unix epoch).
+    pub at_ms: u64,
+}
+
+/// What shutdown left behind.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = events_io::Engine::memory()?;
+/// let report = engine.shutdown(std::time::Duration::from_secs(1))?;
+/// assert_eq!(report.busy_workers, 0);
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShutdownReport {
+    /// Workers still inside a handler when the deadline passed. Their tasks
+    /// resume at the next open; whatever they return now is not recorded.
+    pub busy_workers: usize,
+}
+
+type OpenFn = Box<
+    dyn FnOnce(
+            LedgerConfig,
+            &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+        ) -> Result<(Ledger, Recovered), OpenError>
+        + Send,
+>;
+
+enum Backend {
+    Memory,
+    Dir(PathBuf),
+    Store(OpenFn),
+}
+
+/// Configures an engine.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::time::Duration;
+/// use events_io::{Engine, Policy, Retry};
+///
+/// let engine = Engine::builder()
+///     .memory()
+///     .workers(4)
+///     .max_in_flight(10_000)
+///     .dedupe_window(Duration::from_secs(3600))
+///     .policy(Policy::new().retries(Retry::attempts(3)))
+///     .build()?;
+/// engine.shutdown(Duration::from_secs(1))?;
+/// # Ok(()) }
+/// ```
+pub struct Builder {
+    backend: Backend,
+    workers: Option<usize>,
+    inline: bool,
+    max_in_flight: usize,
+    dedupe_window: Duration,
+    compact_after: u64,
+    policy: Policy,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let backend = match &self.backend {
+            Backend::Memory => "memory".to_owned(),
+            Backend::Dir(d) => d.display().to_string(),
+            Backend::Store(_) => "store".to_owned(),
+        };
+        f.debug_struct("Builder")
+            .field("backend", &backend)
+            .field("workers", &self.workers)
+            .field("inline", &self.inline)
+            .field("max_in_flight", &self.max_in_flight)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Memory,
+            workers: None,
+            inline: false,
+            max_in_flight: 100_000,
+            dedupe_window: Duration::from_secs(24 * 3600),
+            compact_after: 256 * 1024 * 1024,
+            policy: Policy::new(),
+        }
+    }
+}
+
+impl Builder {
+    /// A durable engine in directory `dir` (created if needed). The default
+    /// is memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().dir("data/events");
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.backend = Backend::Dir(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// An engine whose ledger lives in memory: nothing survives the process.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().memory();
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn memory(mut self) -> Self {
+        self.backend = Backend::Memory;
+        self
+    }
+
+    /// An engine whose ledger lives in any wal-db store (a custom backend, a
+    /// replicated log). No directory lock is taken: the store must not be
+    /// shared with another engine.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().ledger_store(wal_db::MemStore::new());
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn ledger_store<S: WalStore + Send + 'static>(mut self, store: S) -> Self {
+        self.backend = Backend::Store(Box::new(move |cfg, apply| {
+            Ledger::open_store(store, cfg, apply)
+        }));
+        self
+    }
+
+    /// The number of worker threads (default: available parallelism, at
+    /// least 2).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().workers(8);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn workers(mut self, n: usize) -> Self {
+        self.workers = Some(n.max(1));
+        self
+    }
+
+    /// No worker threads: steps run on the caller's thread inside
+    /// [`Engine::run_until_idle`], in a deterministic order. For tests and
+    /// simulations.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().inline();
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
+    }
+
+    /// The most runs in flight at once (default 100,000). Past it, `emit`
+    /// returns [`EmitError::Busy`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().max_in_flight(1_000);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn max_in_flight(mut self, n: usize) -> Self {
+        self.max_in_flight = n.max(1);
+        self
+    }
+
+    /// How long a dedupe key is remembered (default 24 hours).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().dedupe_window(std::time::Duration::from_secs(60));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn dedupe_window(mut self, window: Duration) -> Self {
+        self.dedupe_window = window;
+        self
+    }
+
+    /// The ledger size that starts a compaction (default 256 MiB). A
+    /// compaction also waits until the ledger has doubled since the last
+    /// one, so at least half of what it drops is history.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().compact_after(64 * 1024 * 1024);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn compact_after(mut self, bytes: u64) -> Self {
+        self.compact_after = bytes.max(4096);
+        self
+    }
+
+    /// Step settings for every pipeline (a pipeline's policy and a step's
+    /// own settings override it).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Policy, Retry};
+    /// let b = events_io::Engine::builder().policy(Policy::new().retries(Retry::attempts(2)));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Opens the ledger, recovers every run that was in flight, and starts
+    /// the engine.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError`]: the directory is held by another engine, the ledger is
+    /// damaged or newer than this version, or an operating-system call
+    /// failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().memory().build()?;
+    /// # drop(engine);
+    /// # Ok(()) }
+    /// ```
+    pub fn build(self) -> Result<Engine, OpenError> {
+        Inner::open(self).map(|inner| Engine { inner })
+    }
+}
+
+/// Handlers by name, and ready steps waiting for a handler that is not
+/// registered yet (after a restart, before the application registers it).
+#[derive(Default)]
+struct Handlers {
+    map: HashMap<Arc<str>, HandlerFn>,
+    /// Ordered by run id, which follows creation order within one open.
+    parked: HashMap<Arc<str>, BTreeSet<(RunId, u16)>>,
+}
+
+pub(crate) struct Inner {
+    ledger: Ledger,
+    inline: bool,
+    max_in_flight: usize,
+    compact_after: u64,
+    policy: Policy,
+    shards: Box<[Mutex<Shard>]>,
+    registry: RwLock<Registry>,
+    dedupe: Mutex<Dedupe>,
+    handlers: Mutex<Handlers>,
+    queue: Queue<Task>,
+    /// Completions and failures waiting for durability before their acts.
+    acts: Queue<Act>,
+    timers: Timers,
+    ids: IdSource,
+    rng: Mutex<Xoshiro256>,
+    live: AtomicUsize,
+    dead: AtomicUsize,
+    state: AtomicU8,
+    /// Ledger size after the last compaction.
+    compacted_size: AtomicU64,
+    compact_wanted: AtomicBool,
+    compacting: Mutex<()>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The event and pipeline engine.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::time::Duration;
+/// use events_io::Engine;
+///
+/// let engine = Engine::memory()?;
+/// engine.on("user.signed_up", |ctx| {
+///     let _user = ctx.input();
+///     Ok(())
+/// })?;
+/// engine.emit("user.signed_up", br#"{"id":42}"#)?;
+/// engine.shutdown(Duration::from_secs(10))?;
+/// # Ok(()) }
+/// ```
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("inline", &self.inner.inline)
+            .field("live_runs", &self.inner.live.load(Ordering::Relaxed))
+            .field("dead_letters", &self.inner.dead.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// A durable single-node engine in directory `dir`, created if needed.
+    /// Takes the directory's lock, recovers every run that was in flight,
+    /// and starts dispatching.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Locked`] when another engine holds the directory; other
+    /// [`OpenError`] variants for damage and I/O failures.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), events_io::OpenError> {
+    /// let engine = events_io::Engine::open("data/events")?;
+    /// # drop(engine);
+    /// # Ok(()) }
+    /// ```
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, OpenError> {
+        Builder::default().dir(dir).build()
+    }
+
+    /// An engine over an in-memory ledger: the same engine, but nothing
+    /// survives the process. For tests and for work that may be lost.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Io`] if a thread cannot be started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), events_io::OpenError> {
+    /// let engine = events_io::Engine::memory()?;
+    /// # drop(engine);
+    /// # Ok(()) }
+    /// ```
+    pub fn memory() -> Result<Self, OpenError> {
+        Builder::default().build()
+    }
+
+    /// A builder for every setting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder();
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn builder() -> Builder {
+        Builder::default()
+    }
+
+    /// Runs `handler` for every event whose topic matches `pattern`: a
+    /// one-step pipeline named `on:<pattern>`.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError`]: the pattern is not valid, `on` was already called
+    /// for it in this process, or the definition could not be recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.on("user.*", |ctx| {
+    ///     println!("{} happened", ctx.topic());
+    ///     Ok(())
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    pub fn on<F>(&self, pattern: &str, handler: F) -> Result<(), DefineError>
+    where
+        F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
+    {
+        crate::topic::Pattern::parse(pattern).map_err(|f| DefineError::InvalidPattern {
+            pattern: pattern.to_owned(),
+            reason: f.describe(),
+        })?;
+        let name = format!("on:{pattern}");
+        self.handler(&name, handler)?;
+        let p = Pipeline::new(&name)
+            .on(pattern)
+            .step(Step::new("run").run(&name));
+        self.inner.define(&p).map(|_| ())
+    }
+
+    /// Registers a handler under `name`, for pipeline steps to run. Register
+    /// every handler at start, before defining the pipelines that use it:
+    /// steps of recovered runs wait for their handler to be registered.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError::InvalidName`], or [`DefineError::DuplicateHandler`] if
+    /// the name is taken.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.handler("media.thumbnails", |ctx| {
+    ///     ctx.set_output(b"3 sizes")?;
+    ///     Ok(())
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    pub fn handler<F>(&self, name: &str, handler: F) -> Result<(), DefineError>
+    where
+        F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
+    {
+        self.inner.register(name, Arc::new(handler))
+    }
+
+    /// Defines a pipeline, or a new version of one. An identical definition
+    /// (as at every start) returns the latest version and records nothing;
+    /// a changed one records the next version, and runs in flight finish on
+    /// the version they started on.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError`] for an invalid pipeline (names, cycles, unknown steps
+    /// or handlers, policy out of range) or a ledger failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use events_io::{Engine, Pipeline, Step};
+    /// let engine = Engine::builder().inline().build()?;
+    /// engine.handler("thumbs", |_ctx| Ok(()))?;
+    /// engine.handler("index", |_ctx| Ok(()))?;
+    /// let v = engine.pipeline(
+    ///     Pipeline::new("listing")
+    ///         .on("listing.published")
+    ///         .step(Step::new("thumbnails").run("thumbs"))
+    ///         .step(Step::new("index").run("index").after(["thumbnails"])),
+    /// )?;
+    /// assert_eq!(v.version, 1);
+    /// # Ok(()) }
+    /// ```
+    pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError> {
+        self.inner.define(&pipeline)
+    }
+
+    /// Records the event and starts every pipeline whose trigger matches its
+    /// topic. Returns once the event and its runs are durable: an `Ok` emit
+    /// is never lost.
+    ///
+    /// # Errors
+    ///
+    /// [`EmitError`]: an invalid topic, a payload over 1 MiB, the in-flight
+    /// limit, shutdown, or a ledger failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// let e = engine.emit("nothing.listens", b"")?;
+    /// assert!(e.runs.is_empty());
+    /// # Ok(()) }
+    /// ```
+    pub fn emit(&self, topic: &str, payload: &[u8]) -> Result<Emitted, EmitError> {
+        self.emit_with(topic, payload).send()
+    }
+
+    /// An emit with options: a dedupe key, headers, strict matching.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.on("payment.cleared", |_ctx| Ok(()))?;
+    /// let first = engine.emit_with("payment.cleared", b"{}").key(b"pay_123").header("tenant", b"acme").send()?;
+    /// let again = engine.emit_with("payment.cleared", b"{}").key(b"pay_123").send()?;
+    /// assert!(again.duplicate);
+    /// assert_eq!(again.runs, first.runs);
+    /// # Ok(()) }
+    /// ```
+    pub fn emit_with<'a>(&'a self, topic: &'a str, payload: &'a [u8]) -> EmitBuilder<'a> {
+        EmitBuilder {
+            engine: self,
+            topic,
+            payload,
+            key: None,
+            headers: Vec::new(),
+            strict: false,
+        }
+    }
+
+    /// The dead-letter queue.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// assert!(engine.dead_letters().list().is_empty());
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn dead_letters(&self) -> DeadLetters<'_> {
+        DeadLetters { engine: self }
+    }
+
+    /// Runs ready steps and due retries on this thread until nothing is
+    /// ready. Only for an engine built with [`Builder::inline`]. Returns the
+    /// number of steps run.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::NotInline`] for an engine with workers, or
+    /// [`RunError::Ledger`] once the ledger has failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.on("a", |_ctx| Ok(()))?;
+    /// engine.emit("a", b"")?;
+    /// assert_eq!(engine.run_until_idle()?, 1);
+    /// assert_eq!(engine.run_until_idle()?, 0);
+    /// # Ok(()) }
+    /// ```
+    pub fn run_until_idle(&self) -> Result<usize, RunError> {
+        if !self.inner.inline {
+            return Err(RunError::NotInline);
+        }
+        self.inner.run_until_idle()
+    }
+
+    /// Stops taking events, waits up to `deadline` for running steps, and
+    /// closes the ledger. Steps that did not finish resume at the next open.
+    ///
+    /// # Errors
+    ///
+    /// [`ShutdownError::Ledger`] if the ledger failed while closing; what
+    /// was acknowledged is still recovered at the next open.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::memory()?;
+    /// engine.shutdown(std::time::Duration::from_secs(5))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn shutdown(self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        self.inner.shutdown(deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Dropped without `shutdown`: stop at once. Running steps resume at
+        // the next open.
+        let _ = self.inner.shutdown(Duration::ZERO);
+    }
+}
+
+/// An emit with options, from [`Engine::emit_with`].
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = events_io::Engine::builder().inline().build()?;
+/// let r = engine.emit_with("no.match", b"").strict().send();
+/// assert!(matches!(r, Err(events_io::EmitError::NoPipeline { .. })));
+/// # Ok(()) }
+/// ```
+#[derive(Debug)]
+#[must_use = "an emit does nothing until `send` is called"]
+pub struct EmitBuilder<'a> {
+    engine: &'a Engine,
+    topic: &'a str,
+    payload: &'a [u8],
+    key: Option<&'a [u8]>,
+    headers: Vec<(&'a str, &'a [u8])>,
+    strict: bool,
+}
+
+impl<'a> EmitBuilder<'a> {
+    /// A dedupe key (up to 256 bytes): an event with the same key inside the
+    /// dedupe window is accepted once, and repeats return the first one's
+    /// runs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.emit_with("t", b"").key(b"order-17").send()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn key(mut self, key: &'a [u8]) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Adds a header (name: 1 to 128 bytes of ASCII letters, digits and
+    /// `_ . -`; value up to 4 KiB; at most 64 headers).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.emit_with("t", b"").header("tenant", b"acme").send()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn header(mut self, name: &'a str, value: &'a [u8]) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    /// Refuses the event with [`EmitError::NoPipeline`] when no pipeline
+    /// matches, instead of recording it with no runs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// assert!(engine.emit_with("t", b"").strict().send().is_err());
+    /// # Ok(()) }
+    /// ```
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Sends the event. See [`Engine::emit`].
+    ///
+    /// # Errors
+    ///
+    /// [`EmitError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// let e = engine.emit_with("t", b"x").send()?;
+    /// assert!(!e.duplicate);
+    /// # Ok(()) }
+    /// ```
+    pub fn send(self) -> Result<Emitted, EmitError> {
+        if self.payload.len() > MAX_PAYLOAD {
+            return Err(EmitError::TooLarge {
+                what: "payload",
+                size: self.payload.len(),
+                limit: MAX_PAYLOAD,
+            });
+        }
+        if let Some(k) = self.key
+            && k.len() > MAX_KEY
+        {
+            return Err(EmitError::TooLarge {
+                what: "dedupe key",
+                size: k.len(),
+                limit: MAX_KEY,
+            });
+        }
+        if self.headers.len() > MAX_HEADERS {
+            return Err(EmitError::InvalidHeader {
+                reason: "more than 64 headers",
+            });
+        }
+        for (name, value) in &self.headers {
+            if !header_name_ok(name) {
+                return Err(EmitError::InvalidHeader {
+                    reason: "a name must be 1 to 128 bytes of ASCII letters, digits and _ . -",
+                });
+            }
+            if value.len() > MAX_HEADER_VALUE {
+                return Err(EmitError::TooLarge {
+                    what: "header value",
+                    size: value.len(),
+                    limit: MAX_HEADER_VALUE,
+                });
+            }
+        }
+        let headers: Vec<Header<'_>> = self
+            .headers
+            .iter()
+            .map(|(name, value)| Header { name, value })
+            .collect();
+        self.engine.inner.accept(
+            &Accept {
+                topic: self.topic,
+                payload: self.payload,
+                key: self.key,
+                headers,
+                strict: self.strict,
+                capacity: true,
+            },
+            None,
+        )
+    }
+}
+
+/// The dead-letter queue, from [`Engine::dead_letters`].
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::sync::atomic::{AtomicBool, Ordering};
+/// use events_io::{Engine, StepError};
+///
+/// let engine = Engine::builder().inline().build()?;
+/// let fixed = std::sync::Arc::new(AtomicBool::new(false));
+/// let f = fixed.clone();
+/// engine.on("job", move |_ctx| {
+///     if f.load(Ordering::Relaxed) { Ok(()) } else { Err(StepError::permanent("not yet")) }
+/// })?;
+/// engine.emit("job", b"")?;
+/// engine.run_until_idle()?;
+/// let run = engine.dead_letters().list()[0].run;
+/// fixed.store(true, Ordering::Relaxed);
+/// engine.dead_letters().replay(run)?;
+/// engine.run_until_idle()?;
+/// assert!(engine.dead_letters().list().is_empty());
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct DeadLetters<'a> {
+    engine: &'a Engine,
+}
+
+impl DeadLetters<'_> {
+    /// Every dead-lettered run, oldest first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// assert!(engine.dead_letters().list().is_empty());
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn list(&self) -> Vec<DeadLetter> {
+        self.engine.inner.dead_list()
+    }
+
+    /// Restarts a dead-lettered run from its failed steps, with a new series
+    /// of attempts; its history and completed steps are kept.
+    ///
+    /// # Errors
+    ///
+    /// [`DeadLetterError::UnknownRun`] if the run is not in the queue;
+    /// `Busy`, `ShuttingDown` or `Ledger` otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// let missing = events_io::RunId::from_bytes([0; 16]);
+    /// assert!(engine.dead_letters().replay(missing).is_err());
+    /// # Ok(()) }
+    /// ```
+    pub fn replay(&self, run: RunId) -> Result<(), DeadLetterError> {
+        self.engine.inner.dead_replay(run)
+    }
+
+    /// Removes a dead-lettered run for good; the removal is recorded.
+    ///
+    /// # Errors
+    ///
+    /// [`DeadLetterError::UnknownRun`] if the run is not in the queue;
+    /// `ShuttingDown` or `Ledger` otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let engine = events_io::Engine::builder().inline().build()?;
+    /// let missing = events_io::RunId::from_bytes([0; 16]);
+    /// assert!(engine.dead_letters().discard(missing).is_err());
+    /// # Ok(()) }
+    /// ```
+    pub fn discard(&self, run: RunId) -> Result<(), DeadLetterError> {
+        self.engine.inner.dead_discard(run)
+    }
+}
+
+/// What to do once a completion or failure is durable.
+struct Act {
+    ticket: Ticket,
+    run: RunId,
+    /// Steps the completion made ready.
+    ready: Vec<u16>,
+    /// The completion recorded follow-ups to send.
+    outbox: bool,
+    /// A retry to arm: (time, step).
+    retry: Option<(u64, u16)>,
+    /// The run left the live set: a compaction may be due.
+    compact: bool,
+}
+
+/// An event to accept.
+struct Accept<'a> {
+    topic: &'a str,
+    payload: &'a [u8],
+    key: Option<&'a [u8]>,
+    headers: Vec<Header<'a>>,
+    strict: bool,
+    /// Whether the in-flight limit applies (not to follow-ups of steps that
+    /// already completed).
+    capacity: bool,
+}
+
+/// The outbox item an accept settles, written in the same unit.
+#[derive(Clone, Copy)]
+struct Source {
+    run: RunId,
+    step: u16,
+    index: u16,
+}
+
+impl Inner {
+    fn open(b: Builder) -> Result<Arc<Self>, OpenError> {
+        let mut shards: Vec<Shard> = (0..SHARDS).map(|_| Shard::default()).collect();
+        let mut registry = Registry::default();
+        let window_ms = u64::try_from(b.dedupe_window.as_millis()).unwrap_or(u64::MAX);
+        let mut dedupe = Dedupe::new(window_ms, DEDUPE_LIMIT);
+        let mut last: Option<Arc<Event>> = None;
+        let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
+            replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
+        };
+        let cfg = LedgerConfig::default();
+        let (ledger, _recovered) = match b.backend {
+            Backend::Memory => Ledger::open_store(wal_db::MemStore::new(), cfg, &mut apply)?,
+            Backend::Dir(dir) => Ledger::open_dir(&dir, cfg, &mut apply)?,
+            Backend::Store(open) => open(cfg, &mut apply)?,
+        };
+        drop(last);
+        for s in &mut shards {
+            s.after_recovery();
+        }
+        dedupe.prune(now_ms());
+        let live = shards.iter().map(|s| s.live.len()).sum();
+        let dead = shards.iter().map(|s| s.dead.len()).sum();
+        let ids = IdSource::new().map_err(|source| OpenError::Io {
+            context: "read random bytes for ids",
+            source,
+        })?;
+        let mut seed = [0u8; 8];
+        let _ = mod_rand::tier3::fill_bytes(&mut seed);
+        let stats = ledger.stats();
+        let inner = Arc::new(Self {
+            ledger,
+            inline: b.inline,
+            max_in_flight: b.max_in_flight,
+            compact_after: b.compact_after,
+            policy: b.policy,
+            shards: shards.into_iter().map(Mutex::new).collect(),
+            registry: RwLock::new(registry),
+            dedupe: Mutex::new(dedupe),
+            handlers: Mutex::new(Handlers::default()),
+            queue: Queue::new(),
+            acts: Queue::new(),
+            timers: Timers::new(),
+            ids,
+            rng: Mutex::new(Xoshiro256::seed_from_u64(u64::from_le_bytes(seed))),
+            live: AtomicUsize::new(live),
+            dead: AtomicUsize::new(dead),
+            state: AtomicU8::new(RUNNING),
+            compacted_size: AtomicU64::new(stats.end.saturating_sub(stats.head)),
+            compact_wanted: AtomicBool::new(false),
+            compacting: Mutex::new(()),
+            threads: Mutex::new(Vec::new()),
+        });
+        if !b.inline {
+            let workers = b.workers.unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(2, |n| n.get().max(2))
+            });
+            Self::start_threads(&inner, workers)?;
+        }
+        inner.resume();
+        Ok(inner)
+    }
+
+    fn start_threads(inner: &Arc<Self>, workers: usize) -> Result<(), OpenError> {
+        let mut threads = lock(&inner.threads);
+        for i in 0..workers {
+            let me = Arc::clone(inner);
+            let h = std::thread::Builder::new()
+                .name(format!("events-io-worker-{i}"))
+                .spawn(move || me.worker())
+                .map_err(|source| OpenError::Io {
+                    context: "start a worker thread",
+                    source,
+                })?;
+            threads.push(h);
+        }
+        let me = Arc::clone(inner);
+        let h = std::thread::Builder::new()
+            .name("events-io-ack".into())
+            .spawn(move || me.acknowledger())
+            .map_err(|source| OpenError::Io {
+                context: "start the acknowledger thread",
+                source,
+            })?;
+        threads.push(h);
+        let me = Arc::clone(inner);
+        let h = std::thread::Builder::new()
+            .name("events-io-timer".into())
+            .spawn(move || me.timer_loop())
+            .map_err(|source| OpenError::Io {
+                context: "start the timer thread",
+                source,
+            })?;
+        threads.push(h);
+        Ok(())
+    }
+
+    /// After recovery: arm the retry timers, dispatch every ready step, and
+    /// send the follow-ups that were recorded but not yet sent.
+    fn resume(&self) {
+        let mut ready: Vec<(RunId, Vec<u16>)> = Vec::new();
+        let mut outbox: Vec<RunId> = Vec::new();
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            for r in sh.live.values() {
+                for (i, s) in r.steps.iter().enumerate() {
+                    if let StepState::Retry { at_ms } = s.state {
+                        self.timers
+                            .add(at_ms, r.id, u16::try_from(i).unwrap_or(u16::MAX));
+                    }
+                }
+                let steps: Vec<u16> = r.ready().collect();
+                if !steps.is_empty() {
+                    ready.push((r.id, steps));
+                }
+            }
+            for r in sh.live.values().chain(sh.dead.values()) {
+                if r.outbox_pending > 0 {
+                    outbox.push(r.id);
+                }
+            }
+        }
+        for (run, steps) in ready {
+            self.dispatch(run, &steps);
+        }
+        for run in outbox {
+            self.send_outbox(run);
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.state.load(Ordering::Acquire) == RUNNING
+    }
+
+    fn shard(&self, run: &RunId) -> MutexGuard<'_, Shard> {
+        lock(&self.shards[shard_of(run)])
+    }
+
+    fn count(&self, d: Delta) {
+        fn add(a: &AtomicUsize, by: i64) {
+            if by > 0 {
+                a.fetch_add(usize::try_from(by).unwrap_or(0), Ordering::AcqRel);
+            } else if by < 0 {
+                let n = usize::try_from(-by).unwrap_or(0);
+                update(a, |v| Some(v.saturating_sub(n)));
+            }
+        }
+        add(&self.live, d.live);
+        add(&self.dead, d.dead);
+    }
+
+    /// Reserves room for `n` new runs under the in-flight limit.
+    fn reserve(&self, n: usize) -> bool {
+        update(&self.live, |v| {
+            let next = v.checked_add(n)?;
+            (next <= self.max_in_flight).then_some(next)
+        })
+    }
+
+    fn unreserve(&self, n: usize) {
+        update(&self.live, |v| Some(v.saturating_sub(n)));
+    }
+
+    // ------------------------------------------------------------ define
+
+    fn register(&self, name: &str, f: HandlerFn) -> Result<(), DefineError> {
+        if !name_ok(name) {
+            return Err(DefineError::InvalidName {
+                name: name.to_owned(),
+            });
+        }
+        let parked = {
+            let mut h = lock(&self.handlers);
+            if h.map.contains_key(name) {
+                return Err(DefineError::DuplicateHandler {
+                    name: name.to_owned(),
+                });
+            }
+            let key: Arc<str> = name.into();
+            h.map.insert(Arc::clone(&key), f);
+            h.parked.remove(&key).unwrap_or_default()
+        };
+        for (run, step) in parked {
+            self.dispatch(run, &[step]);
+        }
+        Ok(())
+    }
+
+    fn define(&self, p: &Pipeline) -> Result<PipelineVersion, DefineError> {
+        if !self.running() {
+            return Err(DefineError::ShuttingDown);
+        }
+        let spec = {
+            let h = lock(&self.handlers);
+            p.resolve(&self.policy, &|name| h.map.contains_key(name))?
+        };
+        let encoded = spec.encode();
+        let mut reg = self
+            .registry
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let latest = reg
+            .latest(&spec.name)
+            .map(|v| (v.version, Arc::clone(&v.encoded)));
+        if let Some((version, enc)) = &latest
+            && **enc == *encoded
+        {
+            return Ok(PipelineVersion {
+                name: spec.name.to_string(),
+                version: *version,
+                new: false,
+            });
+        }
+        let version = latest.map_or(1, |(v, _)| v.saturating_add(1));
+        let ticket = self
+            .ledger
+            .submit(&[Entry::PipelineDefined {
+                name: &spec.name,
+                version,
+                spec: &encoded,
+            }])
+            .map_err(DefineError::Ledger)?;
+        let name = spec.name.to_string();
+        reg.define(version, Arc::new(spec), encoded.into());
+        drop(reg);
+        self.ledger.wait(ticket).map_err(DefineError::Ledger)?;
+        Ok(PipelineVersion {
+            name,
+            version,
+            new: true,
+        })
+    }
+
+    // ------------------------------------------------------------ emit
+
+    /// Accepts an event: records it with the runs it starts (and, for a
+    /// follow-up, the outbox acknowledgement) in one unit, waits for it to
+    /// be durable, then dispatches the runs' first steps.
+    fn accept(&self, a: &Accept<'_>, source: Option<Source>) -> Result<Emitted, EmitError> {
+        if source.is_none() && !self.running() {
+            return Err(EmitError::ShuttingDown);
+        }
+        check_topic(a.topic).map_err(|f| EmitError::InvalidTopic {
+            topic: a.topic.to_owned(),
+            reason: f.describe(),
+        })?;
+        let now = now_ms();
+        // Lock order everywhere: registry, dedupe, shards in index order.
+        let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+        let mut names: Vec<Arc<str>> = Vec::new();
+        reg.matching(a.topic, &mut names);
+        if a.strict && names.is_empty() {
+            return Err(EmitError::NoPipeline {
+                topic: a.topic.to_owned(),
+            });
+        }
+        if names.len() > RUNS_MAX {
+            return Err(EmitError::TooManyRuns { limit: RUNS_MAX });
+        }
+        let mut dd = a.key.map(|_| lock(&self.dedupe));
+        let seen = match (dd.as_mut(), a.key) {
+            (Some(dd), Some(key)) => {
+                dd.prune(now);
+                dd.get(key, now).cloned()
+            }
+            _ => None,
+        };
+        if let Some(k) = seen {
+            drop(dd);
+            drop(reg);
+            let out = Emitted {
+                event: k.event,
+                runs: k.runs,
+                duplicate: true,
+            };
+            return match source {
+                // A follow-up whose key was already used: acknowledge the
+                // outbox item and start nothing.
+                Some(src) => self.settle_outbox(src, out),
+                None => {
+                    if let Some(t) = k.ticket {
+                        self.ledger.wait(t).map_err(EmitError::Ledger)?;
+                    }
+                    Ok(out)
+                }
+            };
+        }
+        let specs: Vec<(u32, Arc<Spec>)> = names
+            .iter()
+            .filter_map(|n| reg.latest(n).map(|v| (v.version, Arc::clone(&v.spec))))
+            .collect();
+        if a.capacity && !specs.is_empty() && !self.reserve(specs.len()) {
+            return Err(EmitError::Busy {
+                limit: self.max_in_flight,
+            });
+        }
+        let reserved = if a.capacity { specs.len() } else { 0 };
+        let event_id = self.ids.event();
+        let runs: Vec<RunId> = specs.iter().map(|_| self.ids.run()).collect();
+
+        let mut idx: Vec<usize> = runs.iter().map(shard_of).collect();
+        if let Some(src) = source {
+            idx.push(shard_of(&src.run));
+        }
+        idx.sort_unstable();
+        idx.dedup();
+        let mut guards: Vec<(usize, MutexGuard<'_, Shard>)> =
+            idx.iter().map(|i| (*i, lock(&self.shards[*i]))).collect();
+
+        let mut entries: Vec<Entry<'_>> = Vec::with_capacity(runs.len() + 3);
+        entries.push(Entry::EventAccepted {
+            id: event_id,
+            at_ms: now,
+            topic: a.topic,
+            key: a.key,
+            headers: a.headers.clone(),
+            payload: a.payload,
+        });
+        for (run, (version, spec)) in runs.iter().zip(&specs) {
+            entries.push(Entry::RunStarted {
+                run: *run,
+                at_ms: now,
+                pipeline: &spec.name,
+                version: *version,
+                event: event_id,
+            });
+        }
+        let mut finished = false;
+        if let Some(src) = source {
+            let g = guards
+                .iter_mut()
+                .find(|(i, _)| *i == shard_of(&src.run))
+                .map(|(_, g)| g);
+            let pending = g
+                .as_ref()
+                .and_then(|g| g.run(&src.run))
+                .and_then(|r| r.steps.get(usize::from(src.step)))
+                .and_then(|s| s.outbox.get(usize::from(src.index)))
+                .is_some_and(|o| !o.done);
+            if !pending {
+                // Already sent (by another thread, or before a restart).
+                self.unreserve(reserved);
+                return Ok(Emitted {
+                    event: event_id,
+                    runs: Vec::new(),
+                    duplicate: true,
+                });
+            }
+            entries.push(Entry::OutboxDone {
+                run: src.run,
+                step: src.step,
+                index: src.index,
+            });
+            finished = g
+                .and_then(|g| g.live.get(&src.run))
+                .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run: src.run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+        }
+        let ticket = match self.ledger.submit(&entries) {
+            Ok(t) => t,
+            Err(e) => {
+                self.unreserve(reserved);
+                return Err(EmitError::Ledger(e));
+            }
+        };
+        // Apply: the event, its runs, the outbox acknowledgement.
+        let event = Arc::new(Event {
+            id: event_id,
+            at_ms: now,
+            topic: a.topic.into(),
+            key: a.key.map(Into::into),
+            headers: a
+                .headers
+                .iter()
+                .map(|h| (h.name.into(), h.value.into()))
+                .collect(),
+            payload: a.payload.into(),
+        });
+        let mut ready: Vec<(RunId, Vec<u16>)> = Vec::with_capacity(runs.len());
+        for (run, (version, spec)) in runs.iter().zip(&specs) {
+            if let Some((_, g)) = guards.iter_mut().find(|(i, _)| *i == shard_of(run)) {
+                let d = g.start(*run, Arc::clone(spec), *version, Arc::clone(&event), now);
+                if !a.capacity {
+                    self.count(d);
+                }
+                if let Some(r) = g.live.get(run) {
+                    ready.push((*run, r.ready().collect()));
+                }
+            }
+        }
+        if let Some(src) = source
+            && let Some((_, g)) = guards.iter_mut().find(|(i, _)| *i == shard_of(&src.run))
+        {
+            for e in &entries[entries.len() - 1 - usize::from(finished)..] {
+                let d = g.apply(e);
+                self.count(d);
+            }
+        }
+        if let (Some(dd), Some(key)) = (dd.as_mut(), a.key) {
+            dd.insert(
+                key,
+                Kept {
+                    event: event_id,
+                    at_ms: now,
+                    runs: runs.clone(),
+                    ticket: Some(ticket),
+                },
+            );
+        }
+        drop(guards);
+        drop(dd);
+        drop(reg);
+        self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
+        if let Some(key) = a.key {
+            lock(&self.dedupe).settle(key, event_id);
+        }
+        for (run, steps) in ready {
+            self.dispatch(run, &steps);
+        }
+        if finished {
+            self.maybe_compact();
+        }
+        Ok(Emitted {
+            event: event_id,
+            runs,
+            duplicate: false,
+        })
+    }
+
+    /// A follow-up whose dedupe key was already used: only the outbox item
+    /// is acknowledged.
+    fn settle_outbox(&self, src: Source, out: Emitted) -> Result<Emitted, EmitError> {
+        let mut sh = self.shard(&src.run);
+        let Some(r) = sh.run(&src.run) else {
+            return Ok(out);
+        };
+        let pending = r
+            .steps
+            .get(usize::from(src.step))
+            .and_then(|s| s.outbox.get(usize::from(src.index)))
+            .is_some_and(|o| !o.done);
+        if !pending {
+            return Ok(out);
+        }
+        let finished = sh
+            .live
+            .get(&src.run)
+            .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
+        let mut entries = vec![Entry::OutboxDone {
+            run: src.run,
+            step: src.step,
+            index: src.index,
+        }];
+        if finished {
+            entries.push(Entry::RunFinished {
+                run: src.run,
+                at_ms: now_ms(),
+                end: RunEnd::Completed,
+                reason: "",
+            });
+        }
+        let ticket = self.ledger.submit(&entries).map_err(EmitError::Ledger)?;
+        for e in &entries {
+            let d = sh.apply(e);
+            self.count(d);
+        }
+        drop(sh);
+        self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
+        Ok(out)
+    }
+
+    /// Sends every follow-up of `run` not yet acknowledged, in order.
+    fn send_outbox(&self, run: RunId) {
+        loop {
+            let next = {
+                let sh = self.shard(&run);
+                let Some(r) = sh.run(&run) else { return };
+                r.steps.iter().enumerate().find_map(|(i, s)| {
+                    s.outbox
+                        .iter()
+                        .enumerate()
+                        .find(|(_, o)| !o.done)
+                        .map(|(k, o)| {
+                            (
+                                u16::try_from(i).unwrap_or(u16::MAX),
+                                u16::try_from(k).unwrap_or(u16::MAX),
+                                o.clone(),
+                            )
+                        })
+                })
+            };
+            let Some((step, index, item)) = next else {
+                return;
+            };
+            let src = Source { run, step, index };
+            let result = match item.kind {
+                OutboxKind::Emit => self.accept(
+                    &Accept {
+                        topic: &item.target,
+                        payload: &item.body,
+                        key: item.key.as_deref(),
+                        headers: Vec::new(),
+                        strict: false,
+                        capacity: false,
+                    },
+                    Some(src),
+                ),
+                // Other kinds arrive with the built-in steps (0.5.0); none
+                // can be recorded before then.
+                _ => self.settle_outbox(
+                    src,
+                    Emitted {
+                        event: EventId::from_bytes([0; 16]),
+                        runs: Vec::new(),
+                        duplicate: true,
+                    },
+                ),
+            };
+            if result.is_err() {
+                // The ledger failed: the engine has stopped, and the item is
+                // sent after the next open.
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ dispatch
+
+    /// Gives each ready step of `run` to a worker: a fresh token, the
+    /// `TaskStarted` record (not waited on, D-009), and the task on the
+    /// queue. A step whose handler is not registered yet waits for it.
+    fn dispatch(&self, run: RunId, steps: &[u16]) {
+        if self.state.load(Ordering::Acquire) == STOPPED {
+            return;
+        }
+        let mut tasks = Vec::with_capacity(steps.len());
+        {
+            let mut sh = self.shard(&run);
+            for &step in steps {
+                let Some(r) = sh.live.get(&run) else { break };
+                let Some(st) = r.steps.get(usize::from(step)) else {
+                    continue;
+                };
+                if st.state != StepState::Ready {
+                    continue;
+                }
+                let spec = Arc::clone(&r.spec);
+                let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
+                let handler = {
+                    let mut h = lock(&self.handlers);
+                    match h.map.get(&handler_name) {
+                        Some(f) => Arc::clone(f),
+                        None => {
+                            h.parked
+                                .entry(handler_name)
+                                .or_default()
+                                .insert((run, step));
+                            continue;
+                        }
+                    }
+                };
+                let Ok(token) = self.ledger.next_token() else {
+                    return;
+                };
+                let attempt = st.attempt();
+                let entry = Entry::TaskStarted {
+                    run,
+                    step,
+                    attempt,
+                    token,
+                    worker: 0,
+                    at_ms: now_ms(),
+                };
+                if self.ledger.submit(std::slice::from_ref(&entry)).is_err() {
+                    return;
+                }
+                sh.apply(&entry);
+                let Some(r) = sh.live.get(&run) else { break };
+                let input = match spec.steps[usize::from(step)].input {
+                    Some(src) => r.steps[usize::from(src)]
+                        .output
+                        .clone()
+                        .unwrap_or_else(|| Arc::from(&[][..])),
+                    None => Arc::clone(&r.event.payload),
+                };
+                let outputs = r
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        s.output
+                            .as_ref()
+                            .map(|o| (u16::try_from(i).unwrap_or(u16::MAX), Arc::clone(o)))
+                    })
+                    .collect();
+                tasks.push(Task {
+                    run,
+                    step,
+                    token,
+                    attempt,
+                    event: Arc::clone(&r.event),
+                    spec,
+                    input,
+                    outputs,
+                    key: IdempotencyKey::new(run, step),
+                    handler,
+                });
+            }
+        }
+        for t in tasks {
+            self.queue.push(t);
+        }
+    }
+
+    /// Runs one task and records its result.
+    fn execute(&self, task: &Task) {
+        let mut ctx = Ctx::new(task);
+        let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
+        let outcome = match result {
+            Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
+            Ok(Err(e)) => Err(e),
+            Err(p) => Err(StepError::retry(panic_message(&*p))),
+        };
+        drop(ctx);
+        match outcome {
+            Ok((output, emits)) => self.complete(task, output.as_deref(), &emits),
+            Err(e) => self.fail(task, &e),
+        }
+    }
+
+    /// Records a completion, if the task still holds its step.
+    fn complete(&self, task: &Task, output: Option<&[u8]>, emits: &[FollowUp]) {
+        let now = now_ms();
+        let (ticket, ready, finished) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.run(&task.run) else { return };
+            let current = r
+                .steps
+                .get(usize::from(task.step))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            if !current {
+                // Fenced: the step was given to another attempt, or the run
+                // is gone. This result is not recorded.
+                return;
+            }
+            let live = sh.live.contains_key(&task.run);
+            let finished = live && r.remaining == 1 && r.outbox_pending == 0 && emits.is_empty();
+            let mut entries = vec![Entry::StepCompleted {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+                output: output.unwrap_or(&[]),
+                outbox: emits
+                    .iter()
+                    .map(|f| Outbox {
+                        kind: OutboxKind::Emit,
+                        target: &f.topic,
+                        key: None,
+                        body: &f.payload,
+                    })
+                    .collect(),
+            }];
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished)
+        };
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready,
+            outbox: !emits.is_empty(),
+            retry: None,
+            compact: finished,
+        });
+    }
+
+    /// Records a failure: a retry at a later time, or a dead-lettered run.
+    fn fail(&self, task: &Task, err: &StepError) {
+        let now = now_ms();
+        let (ticket, retry_at, dead_now) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.run(&task.run) else { return };
+            let Some(st) = r.steps.get(usize::from(task.step)) else {
+                return;
+            };
+            if st.state != (StepState::Running { token: task.token }) {
+                return;
+            }
+            let live = sh.live.contains_key(&task.run);
+            let spec = &r.spec.steps[usize::from(task.step)];
+            let attempt = st.attempt();
+            let permanent =
+                err.kind == ErrorKind::Permanent || attempt >= spec.retry.attempts || !live;
+            let retry_at = if permanent {
+                None
+            } else {
+                let wait = match err.kind {
+                    ErrorKind::RetryAfter(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+                    _ => {
+                        let random = lock(&self.rng).next_u64();
+                        spec.retry.backoff_ms(attempt, random)
+                    }
+                };
+                Some(now.saturating_add(wait))
+            };
+            let why;
+            let mut entries = vec![Entry::StepFailed {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+                reason: err.reason(),
+                retry_at_ms: retry_at,
+            }];
+            let dead_now = permanent && live;
+            if dead_now {
+                why = format!(
+                    "step {:?} failed after {attempt} attempt{}: {}",
+                    &*spec.name,
+                    if attempt == 1 { "" } else { "s" },
+                    err.reason()
+                );
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: RunEnd::DeadLettered,
+                    reason: &why,
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            (ticket, retry_at, dead_now)
+        };
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready: Vec::new(),
+            outbox: false,
+            retry: retry_at.map(|at| (at, task.step)),
+            compact: dead_now,
+        });
+    }
+
+    /// Acts on a recorded completion or failure once it is durable. With
+    /// workers, the acknowledger thread waits for durability, so a worker
+    /// takes its next task at once instead of waiting a flush; inline, the
+    /// caller's thread waits and acts. Everything an act does is derived
+    /// again from the state at recovery, so an act lost at shutdown or in a
+    /// crash is redone at the next open.
+    fn after(&self, act: Act) {
+        if self.inline {
+            if self.ledger.wait(act.ticket).is_ok() {
+                self.act(act);
+            }
+        } else {
+            self.acts.push(act);
+        }
+    }
+
+    fn act(&self, a: Act) {
+        if !a.ready.is_empty() {
+            self.dispatch(a.run, &a.ready);
+        }
+        if a.outbox {
+            self.send_outbox(a.run);
+        }
+        if let Some((at, step)) = a.retry {
+            self.timers.add(at, a.run, step);
+        }
+        if a.compact {
+            self.maybe_compact();
+        }
+    }
+
+    /// A retry timer fired.
+    fn wake(&self, run: RunId, step: u16, at: u64) {
+        let ready = {
+            let mut sh = self.shard(&run);
+            match sh
+                .live
+                .get_mut(&run)
+                .and_then(|r| r.steps.get_mut(usize::from(step)))
+            {
+                Some(s) if s.state == (StepState::Retry { at_ms: at }) => {
+                    s.state = StepState::Ready;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if ready {
+            self.dispatch(run, &[step]);
+        }
+    }
+
+    // ------------------------------------------------------------ dead letters
+
+    fn dead_list(&self) -> Vec<DeadLetter> {
+        let mut out = Vec::new();
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            for r in sh.dead.values() {
+                let failed = r
+                    .steps
+                    .iter()
+                    .position(|s| s.state == StepState::Failed)
+                    .unwrap_or(0);
+                let st = &r.steps[failed];
+                let end = r.end.as_ref();
+                out.push(DeadLetter {
+                    run: r.id,
+                    event: r.event.id,
+                    pipeline: r.spec.name.to_string(),
+                    version: r.version,
+                    step: r.spec.steps[failed].name.to_string(),
+                    reason: end.map(|e| e.reason.to_string()).unwrap_or_default(),
+                    attempts: st.attempt().saturating_sub(1),
+                    at_ms: end.map_or(0, |e| e.at_ms),
+                });
+            }
+        }
+        out.sort_by_key(|d| (d.at_ms, d.run));
+        out
+    }
+
+    fn dead_replay(&self, run: RunId) -> Result<(), DeadLetterError> {
+        if !self.running() {
+            return Err(DeadLetterError::ShuttingDown);
+        }
+        let (ticket, ready) = {
+            let mut sh = self.shard(&run);
+            if !sh.dead.contains_key(&run) {
+                return Err(DeadLetterError::UnknownRun { run });
+            }
+            if !self.reserve(1) {
+                return Err(DeadLetterError::Busy {
+                    limit: self.max_in_flight,
+                });
+            }
+            let entry = Entry::DeadLetterReplayed { run, new_run: run };
+            let ticket = match self.ledger.submit(std::slice::from_ref(&entry)) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.unreserve(1);
+                    return Err(DeadLetterError::Ledger(e));
+                }
+            };
+            let d = sh.apply(&entry);
+            // The live slot was reserved above.
+            self.count(Delta {
+                live: 0,
+                dead: d.dead,
+            });
+            let ready: Vec<u16> = sh
+                .live
+                .get(&run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready)
+        };
+        self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
+        self.dispatch(run, &ready);
+        Ok(())
+    }
+
+    fn dead_discard(&self, run: RunId) -> Result<(), DeadLetterError> {
+        if !self.running() {
+            return Err(DeadLetterError::ShuttingDown);
+        }
+        let ticket = {
+            let mut sh = self.shard(&run);
+            if !sh.dead.contains_key(&run) {
+                return Err(DeadLetterError::UnknownRun { run });
+            }
+            let entry = Entry::DeadLetterDiscarded {
+                run,
+                actor: "operator",
+            };
+            let ticket = self
+                .ledger
+                .submit(std::slice::from_ref(&entry))
+                .map_err(DeadLetterError::Ledger)?;
+            let d = sh.apply(&entry);
+            self.count(d);
+            ticket
+        };
+        self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ compaction
+
+    /// Asks for a compaction when the ledger has grown past the threshold
+    /// and at least half of it is history: the live state, estimated from
+    /// what it holds, is under half the ledger's size.
+    fn maybe_compact(&self) {
+        let stats = self.ledger.stats();
+        let size = stats.end.saturating_sub(stats.head);
+        let threshold = self.compact_after.max(
+            self.compacted_size
+                .load(Ordering::Relaxed)
+                .saturating_mul(2),
+        );
+        if size <= threshold || self.compact_wanted.load(Ordering::Acquire) {
+            return;
+        }
+        let mut live: u64 = 0;
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            live += sh
+                .live
+                .values()
+                .chain(sh.dead.values())
+                .map(crate::core::Run::weight)
+                .sum::<u64>();
+        }
+        if live.saturating_mul(2) >= size {
+            // Mostly live state: wait until the ledger doubles again.
+            self.compacted_size.store(size, Ordering::Relaxed);
+            return;
+        }
+        if !self.compact_wanted.swap(true, Ordering::AcqRel) {
+            self.timers.poke();
+        }
+    }
+
+    /// Writes a snapshot of the live state into the ledger and cuts its head
+    /// (D-006, D-018): `SnapshotBegin`, every pipeline version and dedupe
+    /// key, every live and dead run restated under its shard's lock, then
+    /// `SnapshotEnd` and the cut.
+    pub(crate) fn compact(&self) -> Result<(), LedgerError> {
+        let _one = lock(&self.compacting);
+        self.compact_wanted.store(false, Ordering::Release);
+        let snap = self.ledger.begin_snapshot()?;
+        {
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+            for v in reg.versions() {
+                self.ledger.submit(&[Entry::PipelineDefined {
+                    name: &v.spec.name,
+                    version: v.version,
+                    spec: &v.encoded,
+                }])?;
+            }
+            let mut dd = lock(&self.dedupe);
+            dd.prune(now_ms());
+            for (key, k) in dd.keys() {
+                self.ledger.submit(&[Entry::DedupeKept {
+                    key,
+                    event: k.event,
+                    at_ms: k.at_ms,
+                    runs: k.runs.clone(),
+                }])?;
+            }
+        }
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            for r in sh.live.values().chain(sh.dead.values()) {
+                // One unit per run. `RunStarted` resets a known run, so a
+                // restatement cut short by a crash (in a snapshot that never
+                // completes, replayed over the history) would lose what the
+                // run had done; as one unit it is all there or not at all. A
+                // run too large for one record stops the compaction, which
+                // leaves the incomplete snapshot harmless.
+                if let Err(e) = self.ledger.submit(&r.restate()) {
+                    let stats = self.ledger.stats();
+                    self.compacted_size
+                        .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        snap.finish()?;
+        let stats = self.ledger.stats();
+        self.compacted_size
+            .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ threads
+
+    fn acknowledger(self: Arc<Self>) {
+        while let Some(act) = self.acts.pop() {
+            if self.ledger.wait(act.ticket).is_ok() {
+                self.act(act);
+            }
+            self.acts.done();
+        }
+    }
+
+    fn worker(self: Arc<Self>) {
+        while let Some(task) = self.queue.pop() {
+            self.execute(&task);
+            drop(task);
+            self.queue.done();
+        }
+    }
+
+    fn timer_loop(self: Arc<Self>) {
+        loop {
+            match self.timers.next(now_ms) {
+                queue::Next::Due(at, run, step) => self.wake(run, step, at),
+                queue::Next::Poked => {
+                    if self.compact_wanted.load(Ordering::Acquire) {
+                        let _ = self.compact();
+                    }
+                }
+                queue::Next::Stopped => return,
+            }
+        }
+    }
+
+    fn run_until_idle(&self) -> Result<usize, RunError> {
+        let mut ran = 0usize;
+        loop {
+            if self.ledger.failure().is_some() {
+                return Err(RunError::Ledger(LedgerError::Failed));
+            }
+            for (at, run, step) in self.timers.take_due(now_ms()) {
+                self.wake(run, step, at);
+            }
+            if self.compact_wanted.load(Ordering::Acquire) {
+                self.compact().map_err(RunError::Ledger)?;
+            }
+            match self.queue.try_pop() {
+                Some(task) => {
+                    self.execute(&task);
+                    ran += 1;
+                }
+                None => return Ok(ran),
+            }
+        }
+    }
+
+    fn shutdown(&self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        if self
+            .state
+            .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(ShutdownReport { busy_workers: 0 });
+        }
+        // Workers finish the task in hand; queued tasks stay recorded as
+        // started and resume at the next open.
+        self.queue.stop();
+        self.timers.stop();
+        let until = std::time::Instant::now() + deadline;
+        let still = self.queue.wait_idle(deadline);
+        // Nothing more is dispatched; the acts of what completed are carried
+        // out (follow-ups sent) within the deadline, and any left are redone
+        // at the next open.
+        self.state.store(STOPPED, Ordering::Release);
+        self.acts
+            .wait_empty(until.saturating_duration_since(std::time::Instant::now()));
+        self.acts.stop();
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        let me = std::thread::current().id();
+        for t in threads {
+            // Never join the calling thread (the last engine handle dropped
+            // inside a handler).
+            if t.thread().id() != me && (t.is_finished() || still == 0) {
+                let _ = t.join();
+            }
+            // A worker still inside a handler is left to finish on its own;
+            // its result is refused by the closed ledger.
+        }
+        self.ledger.close().map_err(ShutdownError::Ledger)?;
+        Ok(ShutdownReport {
+            busy_workers: still,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (
+            self.live.load(Ordering::Acquire),
+            self.dead.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Applies one replayed entry to the state being recovered.
+fn replay_entry(
+    e: &Entry<'_>,
+    shards: &mut [Shard],
+    registry: &mut Registry,
+    dedupe: &mut Dedupe,
+    last: &mut Option<Arc<Event>>,
+) -> Result<(), OpenError> {
+    let corrupt = |reason: &str| OpenError::Corrupt {
+        offset: 0,
+        reason: reason.to_owned(),
+    };
+    match e {
+        Entry::PipelineDefined {
+            name,
+            version,
+            spec,
+        } => {
+            let s = Spec::decode(name, spec).map_err(|d| {
+                corrupt(&format!(
+                    "a pipeline definition does not decode: {}",
+                    d.describe()
+                ))
+            })?;
+            registry.define(*version, Arc::new(s), (*spec).into());
+        }
+        Entry::EventAccepted { .. } => {
+            let ev = Event::from_entry(e).map(Arc::new);
+            if let Some(ev) = &ev
+                && let Some(key) = &ev.key
+            {
+                dedupe.insert(
+                    key,
+                    Kept {
+                        event: ev.id,
+                        at_ms: ev.at_ms,
+                        runs: Vec::new(),
+                        ticket: None,
+                    },
+                );
+            }
+            *last = ev;
+        }
+        Entry::DedupeKept {
+            key,
+            event,
+            at_ms,
+            runs,
+        } => dedupe.insert(
+            key,
+            Kept {
+                event: *event,
+                at_ms: *at_ms,
+                runs: runs.clone(),
+                ticket: None,
+            },
+        ),
+        Entry::RunStarted {
+            run,
+            at_ms,
+            pipeline,
+            version,
+            event,
+        } => {
+            let spec = registry.get(pipeline, *version).ok_or_else(|| {
+                corrupt("a run names a pipeline version the ledger does not define")
+            })?;
+            let ev = last
+                .as_ref()
+                .filter(|ev| ev.id == *event)
+                .ok_or_else(|| corrupt("a run does not follow the event that started it"))?;
+            if let Some(key) = &ev.key {
+                dedupe.add_run(key, ev.id, *run);
+            }
+            shards[shard_of(run)].start(*run, spec, *version, Arc::clone(ev), *at_ms);
+        }
+        other => {
+            if let Some(run) = run_of(other) {
+                shards[shard_of(&run)].apply(other);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, outage))]
+mod crash_tests;
+#[cfg(test)]
+mod model_tests;
+#[cfg(test)]
+mod tests;

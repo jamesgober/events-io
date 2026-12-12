@@ -11,6 +11,56 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- `Engine`: `open` (durable, in a directory), `memory`, `builder`; `on`,
+  `handler` and `pipeline` to define work; `emit` and `emit_with` (dedupe
+  key, headers, strict matching), which return once the event and the runs
+  it starts are durable; `dead_letters` to list, replay and discard failed
+  runs; `run_until_idle` for the inline runner; `shutdown` with a deadline.
+- `Builder`: `dir`, `memory`, `ledger_store` (any `wal_db::WalStore`),
+  `workers`, `inline`, `max_in_flight`, `dedupe_window`, `compact_after`,
+  `policy`.
+- `Pipeline`, `Step`, `Retry` and `Policy`: ordered and DAG pipelines,
+  validated when defined (names, triggers, cycles, inputs, limits) and
+  versioned, so runs in flight finish on the version they started on. An
+  identical definition records nothing. Retry settings at engine, pipeline
+  and step level, the most specific winning.
+- `Ctx`: a handler's input, topic, headers, ids, attempt, idempotency key,
+  outputs of earlier steps, and `emit` for follow-up events, recorded with
+  the step's completion and sent once.
+- `StepError`: `retry`, `retry_after`, `permanent`; any error converts to a
+  retry; a panic in a handler is caught as a retry.
+- Retries with exponential backoff and full jitter; a step that runs out of
+  attempts, or fails permanently, sends its run to the dead-letter queue. A
+  replay starts a new series of attempts for the failed steps.
+- Dedupe keys: a repeat inside the window answers with the first emit's runs
+  and starts nothing, after a restart and after a compaction too.
+- Recovery resumes runs in flight, arms retry timers and sends unsent
+  follow-ups. Compaction restates live state and cuts the log.
+- Worker threads with an acknowledger thread that waits for durability and
+  acts on completions, so workers never wait on a flush; an inline runner
+  for tests.
+- `Emitted`, `PipelineVersion`, `DeadLetter`, `ShutdownReport`; the errors
+  `DefineError`, `EmitError`, `CtxError`, `DeadLetterError`, `RunError`,
+  `ShutdownError`; limits as constants (`MAX_PAYLOAD` and the rest).
+- Tests: the crash suite at every engine step boundary; a model test against
+  a reference model with ledger replay after every operation; loom models of
+  the ready queue and the retry timers; the fuzz target `spec_decode`.
+- Examples `quickstart` and `pipeline`; first benchmarks in
+  `benches/engine.rs`.
+
+### Changed
+
+- A ledger submission is now one unit, always written in one record, so
+  after a crash all of its entries are present or none is. 0.1.0 could split
+  a large batch across records.
+- `docs/API.md` describes what shipped; the differences from the approved
+  draft are listed in it and in `dev/PLAN.md` (D-020 to D-030). Step
+  timeouts and `Builder::retention` move to 0.3.0.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
@@ -42,5 +92,6 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jamesgober/events-io/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/events-io/releases/tag/v0.1.0
