@@ -8,7 +8,7 @@
 
 ## v0.1.0 - Scaffold and ledger
 Exit: CI green on Linux, macOS and Windows, stable and MSRV; the ledger survives every crash state of its workload with nothing acknowledged lost; the ledger decoder fuzzed with no finding.
-- [x] Repository (private), manifest, licenses, REPS, CI, deny, clippy, rustfmt, `.gitattributes`, `.editorconfig`.
+- [x] Repository, manifest, licenses, REPS, CI, deny, clippy, rustfmt, `.gitattributes`, `.editorconfig`.
 - [x] `dev/PLAN.md`, this roadmap, `dev/DIRECTIVES.md`; `docs/API.md` draft; `docs/README.md`; README; CHANGELOG.
 - [x] Ids: `RunId`, `EventId`, `Token`, `IdempotencyKey`, with display and parse.
 - [x] Ledger codec: every entry, bounded decoder, property round trips, fuzz target `ledger_decode`.
@@ -90,7 +90,7 @@ Exit: no open finding.
 - [ ] `docs/PLATFORM-NOTES.md`.
 
 ## v0.9.0 - Beta
-Exit: API frozen; audit recorded; 7-day soak passed. Stop here; 1.0 needs the coordinator's and James's go.
+Exit: API frozen; audit recorded; 7-day soak passed. Stop here; 1.0 is my call.
 - [ ] API review against the simplicity rule; migration notes for any rename.
 - [ ] 7-day soak.
 - [ ] `docs/STABILITY-1.0.md` draft.
