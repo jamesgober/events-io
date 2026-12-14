@@ -6,7 +6,7 @@
 |---|---|
 | Crate | `events-io` (library name `events_io`) |
 | Collection folder | `io-collection/events-io` |
-| Repository | `jamesgober/events-io` (private until visibility is decided) |
+| Repository | `jamesgober/events-io` |
 | State | 0.1.0 in development: plan, scaffold, durable ledger |
 | Owner | James Gober |
 | Read order | REPS.md, this plan, ROADMAP.md, DIRECTIVES.md, docs/API.md |
@@ -765,7 +765,7 @@ Summary; the exit criteria are in [`ROADMAP.md`](./ROADMAP.md). Every version is
 
 ## 14. Release routine
 
-As LIBRARY-SPEC-STANDARD section 3, with two changes for now: the repository is private, and nothing is published to crates.io until the coordinator says so. Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes. `cargo publish` waits for approval.
+As LIBRARY-SPEC-STANDARD section 3, with one change for now: nothing is published to crates.io until I decide. Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes. `cargo publish` waits for approval.
 
 ---
 
@@ -777,7 +777,7 @@ As [`DIRECTIVES.md`](./DIRECTIVES.md) section 3.
 
 ## 16. Gaps in other crates
 
-Sent to the coordinator; events-io does not edit these crates.
+Raised with each crate; events-io does not edit them.
 
 ### task-io
 
@@ -812,7 +812,7 @@ Sent to the coordinator; events-io does not edit these crates.
 
 | Id | Question | Proposed answer |
 |---|---|---|
-| O-1 | Repository visibility and crates.io name | private for now; the coordinator asks James |
+| O-1 | crates.io name and first publish | public repository since 2026-12-14; no crates.io publish yet |
 | O-2 | Default features | `[]` (durable single-node engine with local handlers); WASP turns on `email`, `http`, `seal` |
 | O-3 | Replicated ledger for cluster mode | after 1.0, over raft-io, behind `WalStore`; the standby engine covers failover before then |
 | O-4 | Whether the task-io runner becomes the default local runner | yes, once G-T1 and G-T2 are closed and the task-io runner passes every suite |
@@ -860,8 +860,7 @@ New defence and design ideas, one or more per version, each with a hypothesis, a
 
 ## 20. References
 
-- Strategy notes for events-io (the coordinator's plan from James's description, 2026-12-12).
-- LIBRARY-SPEC-STANDARD, REPS, UNIVERSAL_PROMPT (portfolio standards).
+- LIBRARY-SPEC-STANDARD and REPS (portfolio standards).
 - task-io `dev/PLAN.md` and `docs/API.md` (leases, fencing, controller, failure model).
 - wal-db 1.7 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
 - outage 0.9 README and `docs/CRASH-MODEL.md`.
