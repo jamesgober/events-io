@@ -194,9 +194,17 @@ fn r1() -> R {
         emit_throughput(&engine, 16, n / 16, "bench.live")?;
         // Dropped with every run still waiting for its step.
     }
+    // The fastest of five opens: the first reads the ledger from the disk,
+    // the others from the page cache, so the replay itself is measured.
+    let mut opened = Duration::MAX;
+    for _ in 0..4 {
+        let t = Instant::now();
+        drop(Engine::builder().dir(&dir).inline().build()?);
+        opened = opened.min(t.elapsed());
+    }
     let t = Instant::now();
     let engine = Engine::builder().dir(&dir).inline().build()?;
-    let opened = t.elapsed();
+    let opened = opened.min(t.elapsed());
     println!(
         "R-1 open and replay {n} live runs (about {} entries): {opened:?}",
         n * 3
