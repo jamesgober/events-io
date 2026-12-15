@@ -1,0 +1,725 @@
+//! The task monitor under faults: one test per verdict, and checkpoints,
+//! sub-tasks, poison tasks, the zombie cap, the watchdog, the watch, the
+//! run detail and the history.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use super::*;
+use crate::{
+    error::CtxError,
+    ledger::tests::TempDir,
+    pipeline::{Retry, Step},
+};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+const MS: Duration = Duration::from_millis(1);
+
+/// Waits up to 20 seconds for `cond`.
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) -> R {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !cond() {
+        if Instant::now() > until {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(5 * MS);
+    }
+    Ok(())
+}
+
+/// An engine with workers and a fast monitor.
+fn fast(workers: usize) -> Builder {
+    Engine::builder()
+        .workers(workers)
+        .health_every(30 * MS)
+        .heartbeat_timeout(Duration::from_secs(30))
+        .stall_timeout(Duration::from_secs(30))
+        .step_timeout(Duration::from_secs(60))
+}
+
+fn one_step(engine: &Engine, step: Step) -> Result<(), DefineError> {
+    engine
+        .pipeline(Pipeline::new("job").on("job.run").step(step))
+        .map(|_| ())
+}
+
+fn run_of(e: &Emitted) -> Result<RunId, String> {
+    e.runs.first().copied().ok_or_else(|| "no run".to_owned())
+}
+
+fn status(engine: &Engine, run: RunId) -> Option<RunStatus> {
+    engine.monitor().run(run).map(|r| r.status)
+}
+
+fn verdicts(engine: &Engine, run: RunId) -> Vec<Verdict> {
+    engine
+        .monitor()
+        .run(run)
+        .map(|r| r.steps.iter().flat_map(|s| s.verdicts.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Blocks until `gate` opens, without heartbeats: a frozen handler.
+fn freeze(gate: &AtomicBool) {
+    while !gate.load(Ordering::Acquire) {
+        std::thread::sleep(2 * MS);
+    }
+}
+
+#[test]
+fn test_checkpoints_and_subtasks_carry_across_attempts() -> R {
+    let engine = Engine::builder().inline().build()?;
+    let runs_a = Arc::new(AtomicU32::new(0));
+    let runs_b = Arc::new(AtomicU32::new(0));
+    let resumed = Arc::new(Mutex::new(Vec::new()));
+    let (a, b, seen) = (
+        Arc::clone(&runs_a),
+        Arc::clone(&runs_b),
+        Arc::clone(&resumed),
+    );
+    engine.handler("work", move |ctx| {
+        seen.lock()
+            .map_err(|_| StepError::permanent("poisoned"))?
+            .push(ctx.resume().map(<[u8]>::to_vec));
+        let x = ctx.subtask("a", |key| {
+            assert_eq!(key.subtask_name(), Some("a"));
+            a.fetch_add(1, Ordering::SeqCst);
+            Ok(b"A".to_vec())
+        })?;
+        assert_eq!(x, b"A");
+        ctx.checkpoint(b"after-a")?;
+        ctx.subtask("b", |_| {
+            b.fetch_add(1, Ordering::SeqCst);
+            Ok(b"B".to_vec())
+        })?;
+        // The same name again in one attempt is not run again either.
+        assert_eq!(ctx.subtask("a", |_| Ok(b"other".to_vec()))?, b"A");
+        ctx.checkpoint(b"after-b")?;
+        if ctx.attempt() == 1 {
+            return Err(StepError::retry("first attempt fails after both"));
+        }
+        ctx.set_output(b"done")?;
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work").retries(Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO)),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    engine.run_until_idle()?;
+    assert_eq!(runs_a.load(Ordering::SeqCst), 1, "sub-task a ran again");
+    assert_eq!(runs_b.load(Ordering::SeqCst), 1, "sub-task b ran again");
+    let r = resumed.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(r, vec![None, Some(b"after-b".to_vec())]);
+    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    assert_eq!(detail.status, RunStatus::Completed);
+    assert_eq!(detail.steps[0].attempts, 2);
+    assert_eq!(detail.steps[0].failures.len(), 1);
+    // Dropped once the step completed.
+    assert_eq!(detail.steps[0].checkpoint, None);
+    assert!(detail.steps[0].subtasks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_checkpoints_and_subtasks_survive_compaction_and_a_restart() -> R {
+    let dir = TempDir::new("mon-restate");
+    let run = {
+        let engine = Engine::builder().inline().dir(dir.path()).build()?;
+        engine.handler("work", |ctx| {
+            ctx.subtask("charge", |_| Ok(b"receipt-1".to_vec()))?;
+            ctx.checkpoint(b"half")?;
+            Err(StepError::retry_after(Duration::from_secs(3600), "wait"))
+        })?;
+        one_step(&engine, Step::new("work"))?;
+        let run = run_of(&engine.emit("job.run", b"")?)?;
+        engine.run_until_idle()?;
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(5))?;
+        run
+    };
+    let engine = Engine::builder().inline().dir(dir.path()).build()?;
+    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    assert_eq!(detail.steps[0].checkpoint, Some(1));
+    assert_eq!(detail.steps[0].subtasks, vec!["charge".to_owned()]);
+    assert!(matches!(detail.steps[0].state, StepStatus::Retrying { .. }));
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_frozen_worker_is_fenced_replaced_and_its_step_resumes() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let charged = Arc::new(AtomicU32::new(0));
+    let completions = Arc::new(AtomicU32::new(0));
+    let late = Arc::new(Mutex::new(None));
+    let (g, c, done, l) = (
+        Arc::clone(&gate),
+        Arc::clone(&charged),
+        Arc::clone(&completions),
+        Arc::clone(&late),
+    );
+    engine.handler("work", move |ctx| {
+        ctx.subtask("charge", |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(b"r".to_vec())
+        })?;
+        if ctx.resume().is_none() {
+            ctx.checkpoint(b"charged")?;
+            freeze(&g);
+            // Back from the freeze: the monitor took the task away.
+            *l.lock().map_err(|_| StepError::permanent("poisoned"))? = Some((
+                ctx.is_fenced(),
+                ctx.heartbeat().err(),
+                ctx.checkpoint(b"x").err(),
+            ));
+            return Ok(());
+        }
+        done.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work").heartbeat_timeout(Duration::from_millis(150)),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::Frozen]);
+    assert_eq!(charged.load(Ordering::SeqCst), 1, "the sub-task ran again");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    let snap = engine.monitor().snapshot();
+    assert_eq!(snap.zombies, 1);
+    assert_eq!(snap.stuck().len(), 1);
+    assert_eq!(snap.stuck()[0].verdict, Verdict::Frozen);
+    assert!(!snap.stuck()[0].dead_lettered);
+    assert!(
+        snap.retired
+            .iter()
+            .any(|w| w.verdict == Verdict::Frozen && Some(w.worker) == snap.stuck()[0].worker)
+    );
+    assert_eq!(
+        snap.workers
+            .iter()
+            .filter(|w| w.state != WorkerState::Abandoned)
+            .count(),
+        2,
+        "a replacement started"
+    );
+    // The frozen worker wakes up: everything it does is refused.
+    gate.store(true, Ordering::Release);
+    wait_for("the abandoned worker to end", || {
+        engine.monitor().snapshot().zombies == 0
+    })?;
+    let l = late.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        l,
+        Some((true, Some(CtxError::Fenced), Some(CtxError::Fenced)))
+    );
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    let report = engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(report.abandoned_workers, 0);
+    Ok(())
+}
+
+#[test]
+fn test_a_stalled_task_is_fenced_and_returns_on_the_fence() -> R {
+    let engine = fast(2).build()?;
+    let attempts = Arc::new(AtomicU32::new(0));
+    let a = Arc::clone(&attempts);
+    engine.handler("work", move |ctx| {
+        if a.fetch_add(1, Ordering::SeqCst) == 0 {
+            ctx.progress(1)?;
+            // Heartbeats keep coming; progress does not move.
+            loop {
+                std::thread::sleep(5 * MS);
+                ctx.progress(1)?;
+            }
+        }
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work").stall_timeout(Duration::from_millis(150)),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::Stalled]);
+    // The stalled handler saw the fence and returned: no zombie stays.
+    wait_for("the abandoned worker to end", || {
+        engine.monitor().snapshot().zombies == 0
+    })?;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_task_past_its_timeout_is_fenced_even_while_it_heartbeats() -> R {
+    let engine = fast(2).build()?;
+    let attempts = Arc::new(AtomicU32::new(0));
+    let a = Arc::clone(&attempts);
+    engine.handler("work", move |ctx| {
+        if a.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut n = 0;
+            loop {
+                n += 1;
+                std::thread::sleep(5 * MS);
+                ctx.progress(n)?;
+            }
+        }
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work").timeout(Duration::from_millis(200)),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::TimedOut]);
+    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    // A replacement is not an attempt.
+    assert_eq!(detail.steps[0].attempts, 1);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_worker_that_crashes_outside_its_handler_is_replaced() -> R {
+    let engine = fast(2).build()?;
+    let ran = Arc::new(AtomicU32::new(0));
+    let r = Arc::clone(&ran);
+    engine.handler("work", move |_| {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("work"))?;
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::Crashed]);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    wait_for("the pool to be whole again", || {
+        let snap = engine.monitor().snapshot();
+        snap.workers.len() == 2 && snap.retired.iter().any(|w| w.verdict == Verdict::Crashed)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_task_no_worker_holds_is_found_lost_and_dispatched_again() -> R {
+    let engine = fast(2).build()?;
+    let ran = Arc::new(AtomicU32::new(0));
+    let r = Arc::clone(&ran);
+    engine.handler("work", move |_| {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("work"))?;
+    engine
+        .inner()
+        .mon
+        .faults
+        .lose
+        .store(true, Ordering::Release);
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::Lost]);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    let stuck = engine.monitor().snapshot().stuck;
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stuck[0].worker, None);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_worker_whose_failures_succeed_elsewhere_is_retired_as_misbehaving() -> R {
+    let engine = fast(3).build()?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    engine.handler("work", |_| {
+        // Worker 1 is broken (a poisoned thread-local, say): it fails
+        // everything; the others succeed.
+        if std::thread::current().name() == Some("events-io-worker-1") {
+            return Err(StepError::retry("broken worker"));
+        }
+        // Slow enough that every worker takes tasks.
+        std::thread::sleep(2 * MS);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work").retries(Retry::attempts(100).backoff(Duration::ZERO, Duration::ZERO)),
+    )?;
+    let mut runs = Vec::new();
+    for _ in 0..60 {
+        runs.push(run_of(&engine.emit("job.run", b"")?)?);
+    }
+    wait_for("every run to complete", || {
+        runs.iter()
+            .all(|r| status(&engine, *r) == Some(RunStatus::Completed))
+    })?;
+    let snap = engine.monitor().snapshot();
+    let retired: Vec<&RetiredWorker> = snap
+        .retired
+        .iter()
+        .filter(|w| w.verdict == Verdict::Misbehaving)
+        .collect();
+    assert_eq!(retired.len(), 1, "{:?}", snap.retired);
+    assert_eq!(retired[0].worker, 1);
+    assert!(snap.workers.iter().all(|w| w.worker != 1));
+    assert_eq!(snap.workers.len(), 3);
+    let events: Vec<MonitorEvent> = rx.try_iter().collect();
+    assert!(events.contains(&MonitorEvent::WorkerRetired {
+        worker: 1,
+        verdict: Verdict::Misbehaving
+    }));
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .heartbeat_timeout(Duration::from_millis(100))
+            .max_replacements(1),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to be dead-lettered", || {
+        status(&engine, run) == Some(RunStatus::DeadLettered)
+    })?;
+    assert_eq!(
+        verdicts(&engine, run),
+        vec![Verdict::Frozen, Verdict::Frozen]
+    );
+    let dead = engine.dead_letters().list();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].step, "work");
+    assert!(dead[0].reason.contains("poison task"), "{}", dead[0].reason);
+    assert!(
+        dead[0].reason.contains("frozen, frozen"),
+        "{}",
+        dead[0].reason
+    );
+    let snap = engine.monitor().snapshot();
+    assert_eq!(snap.stuck().len(), 2);
+    assert!(snap.stuck()[1].dead_lettered);
+    gate.store(true, Ordering::Release);
+    wait_for("the abandoned workers to end", || {
+        engine.monitor().snapshot().zombies == 0
+    })?;
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    // A replay starts a new series: its verdicts are kept, its count is not.
+    gate.store(true, Ordering::Release);
+    engine.dead_letters().replay(run)?;
+    wait_for("the replayed run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_past_the_zombie_cap_a_fenced_step_is_dead_lettered_not_replaced() -> R {
+    let engine = fast(3).zombie_cap(1).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .heartbeat_timeout(Duration::from_millis(100))
+            .max_replacements(10),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to be dead-lettered", || {
+        status(&engine, run) == Some(RunStatus::DeadLettered)
+    })?;
+    let dead = engine.dead_letters().list();
+    assert!(dead[0].reason.contains("zombie cap"), "{}", dead[0].reason);
+    assert_eq!(engine.monitor().snapshot().zombies, 2);
+    gate.store(true, Ordering::Release);
+    wait_for("the pool to be whole again", || {
+        let s = engine.monitor().snapshot();
+        s.zombies == 0
+            && s.workers
+                .iter()
+                .filter(|w| w.state != WorkerState::Abandoned)
+                .count()
+                == 3
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_the_watchdog_restarts_a_failed_monitor() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("stuck", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("stuck")
+            .on("stuck")
+            .step(Step::new("stuck").heartbeat_timeout(Duration::from_millis(100))),
+    )?;
+    engine
+        .inner()
+        .mon
+        .faults
+        .monitor
+        .store(true, Ordering::Release);
+    // The monitor fails at its next wake-up.
+    engine.inner().mon.wake.poke();
+    wait_for("the monitor to fail", || {
+        engine.inner().mon.ended.load(Ordering::Acquire)
+    })?;
+    // The next task taken restarts it, and the frozen task is found.
+    let run = run_of(&engine.emit("stuck", b"")?)?;
+    wait_for("the frozen task to be fenced", || {
+        !verdicts(&engine, run).is_empty()
+    })?;
+    assert_eq!(engine.monitor().snapshot().monitor_restarts, 1);
+    gate.store(true, Ordering::Release);
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_watch_pushes_events_in_order_and_stops_when_dropped() -> R {
+    let engine = Engine::builder().inline().build()?;
+    engine.handler("one", |ctx| {
+        ctx.set_output(b"x")?;
+        Ok(())
+    })?;
+    engine.handler("two", |ctx| {
+        if ctx.attempt() == 1 {
+            return Err(StepError::retry("again"));
+        }
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("one")).step(
+        Step::new("two").retries(Retry::attempts(2).backoff(Duration::ZERO, Duration::ZERO)),
+    ))?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    let watch = engine.monitor().watch(move |e: &MonitorEvent| {
+        if let Ok(mut s) = s.lock() {
+            s.push(e.clone());
+        }
+    });
+    let run = run_of(&engine.emit("go", b"")?)?;
+    engine.run_until_idle()?;
+    wait_for("the run's events", || {
+        seen.lock().is_ok_and(|s| {
+            s.iter()
+                .any(|e| matches!(e, MonitorEvent::RunFinished { .. }))
+        })
+    })?;
+    let kinds: Vec<&'static str> = seen
+        .lock()
+        .map_err(|_| "poisoned")?
+        .iter()
+        .map(|e| match e {
+            MonitorEvent::RunStarted { run: r, .. } if *r == run => "run",
+            MonitorEvent::StepStarted { .. } => "start",
+            MonitorEvent::StepCompleted { .. } => "done",
+            MonitorEvent::StepFailed { .. } => "fail",
+            MonitorEvent::RunFinished {
+                status: RunStatus::Completed,
+                ..
+            } => "finished",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "run", "start", "done", "start", "fail", "start", "done", "finished"
+        ]
+    );
+    drop(watch);
+    let before = seen.lock().map_err(|_| "poisoned")?.len();
+    engine.emit("go", b"")?;
+    engine.run_until_idle()?;
+    std::thread::sleep(50 * MS);
+    assert_eq!(seen.lock().map_err(|_| "poisoned")?.len(), before);
+    Ok(())
+}
+
+#[test]
+fn test_snapshot_counts_latency_and_writes_json() -> R {
+    let engine = Engine::builder().inline().build()?;
+    engine.handler("a", |_| Ok(()))?;
+    engine.handler("b", |_| Err(StepError::permanent("no")))?;
+    engine.pipeline(Pipeline::new("ok").on("ok").step(Step::new("a")))?;
+    engine.pipeline(Pipeline::new("bad").on("bad").step(Step::new("b")))?;
+    for _ in 0..10 {
+        engine.emit("ok", b"")?;
+    }
+    engine.emit("bad", b"")?;
+    engine.emit("ok", b"")?;
+    // One left in flight.
+    let snap = engine.monitor().snapshot();
+    assert_eq!(snap.live_runs, 12);
+    engine.run_until_idle()?;
+    let snap = engine.monitor().snapshot();
+    assert_eq!(snap.live_runs, 0);
+    assert_eq!(snap.dead_letters, 1);
+    let ok = snap
+        .pipelines
+        .iter()
+        .find(|p| p.pipeline == "ok")
+        .ok_or("no ok")?;
+    assert_eq!(ok.completed_kept, 11);
+    let bad = snap
+        .pipelines
+        .iter()
+        .find(|p| p.pipeline == "bad")
+        .ok_or("no bad")?;
+    assert_eq!(bad.dead, 1);
+    let lat = snap
+        .latency
+        .iter()
+        .find(|l| l.pipeline == "ok")
+        .ok_or("no latency")?;
+    assert_eq!(lat.count, 11);
+    assert!(lat.p50_us <= lat.p99_us && lat.p99_us <= lat.max_us);
+    assert_eq!(snap.health[0].component, "ledger");
+    assert_eq!(snap.health[0].health, Health::Ok);
+    let mut json = Vec::new();
+    snap.write_json(&mut json)?;
+    let json = String::from_utf8(json)?;
+    assert!(json.starts_with('{') && json.ends_with('}'));
+    assert!(json.contains("\"dead_letters\":1"));
+    assert!(json.contains("\"pipeline\":\"bad\""));
+    assert!(json.contains("\"health\":[{\"component\":\"ledger\""));
+    assert_eq!(json.matches('{').count(), json.matches('}').count());
+    assert!(!json.contains(",,") && !json.contains("[,") && !json.contains("{,"));
+    Ok(())
+}
+
+#[test]
+fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
+    let dir = TempDir::new("mon-history");
+    let mut runs = Vec::new();
+    {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .history(SHARDS) // one per shard
+            .build()?;
+        engine.handler("a", |_| Ok(()))?;
+        engine.pipeline(Pipeline::new("p").on("go").step(Step::new("a")))?;
+        for _ in 0..200 {
+            runs.push(run_of(&engine.emit("go", b"payload")?)?);
+            engine.run_until_idle()?;
+        }
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(5))?;
+    }
+    let engine = Engine::builder()
+        .inline()
+        .dir(dir.path())
+        .history(SHARDS)
+        .build()?;
+    let kept: Vec<RunId> = runs
+        .iter()
+        .copied()
+        .filter(|r| engine.monitor().run(*r).is_some())
+        .collect();
+    assert!(!kept.is_empty() && kept.len() <= SHARDS, "{}", kept.len());
+    // The newest run of each shard is kept.
+    let last = *runs.last().ok_or("no runs")?;
+    let detail = engine.monitor().run(last).ok_or("the newest run is gone")?;
+    assert_eq!(detail.status, RunStatus::Completed);
+    assert_eq!(detail.topic, "go");
+    assert!(detail.steps[0].done_ms.is_some());
+    engine.shutdown(Duration::from_secs(5))?;
+
+    // A short retention drops them at the next open.
+    let engine = Engine::builder()
+        .inline()
+        .dir(dir.path())
+        .retention(Duration::ZERO)
+        .build()?;
+    std::thread::sleep(5 * MS);
+    engine.inner().compact()?;
+    assert!(engine.monitor().run(last).is_none());
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_subtask_recorded_first_by_another_worker_wins() -> R {
+    // A sub-task a fenced worker recorded is kept, and the worker that
+    // replaced it gets that output, not its own.
+    let engine = Engine::builder().inline().build()?;
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    engine.handler("work", move |ctx| {
+        let o = ctx.subtask("pick", |_| Ok(b"mine".to_vec()))?;
+        g.lock()
+            .map_err(|_| StepError::permanent("poisoned"))?
+            .push(o);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("work"))?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    let inner = engine.inner();
+    let task = inner.queue.try_pop().ok_or("no task")?;
+    // Recorded after this task was dispatched, so the task does not carry
+    // it: the record under the shard lock decides.
+    inner
+        .subtask_done(&task, "pick", b"theirs".to_vec())
+        .map_err(|e| e.to_string())?;
+    inner.run_inline(&task);
+    assert_eq!(
+        *got.lock().map_err(|_| "poisoned")?,
+        vec![b"theirs".to_vec()]
+    );
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    Ok(())
+}

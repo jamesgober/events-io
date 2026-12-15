@@ -65,9 +65,26 @@ impl<T> Queue<T> {
     /// Takes the next task, waiting for one; `None` once stopped. Every task
     /// taken counts as active until [`done`](Self::done).
     pub(crate) fn pop(&self) -> Option<T> {
+        self.pop_unless(|| false)
+    }
+
+    /// As [`pop`](Self::pop), but returns `None` without taking a task once
+    /// `leave` is true (checked on each wake-up; see [`wake_all`]). A
+    /// wake-up meant for a task is passed on to another waiter.
+    ///
+    /// [`wake_all`]: Self::wake_all
+    pub(crate) fn pop_unless(&self, leave: impl Fn() -> bool) -> Option<T> {
         let mut st = lock(&self.state);
         loop {
             if st.stopped {
+                return None;
+            }
+            if leave() {
+                let pass = !st.items.is_empty();
+                drop(st);
+                if pass {
+                    self.ready.notify_one();
+                }
                 return None;
             }
             if let Some(item) = st.items.pop_front() {
@@ -76,6 +93,12 @@ impl<T> Queue<T> {
             }
             st = self.ready.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Wakes every waiting worker, so one told to leave sees it.
+    pub(crate) fn wake_all(&self) {
+        let _st = lock(&self.state);
+        self.ready.notify_all();
     }
 
     /// Marks a task taken by `pop` as finished.
@@ -145,9 +168,15 @@ impl<T> Queue<T> {
         st.active
     }
 
-    #[cfg(all(test, not(events_io_loom)))]
     pub(crate) fn len(&self) -> usize {
         lock(&self.state).items.len()
+    }
+
+    /// Visits every queued task (not the ones taken).
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&T)) {
+        for t in &lock(&self.state).items {
+            f(t);
+        }
     }
 }
 
@@ -282,6 +311,33 @@ mod loom_tests {
 
     fn rid(n: u8) -> RunId {
         RunId::from_bytes([n; 16])
+    }
+
+    /// A worker told to leave never takes a task, and a wake-up it receives
+    /// for a task is passed on: the worker that stays gets the task.
+    #[test]
+    fn loom_a_leaving_worker_passes_its_wake_up_on() {
+        use loom::sync::atomic::{AtomicBool, Ordering};
+        loom::model(|| {
+            let q = Arc::new(Queue::new());
+            let leave = Arc::new(AtomicBool::new(false));
+            let (q1, l1) = (Arc::clone(&q), Arc::clone(&leave));
+            let leaving = thread::spawn(move || q1.pop_unless(|| l1.load(Ordering::Acquire)));
+            let q2 = Arc::clone(&q);
+            let staying = thread::spawn(move || q2.pop());
+            // Told to leave but not yet woken: the push's one wake-up may
+            // reach the leaving worker, which must pass it on, or the
+            // staying worker never gets the task (a deadlock in the model).
+            leave.store(true, Ordering::Release);
+            q.push(7u8);
+            assert_eq!(staying.join().ok(), Some(Some(7)));
+            q.wake_all();
+            assert_eq!(
+                leaving.join().ok(),
+                Some(None),
+                "a leaving worker took a task"
+            );
+        });
     }
 
     #[test]

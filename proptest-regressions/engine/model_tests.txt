@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b79b72823ab46182897551640011106010dbbf21a12a2e61e8c872f59b8023ae # shrinks to ops = [Emit { topic: 1, payload: [105], key: None }, Emit { topic: 1, payload: [10], key: None }, Emit { topic: 0, payload: [5, 87], key: None }, Step, Step, Step, Step, Fence(0), Fence(0), Step, Discard(0), Emit { topic: 0, payload: [0], key: None }]
+cc f6739d4eeb7435f3bda161ee2ea39fa1853df71820d3042ea12efaf4a0a7e904 # shrinks to ops = [Emit { topic: 0, payload: [23, 41, 152], key: None }, Idle, Compact]
+cc aa4cfd1a0737d1581c6becda03dd7c294e90f95444fc026b7d17696ca1c331b3 # shrinks to ops = [Emit { topic: 1, payload: [89, 231, 245], key: None }, Fence(250), Fence(144), Fence(219), Compact, Step, Step, Step, Step, Step, Reopen, Compact, Idle, Emit { topic: 1, payload: [20], key: Some(1) }, Fence(70), Discard(230), Emit { topic: 1, payload: [150, 79], key: Some(0) }]
+cc ce531ed100af443526a43b49bfcd37219a8f8f48171ca9b4a9876afac869fced # shrinks to ops = [Emit { topic: 0, payload: [46], key: None }, Emit { topic: 0, payload: [33], key: Some(0) }, Step, Fence(225), Emit { topic: 1, payload: [166, 190, 25], key: None }, Step, Step, Emit { topic: 0, payload: [56], key: Some(1) }, Step, Compact, Emit { topic: 3, payload: [108, 138], key: Some(2) }, Fence(46), Emit { topic: 0, payload: [215, 73], key: None }, Fence(116), Emit { topic: 2, payload: [215, 148], key: None }, Discard(209), Step, Compact, Fence(67), Compact, Reopen]

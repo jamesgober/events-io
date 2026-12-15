@@ -434,6 +434,15 @@ pub enum CtxError {
         /// The limit.
         limit: usize,
     },
+    /// The task monitor took this task away from its worker (it was frozen,
+    /// stalled, timed out, or lost): another worker runs the step now, and
+    /// this one's result is refused. Return from the handler.
+    Fenced,
+    /// The ledger could not record a checkpoint or sub-task.
+    Ledger {
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 impl fmt::Display for CtxError {
@@ -448,6 +457,10 @@ impl fmt::Display for CtxError {
             Self::TooManyEmits { limit } => {
                 write!(f, "a step may send at most {limit} follow-up events")
             }
+            Self::Fenced => f.write_str(
+                "the task monitor took this task away; another worker runs the step now",
+            ),
+            Self::Ledger { reason } => write!(f, "the ledger could not record it: {reason}"),
         }
     }
 }

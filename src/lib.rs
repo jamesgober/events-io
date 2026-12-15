@@ -16,12 +16,15 @@
 //!
 //! ## Status
 //!
-//! `0.1.0` is the foundation: the identifiers ([`RunId`], [`EventId`],
-//! [`Token`], [`IdempotencyKey`]), the error types, and the ledger the engine
-//! is built on (internal: its record format, epochs, single-writer lock,
-//! recovery and compaction, crash-tested with the outage kit). The engine,
-//! pipelines and task monitor follow from `0.2.0`; the design is in
-//! `dev/PLAN.md` and the API draft in `docs/API.md` (both in the
+//! `0.3.0` adds the task monitor to the local engine: leases and heartbeats
+//! ([`Ctx::heartbeat`], [`Ctx::progress`]), durable checkpoints and
+//! sub-tasks ([`Ctx::checkpoint`], [`Ctx::resume`], [`Ctx::subtask`]),
+//! health scans with [`Verdict`]s, fencing, worker replacement and resume,
+//! step timeouts, and the monitoring API ([`Monitor`]) with a push-based
+//! [`Monitor::watch`]. The engine ([`Engine`]: emit, pipelines in code,
+//! retries, the outbox, dedupe keys, dead letters) came in `0.2.0`, on the
+//! ledger from `0.1.0`. The design is in `dev/PLAN.md`, the API in
+//! `docs/API.md` and how it is built in `docs/ARCHITECTURE.md` (all in the
 //! [repository](https://github.com/jamesgober/events-io)).
 
 #![doc(html_root_url = "https://docs.rs/events-io")]
@@ -38,9 +41,12 @@ mod pipeline;
 mod topic;
 
 pub use engine::{
-    Builder, Ctx, DeadLetter, DeadLetters, EmitBuilder, Emitted, Engine, MAX_EMIT_BYTES, MAX_EMITS,
-    MAX_HEADER_VALUE, MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, PipelineVersion,
-    ShutdownReport, StepError,
+    AttemptFailure, Builder, ComponentHealth, Ctx, DeadLetter, DeadLetters, EmitBuilder, Emitted,
+    Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_HEADER_VALUE,
+    MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, MAX_SUBTASK_BYTES, MAX_SUBTASKS,
+    Monitor, MonitorEvent, MonitorSink, PipelineRuns, PipelineVersion, RetiredWorker, RunDetail,
+    RunStatus, ShutdownReport, Snapshot, StepDetail, StepError, StepLatency, StepStatus, Stuck,
+    TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
 };
 pub use error::{
     CtxError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
@@ -48,7 +54,8 @@ pub use error::{
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{
-    MAX_ATTEMPTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
+    MAX_ATTEMPTS, MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry,
+    Step,
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under

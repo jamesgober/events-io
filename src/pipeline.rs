@@ -19,6 +19,20 @@ pub const MAX_ATTEMPTS: u32 = 100;
 pub const NAME_MAX: usize = 128;
 /// The longest backoff a retry policy may name: 365 days.
 const BACKOFF_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+/// The most worker replacements a step may be allowed before it is a poison
+/// task.
+pub const MAX_REPLACEMENTS: u32 = 100;
+/// The longest step timeout, heartbeat timeout or stall timeout: 365 days.
+const WATCH_MAX: Duration = BACKOFF_MAX;
+
+/// The default step timeout: 5 minutes.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The default heartbeat timeout: 15 seconds.
+const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
+/// The default stall timeout: 60 seconds.
+const DEFAULT_STALL: Duration = Duration::from_secs(60);
+/// The default number of worker replacements before a poison task.
+const DEFAULT_REPLACEMENTS: u32 = 3;
 
 /// Checks a pipeline, step or handler name: 1 to 128 bytes of ASCII letters,
 /// digits and `_ . - : * #`.
@@ -147,21 +161,32 @@ impl Retry {
 /// pipeline, and on each step. The most specific one wins: a step's own
 /// setting, then its pipeline's policy, then the engine's, then the default.
 ///
-/// In this release a policy holds the retry policy; the task monitor adds
-/// timeouts and heartbeat limits in `0.3.0`.
+/// | Setting | Default |
+/// |---|---|
+/// | [`retries`](Self::retries) | 5 attempts, 1 s to 10 min, full jitter |
+/// | [`timeout`](Self::timeout) | 5 min |
+/// | [`heartbeat_timeout`](Self::heartbeat_timeout) | 15 s |
+/// | [`stall_timeout`](Self::stall_timeout) | 60 s |
+/// | [`max_replacements`](Self::max_replacements) | 3 |
 ///
 /// # Examples
 ///
 /// ```
+/// use std::time::Duration;
 /// use events_io::{Policy, Retry};
 ///
-/// let p = Policy::new().retries(Retry::attempts(10));
+/// let p = Policy::new().retries(Retry::attempts(10)).timeout(Duration::from_secs(30));
 /// assert_eq!(p.retry().map(|r| r.max_attempts()), Some(10));
+/// assert_eq!(p.step_timeout(), Some(Duration::from_secs(30)));
 /// assert_eq!(Policy::new().retry(), None);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Policy {
     retries: Option<Retry>,
+    timeout: Option<Duration>,
+    heartbeat: Option<Duration>,
+    stall: Option<Duration>,
+    replacements: Option<u32>,
 }
 
 impl Policy {
@@ -203,6 +228,181 @@ impl Policy {
     pub const fn retry(&self) -> Option<Retry> {
         self.retries
     }
+
+    /// Sets how long one attempt of a step may run, from the moment a worker
+    /// takes it. Past it the monitor fences the attempt with the verdict
+    /// `TimedOut`, retires the worker, and starts the step again from its
+    /// last checkpoint. Up to 365 days.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let p = events_io::Policy::new().timeout(Duration::from_secs(120));
+    /// assert_eq!(p.step_timeout(), Some(Duration::from_secs(120)));
+    /// ```
+    #[must_use]
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self
+    }
+
+    /// The step timeout this level sets, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(events_io::Policy::new().step_timeout().is_none());
+    /// ```
+    #[must_use]
+    pub const fn step_timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Sets how long a running step may go without a heartbeat
+    /// ([`Ctx::heartbeat`](crate::Ctx::heartbeat), `progress` or
+    /// `checkpoint`) before the monitor scans its worker. A step that runs
+    /// longer than this must heartbeat. Up to 365 days.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let p = events_io::Policy::new().heartbeat_timeout(Duration::from_secs(5));
+    /// assert_eq!(p.heartbeat(), Some(Duration::from_secs(5)));
+    /// ```
+    #[must_use]
+    pub fn heartbeat_timeout(mut self, d: Duration) -> Self {
+        self.heartbeat = Some(d);
+        self
+    }
+
+    /// The heartbeat timeout this level sets, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(events_io::Policy::new().heartbeat().is_none());
+    /// ```
+    #[must_use]
+    pub const fn heartbeat(&self) -> Option<Duration> {
+        self.heartbeat
+    }
+
+    /// Sets how long a step that reports progress
+    /// ([`Ctx::progress`](crate::Ctx::progress) or `checkpoint`) may keep
+    /// heartbeating without its progress moving, before the monitor calls it
+    /// stalled. A step that never reports progress is never stalled. Up to
+    /// 365 days.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let p = events_io::Policy::new().stall_timeout(Duration::from_secs(90));
+    /// assert_eq!(p.stall(), Some(Duration::from_secs(90)));
+    /// ```
+    #[must_use]
+    pub fn stall_timeout(mut self, d: Duration) -> Self {
+        self.stall = Some(d);
+        self
+    }
+
+    /// The stall timeout this level sets, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(events_io::Policy::new().stall().is_none());
+    /// ```
+    #[must_use]
+    pub const fn stall(&self) -> Option<Duration> {
+        self.stall
+    }
+
+    /// Sets how many times a step's worker may be replaced (its task fenced
+    /// and given to another worker) within one attempt series. One verdict
+    /// more makes it a poison task: its run goes to the dead-letter queue
+    /// with every verdict, instead of breaking more workers. 0 to 100; 0
+    /// sends the run to the dead-letter queue at the first verdict.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Policy::new().max_replacements(1);
+    /// assert_eq!(p.replacements(), Some(1));
+    /// ```
+    #[must_use]
+    pub fn max_replacements(mut self, n: u32) -> Self {
+        self.replacements = Some(n);
+        self
+    }
+
+    /// The replacement limit this level sets, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(events_io::Policy::new().replacements().is_none());
+    /// ```
+    #[must_use]
+    pub const fn replacements(&self) -> Option<u32> {
+        self.replacements
+    }
+
+    /// Fills every setting this policy leaves open from `outer`.
+    pub(crate) fn over(self, outer: &Policy) -> Policy {
+        Policy {
+            retries: self.retries.or(outer.retries),
+            timeout: self.timeout.or(outer.timeout),
+            heartbeat: self.heartbeat.or(outer.heartbeat),
+            stall: self.stall.or(outer.stall),
+            replacements: self.replacements.or(outer.replacements),
+        }
+    }
+
+    /// Resolves the monitor settings, with the defaults for what no level
+    /// sets.
+    fn watch(&self) -> Result<WatchSpec, &'static str> {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let heartbeat = self.heartbeat.unwrap_or(DEFAULT_HEARTBEAT);
+        let stall = self.stall.unwrap_or(DEFAULT_STALL);
+        for (d, zero, long) in [
+            (
+                timeout,
+                "the step timeout is zero",
+                "the step timeout is over 365 days",
+            ),
+            (
+                heartbeat,
+                "the heartbeat timeout is zero",
+                "the heartbeat timeout is over 365 days",
+            ),
+            (
+                stall,
+                "the stall timeout is zero",
+                "the stall timeout is over 365 days",
+            ),
+        ] {
+            if d.is_zero() {
+                return Err(zero);
+            }
+            if d > WATCH_MAX {
+                return Err(long);
+            }
+        }
+        let replacements = self.replacements.unwrap_or(DEFAULT_REPLACEMENTS);
+        if replacements > MAX_REPLACEMENTS {
+            return Err("max replacements must be at most 100");
+        }
+        Ok(WatchSpec {
+            timeout_ms: ms(timeout).max(1),
+            heartbeat_ms: ms(heartbeat).max(1),
+            stall_ms: ms(stall).max(1),
+            replacements,
+        })
+    }
 }
 
 /// One step of a pipeline: what runs it, and what it comes after.
@@ -221,7 +421,7 @@ pub struct Step {
     handler: Option<String>,
     after: Vec<String>,
     input: Option<String>,
-    retries: Option<Retry>,
+    policy: Policy,
 }
 
 impl Step {
@@ -240,7 +440,7 @@ impl Step {
             handler: None,
             after: Vec::new(),
             input: None,
-            retries: None,
+            policy: Policy::new(),
         }
     }
 
@@ -311,7 +511,67 @@ impl Step {
     /// ```
     #[must_use]
     pub fn retries(mut self, retry: Retry) -> Self {
-        self.retries = Some(retry);
+        self.policy = self.policy.retries(retry);
+        self
+    }
+
+    /// This step's timeout ([`Policy::timeout`]), over its pipeline's and
+    /// the engine's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let s = events_io::Step::new("probe").timeout(Duration::from_secs(10));
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.timeout(d);
+        self
+    }
+
+    /// This step's heartbeat timeout ([`Policy::heartbeat_timeout`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let s = events_io::Step::new("encode").heartbeat_timeout(Duration::from_secs(30));
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn heartbeat_timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.heartbeat_timeout(d);
+        self
+    }
+
+    /// This step's stall timeout ([`Policy::stall_timeout`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let s = events_io::Step::new("encode").stall_timeout(Duration::from_secs(300));
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn stall_timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.stall_timeout(d);
+        self
+    }
+
+    /// This step's replacement limit ([`Policy::max_replacements`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let s = events_io::Step::new("encode").max_replacements(1);
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn max_replacements(mut self, n: u32) -> Self {
+        self.policy = self.policy.max_replacements(n);
         self
     }
 }
@@ -508,16 +768,17 @@ impl Pipeline {
                     None => return Err(DefineError::UnknownStep { name: n.clone() }),
                 },
             };
-            let retry = s
+            let policy = s.policy.over(&self.policy).over(engine);
+            let invalid = |reason| DefineError::InvalidPolicy {
+                step: s.name.clone(),
+                reason,
+            };
+            let retry = policy
                 .retries
-                .or(self.policy.retries)
-                .or(engine.retries)
                 .unwrap_or_default()
                 .check()
-                .map_err(|reason| DefineError::InvalidPolicy {
-                    step: s.name.clone(),
-                    reason,
-                })?;
+                .map_err(invalid)?;
+            let watch = policy.watch().map_err(invalid)?;
             steps.push(StepSpec {
                 name: s.name.as_str().into(),
                 handler: handler.into(),
@@ -525,6 +786,7 @@ impl Pipeline {
                 dependents: Box::new([]),
                 input,
                 retry,
+                watch,
             });
         }
         let spec = Spec::assemble(self.name.as_str().into(), triggers, steps)
@@ -562,6 +824,28 @@ impl RetrySpec {
     }
 }
 
+/// The monitor's settings for one step, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WatchSpec {
+    pub(crate) timeout_ms: u64,
+    pub(crate) heartbeat_ms: u64,
+    pub(crate) stall_ms: u64,
+    pub(crate) replacements: u32,
+}
+
+impl Default for WatchSpec {
+    /// What a step recorded by 0.2.0 (spec format 1) runs with.
+    fn default() -> Self {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            timeout_ms: ms(DEFAULT_TIMEOUT),
+            heartbeat_ms: ms(DEFAULT_HEARTBEAT),
+            stall_ms: ms(DEFAULT_STALL),
+            replacements: DEFAULT_REPLACEMENTS,
+        }
+    }
+}
+
 /// One step of a resolved pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StepSpec {
@@ -574,6 +858,7 @@ pub(crate) struct StepSpec {
     /// The step whose output is this step's input; `None` for the payload.
     pub(crate) input: Option<u16>,
     pub(crate) retry: RetrySpec,
+    pub(crate) watch: WatchSpec,
 }
 
 /// A validated pipeline version, as the engine records and runs it.
@@ -584,8 +869,9 @@ pub(crate) struct Spec {
     pub(crate) steps: Box<[StepSpec]>,
 }
 
-/// The format byte of an encoded spec.
-const SPEC_FORMAT: u8 = 1;
+/// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
+/// settings; it still decodes, with the defaults.
+const SPEC_FORMAT: u8 = 2;
 
 impl Spec {
     /// Fills in the dependents and checks the graph is acyclic. On a cycle,
@@ -670,6 +956,10 @@ impl Spec {
             put_varint(&mut out, u64::from(s.retry.attempts));
             put_varint(&mut out, s.retry.min_ms);
             put_varint(&mut out, s.retry.max_ms);
+            put_varint(&mut out, s.watch.timeout_ms);
+            put_varint(&mut out, s.watch.heartbeat_ms);
+            put_varint(&mut out, s.watch.stall_ms);
+            put_varint(&mut out, u64::from(s.watch.replacements));
         }
         out
     }
@@ -684,7 +974,7 @@ impl Spec {
         }
         let mut r = Reader::new(bytes);
         let format = r.u8()?;
-        if format != SPEC_FORMAT {
+        if format != SPEC_FORMAT && format != 1 {
             return Err(DecodeError::Unsupported { version: format });
         }
         let n = r.count(MAX_TRIGGERS, 2, "too many triggers")?;
@@ -727,6 +1017,26 @@ impl Spec {
             if attempts == 0 || attempts > MAX_ATTEMPTS || min_ms > max_ms {
                 return Err(bad("retry policy out of range"));
             }
+            let watch = if format == 1 {
+                WatchSpec::default()
+            } else {
+                let watch_max = u64::try_from(WATCH_MAX.as_millis()).unwrap_or(u64::MAX);
+                let w = WatchSpec {
+                    timeout_ms: r.varint()?,
+                    heartbeat_ms: r.varint()?,
+                    stall_ms: r.varint()?,
+                    replacements: r.u32()?,
+                };
+                let ok = |v: u64| (1..=watch_max).contains(&v);
+                if !ok(w.timeout_ms)
+                    || !ok(w.heartbeat_ms)
+                    || !ok(w.stall_ms)
+                    || w.replacements > MAX_REPLACEMENTS
+                {
+                    return Err(bad("monitor settings out of range"));
+                }
+                w
+            };
             steps.push(StepSpec {
                 name: sname.into(),
                 handler: handler.into(),
@@ -738,6 +1048,7 @@ impl Spec {
                     min_ms,
                     max_ms,
                 },
+                watch,
             });
         }
         if !r.is_empty() {
@@ -761,8 +1072,13 @@ impl Spec {
     pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
         if let Ok(spec) = Self::decode("p", data) {
             let again = spec.encode();
-            if again != data {
+            // A format 1 spec encodes as the current format, with the
+            // defaults; it must decode back to the same spec.
+            if data.first() == Some(&SPEC_FORMAT) && again != data {
                 return Err("a decoded spec does not encode back to the same bytes".into());
+            }
+            if Self::decode("p", &again).ok().as_ref() != Some(&spec) {
+                return Err("a re-encoded spec decodes to a different spec".into());
             }
         }
         Ok(())
@@ -841,6 +1157,81 @@ mod tests {
     }
 
     #[test]
+    fn test_monitor_settings_resolve_per_setting_with_defaults() -> Result<(), DefineError> {
+        let secs = Duration::from_secs;
+        let engine = Policy::new()
+            .heartbeat_timeout(secs(20))
+            .retries(Retry::attempts(2));
+        let spec = Pipeline::new("p")
+            .on("x")
+            .policy(Policy::new().timeout(secs(30)).heartbeat_timeout(secs(25)))
+            .step(Step::new("a"))
+            .step(Step::new("b").stall_timeout(secs(5)).max_replacements(1))
+            .resolve(&engine, &all)?;
+        let a = spec.steps[0].watch;
+        assert_eq!(
+            (a.timeout_ms, a.heartbeat_ms, a.stall_ms, a.replacements),
+            (30_000, 25_000, 60_000, 3)
+        );
+        let b = spec.steps[1].watch;
+        assert_eq!(
+            (b.timeout_ms, b.heartbeat_ms, b.stall_ms, b.replacements),
+            (30_000, 25_000, 5_000, 1)
+        );
+        // Each setting on its own: the step's stall timeout does not drop
+        // the pipeline's step timeout or the engine's retries.
+        assert_eq!(spec.steps[1].retry.attempts, 2);
+        let d = resolve(&Pipeline::new("q").on("x").step(Step::new("a")))?;
+        assert_eq!(d.steps[0].watch, WatchSpec::default());
+        assert_eq!(WatchSpec::default().timeout_ms, 300_000);
+        assert_eq!(WatchSpec::default().heartbeat_ms, 15_000);
+        Ok(())
+    }
+
+    /// The 0.2.0 layout (spec format 1): no monitor settings.
+    fn encode_format_1(spec: &Spec) -> Vec<u8> {
+        let mut out = vec![1];
+        put_varint(&mut out, spec.triggers.len() as u64);
+        for t in &spec.triggers {
+            let _ = put_bytes(&mut out, t.as_str().as_bytes(), TOPIC_MAX, "");
+        }
+        put_varint(&mut out, spec.steps.len() as u64);
+        for s in spec.steps.iter() {
+            let _ = put_bytes(&mut out, s.name.as_bytes(), NAME_MAX, "");
+            let _ = put_bytes(&mut out, s.handler.as_bytes(), NAME_MAX, "");
+            put_varint(&mut out, s.deps.len() as u64);
+            for d in &s.deps {
+                put_varint(&mut out, u64::from(*d));
+            }
+            put_varint(&mut out, s.input.map_or(0, |i| u64::from(i) + 1));
+            put_varint(&mut out, u64::from(s.retry.attempts));
+            put_varint(&mut out, s.retry.min_ms);
+            put_varint(&mut out, s.retry.max_ms);
+        }
+        out
+    }
+
+    #[test]
+    fn test_a_spec_recorded_by_0_2_decodes_with_the_default_monitor_settings()
+    -> Result<(), DefineError> {
+        let spec = resolve(
+            &Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a").timeout(Duration::from_secs(9)))
+                .step(Step::new("b").after(["a"])),
+        )?;
+        let old = encode_format_1(&spec);
+        let back = Spec::decode("p", &old).map_err(|_| DefineError::NoSteps {
+            pipeline: String::new(),
+        })?;
+        assert!(back.steps.iter().all(|s| s.watch == WatchSpec::default()));
+        assert_eq!(back.steps[1].deps, spec.steps[1].deps);
+        assert_eq!(back.encode()[0], SPEC_FORMAT);
+        assert_eq!(Spec::fuzz_check(&old), Ok(()));
+        Ok(())
+    }
+
+    #[test]
     fn test_resolve_refuses_each_invalid_definition() {
         let base = || Pipeline::new("p").on("x");
         type Check = fn(&DefineError) -> bool;
@@ -900,6 +1291,22 @@ mod tests {
                     .step(Step::new("b"))
                     .step(Step::new("c").after(["a"]).input("b")),
                 |e| matches!(e, DefineError::InputNotBefore { .. }),
+            ),
+            (
+                base().step(Step::new("a").timeout(Duration::ZERO)),
+                |e| matches!(e, DefineError::InvalidPolicy { reason, .. } if reason.contains("zero")),
+            ),
+            (
+                base().step(Step::new("a").heartbeat_timeout(Duration::from_secs(400 * 86_400))),
+                |e| matches!(e, DefineError::InvalidPolicy { reason, .. } if reason.contains("365")),
+            ),
+            (
+                base().step(Step::new("a").stall_timeout(Duration::ZERO)),
+                |e| matches!(e, DefineError::InvalidPolicy { .. }),
+            ),
+            (
+                base().step(Step::new("a").max_replacements(MAX_REPLACEMENTS + 1)),
+                |e| matches!(e, DefineError::InvalidPolicy { .. }),
             ),
         ];
         for (p, want) in cases {

@@ -11,6 +11,61 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- The task monitor. One thread watches every worker's lease slot and sleeps
+  until the earliest deadline of the tasks in hand. Verdicts: `TimedOut`
+  (past the step's timeout), `Frozen` (no heartbeat), `Stalled` (progress
+  stopped moving), `Crashed` (the worker thread ended holding the task),
+  `Lost` (no worker holds a running step) and `Misbehaving` (a worker whose
+  failures succeed elsewhere). A verdict fences the task, abandons and
+  replaces a worker still inside its handler, and dispatches the step
+  again, resuming from its last checkpoint with its sub-tasks kept. A
+  replacement is not a retry attempt.
+- Poison tasks: past `max_replacements` verdicts in one attempt series the
+  run goes to the dead-letter queue with every verdict. A zombie cap bounds
+  abandoned threads.
+- `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`,
+  `is_fenced`. Checkpoints and sub-task results are durable before the call
+  returns, and survive retries, replacements, compaction and restarts.
+- Step timeouts and monitor settings in `Policy` and `Step` (`timeout`,
+  `heartbeat_timeout`, `stall_timeout`, `max_replacements`), resolved per
+  setting at engine, pipeline and step level.
+- `Builder`: `step_timeout`, `heartbeat_timeout`, `stall_timeout`,
+  `max_replacements`, `health_every`, `zombie_cap`, `retention`, `history`.
+- Component health (ledger, workers, acknowledger, monitor), checked while
+  work is in flight, and a watchdog that restarts a monitor thread that
+  ended or stopped.
+- `Engine::monitor()` and `Monitor`: `snapshot` (runs by pipeline, live
+  tasks, stuck tasks, workers, retired workers, ledger, health, per-step
+  latency), `run` (a run's attempts, failures, verdicts, checkpoint and
+  sub-tasks), `tasks` with `TaskFilter`, and `watch`, which pushes
+  `MonitorEvent`s to a closure or a channel as they happen.
+  `Snapshot::write_json` with no dependency.
+- Run history: completed runs are kept, without their payloads, for
+  `retention` and up to `history` runs, across compaction and restarts.
+- `ShutdownReport::abandoned_workers`; `CtxError::Fenced` and
+  `CtxError::Ledger`; `Verdict` is public; limits `MAX_CHECKPOINT`,
+  `MAX_SUBTASKS`, `MAX_SUBTASK_BYTES`, `MAX_REPLACEMENTS`.
+- Tests: fault tests that produce every verdict; the crash suite now covers
+  sub-tasks and checkpoints; the model test now fences tasks and checks that
+  no sub-task runs twice and every attempt resumes from the last
+  acknowledged checkpoint; loom models of the lease slot, the monitor's
+  wake-up and a retiring worker's queue hand-off.
+- `docs/ARCHITECTURE.md`; R-2 and R-3 in `benches/engine.rs`.
+
+### Changed
+
+- The pipeline spec format is 2: it records each step's monitor settings.
+  Ledgers written by 0.2.0 open with the defaults.
+- A task that no longer holds its step when a worker takes it (fenced while
+  queued, or its run discarded) is dropped without running its handler. In
+  0.2.0 it ran and its result was refused.
+- A worker that leaves the pool passes a pending wake-up on to another
+  worker.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

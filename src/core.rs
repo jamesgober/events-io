@@ -10,13 +10,19 @@
 //! harmless (D-018).
 
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, OnceLock},
 };
+
+/// One shared empty byte slice, for stripped runs.
+fn empty() -> Arc<[u8]> {
+    static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from(&[][..])))
+}
 
 use crate::{
     id::{EventId, RunId, Token},
-    ledger::entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
+    ledger::entry::{Entry, Header, Outbox, OutboxKind, RunEnd, Verdict},
     pipeline::Spec,
     topic::{ListIndex, TopicIndex},
 };
@@ -144,6 +150,20 @@ pub(crate) struct StepRun {
     pub(crate) output: Option<Arc<[u8]>>,
     pub(crate) done_at_ms: u64,
     pub(crate) outbox: Vec<OutItem>,
+    /// The last durable checkpoint: its sequence number and state. Kept
+    /// across attempts and replacements until the step completes.
+    pub(crate) checkpoint: Option<(u64, Arc<[u8]>)>,
+    /// Sub-tasks that finished, with their outputs, until the step
+    /// completes.
+    pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
+    /// Every scan verdict that took an attempt of this step away from its
+    /// worker.
+    pub(crate) fences: Vec<Verdict>,
+    /// Fences before this index belong to earlier attempt series.
+    pub(crate) fence_series: usize,
+    /// The workers that failed attempts of the current series, for the
+    /// monitor's misbehaving check. In memory only: not restated.
+    pub(crate) failed_on: Vec<u32>,
 }
 
 impl StepRun {
@@ -155,7 +175,25 @@ impl StepRun {
             output: None,
             done_at_ms: 0,
             outbox: Vec::new(),
+            checkpoint: None,
+            subtasks: Vec::new(),
+            fences: Vec::new(),
+            fence_series: 0,
+            failed_on: Vec::new(),
         }
+    }
+
+    /// Worker replacements in the current attempt series.
+    pub(crate) fn replacements(&self) -> u32 {
+        u32::try_from(self.fences.len() - self.fence_series).unwrap_or(u32::MAX)
+    }
+
+    /// The recorded output of sub-task `name`.
+    pub(crate) fn subtask(&self, name: &str) -> Option<&Arc<[u8]>> {
+        self.subtasks
+            .iter()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, o)| o)
     }
 
     /// The number of the next attempt in the current series (1 for the
@@ -238,6 +276,29 @@ impl Run {
     }
 
     /// Steps ready to dispatch.
+    /// Drops what a finished run kept for its later steps (outputs, the
+    /// event's payload and headers, follow-up bodies), keeping what the
+    /// monitor's run detail shows.
+    fn strip(&mut self) {
+        let e = &self.event;
+        self.event = Arc::new(Event {
+            id: e.id,
+            at_ms: e.at_ms,
+            topic: e.topic.clone(),
+            key: None,
+            headers: Box::new([]),
+            payload: empty(),
+        });
+        for st in self.steps.iter_mut() {
+            st.output = None;
+            st.checkpoint = None;
+            st.subtasks = Vec::new();
+            for o in &mut st.outbox {
+                o.body = empty();
+            }
+        }
+    }
+
     pub(crate) fn ready(&self) -> impl Iterator<Item = u16> + '_ {
         self.steps
             .iter()
@@ -251,12 +312,21 @@ impl Run {
         let outputs: usize = self
             .steps
             .iter()
-            .map(|s| s.output.as_ref().map_or(0, |o| o.len()) + s.failures.len() * 64)
+            .map(|s| {
+                s.output.as_ref().map_or(0, |o| o.len())
+                    + s.failures.len() * 64
+                    + s.fences.len() * 16
+                    + s.checkpoint.as_ref().map_or(0, |(_, c)| c.len())
+                    + s.subtasks
+                        .iter()
+                        .map(|(n, o)| n.len() + o.len())
+                        .sum::<usize>()
+            })
             .sum();
         self.event.weight() + outputs as u64 + 128
     }
 
-    fn step_mut(&mut self, step: u16) -> Option<&mut StepRun> {
+    pub(crate) fn step_mut(&mut self, step: u16) -> Option<&mut StepRun> {
         self.steps.get_mut(usize::from(step))
     }
 
@@ -274,9 +344,6 @@ impl Run {
                 event: self.event.id,
             },
         ];
-        // A run is restated as one unit, so its size is kept down: only the
-        // last failure of each step keeps its reason (the count is what the
-        // state needs), and an acknowledged follow-up keeps no body.
         // A run is restated as one unit, so its size is kept down: only the
         // last failure of each step keeps its reason (the count is what the
         // state needs), and an acknowledged follow-up keeps no body.
@@ -301,13 +368,28 @@ impl Run {
                 });
             }
         }
-        // Failures of earlier attempt series, then the replay that ended
-        // them, so the attempt count of the current series is kept.
-        let replayed = self.steps.iter().any(|s| s.series > 0);
+        // Fences carry no token: a restated step is never running.
+        fn fenced<'a>(out: &mut Vec<Entry<'a>>, run: RunId, i: usize, f: &[Verdict]) {
+            for v in f {
+                out.push(Entry::TaskFenced {
+                    run,
+                    step: u16::try_from(i).unwrap_or(u16::MAX),
+                    token: Token::from_u64(0),
+                    verdict: *v,
+                });
+            }
+        }
+        // Failures and fences of earlier attempt series, then the replay
+        // that ended them, so the counts of the current series are kept.
+        let replayed = self
+            .steps
+            .iter()
+            .any(|s| s.series > 0 || s.fence_series > 0);
         if replayed {
             for (i, s) in self.steps.iter().enumerate() {
                 let old = &s.failures[..s.series];
                 failed(&mut out, self.id, i, old, old);
+                fenced(&mut out, self.id, i, &s.fences[..s.fence_series]);
             }
             out.push(Entry::RunFinished {
                 run: self.id,
@@ -323,8 +405,28 @@ impl Run {
         for (i, s) in self.steps.iter().enumerate() {
             let from = if replayed { s.series } else { 0 };
             failed(&mut out, self.id, i, &s.failures, &s.failures[from..]);
+            let from = if replayed { s.fence_series } else { 0 };
+            fenced(&mut out, self.id, i, &s.fences[from..]);
+            let step = u16::try_from(i).unwrap_or(u16::MAX);
+            if let Some((seq, state)) = &s.checkpoint {
+                out.push(Entry::Checkpoint {
+                    run: self.id,
+                    step,
+                    token: Token::from_u64(0),
+                    seq: *seq,
+                    state,
+                });
+            }
+            for (name, output) in &s.subtasks {
+                out.push(Entry::SubtaskDone {
+                    run: self.id,
+                    step,
+                    token: Token::from_u64(0),
+                    name,
+                    output,
+                });
+            }
             if s.state == StepState::Done {
-                let step = u16::try_from(i).unwrap_or(u16::MAX);
                 out.push(Entry::StepCompleted {
                     run: self.id,
                     step,
@@ -377,11 +479,25 @@ impl Event {
     }
 }
 
+/// How many finished runs a shard keeps for the monitor's run detail, and
+/// for how long.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Keep {
+    pub(crate) runs: usize,
+    pub(crate) retention_ms: u64,
+}
+
 /// The runs whose ids fall in one shard.
 #[derive(Debug, Default)]
 pub(crate) struct Shard {
     pub(crate) live: HashMap<RunId, Run>,
     pub(crate) dead: HashMap<RunId, Run>,
+    /// Completed runs, oldest first, kept for the monitor's run detail up to
+    /// `keep`. Restated by a snapshot, so they survive a restart.
+    pub(crate) history: VecDeque<Run>,
+    /// The ids in `history`.
+    kept: HashSet<RunId>,
+    pub(crate) keep: Keep,
 }
 
 /// What applying one entry did to the counts the engine keeps.
@@ -394,12 +510,46 @@ pub(crate) struct Delta {
 }
 
 impl Shard {
+    pub(crate) fn new(keep: Keep) -> Self {
+        Self {
+            keep,
+            ..Self::default()
+        }
+    }
+
+    /// Finds a run, live, dead-lettered or kept in the history.
+    pub(crate) fn find(&self, id: &RunId) -> Option<&Run> {
+        self.run(id).or_else(|| {
+            if self.kept.contains(id) {
+                self.history.iter().rev().find(|r| r.id == *id)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Drops history past its count, and runs that finished more than the
+    /// retention before `now_ms`.
+    pub(crate) fn trim_history(&mut self, now_ms: u64) {
+        while self.history.len() > self.keep.runs
+            || self.history.front().is_some_and(|r| {
+                r.end
+                    .as_ref()
+                    .is_some_and(|e| now_ms.saturating_sub(e.at_ms) > self.keep.retention_ms)
+            })
+        {
+            if let Some(r) = self.history.pop_front() {
+                self.kept.remove(&r.id);
+            }
+        }
+    }
+
     /// Finds a run, live or dead.
     pub(crate) fn run(&self, id: &RunId) -> Option<&Run> {
         self.live.get(id).or_else(|| self.dead.get(id))
     }
 
-    fn run_mut(&mut self, id: &RunId) -> Option<&mut Run> {
+    pub(crate) fn run_mut(&mut self, id: &RunId) -> Option<&mut Run> {
         match self.live.get_mut(id) {
             Some(r) => Some(r),
             None => self.dead.get_mut(id),
@@ -461,6 +611,8 @@ impl Shard {
                     s.state = StepState::Done;
                     s.output = Some((*output).into());
                     s.done_at_ms = *at_ms;
+                    s.checkpoint = None;
+                    s.subtasks = Vec::new();
                     s.outbox = outbox
                         .iter()
                         .map(|o| OutItem {
@@ -505,6 +657,53 @@ impl Shard {
                     };
                 }
             }
+            Entry::Checkpoint {
+                run,
+                step,
+                seq,
+                state,
+                ..
+            } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && s.state != StepState::Done
+                    && s.checkpoint.as_ref().is_none_or(|(last, _)| *seq > *last)
+                {
+                    s.checkpoint = Some((*seq, (*state).into()));
+                }
+            }
+            Entry::SubtaskDone {
+                run,
+                step,
+                name,
+                output,
+                ..
+            } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && s.state != StepState::Done
+                    && s.subtask(name).is_none()
+                {
+                    s.subtasks.push(((*name).into(), (*output).into()));
+                }
+            }
+            Entry::TaskFenced {
+                run,
+                step,
+                token,
+                verdict,
+            } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && s.state != StepState::Done
+                {
+                    if s.fences.len() >= FAILURES_KEPT {
+                        s.fences.remove(0);
+                        s.fence_series = s.fence_series.saturating_sub(1);
+                    }
+                    s.fences.push(*verdict);
+                    if s.state == (StepState::Running { token: *token }) {
+                        s.state = StepState::Ready;
+                    }
+                }
+            }
             Entry::OutboxDone { run, step, index } => {
                 if let Some(r) = self.run_mut(run)
                     && let Some(o) = r
@@ -525,12 +724,23 @@ impl Shard {
             } => {
                 if let Some(mut r) = self.live.remove(run) {
                     d.live -= 1;
-                    if *end != RunEnd::Completed {
-                        r.end = Some(End {
-                            kind: *end,
-                            reason: (*reason).into(),
-                            at_ms: *at_ms,
-                        });
+                    r.end = Some(End {
+                        kind: *end,
+                        reason: (*reason).into(),
+                        at_ms: *at_ms,
+                    });
+                    if *end == RunEnd::Completed {
+                        if self.keep.runs > 0 {
+                            r.strip();
+                            // Restated by a snapshot that never completed,
+                            // and so replayed twice: keep it once.
+                            if !self.kept.insert(*run) {
+                                self.history.retain(|h| h.id != *run);
+                            }
+                            self.history.push_back(r);
+                            self.trim_history(*at_ms);
+                        }
+                    } else {
                         self.dead.insert(*run, r);
                         d.dead += 1;
                     }
@@ -542,6 +752,8 @@ impl Shard {
                     r.end = None;
                     for s in r.steps.iter_mut() {
                         s.series = s.failures.len();
+                        s.fence_series = s.fences.len();
+                        s.failed_on.clear();
                         if matches!(s.state, StepState::Failed | StepState::Retry { .. }) {
                             s.state = StepState::Waiting;
                         }

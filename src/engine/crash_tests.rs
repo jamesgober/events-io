@@ -1,7 +1,8 @@
 //! The engine's crash suite: a power cut at every operation of a workload
 //! that crosses every step boundary the engine has (emit, dispatch,
 //! completion, retry, dead letter, replay, discard, follow-up through the
-//! outbox, dedupe, compaction, shutdown), with the outage kit's in-process
+//! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, compaction,
+//! shutdown), with the outage kit's in-process
 //! disk, and a second cut during the recovery the check does. Run with
 //! `RUSTFLAGS="--cfg outage" cargo test --lib crash`.
 //!
@@ -15,6 +16,8 @@
 //!   runs, and every acknowledged reservation has one;
 //! - an acknowledged discard stays discarded, and an acknowledged dedupe key
 //!   still answers with its first runs;
+//! - an acknowledged sub-task never runs again, and a step that runs again
+//!   resumes from its last acknowledged checkpoint or a later one;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -54,10 +57,19 @@ enum Ack {
     Key(&'static [u8], Vec<RunId>),
     /// A dead-lettered run was discarded.
     Discarded(RunId),
+    /// This sub-task of this run's migrate step was recorded, durably.
+    Subtask(&'static str, RunId),
+    /// The migrate step of this run checkpointed this far, durably.
+    Checkpoint(RunId, u8),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
 const FLAKY: &[&str] = &["run"];
+const MIGRATE: &[&str] = &["copya", "copyb", "migrate"];
+
+/// What a handler acknowledged itself: its sub-tasks and checkpoints, each
+/// returned only once durable.
+type HandlerAcks = Arc<Mutex<Vec<Ack>>>;
 
 /// Makes an effect durable under its key, as an idempotent target would.
 /// When a sync fails, what it covered may be lost (outage drops it, as
@@ -90,7 +102,7 @@ fn effects(dir: &Path) -> Result<BTreeMap<(String, String), Vec<u8>>, String> {
     Ok(out)
 }
 
-fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>) -> Result<Engine, String> {
+fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<Engine, String> {
     let effects = dir.join("effects");
     let created = !fs::exists(&effects).map_err(|e| e.to_string())?;
     fs::create_dir_all(&effects).map_err(|e| e.to_string())?;
@@ -155,15 +167,68 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>) -> Result<Engine, String> {
         .map_err(err)?;
     engine.on("job.flaky", record("flaky", log)).map_err(err)?;
     engine.on("job.bad", record("bad", log)).map_err(err)?;
+    // Two sub-tasks with a checkpoint after each, then a failed first
+    // attempt: the second attempt (or the step after a crash) must skip
+    // what was recorded and resume from the last checkpoint.
+    let (l, h, d) = (Arc::clone(log), Arc::clone(hacks), dir.to_path_buf());
+    engine
+        .on("job.migrate", move |ctx| {
+            let run = ctx.run_id();
+            fn poisoned<T>(_: T) -> StepError {
+                StepError::permanent("poisoned")
+            }
+            l.lock().map_err(poisoned)?.push((
+                "resume",
+                run,
+                ctx.resume().map(<[u8]>::to_vec).unwrap_or_default(),
+            ));
+            for (i, name) in [(1u8, "copya"), (2u8, "copyb")] {
+                let (l2, d2) = (Arc::clone(&l), d.clone());
+                ctx.subtask(name, move |_| {
+                    effect(&d2, name, run, &[i])?;
+                    l2.lock().map_err(poisoned)?.push((name, run, vec![i]));
+                    Ok(vec![i])
+                })?;
+                h.lock().map_err(poisoned)?.push(Ack::Subtask(name, run));
+                ctx.checkpoint(&[i])?;
+                h.lock().map_err(poisoned)?.push(Ack::Checkpoint(run, i));
+            }
+            if ctx.attempt() == 1 {
+                return Err(StepError::retry("first attempt fails after both"));
+            }
+            effect(&d, "migrate", run, ctx.input())?;
+            l.lock()
+                .map_err(poisoned)?
+                .push(("migrate", run, ctx.input().to_vec()));
+            Ok(())
+        })
+        .map_err(err)?;
     Ok(engine)
 }
 
-/// Acknowledges every completion recorded since `from`.
-fn ack_done(log: &Arc<Mutex<Vec<Exec>>>, from: &mut usize, acks: &mut Acks<Ack>) {
+/// Acknowledges every completion recorded since `from`, and what the
+/// handlers acknowledged.
+fn ack_done(
+    log: &Arc<Mutex<Vec<Exec>>>,
+    hacks: &HandlerAcks,
+    from: &mut usize,
+    acks: &mut Acks<Ack>,
+) {
+    for a in hacks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain(..)
+    {
+        acks.push(a);
+    }
     let log = log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (step, run, payload) in &log[*from..] {
+        // Sub-task runs and resumes are acknowledged by the handler.
+        if matches!(*step, "resume" | "copya" | "copyb") {
+            continue;
+        }
         if *step == "ship" {
             let bytes: [u8; 16] = payload.as_slice().try_into().unwrap_or([0; 16]);
             acks.push(Ack::Shipped(RunId::from_bytes(bytes)));
@@ -176,9 +241,14 @@ fn ack_done(log: &Arc<Mutex<Vec<Exec>>>, from: &mut usize, acks: &mut Acks<Ack>)
 
 fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     let log: Arc<Mutex<Vec<Exec>>> = Arc::default();
+    let hacks: HandlerAcks = Arc::default();
     let mut seen = 0usize;
-    let engine = open(dir, &log)?;
+    let engine = open(dir, &log, &hacks)?;
     let e = |x: crate::EmitError| x.to_string();
+    for i in 0..2u8 {
+        let em = engine.emit("job.migrate", &[i]).map_err(e)?;
+        acks.push(Ack::Run(em.runs[0], MIGRATE));
+    }
     for i in 0..3u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
@@ -199,7 +269,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .collect::<Result<_, _>>()
         .map_err(e)?;
     engine.run_until_idle().map_err(|x| x.to_string())?;
-    ack_done(&log, &mut seen, acks);
+    ack_done(&log, &hacks, &mut seen, acks);
 
     // Compaction with live, dead and keyed state.
     engine.inner().compact().map_err(|x| x.to_string())?;
@@ -216,13 +286,28 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     acks.push(Ack::Discarded(bad[1]));
     engine.run_until_idle().map_err(|x| x.to_string())?;
 
+    // The monitor fences a task (as for a frozen worker): its stale copy
+    // runs anyway and records nothing; the step is dispatched again at once,
+    // without waiting for the fence to be durable (PLAN D-044).
+    let em = engine.emit("order.placed", &[9]).map_err(e)?;
+    acks.push(Ack::Run(em.runs[0], ORDER));
+    if let Some(stale) = engine.inner().queue.try_pop() {
+        let lease = engine.inner().lease_of(&stale);
+        let _ = engine
+            .inner()
+            .fence(&lease, crate::engine::Verdict::Frozen, None);
+        engine.inner().run_inline(&stale);
+    }
+    engine.run_until_idle().map_err(|x| x.to_string())?;
+    ack_done(&log, &hacks, &mut seen, acks);
+
     // Two more orders; stop with work in flight.
     for i in 3..5u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
     }
     if let Some(task) = engine.inner().queue.try_pop() {
-        engine.inner().execute(&task);
+        engine.inner().run_inline(&task);
     }
     // `execute` reports nothing, unlike `run_until_idle`: a completion is
     // durable only if the ledger has not failed since. The handler logged
@@ -231,7 +316,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     if engine.inner().ledger.failure().is_some() {
         return Err("the ledger failed".into());
     }
-    ack_done(&log, &mut seen, acks);
+    ack_done(&log, &hacks, &mut seen, acks);
     engine
         .shutdown(Duration::from_secs(1))
         .map_err(|x| x.to_string())?;
@@ -240,7 +325,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
 
 fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let log: Arc<Mutex<Vec<Exec>>> = Arc::default();
-    let engine = open(dir, &log)?;
+    let engine = open(dir, &log, &Arc::default())?;
     let mut rounds = 0;
     while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {
         rounds += 1;
@@ -252,6 +337,9 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let mut count: BTreeMap<(&str, RunId), usize> = BTreeMap::new();
     let mut shipped_now: BTreeMap<RunId, usize> = BTreeMap::new();
     for (step, run, payload) in &ran {
+        if *step == "resume" {
+            continue;
+        }
         *count.entry((step, *run)).or_default() += 1;
         if *step == "ship" {
             let bytes: [u8; 16] = payload.as_slice().try_into().unwrap_or([0; 16]);
@@ -295,6 +383,21 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
                 return Err(format!(
                     "order {src} shipped again after its ship was acknowledged"
                 ));
+            }
+            Ack::Subtask(name, run) if count.contains_key(&(*name, *run)) => {
+                return Err(format!(
+                    "sub-task {name} of run {run} ran again after it was acknowledged"
+                ));
+            }
+            Ack::Checkpoint(run, n) => {
+                for (step, r, state) in &ran {
+                    if *step == "resume" && r == run && state.first().is_none_or(|s| s < n) {
+                        return Err(format!(
+                            "run {run} resumed from {state:?}, before its acknowledged \
+                             checkpoint {n}"
+                        ));
+                    }
+                }
             }
             _ => {}
         }

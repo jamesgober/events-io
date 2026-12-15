@@ -9,6 +9,7 @@
 
 - [What `0.1.0` ships](#what-010-ships)
 - [What `0.2.0` ships](#what-020-ships)
+- [What `0.3.0` ships](#what-030-ships)
 - [What each version adds](#what-each-version-adds)
 - [Tier 1: the defaults](#tier-1-the-defaults)
 - [`Engine`](#engine)
@@ -68,6 +69,32 @@ Where 0.2.0 differs from the draft approved at the design lock:
 - Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention` move to 0.3.0, where the task monitor that enforces timeouts and the run history that retention trims arrive. In 0.2.0 a step has no time limit.
 - `DeadLetters::list` returns the entries directly (it cannot fail), and each entry carries the failed step, its attempt count and the last reason. The full history of every attempt comes with the monitor's run detail in 0.3.0.
 - `ShutdownError::Handler` is dropped: a panic in a handler is always caught as a failed attempt, during shutdown too.
+
+## What `0.3.0` ships
+
+The task monitor: leases, heartbeats, progress, checkpoints and sub-tasks; health scans with verdicts; fencing, worker replacement and resume; poison tasks and the zombie cap; component health and the monitor's watchdog; the monitoring API with push-based `watch` and JSON; step timeouts and run history with retention. How it works is in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+
+| Item | What it is |
+|---|---|
+| [`Ctx`](#handlers-ctx-and-steperror) | `heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced` |
+| [`Policy`, `Step`](#step-policy-per-engine-per-pipeline-per-step) | `timeout`, `heartbeat_timeout`, `stall_timeout`, `max_replacements` |
+| [`Builder`](#builder) | `step_timeout`, `heartbeat_timeout`, `stall_timeout`, `max_replacements`, `health_every`, `zombie_cap`, `retention`, `history` |
+| [`Monitor`](#monitoring) | `Engine::monitor`; `snapshot`, `run`, `tasks`, `watch` |
+| `Snapshot` and its parts | `PipelineRuns`, `TaskInfo`, `Stuck`, `WorkerInfo`, `WorkerState`, `RetiredWorker`, `LedgerInfo`, `ComponentHealth`, `Health`, `StepLatency`; `write_json` |
+| `RunDetail` | `StepDetail`, `AttemptFailure`, `RunStatus`, `StepStatus` |
+| `MonitorEvent`, `MonitorSink`, `WatchHandle`, `TaskFilter`, `Verdict` | the watch feed and its sink; filters; the verdicts |
+| `ShutdownReport::abandoned_workers` | workers the monitor gave up on that were still running at shutdown |
+| `CtxError::Fenced`, `CtxError::Ledger` | the task was taken away; the record failed |
+| [Limits](#limits) | `MAX_CHECKPOINT`, `MAX_SUBTASKS`, `MAX_SUBTASK_BYTES`, `MAX_REPLACEMENTS` |
+
+Where 0.3.0 differs from the draft approved at the design lock:
+
+- `Monitor::tasks` takes `&TaskFilter`, and `Snapshot::write_json` writes to any `std::io::Write` (a `Vec<u8>`, a file, a socket) instead of a `String`.
+- `Monitor` has no `dead_letters()`: `Engine::dead_letters()` already lists, replays and discards them, and the snapshot counts them.
+- `Builder::history(n)` is new: run history is kept in memory, so it needs a bound by count as well as by age (`retention`). `Builder::step_timeout` is new too, as the shorthand for the engine policy's `timeout`, next to `heartbeat_timeout` and `stall_timeout`.
+- `Misbehaving` comes from evidence across workers only (a worker whose failures succeed elsewhere three times). Validation of outputs and checkpoints arrives with the built-in steps in 0.5.0; checkpoint sequences are assigned by the engine, so they cannot go backwards. A misbehaving local thread is retired and replaced at once, with no quarantine period: quarantine belongs to remote workers (0.6.0).
+- `Dead` exists as a verdict but is not produced before remote workers (0.6.0); there is no `probe_timeout` until then.
+- The `Runner` seam moves to 0.6.0 (PLAN D-037): its `probe` and `retire` exist for remote workers, and the local runner is internal until then.
 
 ## What each version adds
 
@@ -203,11 +230,23 @@ impl Ctx {
 ```
 
 - **`emit`** inside a handler does not send the event at once. It goes into the step's outbox and is recorded in the same ledger record as the step's completion, so a step's result and its follow-ups are recorded together or not at all.
-- **`heartbeat`** costs one atomic load and two stores; nothing reaches the disk. `progress` and `checkpoint` heartbeat too.
-- **`checkpoint`** returns once the state is durable. A worker that replaces this one after a health scan starts the step again with `resume()` returning this state.
-- **`subtask`** runs `f` at most once per run for effect: its output is recorded, and a later attempt gets the recorded output back without calling `f`. The key passed to `f` is the step's key plus the sub-task name.
-- **`CtxError::Fenced`** (0.3.0) means the task was given to another worker. Return at once; whatever this attempt does next is refused. In 0.2.0 a late completion from a replaced attempt is refused silently.
-- **Limits:** an output up to 64 KiB; up to 256 follow-up events and 4 MiB of their payloads per step.
+- **`heartbeat`** costs one atomic load and two stores; nothing reaches the disk. `progress` and `checkpoint` heartbeat too. A handler that runs longer than the heartbeat timeout (15 s by default) must call it, or the monitor judges it `Frozen`.
+- **`progress(n)`** reports any number that moves as work is done. Once a task has reported progress, the monitor judges it `Stalled` if the number stops moving for the stall timeout (60 s), even while heartbeats arrive.
+- **`checkpoint`** returns once the state is durable. A worker that replaces this one after a health scan, the step's next attempt, or the step after a restart, starts with `resume()` returning this state or a later one.
+- **`subtask`** returns the recorded output if any attempt of the step finished the sub-task before, without calling `f`. Otherwise it calls `f` with the step's key plus the sub-task name, records the output, and returns it. A crash between `f` and the record calls `f` again with the same key, which is why the key is passed: the target should apply it once. If two attempts record the same sub-task (a fenced worker still inside `f`), the first record wins and both get its output.
+- **`CtxError::Fenced`** means the monitor gave the task to another worker. Return at once: this attempt's result, checkpoints and sub-tasks are refused from then on. `is_fenced()` asks the same question without an error.
+- **Limits:** an output up to 64 KiB; up to 256 follow-up events and 4 MiB of their payloads per step; a checkpoint up to 1 MiB; up to 1,024 sub-tasks and 4 MiB of their outputs (64 KiB each) per step. Checkpoints and sub-tasks are dropped when the step completes.
+
+```rust
+fn migrate(ctx: &mut Ctx) -> Result<(), StepError> {
+    let start = ctx.resume().map_or(0, decode_position);   // where the last worker got to
+    for batch in start..batches() {
+        ctx.subtask(&format!("batch-{batch}"), |key| copy_batch(batch, key))?;
+        ctx.checkpoint(&encode_position(batch + 1))?;       // durable before the next batch
+    }
+    Ok(())
+}
+```
 
 ```rust
 impl StepError {
@@ -305,11 +344,13 @@ let engine = Engine::builder()
 | `policy(Policy)` | the defaults below | 0.2.0 |
 | `max_in_flight(n)` | 100,000 runs | 0.2.0 |
 | `dedupe_window(d)` | 24 h | 0.2.0 |
-| `retention(d)` | 7 days | 0.3.0 |
+| `retention(d)` | 7 days: how long a completed run stays in the history | 0.3.0 |
+| `history(n)` | 10,000 completed runs kept for `Monitor::run` | 0.3.0 |
 | `compact_after(bytes)` | 256 MiB | 0.2.0 |
+| `step_timeout(d)` | 5 min | 0.3.0 |
 | `heartbeat_timeout(d)` | 15 s | 0.3.0 |
 | `stall_timeout(d)` | 60 s | 0.3.0 |
-| `health_every(d)` | 5 s, only while work is in flight | 0.3.0 |
+| `health_every(d)` | 5 s, only while work is in flight; at least 10 ms | 0.3.0 |
 | `max_replacements(n)` | 3 | 0.3.0 |
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
 | `seal_key(id, key)` | none | 0.5.0 |
@@ -347,7 +388,7 @@ engine.pipeline(
 | `max_replacements(n)` | 3 | yes | 0.3.0 |
 | `effect(Effect)` | `AtLeastOnce` | yes | 0.5.0 |
 
-`Builder::heartbeat_timeout`, `stall_timeout` and `max_replacements` above are shorthands for the engine's policy. The other builder settings belong to the engine as a whole and have no per-pipeline form: `workers`, `max_in_flight` and `zombie_cap` size shared resources; `dedupe_window` applies before an event is matched to any pipeline; `retention` and `compact_after` govern the one ledger.
+Each setting resolves on its own: a step that sets only `stall_timeout` still takes its pipeline's `timeout` and the engine's retries. A duration must be more than zero and at most 365 days; `max_replacements` is 0 to 100 (0 sends the run to the dead-letter queue at the first verdict). `Builder::step_timeout`, `heartbeat_timeout`, `stall_timeout` and `max_replacements` above are shorthands for the engine's policy. The other builder settings belong to the engine as a whole and have no per-pipeline form: `workers`, `max_in_flight` and `zombie_cap` size shared resources; `dedupe_window` applies before an event is matched to any pipeline; `retention` and `compact_after` govern the one ledger.
 
 ---
 
@@ -405,30 +446,55 @@ remote = "media-workers"
 
 ## Monitoring
 
-Delivered in 0.3.0. Reading a snapshot never blocks dispatch. `watch` pushes each change to its sink the moment it happens (a task starts, beats late, is fenced, completes; a worker is replaced; a component's health changes). Nothing polls, and with no change nothing is sent.
+*Shipped in 0.3.0.* Reading a snapshot never blocks dispatch: it takes each shard's lock briefly, one at a time. `watch` pushes each change to its sink the moment it happens (a run starts or finishes, a step starts, completes or fails, a task is fenced, a worker starts or is retired, a component's health changes). Nothing polls, and with no change nothing is sent.
 
 ```rust
+use events_io::{MonitorEvent, TaskFilter};
+
 let monitor = engine.monitor();
 let snap = monitor.snapshot();
-for task in snap.stuck() {
-    println!("{} {} {:?}", task.run, task.step, task.verdict);
+for s in snap.stuck() {
+    println!("{} {} {}", s.run, s.step, s.verdict);
 }
-let mut json = String::new();
-snap.write_json(&mut json)?; // for the dashboard, no dependency
+let mut json = Vec::new();
+snap.write_json(&mut json)?;                        // for the dashboard, no dependency
+
+let slow = monitor.tasks(&TaskFilter::new().pipeline("transcode").older_than(Duration::from_secs(60)));
+
+let (tx, rx) = std::sync::mpsc::channel();
+let handle = monitor.watch(tx);                     // or any FnMut(&MonitorEvent)
+if let Ok(MonitorEvent::TaskFenced { run, verdict, .. }) = rx.recv() {
+    println!("{run} fenced: {verdict}");
+}
+handle.stop();                                      // dropping it stops too
 ```
 
 ```rust
 impl Monitor {
     pub fn snapshot(&self) -> Snapshot;
-    pub fn run(&self, id: RunId) -> Option<RunDetail>;       // full detail and audit trail
-    pub fn tasks(&self, filter: TaskFilter) -> Vec<TaskInfo>;
-    pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle; // pushed as changes happen
+    pub fn run(&self, id: RunId) -> Option<RunDetail>;        // live, dead-lettered, or in the history
+    pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo>;
+    pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle;
 }
 ```
 
-A `Snapshot` holds: runs in flight by pipeline and state; every live task (run, pipeline, step, attempt, worker, age, last heartbeat, progress, checkpoint sequence); stuck tasks with their verdicts; workers with their state and counters; the dead-letter count; ledger size and compaction state; component health; per-step latency percentiles.
+| `Snapshot` field | What it holds |
+|---|---|
+| `at_ms`, `live_runs`, `dead_letters`, `queued` | when, and the counts |
+| `pipelines: Vec<PipelineRuns>` | per pipeline: live runs, running, ready and retrying steps, dead letters, completed runs kept |
+| `tasks: Vec<TaskInfo>` | every task a worker holds: run, pipeline, step, attempt, worker, start, age, time since its heartbeat, progress, checkpoint sequence |
+| `stuck: Vec<Stuck>` | the latest verdicts (up to 256): run, pipeline, step, verdict, worker, when, whether the run was dead-lettered |
+| `workers: Vec<WorkerInfo>`, `retired: Vec<RetiredWorker>`, `zombies` | each worker's state (`Idle`, `Busy`, `Retiring`, `Abandoned`) and counts; retired workers with their verdicts; abandoned threads still running |
+| `ledger: LedgerInfo` | size, size after the last compaction, whether a compaction is due, the failure if the ledger stopped |
+| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`: `Ok`, `Slow` or `Down`, with a detail |
+| `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
+| `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 
-**Verdicts.** When a task's lease lapses or its timeout passes, the monitor scans its worker and records one of: `Frozen` (alive, no heartbeat, no progress), `Stalled` (heartbeats but no progress for `stall_timeout`), `Crashed` (the worker ended outside its handler), `Dead` (a remote worker does not answer), `Lost` (the worker no longer holds the task), `Misbehaving` (invalid output, checkpoints going backwards, or failures that succeed elsewhere), or `TimedOut`. The task is fenced, the worker retired and replaced, and the task dispatched again from its last checkpoint.
+`RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Completed`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. A completed run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts.
+
+**Watch.** A sink is any `FnMut(&MonitorEvent) + Send + 'static` or an `mpsc::Sender<MonitorEvent>`. Events reach every sink in the order they happened, from one delivery thread, so a slow sink never slows a worker. When watchers fall 65,536 events behind, the newest are dropped and each sink then gets `MonitorEvent::Dropped { events }`. A sink that panics is removed. With no watcher, publishing costs one atomic load.
+
+**Verdicts.** The monitor sleeps until the earliest deadline of the tasks in hand and judges each one: `TimedOut` (it ran past the step's timeout), `Frozen` (no heartbeat for the heartbeat timeout), `Stalled` (progress reported, then not moving for the stall timeout), `Crashed` (the worker's thread ended outside its handler), `Lost` (the ledger says the step runs, but no worker holds it, in two health checks in a row) or `Misbehaving` (a worker whose failed attempts succeed on other workers, three times). `Dead` is for remote workers (0.6.0). The task is fenced (`TaskFenced` in the ledger), a worker still inside the handler is abandoned and replaced, and the step is dispatched again; it resumes from its last checkpoint with its sub-tasks kept. A replacement is not a retry attempt. Past `max_replacements` verdicts in one attempt series, or once `zombie_cap` abandoned threads are still running, the run goes to the dead-letter queue instead, with the verdicts in its reason.
 
 ---
 
@@ -455,7 +521,7 @@ pub struct DeadLetter {
 }
 ```
 
-A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts. The full history of every attempt, with scan verdicts, comes with the monitor's run detail in 0.3.0.
+A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict.
 
 ---
 
@@ -560,13 +626,13 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `EpochsExhausted` | more than four billion opens; move to a fresh ledger directory |
 | `Closed` | the ledger was closed |
 
-### Shipped in 0.2.0
+### Shipped in 0.2.0 and 0.3.0
 
 | Type | Variants |
 |---|---|
 | `DefineError` | `InvalidName { name }`, `NoTrigger { pipeline }`, `TooManyTriggers { limit }`, `InvalidPattern { pattern, reason }`, `NoSteps { pipeline }`, `TooManySteps { limit }`, `DuplicateStep { name }`, `UnknownStep { name }`, `InputNotBefore { step, input }`, `Cycle { steps }`, `UnknownHandler { name }`, `DuplicateHandler { name }`, `InvalidPolicy { step, reason }`, `ShuttingDown`, `Ledger(LedgerError)` |
 | `EmitError` | `InvalidTopic { topic, reason }`, `TooLarge { what, size, limit }`, `InvalidHeader { reason }`, `NoPipeline { topic }` (strict only), `TooManyRuns { limit }`, `Busy { limit }` (the in-flight limit is reached; retry later or raise `max_in_flight`), `ShuttingDown`, `Ledger(LedgerError)` |
-| `CtxError` | `TooLarge { what, size, limit }`, `InvalidTopic { topic, reason }`, `TooManyEmits { limit }` |
+| `CtxError` | `TooLarge { what, size, limit }`, `InvalidTopic { topic, reason }`, `TooManyEmits { limit }`; from 0.3.0 `Fenced` (the task was given to another worker; return now) and `Ledger { reason }` (a checkpoint or sub-task could not be recorded) |
 | `DeadLetterError` | `UnknownRun { run }`, `Busy { limit }`, `ShuttingDown`, `Ledger(LedgerError)` |
 | `RunError` | `NotInline` (`run_until_idle` on an engine with workers), `Ledger(LedgerError)` |
 | `ShutdownError` | `Ledger(LedgerError)` |
@@ -575,7 +641,6 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 
 | Type | Variants | In |
 |---|---|---|
-| `CtxError` | `Fenced` (the task was given to another worker; return now), `Ledger` | 0.3.0 |
 | `DefineError` | `File(FileError)`, `SealedWithoutKey`, `UnknownRoute` | 0.4.0 to 0.6.0 |
 | `CancelError` | `UnknownRun`, `Finished`, `Ledger` | 0.4.0 |
 | `FileError` | `Syntax { line, column, reason }`, `UnknownKey`, `Duplicate`, `Limit` | 0.4.0 |
@@ -585,7 +650,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 ## Tier 3: seams
 
 ```rust
-pub trait Runner: Send + Sync + 'static {                       // 0.3.0
+pub trait Runner: Send + Sync + 'static {                       // 0.6.0 (PLAN D-037)
     fn submit(&self, task: Task) -> Result<(), RunnerFull>;
     fn probe(&self, worker: WorkerId, token: Token) -> Probe;
     fn retire(&self, worker: WorkerId, verdict: Verdict);
@@ -600,7 +665,7 @@ pub trait Notifier: Send + Sync + 'static {                     // 0.5.0
     fn notify(&self, key: &IdempotencyKey, n: &Notification) -> Result<(), NotifyError>;
 }
 
-pub trait MonitorSink: Send + 'static {                         // 0.3.0
+pub trait MonitorSink: Send + 'static {                         // shipped in 0.3.0
     fn event(&mut self, event: &MonitorEvent);
 }
 
@@ -616,7 +681,7 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 
 | Setting | Default | Why |
 |---|---|---|
-| step timeout (0.3.0) | 5 min | long enough for an upload or a slow API; short enough that a hung step is found the same hour |
+| step timeout | 5 min | long enough for an upload or a slow API; short enough that a hung step is found the same hour |
 | retries | 5 attempts, 1 s to 10 min, full jitter | rides out a deploy or a short outage without a thundering herd |
 | heartbeat timeout | 15 s | three missed heartbeats at a 5 s interval; local heartbeats are free |
 | stall timeout | 60 s | longer than any one blocking call a handler should make between progress reports |
@@ -626,13 +691,15 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 | max in flight | 100,000 runs | bounded memory; `EmitError::Busy` past it |
 | segment size | 64 MiB | compaction drops whole segments |
 | compact after | 256 MiB, at least half dead | compaction is rare and always worth it |
-| retention (0.3.0) | 7 days | audit queries for a week of finished runs |
+| retention | 7 days | audit queries for a week of finished runs |
+| history | 10,000 runs | the history is in memory: a bound by count as well as age |
+| health checks | every 5 s while work is in flight | a component failing is noticed within seconds; an idle engine makes no wake-ups |
 
 ---
 
 ## Limits
 
-*Shipped in 0.2.0.* Every input is bounded; past a limit the call returns an error naming it.
+*Shipped in 0.2.0, extended in 0.3.0.* Every input is bounded; past a limit the call returns an error naming it.
 
 | Constant | Value | Applies to |
 |---|---|---|
@@ -644,6 +711,9 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 | `MAX_REASON` | 1 KiB | a failure reason (longer ones are cut at a character boundary) |
 | `MAX_STEPS`, `MAX_TRIGGERS` | 256, 64 | one pipeline |
 | `MAX_ATTEMPTS` | 100 | `Retry::attempts` |
+| `MAX_CHECKPOINT` | 1 MiB | one checkpoint (0.3.0) |
+| `MAX_SUBTASKS`, `MAX_SUBTASK_BYTES` | 1,024, 4 MiB | one step's recorded sub-tasks and their outputs (0.3.0) |
+| `MAX_REPLACEMENTS` | 100 | `max_replacements` (0.3.0) |
 | `NAME_MAX` | 128 bytes | pipeline, step and handler names |
 | (topics) | 128 bytes | a topic or trigger pattern: `[a-z0-9_-]` segments joined by dots |
 | (runs) | 256 | the pipelines one event may start |

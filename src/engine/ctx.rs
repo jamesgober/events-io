@@ -2,11 +2,12 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
+use super::{Inner, monitor::WorkerSlot};
 use crate::{
     core::Event,
     error::CtxError,
     id::{EventId, IdempotencyKey, RunId, Token},
-    pipeline::Spec,
+    pipeline::{Spec, name_ok},
     topic::check_topic,
 };
 
@@ -18,6 +19,12 @@ pub const MAX_EMITS: usize = 256;
 pub const MAX_EMIT_BYTES: usize = 4 * 1024 * 1024;
 /// The longest failure reason kept: 1 KiB.
 pub const MAX_REASON: usize = 1024;
+/// The largest checkpoint state: 1 MiB.
+pub const MAX_CHECKPOINT: usize = 1024 * 1024;
+/// The most sub-tasks one step may record.
+pub const MAX_SUBTASKS: usize = 1024;
+/// The most bytes of sub-task outputs one step may record: 4 MiB.
+pub const MAX_SUBTASK_BYTES: usize = 4 * 1024 * 1024;
 
 /// A step handler: any function or closure from a context to a result.
 pub(crate) type HandlerFn = Arc<dyn Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync>;
@@ -35,6 +42,10 @@ pub(crate) struct Task {
     pub(crate) outputs: Vec<(u16, Arc<[u8]>)>,
     pub(crate) key: IdempotencyKey,
     pub(crate) handler: HandlerFn,
+    /// The step's last checkpoint when the task was dispatched.
+    pub(crate) resume: Option<(u64, Arc<[u8]>)>,
+    /// The step's finished sub-tasks when the task was dispatched.
+    pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
 }
 
 /// A follow-up event a handler asked for.
@@ -62,9 +73,15 @@ pub(crate) struct FollowUp {
 /// ```
 pub struct Ctx<'a> {
     task: &'a Task,
+    inner: &'a Inner,
+    slot: &'a WorkerSlot,
     pub(crate) output: Option<Vec<u8>>,
     pub(crate) emits: Vec<FollowUp>,
     emit_bytes: usize,
+    /// The last checkpoint's state: the one resumed from, or a later one.
+    resume: Option<Arc<[u8]>>,
+    /// Sub-tasks finished by this attempt.
+    done: Vec<(Box<str>, Arc<[u8]>)>,
 }
 
 impl fmt::Debug for Ctx<'_> {
@@ -78,12 +95,16 @@ impl fmt::Debug for Ctx<'_> {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(task: &'a Task) -> Self {
+    pub(crate) fn new(task: &'a Task, inner: &'a Inner, slot: &'a WorkerSlot) -> Self {
         Self {
             task,
+            inner,
+            slot,
             output: None,
             emits: Vec::new(),
             emit_bytes: 0,
+            resume: task.resume.as_ref().map(|(_, s)| Arc::clone(s)),
+            done: Vec::new(),
         }
     }
 
@@ -203,6 +224,214 @@ impl<'a> Ctx<'a> {
             payload: payload.to_vec(),
         });
         Ok(())
+    }
+
+    /// Tells the monitor this task is alive. A step that may run longer
+    /// than its heartbeat timeout (default 15 seconds) must call this,
+    /// [`progress`](Self::progress) or [`checkpoint`](Self::checkpoint) more
+    /// often than that, or it is fenced as frozen and its step given to a
+    /// new worker. Costs a load and a store: no lock, no allocation, no
+    /// disk.
+    ///
+    /// # Errors
+    ///
+    /// [`CtxError::Fenced`] once the monitor has taken the task away: stop
+    /// and return; the result is refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// fn crunch(ctx: &mut events_io::Ctx) -> Result<(), events_io::StepError> {
+    ///     for _chunk in 0..3 {
+    ///         ctx.heartbeat()?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// # let _ = crunch;
+    /// ```
+    pub fn heartbeat(&self) -> Result<(), CtxError> {
+        if self
+            .slot
+            .heartbeat(self.task.token.get(), self.inner.mono())
+        {
+            Ok(())
+        } else {
+            Err(CtxError::Fenced)
+        }
+    }
+
+    /// Reports progress (any number that moves as work is done, such as
+    /// items processed), which is also a heartbeat. Once a task reports
+    /// progress, the monitor fences it as stalled if the number stops
+    /// moving for the step's stall timeout (default 60 seconds), even while
+    /// heartbeats arrive.
+    ///
+    /// # Errors
+    ///
+    /// [`CtxError::Fenced`] once the monitor has taken the task away.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// fn import(ctx: &mut events_io::Ctx) -> Result<(), events_io::StepError> {
+    ///     for row in 0..1_000u64 {
+    ///         ctx.progress(row)?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// # let _ = import;
+    /// ```
+    pub fn progress(&self, n: u64) -> Result<(), CtxError> {
+        // Values from u64::MAX / 2 up are the checkpoint sequence's.
+        let n = n.min(u64::MAX / 2 - 1);
+        if self
+            .slot
+            .progress(self.task.token.get(), n, self.inner.mono())
+        {
+            Ok(())
+        } else {
+            Err(CtxError::Fenced)
+        }
+    }
+
+    /// Records `state` (up to 1 MiB) durably as this step's checkpoint, and
+    /// returns once it is on disk. A worker that replaces this one, or the
+    /// step's next attempt, or the step after a restart, starts with
+    /// [`resume`](Self::resume) returning this state (or a later one). Also
+    /// a heartbeat and progress. A step's checkpoints are dropped when it
+    /// completes.
+    ///
+    /// # Errors
+    ///
+    /// [`CtxError::TooLarge`] past 1 MiB, [`CtxError::Fenced`] once the
+    /// monitor has taken the task away, [`CtxError::Ledger`] if it could
+    /// not be recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// fn copy(ctx: &mut events_io::Ctx) -> Result<(), events_io::StepError> {
+    ///     let from = ctx.resume().map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap_or([0; 8])));
+    ///     for block in from..4 {
+    ///         // ... copy block ...
+    ///         ctx.checkpoint(&(block + 1).to_le_bytes())?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// # let _ = copy;
+    /// ```
+    pub fn checkpoint(&mut self, state: &[u8]) -> Result<(), CtxError> {
+        if state.len() > MAX_CHECKPOINT {
+            return Err(CtxError::TooLarge {
+                what: "checkpoint",
+                size: state.len(),
+                limit: MAX_CHECKPOINT,
+            });
+        }
+        self.inner.checkpoint(self.task, self.slot, state)?;
+        self.resume = Some(state.into());
+        Ok(())
+    }
+
+    /// The state of the step's last checkpoint: the one this attempt
+    /// resumed from, or one it recorded since. `None` if the step has none.
+    #[must_use]
+    pub fn resume(&self) -> Option<&[u8]> {
+        self.resume.as_deref()
+    }
+
+    /// Runs the sub-task `name` once: if a worker before this one (an
+    /// earlier attempt, a worker this one replaced, the step before a
+    /// restart) finished it, returns its recorded output without running
+    /// `f`. Otherwise runs `f` with the sub-task's idempotency key, records
+    /// its output (up to 64 KiB) durably, and returns it. A crash between
+    /// `f` and the record runs `f` again with the same key, and so does a
+    /// fenced worker still inside `f` when its replacement reaches the same
+    /// sub-task; then the first output recorded is the one every attempt
+    /// gets.
+    ///
+    /// A step may record up to 1,024 sub-tasks and 4 MiB of their outputs.
+    /// They are dropped when the step completes.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `f` returns; a permanent [`StepError`] for a name that is
+    /// not valid (1 to 128 bytes of ASCII letters, digits and `_ . - : * #`)
+    /// or an output over the limits; a temporary one if the task was fenced
+    /// or the record failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// fn onboard(ctx: &mut events_io::Ctx) -> Result<(), events_io::StepError> {
+    ///     let account = ctx.subtask("create-account", |key| {
+    ///         // Send `key` with the request, so a repeat is applied once.
+    ///         let _ = key;
+    ///         Ok(b"acct-42".to_vec())
+    ///     })?;
+    ///     ctx.subtask("send-welcome", |_key| Ok(Vec::new()))?;
+    ///     ctx.set_output(&account)?;
+    ///     Ok(())
+    /// }
+    /// # let _ = onboard;
+    /// ```
+    pub fn subtask<F>(&mut self, name: &str, f: F) -> Result<Vec<u8>, StepError>
+    where
+        F: FnOnce(&IdempotencyKey) -> Result<Vec<u8>, StepError>,
+    {
+        if !name_ok(name) {
+            return Err(StepError::permanent(format!(
+                "sub-task name {name:?} is not valid"
+            )));
+        }
+        let recorded = self
+            .done
+            .iter()
+            .chain(self.task.subtasks.iter())
+            .find(|(n, _)| &**n == name)
+            .map(|(_, o)| o.to_vec());
+        if let Some(o) = recorded {
+            return Ok(o);
+        }
+        if self.is_fenced() {
+            return Err(StepError::retry(CtxError::Fenced));
+        }
+        // Recorded since the task was dispatched, by a worker it replaced?
+        // And does this task still hold its step?
+        match self.inner.subtask_recorded(self.task, name) {
+            Ok(Some(o)) => {
+                self.done.push((name.into(), Arc::clone(&o)));
+                return Ok(o.to_vec());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(StepError::retry(e)),
+        }
+        let key = self.task.key.subtask(name);
+        let out = f(&key)?;
+        if out.len() > MAX_OUTPUT {
+            return Err(StepError::permanent(CtxError::TooLarge {
+                what: "sub-task output",
+                size: out.len(),
+                limit: MAX_OUTPUT,
+            }));
+        }
+        let kept = self
+            .inner
+            .subtask_done(self.task, name, out)
+            .map_err(|e| match e {
+                CtxError::TooLarge { .. } => StepError::permanent(e),
+                _ => StepError::retry(e),
+            })?;
+        let o = kept.to_vec();
+        self.done.push((name.into(), kept));
+        Ok(o)
+    }
+
+    /// Whether the monitor has taken this task away. A fenced task's
+    /// result, checkpoints and heartbeats are refused; it should return.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        !self.slot.holds(self.task.token.get())
     }
 }
 

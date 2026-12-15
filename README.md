@@ -32,7 +32,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: local engine (<code>0.2.0</code>, pre-release).</strong> Emit, pipelines in code (ordered and DAG), handlers, retries with backoff, follow-up events through the outbox, dedupe keys, the dead-letter queue, worker threads and an inline runner, all on the crash-tested ledger. The task monitor, step timeouts, pipeline files, sagas and built-in steps come in <code>0.3.0</code> to <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: task monitor (<code>0.3.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters) with the task monitor: heartbeats, progress, checkpoints and sub-tasks; health scans with verdicts; fencing, worker replacement and resume; step timeouts; the monitoring API with a push-based watch. Pipeline files, sagas and built-in steps come in <code>0.4.0</code> and <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -82,11 +82,31 @@ engine.pipeline(
 )?;
 ```
 
+A long step that can resume where a replaced worker left off:
+
+```rust
+engine.handler("catalog.migrate", |ctx| {
+    let from = ctx.resume().map_or(0, decode_position);
+    for batch in from..batches() {
+        ctx.subtask(&format!("batch-{batch}"), |key| copy_batch(batch, key))?; // once per run
+        ctx.checkpoint(&encode_position(batch + 1))?;                          // durable
+    }
+    Ok(())
+})?;
+```
+
 Runnable versions are in [`examples/`](./examples/) (`cargo run --example pipeline`). Every type, default and limit is in [`docs/API.md`](./docs/API.md), with what each later version adds.
 
 <br>
 
-## What ships in 0.2.0
+## What ships in 0.3.0
+
+- **The task monitor:** every worker has a lease slot; a heartbeat is one atomic load and two stores. One monitor thread sleeps until the next deadline and judges each task in hand: timed out, frozen, stalled, crashed, lost, or held by a misbehaving worker. A verdict fences the task (its worker's result, heartbeats and checkpoints are refused from then on), replaces a worker still inside its handler, and dispatches the step again from its last checkpoint, with every finished sub-task kept.
+- **Resume:** `ctx.checkpoint(state)` is durable before it returns, and `ctx.resume()` hands it to the next worker; `ctx.subtask(name, f)` runs `f` once per run and gives later attempts its recorded result.
+- **Limits on bad work:** step timeouts; a poison task goes to the dead-letter queue after `max_replacements` verdicts; a zombie cap bounds abandoned threads.
+- **Monitoring:** `engine.monitor()` gives snapshots (runs, live and stuck tasks, workers, health, per-step latency) with JSON, a run's full detail including finished runs kept for `retention`, and `watch`, which pushes events as they happen. Component health is checked while work is in flight, and a watchdog restarts the monitor itself.
+
+## What shipped in 0.2.0
 
 - **The engine:** `Engine::open` (durable, in a directory) and `Engine::memory`; `on`, `handler`, `pipeline`; `emit` and `emit_with` (dedupe key, headers, strict matching); `dead_letters` (list, replay, discard); `run_until_idle` on the inline runner; `shutdown` with a deadline.
 - **Pipelines in code:** ordered or DAG, validated when defined (names, cycles, limits), versioned so runs in flight finish on the version they started on; a step can read another step's output as its input.

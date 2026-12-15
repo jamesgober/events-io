@@ -1,10 +1,12 @@
 //! The model test: random sequences of emits, single steps, runs to idle,
-//! compactions, restarts, replays and discards against an inline engine.
+//! compactions, restarts, replays, discards and monitor fences against an
+//! inline engine.
 //!
 //! After every operation the ledger is copied as it stands and a second
 //! engine recovers from the copy: its state must equal the live engine's
-//! (replay at every prefix). Throughout, no step completes twice, and the
-//! counts the engine keeps match its runs.
+//! (replay at every prefix). Throughout, no step completes twice, no
+//! sub-task runs twice, every attempt resumes from the last checkpoint that
+//! was acknowledged, and the counts the engine keeps match its runs.
 //!
 //! A reference model says what must happen: each step's outcome follows
 //! from the payload, so the reference knows which runs end in the
@@ -22,7 +24,7 @@ use std::{
 use proptest::prelude::*;
 use wal_db::WalStore;
 
-use super::{Engine, Policy, StepError};
+use super::{Engine, Policy, StepError, Verdict};
 use crate::{
     core::StepState,
     id::RunId,
@@ -91,6 +93,9 @@ enum Op {
     Reopen,
     Replay(u8),
     Discard(u8),
+    /// The monitor takes the next queued task away; the stale task then
+    /// runs anyway, and must change nothing.
+    Fence(u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -103,19 +108,48 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Reopen),
         1 => any::<u8>().prop_map(Op::Replay),
         1 => any::<u8>().prop_map(Op::Discard),
+        2 => any::<u8>().prop_map(Op::Fence),
     ]
 }
 
 const TOPICS: [&str; 4] = ["t.dag", "t.one", "f.x", "none"];
 
-/// Completed executions per (run, step).
-type Done = Arc<Mutex<HashMap<(RunId, String), u32>>>;
+/// What the handlers saw, across restarts.
+#[derive(Default)]
+struct Seen {
+    /// Completed executions per (run, step).
+    done: HashMap<(RunId, String), u32>,
+    /// Sub-task executions per (run, step).
+    subtasks: HashMap<(RunId, String), u32>,
+    /// The last checkpoint acknowledged per (run, step).
+    checkpoints: HashMap<(RunId, String), Vec<u8>>,
+    /// Attempts that resumed from anything else.
+    wrong_resume: Vec<String>,
+}
+
+type Done = Arc<Mutex<Seen>>;
+
+const VERDICTS: [Verdict; 6] = [
+    Verdict::Frozen,
+    Verdict::Stalled,
+    Verdict::Crashed,
+    Verdict::Lost,
+    Verdict::Misbehaving,
+    Verdict::TimedOut,
+];
 
 fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     let engine = Engine::builder()
         .inline()
         .ledger_store(store.clone())
-        .policy(Policy::new().retries(Retry::attempts(2).backoff(Duration::ZERO, Duration::ZERO)))
+        .history(64)
+        .policy(
+            Policy::new()
+                .retries(Retry::attempts(2).backoff(Duration::ZERO, Duration::ZERO))
+                // Fences never make a poison task here: the reference
+                // does not model it (the fault tests do).
+                .max_replacements(100),
+        )
         .build()
         .map_err(|e| e.to_string())?;
     let Some(done) = done else {
@@ -127,6 +161,36 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         .handler("h", move |ctx| {
             let input = ctx.input().to_vec();
             let index = usize::from(ctx.step().as_bytes()[0] - b'a');
+            let at = (ctx.run_id(), ctx.step().to_owned());
+            {
+                let mut seen = d.lock().map_err(|_| StepError::permanent("poisoned"))?;
+                let want = seen.checkpoints.get(&at).cloned();
+                let got = ctx.resume().map(<[u8]>::to_vec);
+                if got != want {
+                    seen.wrong_resume
+                        .push(format!("{at:?} resumed from {got:?}, not {want:?}"));
+                }
+            }
+            let sub = Arc::clone(&d);
+            let key = at.clone();
+            ctx.subtask("s", move |_| {
+                *sub.lock()
+                    .map_err(|_| StepError::permanent("poisoned"))?
+                    .subtasks
+                    .entry(key)
+                    .or_default() += 1;
+                Ok(vec![1])
+            })?;
+            let state = [
+                u8::try_from(ctx.attempt()).unwrap_or(u8::MAX),
+                input.first().copied().unwrap_or(0),
+            ];
+            // A fenced task's checkpoint is refused: it is not acknowledged.
+            ctx.checkpoint(&state)?;
+            d.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .checkpoints
+                .insert(at.clone(), state.to_vec());
             match plan(&input, index) {
                 1 if ctx.attempt() == 1 => return Err(StepError::retry("once")),
                 2 => return Err(StepError::permanent("never")),
@@ -137,7 +201,8 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
             ctx.set_output(&input)?;
             *d.lock()
                 .map_err(|_| StepError::permanent("poisoned"))?
-                .entry((ctx.run_id(), ctx.step().to_owned()))
+                .done
+                .entry(at)
                 .or_default() += 1;
             Ok(())
         })
@@ -181,8 +246,9 @@ fn summary(engine: &Engine) -> Summary {
         for (dead, r) in sh
             .live
             .values()
-            .map(|r| (false, r))
-            .chain(sh.dead.values().map(|r| (true, r)))
+            .map(|r| ("false", r))
+            .chain(sh.dead.values().map(|r| ("true", r)))
+            .chain(sh.history.iter().map(|r| ("kept", r)))
         {
             let steps: Vec<String> = r
                 .steps
@@ -194,11 +260,15 @@ fn summary(engine: &Engine) -> Summary {
                         other => other,
                     };
                     format!(
-                        "{state:?}/{}/{}/{:?}/{:?}",
+                        "{state:?}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}",
                         s.failures.len(),
                         s.attempt(),
                         s.output,
-                        s.outbox.iter().map(|o| o.done).collect::<Vec<_>>()
+                        s.outbox.iter().map(|o| o.done).collect::<Vec<_>>(),
+                        s.checkpoint,
+                        s.subtasks,
+                        s.fences,
+                        s.replacements()
                     )
                 })
                 .collect();
@@ -229,15 +299,23 @@ fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseErr
     drop(copy);
     prop_assert_eq!(&live, &back, "recovered state differs from the live state");
     let (l, d) = engine.inner().counts();
-    let dead = live
-        .runs
-        .values()
-        .filter(|s| s.contains("dead=true"))
-        .count();
-    prop_assert_eq!((l, d), (live.runs.len() - dead, dead), "counts drifted");
-    let done = done.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((key, n)) = done.iter().find(|(_, n)| **n > 1) {
+    let count = |what: &str| live.runs.values().filter(|s| s.contains(what)).count();
+    prop_assert_eq!(
+        (l, d),
+        (count("dead=false"), count("dead=true")),
+        "counts drifted"
+    );
+    let seen = done.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((key, n)) = seen.done.iter().find(|(_, n)| **n > 1) {
         return Err(TestCaseError::fail(format!("{key:?} completed {n} times")));
+    }
+    if let Some((key, n)) = seen.subtasks.iter().find(|(_, n)| **n > 1) {
+        return Err(TestCaseError::fail(format!(
+            "{key:?} ran its sub-task {n} times"
+        )));
+    }
+    if let Some(w) = seen.wrong_resume.first() {
+        return Err(TestCaseError::fail(w.clone()));
     }
     Ok(())
 }
@@ -310,7 +388,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             }
             Op::Step => {
                 if let Some(task) = engine.inner().queue.try_pop() {
-                    engine.inner().execute(&task);
+                    engine.inner().run_inline(&task);
                 }
             }
             Op::Idle => {
@@ -322,6 +400,21 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     .shutdown(Duration::from_secs(1))
                     .map_err(|e| fail(e.to_string()))?;
                 engine = open(&store, Some(&done)).map_err(fail)?;
+            }
+            Op::Fence(v) => {
+                let inner = engine.inner();
+                if let Some(task) = inner.queue.try_pop() {
+                    let lease = inner.lease_of(&task);
+                    let verdict = VERDICTS[usize::from(*v) % VERDICTS.len()];
+                    // The fence's dispatch does not wait for it (PLAN
+                    // D-044); the check compares durable state, so wait.
+                    if let Some(t) = inner.fence(&lease, verdict, None) {
+                        let _ = inner.ledger.wait(t);
+                    }
+                    // The stale task runs anyway: nothing it does is
+                    // recorded.
+                    inner.run_inline(&task);
+                }
             }
             Op::Replay(i) | Op::Discard(i) => {
                 let dead = engine.dead_letters().list();
