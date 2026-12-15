@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "events-io"
-version = "0.1.0"
+version = "0.2.0"
 
 # Minimum Supported Rust Version (MSRV). 1.89 for std's File::try_lock, the
 # ledger's single-writer lock (dev/PLAN.md D-003).
@@ -66,7 +66,7 @@ default = []
 # First-party crates only, by published version (dev/PLAN.md section 5.8).
 [dependencies]
 # The ledger: lock-free appends, group commit, segmented files, head truncation.
-wal-db = "1.7"
+wal-db = "1.8"
 # Random id prefixes and jitter.
 mod-rand = "1.1"
 
@@ -81,8 +81,19 @@ proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 [target.'cfg(outage)'.dev-dependencies]
 outage = "0.9"
 
+# Model checking of the ready queue and timer hand-offs, only under
+# `--cfg events_io_loom` (dev/PLAN.md section 11). A cfg of its own, because
+# `--cfg loom` reaches every crate in the build and changes wal-db's.
+[target.'cfg(events_io_loom)'.dev-dependencies]
+loom = "0.7"
+
+# First measurements against dev/PLAN.md section 10.1; plain timing loops.
+[[bench]]
+name = "engine"
+harness = false
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(loom)', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(events_io_loom)', 'cfg(fuzzing)', 'cfg(windows_path)'] }
 
 
 # RELEASE PROFILE

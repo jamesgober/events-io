@@ -33,7 +33,7 @@ events-io is the event and task pipeline engine: a durable ledger, a core state 
 4. Every public item: doc comment, runnable example, tests for `Ok` and every `Err` path.
 5. Every invariant in section 4 the change touches has a test that fails if it breaks.
 6. The crash suite (`RUSTFLAGS="--cfg outage" cargo test --lib crash`) passes for every step boundary the change touches.
-7. loom models pass for every concurrency protocol the change touches.
+7. loom models pass for every concurrency protocol the change touches (`RUSTFLAGS="--cfg events_io_loom" cargo test --release --lib loom`).
 8. Every decoder the change touches has a fuzz target, run at least 60 seconds clean before the push.
 9. `README.md`, `docs/API.md`, `CHANGELOG.md` updated; release notes before a tag.
 10. Every design decision in PLAN section 18 in the same change.

@@ -32,14 +32,14 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: foundation (<code>0.1.0</code>).</strong> The identifiers, the error types, and the ledger the engine is built on: record format, directory lock, epochs, group commit, recovery and compaction, crash-tested with the outage kit. The engine itself starts in <code>0.2.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the proposed API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: local engine (<code>0.2.0</code>, pre-release).</strong> Emit, pipelines in code (ordered and DAG), handlers, retries with backoff, follow-up events through the outbox, dedupe keys, the dead-letter queue, worker threads and an inline runner, all on the crash-tested ledger. The task monitor, step timeouts, pipeline files, sagas and built-in steps come in <code>0.3.0</code> to <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
 <hr>
 <br>
 
-## What it will do
+## What it does and will do
 
 | Area | Planned |
 |---|---|
@@ -56,7 +56,7 @@
 
 <br>
 
-## Planned API
+## Usage
 
 ```rust
 use std::time::Duration;
@@ -82,23 +82,19 @@ engine.pipeline(
 )?;
 ```
 
-The full draft, with every type and default, is in [`docs/API.md`](./docs/API.md).
+Runnable versions are in [`examples/`](./examples/) (`cargo run --example pipeline`). Every type, default and limit is in [`docs/API.md`](./docs/API.md), with what each later version adds.
 
 <br>
 
-## What ships in 0.1.0
+## What ships in 0.2.0
 
-```rust
-use events_io::{IdempotencyKey, RunId};
+- **The engine:** `Engine::open` (durable, in a directory) and `Engine::memory`; `on`, `handler`, `pipeline`; `emit` and `emit_with` (dedupe key, headers, strict matching); `dead_letters` (list, replay, discard); `run_until_idle` on the inline runner; `shutdown` with a deadline.
+- **Pipelines in code:** ordered or DAG, validated when defined (names, cycles, limits), versioned so runs in flight finish on the version they started on; a step can read another step's output as its input.
+- **Steps:** `Ctx` gives a handler its input, ids, attempt number, idempotency key and earlier outputs; `ctx.emit` records follow-up events with the step's completion, so they are sent once and never without it. Retries with exponential backoff and full jitter, `retry_after`, permanent failures, panics caught. A `Policy` sets retries per engine, per pipeline and per step.
+- **Recovery:** a restart resumes every run in flight, arms its retry timers and sends any follow-up not yet sent. A compaction restates live runs, pipelines and dedupe keys and cuts the log.
+- **Tests:** the outage crash suite at every engine step boundary (power cut at every crash point, a second cut inside recovery, failed syncs); a model test that checks the engine against a reference model and replays the ledger after every operation (10,000 cases in CI); loom models of the ready queue and retry timers; fuzzing of both decoders.
 
-let run: RunId = "000102030405060708090a0b0c0d0e0f".parse()?;
-let key = IdempotencyKey::new(run, 2).subtask("upload");
-assert_eq!(key.to_string(), "000102030405060708090a0b0c0d0e0f.2.upload");
-```
-
-- `RunId`, `EventId`, `Token`, `IdempotencyKey`, `ParseIdError`, `OpenError`, `LedgerError`, `VERSION`.
-- The ledger (internal): a bounded, fuzzed record decoder; an exclusive lock on the ledger directory; epochs, so fencing tokens only grow across restarts with one durable write per open; one committer thread that groups concurrent commits into one flush and writes each record only after the one before it is durable, so a damaged record in the middle of the log is always real damage and refuses the open; compaction that writes live state into the log and then cuts its head, with no rename and no second file.
-- A crash suite that cuts power at every crash point of a small workload, at a bounded sample of points in a larger one (commits, batches, a compaction), at failed syncs, and again inside the recovery, and checks that nothing acknowledged is lost, nothing unsubmitted appears, and tokens never go back.
+The foundation from 0.1.0 is unchanged: the ids (`RunId`, `EventId`, `Token`, `IdempotencyKey`) and the ledger with its directory lock, epochs, group commit and crash-tested recovery.
 
 <hr>
 <br>
@@ -107,6 +103,7 @@ assert_eq!(key.to_string(), "000102030405060708090a0b0c0d0e0f.2.upload");
 
 - **A pub/sub bus:** in-process callbacks are `mod-events`; a topic bus is `event-distro`. events-io routes events to pipelines, durably.
 - **A worker pool library:** generic job dispatch with a self-sizing controller is `task-io`. events-io ships a small fixed local runner and will run on task-io once it is published.
+- **Exactly-once effects on targets that cannot honour a key:** every step completion is recorded once, and every step gets an idempotency key that stays the same across retries and restarts. A step that crashes after its effect and before its completion is recorded runs again; the target must use the key to apply it once.
 - **A storage engine:** the ledger is `wal-db`.
 - **A scripting engine:** step logic is Rust code or another service. Pipeline files describe structure and policy, never code.
 

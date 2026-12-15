@@ -17,7 +17,7 @@ use outage::{
     failpoint::{self, Action, When},
 };
 
-use super::{Entry, Ledger, LedgerConfig, outage_store::OutageStore};
+use super::{Entry, Ledger, LedgerConfig};
 use crate::id::{EventId, RunId};
 
 /// What the workload acknowledged.
@@ -37,10 +37,30 @@ const SEGMENT: u64 = 256;
 /// of crash tests running beside it; every crash test takes this lock.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The disk model for the code path wal-db was built with. On Unix a new or
+/// renamed file is durable once its directory is flushed, and wal-db flushes
+/// it: the strict rule. On Windows no directory can be flushed, and a name
+/// change is durable with the next flush of the file: the ordered rule.
+/// `--cfg windows_path` builds wal-db's Windows path on a Unix host.
+pub(crate) fn model() -> Model {
+    #[cfg(any(windows, windows_path))]
+    let m = Model::ordered();
+    #[cfg(not(any(windows, windows_path)))]
+    let m = Model::strict();
+    m
+}
+
+/// The syncs a failed-sync test fails: about `runs` of the `total` the
+/// workload makes, spread evenly from the first.
+pub(crate) fn sync_points(total: u64, runs: u64) -> impl Iterator<Item = u64> {
+    let step = usize::try_from((total / runs.max(1)).max(1)).unwrap_or(usize::MAX);
+    (1..=total).step_by(step)
 }
 
 fn cfg() -> LedgerConfig {
@@ -62,9 +82,8 @@ fn run_started(n: u8) -> Entry<'static> {
 }
 
 fn open(dir: &Path) -> Result<(Ledger, super::Recovered, BTreeSet<u8>), String> {
-    let store = OutageStore::open(&dir.join("log"), SEGMENT).map_err(|e| format!("store: {e}"))?;
     let mut runs = BTreeSet::new();
-    let (ledger, rec) = Ledger::open_store(store, cfg(), &mut |e| {
+    let (ledger, rec) = Ledger::open_dir(dir, cfg(), &mut |e| {
         if let Entry::RunStarted { run, .. } = e {
             runs.insert(run.to_bytes()[0]);
         }
@@ -135,6 +154,12 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             _ => {}
         }
     }
+    // A unit is one record: its entries survive together or not at all.
+    for pair in [[4u8, 5], [100, 101]] {
+        if runs.contains(&pair[0]) != runs.contains(&pair[1]) {
+            return Err(format!("only part of the unit {pair:?} was replayed"));
+        }
+    }
     let submitted: BTreeSet<u8> = (0..8).chain([100, 101]).collect();
     if let Some(n) = runs.iter().find(|n| !submitted.contains(n)) {
         return Err(format!("run {n} was replayed but never submitted"));
@@ -156,7 +181,7 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
 #[test]
 fn test_crash_ledger_every_state_keeps_every_acknowledged_entry() {
     let _serial = serial();
-    let report = Outage::new().model(Model::strict()).run(workload, check);
+    let report = Outage::new().model(model()).run(workload, check);
     match report {
         Ok(r) => {
             println!("{r}");
@@ -201,7 +226,7 @@ fn test_crash_ledger_small_workload_every_state_exhaustively() {
         ledger.close().map_err(|e| e.to_string())
     }
     let report = Outage::new()
-        .model(Model::strict())
+        .model(model())
         .budget(Budget::exhaustive())
         .recovery(Budget::new(32, 50_000))
         .run(small, check);
@@ -213,28 +238,61 @@ fn test_crash_ledger_small_workload_every_state_exhaustively() {
 #[test]
 fn test_crash_ledger_failed_sync_is_never_acknowledged() {
     let _serial = serial();
-    // Fail the disk's nth sync, for several n: the commit that needed it must
-    // fail, nothing after it may be acknowledged, and every crash state must
-    // still hold everything that was.
-    for nth in [2u64, 4, 7, 11] {
-        let mut scope = failpoint::global_scope();
-        scope.arm(
-            "outage.fs.sync",
-            When::Nth(nth),
-            Action::Error(std::io::ErrorKind::Other),
-        );
-        let report = Outage::new().model(Model::strict()).run(
+    // The workload's syncs, counted on a run with none failing. How many
+    // there are, and how many belong to the open before the first
+    // acknowledgement, depends on the platform's code path in wal-db.
+    let count = std::cell::Cell::new(0u64);
+    let _ = Outage::new().model(model()).budget(Budget::new(1, 1)).run(
+        |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+            let mut scope = failpoint::global_scope();
+            scope.arm(
+                "outage.fs.sync",
+                When::Nth(u64::MAX),
+                Action::Error(std::io::ErrorKind::Other),
+            );
+            let r = workload(dir, acks);
+            count.set(scope.hits("outage.fs.sync"));
+            r
+        },
+        |_dir, _acks: &[Ack]| Ok::<(), String>(()),
+    );
+    let total = count.get();
+    assert!(total > 0, "the workload made no sync");
+    let mut checked = 0u64;
+    let mut tried = 0u64;
+    for nth in sync_points(total, u64::MAX) {
+        tried += 1;
+        let fired = std::cell::Cell::new(false);
+        let report = Outage::new().model(model()).run(
             |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                // Armed for the workload only: the checks reopen the ledger,
+                // whose committer thread would otherwise count and fail
+                // syncs of its own.
+                let mut scope = failpoint::global_scope();
+                scope.arm(
+                    "outage.fs.sync",
+                    When::Nth(nth),
+                    Action::Error(std::io::ErrorKind::Other),
+                );
                 // The workload stops at the first error, as an engine does.
-                let r = workload(dir, acks);
-                let _ = r;
+                let _ = workload(dir, acks);
+                fired.set(scope.hits("outage.fs.sync") >= nth);
                 Ok(())
             },
             check,
         );
-        drop(scope);
-        if let Err(e) = report {
-            panic!("sync {nth} failing: {e}");
+        assert!(fired.get(), "sync {nth} of {total} was never reached");
+        match report {
+            Ok(_) => checked += 1,
+            // A sync of the open failed: the open fails and nothing was
+            // acknowledged, so there is nothing to check. Only ever before
+            // the first acknowledgement.
+            Err(outage::Error::NoAcknowledgement) if checked == 0 => {}
+            Err(e) => panic!("sync {nth} of {total} failing: {e}"),
         }
     }
+    assert!(
+        checked * 2 >= tried,
+        "only {checked} of {tried} failed syncs had anything to check"
+    );
 }

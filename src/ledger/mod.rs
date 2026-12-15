@@ -37,9 +37,7 @@ pub(crate) mod codec;
 pub(crate) mod entry;
 
 #[cfg(all(test, outage))]
-mod crash_tests;
-#[cfg(all(test, outage))]
-pub(crate) mod outage_store;
+pub(crate) mod crash_tests;
 
 use std::{
     fs,
@@ -169,6 +167,7 @@ pub(crate) struct DirLock {
     _file: fs::File,
 }
 
+#[cfg(not(all(test, outage)))]
 impl DirLock {
     /// Takes the lock on `dir/LOCK`, or fails at once with
     /// [`OpenError::Locked`] when another process (or another engine in this
@@ -233,6 +232,9 @@ fn open_error(e: WalError, context: &'static str) -> OpenError {
             reason: reason.to_string(),
         },
         WalError::Io { context: _, source } => OpenError::Io { context, source },
+        // wal-db's own lock, inside the directory events-io already locked:
+        // only another program opening the log directly can hold it.
+        WalError::Locked { path } => OpenError::Locked { dir: path },
         other => OpenError::Io {
             context,
             source: std::io::Error::other(other.to_string()),
@@ -249,15 +251,25 @@ impl Ledger {
         cfg: LedgerConfig,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
-        fs::create_dir_all(dir).map_err(|source| OpenError::Io {
+        // The crash suite runs this path on outage's simulated disk, which
+        // wal-db's stores also use under `--cfg outage`. That disk has no
+        // locks, so there the directory lock is left out, as wal-db leaves
+        // out its own.
+        #[cfg(all(test, outage))]
+        let (made, lock) = (outage::fs::create_dir_all(dir), None);
+        #[cfg(not(all(test, outage)))]
+        let made = fs::create_dir_all(dir);
+        made.map_err(|source| OpenError::Io {
             context: "create the ledger directory",
             source,
         })?;
-        let lock = DirLock::acquire(dir)?;
+        #[cfg(not(all(test, outage)))]
+        let lock = Some(DirLock::acquire(dir)?);
         let log: PathBuf = dir.join("log");
-        let wal = Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg))
-            .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, Some(lock), apply)
+        let wal =
+            Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg).with_lock(true))
+                .map_err(|e| open_error(e, "open the log"))?;
+        Self::open_wal(wal, cfg, lock, apply)
     }
 
     /// Opens a ledger on any wal-db store (memory, a custom backend, the crash
@@ -383,8 +395,10 @@ impl Ledger {
     }
 
     /// Hands `entries` to the committer and returns at once. They reach the
-    /// log as one unit, in submission order. Wait on the ticket for
-    /// durability.
+    /// log in submission order and as one unit: always in the same record,
+    /// so after a crash either all of them are there or none is. A unit that
+    /// cannot fit in one record is refused with `TooLarge`. Wait on the
+    /// ticket for durability.
     pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
         let mut st = shared.lock();
@@ -397,24 +411,27 @@ impl Ledger {
         if st.closing {
             return Err(LedgerError::Closed);
         }
+        // One bound per submit: the committer splits records only between
+        // units, never inside one.
         let mark = st.pending.len();
-        let marks = st.bounds.len();
         for e in entries {
-            let start = st.pending.len();
-            st.bounds.push(start);
             let st_ref = &mut *st;
             let result = codec::encode(e, &mut st_ref.pending);
-            let size = st.pending.len() - start;
-            let too_large = size + 1 > shared.max_record;
-            if result.is_err() || too_large {
+            let size = st.pending.len() - mark;
+            if result.is_err() || size + 1 > shared.max_record {
                 st.pending.truncate(mark);
-                st.bounds.truncate(marks);
                 return Err(LedgerError::TooLarge {
                     size,
                     limit: shared.max_record,
                 });
             }
         }
+        if st.pending.len() == mark {
+            // Nothing to write: the ticket is durable once everything
+            // submitted before it is.
+            return Ok(Ticket(st.submitted));
+        }
+        st.bounds.push(mark);
         st.submitted += 1;
         let ticket = Ticket(st.submitted);
         drop(st);
@@ -584,6 +601,7 @@ pub(crate) struct Snapshot<'a> {
 
 impl Snapshot<'_> {
     /// Where the snapshot began.
+    #[cfg(test)]
     pub(crate) fn begin(&self) -> u64 {
         self.begin
     }
@@ -743,4 +761,4 @@ fn write_batch<S: WalStore>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

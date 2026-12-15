@@ -113,6 +113,14 @@ pub(crate) enum Entry<'a> {
     SnapshotBegin { epoch: u32 },
     /// The snapshot that began at log position `begin` is complete.
     SnapshotEnd { begin: u64 },
+    /// A dedupe key still inside its window, restated by a snapshot: the
+    /// event it was accepted with and the runs that event started.
+    DedupeKept {
+        key: &'a [u8],
+        event: EventId,
+        at_ms: u64,
+        runs: Vec<RunId>,
+    },
 }
 
 /// One event header.

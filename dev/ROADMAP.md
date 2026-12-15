@@ -18,15 +18,19 @@ Exit: CI green on Linux, macOS and Windows, stable and MSRV; the ledger survives
 
 ## v0.2.0 - Design lock and local engine
 Exit: `docs/API.md` approved; the model test passes 10,000 cases; the crash suite passes at every step boundary of emit, dispatch, completion, failure, retry and dead-letter with zero lost runs and zero double completions.
-- [ ] Core: decide and apply, run and step state, DAG readiness, shards.
-- [ ] Pipelines in code: `Pipeline`, `Step`, validation (names, cycles, limits).
-- [ ] Engine: `open`, `memory`, `builder`, `on`, `handler`, `pipeline`, `emit`, `emit_with` (key, headers, strict), `shutdown`.
-- [ ] `Ctx`: input, topic, ids, attempt, idempotency key, outputs, `emit` through the outbox.
-- [ ] Retries with backoff and full jitter, `retry_after`, permanent failures, panics caught; dead-letter queue with list, replay, discard.
-- [ ] Dedupe window for emit keys.
-- [ ] Local runner (fixed threads, bounded queue, parking) and inline runner with `run_until_idle`.
-- [ ] Model test against a reference model, with replay at every prefix.
-- [ ] Crash suite extended to the engine; failpoints at every step boundary.
+- [x] Core: decide and apply, run and step state, DAG readiness, shards.
+- [x] Pipelines in code: `Pipeline`, `Step`, validation (names, cycles, limits).
+- [x] Engine: `open`, `memory`, `builder`, `on`, `handler`, `pipeline`, `emit`, `emit_with` (key, headers, strict), `shutdown`.
+- [x] `Ctx`: input, topic, ids, attempt, idempotency key, outputs, `emit` through the outbox.
+- [x] Retries with backoff and full jitter, `retry_after`, permanent failures, panics caught; dead-letter queue with list, replay, discard.
+- [x] Dedupe window for emit keys.
+- [x] Local runner (fixed threads, parking) and inline runner with `run_until_idle`. The ready queue is not bounded by count: `max_in_flight` bounds the runs that can feed it.
+- [x] Model test against a reference model, with replay at every prefix.
+- [x] Crash suite extended to the engine; failpoints at every step boundary.
+- [x] Fuzz target `spec_decode`; `ledger_decode` covers `DedupeKept`.
+- [x] loom models of the ready queue hand-off and the retry timer wake-up (from the 0.3.0 list, done early; the lease slot and monitor models stay in 0.3.0).
+
+Moved to 0.3.0 (PLAN D-022): step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention`, which need the task monitor and the run history that arrive there.
 
 ## v0.3.0 - Task monitor
 Exit: every verdict produced by a fault test; replacement resumes from the last checkpoint with no sub-task repeated; loom models clean; R-2 and R-3 measured.
@@ -36,7 +40,8 @@ Exit: every verdict produced by a fault test; replacement resumes from the last 
 - [ ] Replacement and resume; zombie cap; poison tasks (`max_replacements`).
 - [ ] Component heartbeats while busy; watchdog restart of the monitor.
 - [ ] Monitoring API: snapshot, run detail, tasks, dead letters, watch, JSON.
-- [ ] loom models: lease slot, runner hand-off, monitor wake-up.
+- [ ] loom models: lease slot, monitor wake-up (runner hand-off done in 0.2.0).
+- [ ] Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention`, moved from 0.2.0 (PLAN D-022).
 - [ ] `docs/ARCHITECTURE.md`.
 
 ## v0.4.0 - Pipeline files and sagas
@@ -51,7 +56,7 @@ Exit: the file parser and cron fuzzed clean; saga and cancel suites pass the cra
 
 ## v0.5.0 - Built-in steps and effects (feature complete, single node)
 Exit: each built-in step passes its integration suite and the crash suite; C-2 holds for DB write and HTTP with key-honouring targets; email behaviour per policy proven by crash tests.
-- [ ] Email step on smtp-net, `Email` value codec (fuzzed), `possibly_delivered` handling.
+- [ ] Email step on smtp-net, `Email` value codec (fuzzed), `possibly_delivered` handling, `Message-ID` derived from the idempotency key (PLAN D-011).
 - [ ] Notify step, `Notifier` trait, in-process notify to a topic.
 - [ ] DB write step, `Database` trait, reference in-memory database.
 - [ ] HTTP step on http-net and tls-net; status classification; SSRF deny list.

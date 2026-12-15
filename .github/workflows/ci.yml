@@ -61,20 +61,49 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # A power cut at every operation of the ledger's workload, on the outage
-      # kit's simulated disk, and a second cut during recovery. outage is a
-      # dev-dependency only under `cfg(outage)`, so no other build sees it.
+      # A power cut at every operation of the ledger's and the engine's
+      # workloads, on the outage kit's simulated disk, and a second cut during
+      # recovery. outage is a dev-dependency only under `cfg(outage)`, so no
+      # other build sees it.
       - name: Clippy (outage)
         run: cargo clippy --all-targets -- -D warnings
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       - name: Crash suite
-        run: cargo test --lib crash -- --nocapture
+        run: cargo test --release --lib crash -- --nocapture
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
+      # The full model run: 10,000 random operation sequences, each recovered
+      # from the ledger after every operation and compared with the live
+      # state. The ordinary test run does 256.
+      - name: Model test (10,000 cases)
+        run: cargo test --release --lib prop_model
+        env:
+          EVENTS_IO_MODEL_CASES: "10000"
+
+  loom:
+    name: Loom models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The ready queue and the retry timers on loom's model checker: every
+      # interleaving of the hand-offs, with a forgotten wake-up showing as a
+      # deadlock. A cfg of its own, since `--cfg loom` would change wal-db.
+      - name: Clippy (loom)
+        run: cargo clippy --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_loom"
+      - name: Loom models
+        run: cargo test --release --lib loom
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_loom"
 
   fuzz:
-    name: Ledger fuzz smoke run (nightly)
+    name: Fuzz smoke run (nightly)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -86,11 +115,13 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      # One minute of libFuzzer on the ledger record decoder. The prebuilt
-      # cargo-fuzz is a musl binary and defaults to its own target, which the
-      # address sanitizer refuses; name the host target.
+      # One minute of libFuzzer on each decoder. The prebuilt cargo-fuzz is a
+      # musl binary and defaults to its own target, which the address
+      # sanitizer refuses; name the host target.
       - name: Fuzz ledger_decode for 60 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode -- -max_total_time=60
+      - name: Fuzz spec_decode for 60 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode -- -max_total_time=60
 
   security:
     name: Security (audit + deny)

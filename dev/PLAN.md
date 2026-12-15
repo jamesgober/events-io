@@ -75,7 +75,7 @@ It makes four promises:
 
 | Crate | Use | Published |
 |---|---|---|
-| `wal-db` 1.7 | the ledger: lock-free appends, group commit, segmented files, head truncation for compaction | yes |
+| `wal-db` 1.8 | the ledger: lock-free appends, group commit, segmented files, head truncation for compaction | yes |
 | `crypt-io` 1.11 | sealing payloads at rest (`seal_with_aad`/`open_with_aad`), authenticating remote frames (ChaCha20-Poly1305 with a pre-shared key, HKDF), constant-time tag checks, wiping | yes |
 | `mod-rand` 1.1 | random ids, nonces for tokens, jitter | yes |
 | `net-io` 0.8 | the remote transport: connections in and out, limits, drain (feature `remote`) | yes |
@@ -316,25 +316,20 @@ src/
     mod.rs            Ledger: lock, committer, epochs, recovery, snapshot compaction
     codec.rs          entry encoding and the bounded decoder (fuzzed)
     entry.rs          the Entry enum: every durable fact
-    outage_store.rs   a WalStore over outage::fs, for the crash suite only
     crash_tests.rs    the ledger's crash suite, under cfg(outage)
-  core/
-    mod.rs            the sans-IO state machine: apply(entry), decide(command) -> entries
-    run.rs            run and step state, DAG readiness, saga order
-    shard.rs          the core split by run id
-    timers.rs         the deadline heap: leases, retries, delays, cron
-    dedupe.rs         time-bucketed dedupe index
-  pipeline/
-    spec.rs           PipelineSpec, StepSpec, policies, validation
-    builder.rs        Tier 2 builder
-    file.rs           the pipeline file parser (fuzzed)
-    cron.rs           cron parser and next tick (fuzzed; see G-T3)
+  core.rs             state and apply: events, runs and steps, DAG readiness, shards,
+                      the pipeline registry, the dedupe window, snapshot restatement
+  pipeline.rs         Pipeline, Step, Retry, Policy; resolution into a Spec (validation,
+                      cycles, policy layering); the Spec codec (fuzzed)
+  pipeline/           (0.4.0) file.rs, the pipeline file parser; cron.rs (see G-T3)
   engine/
-    mod.rs            Engine, Builder, emit, on, handler, pipeline, shutdown
-    ctx.rs            Ctx: input, outputs, heartbeat, checkpoint, subtask, emit
-    dispatch.rs       turns ready tasks into work for runners
-    monitor.rs        leases, health scans, replacement, component heartbeats
-    runner.rs         the Runner seam and the local thread runner
+    mod.rs            Engine, Builder: emit, dispatch, completion, failure, retries,
+                      outbox, dead letters, recovery, compaction, shutdown, acknowledger
+    ctx.rs            Ctx and StepError (heartbeat, checkpoint, subtask from 0.3.0)
+    queue.rs          the ready queue and the retry timers (loom models)
+    tests.rs, model_tests.rs, crash_tests.rs
+    monitor.rs        (0.3.0) leases, health scans, replacement, component heartbeats
+    runner.rs         (0.3.0) the Runner seam, with the local thread runner behind it
   steps/              built-in steps: email, notify, db, http, delay, cron
   remote/             wire protocol, transport on net-io, worker side, supervisor
   observe/            Monitor, Snapshot, RunDetail, JSON writer, histograms
@@ -517,7 +512,7 @@ Built-in steps run on the local runner as handlers the engine provides; they imp
 
 | Step | Seam or crate | Effect | Exactly once when |
 |---|---|---|---|
-| email | smtp-net (feature `email`) | outbox entry, then send | never strictly: SMTP has no idempotency; `at_least_once` resends after a crash in the window between the server's reply and the record (microseconds to a millisecond); `at_most_once` never resends and dead-letters `EffectUnknown`; `possibly_delivered` from smtp-net is treated the same way |
+| email | smtp-net (feature `email`) | outbox entry, then send | never strictly: SMTP has no idempotency; `at_least_once` resends after a crash in the window between the server's reply and the record (microseconds to a millisecond); `at_most_once` never resends and dead-letters `EffectUnknown`; `possibly_delivered` from smtp-net is treated the same way; the `Message-ID` comes from the idempotency key, so a resend usually collapses into the first message in the recipient's client |
 | notify | `Notifier` trait | call with the idempotency key | the notifier honours the key |
 | DB write | `Database` trait | call with the idempotency key | always, by contract (`Applied` / `AlreadyApplied`) |
 | HTTP | http-net + tls-net (feature `http`) | request with `Idempotency-Key` | the endpoint honours the header |
@@ -569,6 +564,7 @@ engine.shutdown(std::time::Duration::from_secs(10))?;
 | `Engine::handler(name, handler)` | P0 | 0.2 |
 | `Engine::pipeline(Pipeline)`; `Pipeline::new(name).on(topic).cron(expr).step(..)` | P0 | 0.2 / 0.4 |
 | `Step::new(name).run(handler).after([..]).timeout(d).retries(Retry).compensate(name).when(Condition).effect(Effect)` | P0 | 0.2 / 0.4 |
+| `Policy` (timeout, retries, heartbeat and stall timeouts, max replacements, effect) on `Builder::policy`, `Pipeline::policy` and per step; most specific wins (D-019) | P0 | 0.2 / 0.3 / 0.5 |
 | `Step::email`, `Step::notify`, `Step::db`, `Step::http`, `Step::delay`, `Step::wait_cron` | P0 | 0.4 / 0.5 |
 | `Engine::load(path)` / `Engine::load_str(text)` pipeline and deployment files | P0 | 0.4 |
 | `Engine::emit_with(topic, payload).key(k).header(n, v).strict()` | P0 | 0.2 |
@@ -797,8 +793,8 @@ Raised with each crate; events-io does not edit them.
 
 | Id | Gap | API events-io needs | Blocking? |
 |---|---|---|---|
-| G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | no: events-io's crash suite uses its own `WalStore` over `outage::fs` meanwhile, so the real segment code is not crash-tested from events-io until this ships |
-| G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | no: events-io locks its own directory (D-003); every other wal-db user still has the hazard |
+| G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | closed in wal-db 1.8.0 (`--cfg outage`); since events-io 0.2.0 both crash suites run on the real `SegmentedStore` through `Engine::open` and `Ledger::open_dir` (D-031) |
+| G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | closed in wal-db 1.8.0 (`WalConfig::with_lock`); events-io turns it on for its log directory as well as its own lock (D-031) |
 
 ### mod-events
 
@@ -834,7 +830,7 @@ Raised with each crate; events-io does not edit them.
 | D-008 | 2026-12-12 | No dependency on mod-events (third-party `parking_lot`) or event-distro (unpublished). events-io has its own trigger matcher | the dependency rules; the matcher is small; switch if event-distro ships one |
 | D-009 | 2026-12-12 | `TaskStarted` is appended without waiting for durability | after a crash the step is ready again and is dispatched with a token from a new epoch, so the old attempt is fenced; waiting would add a flush to every dispatch for nothing |
 | D-010 | 2026-12-12 | The core is sharded by run id; each shard has a short lock around decide, append and apply; heartbeats are lock-free atomics | appends must be ordered with state changes per run, which a lock gives cheaply; the durable path is bound by flushes anyway; heartbeats are the hottest path and need no lock |
-| D-011 | 2026-12-12 | Delivery is at least once; effects are once per idempotency key where the target honours it; email is stated honestly as at least once or at most once by policy | exactly once cannot be promised for effects outside the ledger |
+| D-011 | 2026-12-12 | Delivery is at least once; effects are once per idempotency key where the target honours it; email is stated honestly as at least once or at most once by policy, `at_least_once` by default. The email step sets the message's `Message-ID` from the step's idempotency key, so a resend carries the same `Message-ID` | exactly once cannot be promised for effects outside the ledger. For a reset or confirmation mail a rare duplicate is better than a lost message; most mail clients, Gmail among them, collapse messages with the same `Message-ID`, so the duplicate usually never shows |
 | D-012 | 2026-12-12 | The HTTP step uses http-net's client codec over std TCP with tls-net; it moves to fetch-net when that exists | there is no first-party HTTP client yet |
 | D-013 | 2026-12-12 | Pipeline files are a strict subset of TOML, parsed by events-io | config-lib and noml pull third-party crates; a familiar format with a small fuzzed parser beats a new syntax |
 | D-014 | 2026-12-12 | No secrets in pipeline or deployment files: keys and credentials come from the application (environment, key store) through the builder | files get committed and copied |
@@ -842,6 +838,20 @@ Raised with each crate; events-io does not edit them.
 | D-016 | 2026-12-12 | Remote links authenticate with a pre-shared key per service (HKDF session keys, ChaCha20-Poly1305 frames); TLS is optional underneath | no certificate infrastructure needed for a first deployment; crypt-io provides every primitive; TLS stays available |
 | D-017 | 2026-12-12 | The ledger has one committer thread: callers submit encoded entries and wait on a ticket; the committer writes all pending entries as one record and syncs it before writing the next | wal-db's strict open is exact only if no record is written before the one before it is durable; concurrent `append_and_sync` calls would let a torn record sit before an intact one after a crash and make a clean crash look like damage. One thread still gives group commit |
 | D-018 | 2026-12-12 | Compaction restates live state as ordinary entries between `SnapshotBegin` and `SnapshotEnd`, and recovery replays from the last complete snapshot's `SnapshotBegin`, skipping what is before it | no second set of entry types to keep in step with the first; a crash after `SnapshotEnd` and before the head is cut recovers the same state as one after; apply is idempotent and ignores entries for unknown runs, so an incomplete snapshot replayed in full is harmless |
+| D-019 | 2026-12-12 | The 0.2.0 design lock is approved (`docs/API.md`) with three changes: step settings form a `Policy` settable per engine, per pipeline and per step (most specific wins); `Monitor::watch` pushes changes as they happen and never polls; the guarantee is stated next to Tier 1 | steps in one engine differ (a transcode and an email need different timeouts); fire on touch applies to monitoring too; the guarantee is the reason to use the crate. The guarantee says effects run once per key where the target honours it, not unconditionally, because email cannot (D-011) |
+| D-020 | 2026-12-12 | `Engine::memory()` returns `Result<Engine, OpenError>` | it starts the committer and worker threads, and starting a thread can fail; a panic there would be worse than a `?` |
+| D-021 | 2026-12-12 | `on` and `handler` take `F: Fn(&mut Ctx) -> Result<(), StepError> + Send + Sync + 'static`, not `H: Handler` | Rust infers a closure's argument types only from an `Fn` bound; with a trait of our own every closure would need `\|ctx: &mut Ctx\|`, which breaks the one-line Tier 1 form |
+| D-022 | 2026-12-12 | Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention` move from 0.2.0 to 0.3.0 | a timeout needs the task monitor to act on it (fence and replace), and retention trims the finished-run history that the monitor's run detail introduces; shipping either without its mechanism would be a setting that does nothing |
+| D-023 | 2026-12-12 | A ledger `submit` is one unit, always written in one record: after a crash all of its entries are there or none is. A unit too large for one record is refused with `TooLarge` | the 0.1 committer split a batch between records at any entry, so an emit's event could survive without its runs, or a completion without its follow-ups; the engine's atomicity rests on this rule. Found while designing 0.2; covered by the ledger crash suite's unit checks |
+| D-024 | 2026-12-12 | Apply is pure state; acting (dispatch, retry timers, follow-ups, compaction) happens only after the change is durable. With workers, one acknowledger thread waits for durability and acts, so a worker takes its next task at once; inline, the caller waits and acts | the state after a restart must never depend on an act that happened for a change that was lost. Every act is derived again from the recovered state at open, so an act lost at shutdown or in a crash is redone. Moving the wait off the workers took the 3-step durable pipeline (B-8) from 825 runs/s to between 6,000 and 10,000 runs/s across runs on R1 |
+| D-025 | 2026-12-12 | Dedupe keys are restated in a snapshot by a `DedupeKept` entry (tag 22: key, event, time, runs); a restated run's event is written without its key | a key must answer with its first runs after a compaction drops the event that set it; writing the key twice would register it under a run list of one |
+| D-026 | 2026-12-12 | A snapshot restates each run as one unit. Only the last failure of each step keeps its reason, and an acknowledged follow-up keeps no body. A run too large for one record stops the compaction | `RunStarted` resets a known run, so a restatement cut short by a crash, in a snapshot that never completes and is replayed over the history, would lose what the run had done; one unit is all there or not at all. The trimming keeps a run's unit near its live size, and an incomplete snapshot is harmless |
+| D-027 | 2026-12-12 | The registry keeps pipelines in the order they were first defined, restates them in that order, and rebuilds the trigger index in that order on every definition | the order of an emit's runs then stays the same after a redefinition, a compaction and a restart; the model test found it changing (hash order) after a compaction |
+| D-028 | 2026-12-12 | loom models run under `--cfg events_io_loom`, not `--cfg loom` | `--cfg loom` reaches every crate in the build, and wal-db hides its segmented store under it, so events-io would not compile |
+| D-029 | 2026-12-12 | 0.2.0 measures with plain timing loops (`benches/engine.rs`, B-0 device flush, B-1 to B-4, B-8, R-1); criterion, baselines and the comparison harness stay with 0.7.0 | the 0.2 numbers are a first look at where the engine stands against 10.1, not a baseline to gate on; no third-party dependency is added for them |
+| D-030 | 2026-12-12 | `DeadLetter` carries the failed step, its attempt count and the last reason; the history of every attempt comes with the monitor's run detail in 0.3.0 | a snapshot keeps only each step's last reason (D-026), so a full history from the dead-letter list would be true only until the next compaction |
+| D-031 | 2026-12-12 | events-io 0.2.0 requires wal-db 1.8. The ledger opens its log with `with_lock(true)` inside its own directory lock, and maps `WalError::Locked` to `OpenError::Locked`. Both crash suites open the real directory ledger, wal-db's `SegmentedStore` on outage's simulated disk, and the stand-in store over `outage::fs` is removed. The suites use the disk model of the code path built: strict on Unix, ordered names on Windows (or `--cfg windows_path`), as wal-db's own suite does. The failed-sync tests count the workload's syncs, fail syncs spread over all of them, and arm the failure for the workload only | 1.8 fixes a Windows durability bug in `truncate_before`, which compaction calls, and a strict-open refusal after a torn cross-segment append; testing through the real store is what finds bugs of that kind, and the stand-in could not. Windows cannot flush a directory, so the strict model there would test a platform that does not exist. A failed sync armed across the checks fired in a checker's committer thread on Windows CI, where fewer syncs happen, and failed the run for the wrong reason |
+| D-032 | 2026-12-12 | In the engine's failed-sync crash test, an injected failure can land on a handler's own effect sync, not only the ledger's. The effect target then removes the file and reports the failure, and the suite's policy allows three attempts, so the engine retries the step as it would any handler failure. A sync point a run does not reach is skipped, since the engine's sync count varies with thread timing (the dispatch record is not waited for, D-009) | CI found a crash state where `job.flaky` (which fails its first attempt by design) had its second attempt's effect sync failed, used its last attempt and went to the dead-letter queue, correctly; the check expected its effect. Reproduced locally at sync 65 of 85. Not a durability bug: no acknowledged entry was lost. A second finding, from the same sweep on Linux: the workload ends by executing one task directly, which reports nothing, and then acknowledged every completion its handlers had logged; when that completion's ledger sync failed, the test claimed a completion that was never durable, and recovery rightly ran the step again (reproduced deterministically by failing that sync). The workload now acknowledges only while the ledger has not failed, as `run_until_idle` already reports. With both fixes, failing each of the workload's syncs in turn passes on Windows and Linux |
 
 ---
 
@@ -862,7 +872,7 @@ New defence and design ideas, one or more per version, each with a hypothesis, a
 
 - LIBRARY-SPEC-STANDARD and REPS (portfolio standards).
 - task-io `dev/PLAN.md` and `docs/API.md` (leases, fencing, controller, failure model).
-- wal-db 1.7 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
+- wal-db 1.8 `docs/API.md` and `docs/ON_DISK_FORMAT.md`.
 - outage 0.9 README and `docs/CRASH-MODEL.md`.
 - Garcia-Molina and Salem, "Sagas", SIGMOD 1987.
 - Kleppmann, "How to do distributed locking" (fencing tokens), 2016.

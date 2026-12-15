@@ -28,16 +28,28 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-// The engine that uses the ledger arrives in 0.2.0; until then parts of it
-// are reached only from tests.
-#![cfg_attr(not(test), allow(dead_code))]
 
+mod core;
+mod engine;
 mod error;
 mod id;
 mod ledger;
+mod pipeline;
+mod topic;
 
-pub use error::{LedgerError, OpenError};
+pub use engine::{
+    Builder, Ctx, DeadLetter, DeadLetters, EmitBuilder, Emitted, Engine, MAX_EMIT_BYTES, MAX_EMITS,
+    MAX_HEADER_VALUE, MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, PipelineVersion,
+    ShutdownReport, StepError,
+};
+pub use error::{
+    CtxError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
+    ShutdownError,
+};
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
+pub use pipeline::{
+    MAX_ATTEMPTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
+};
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
 /// `--cfg fuzzing` (which `cargo fuzz` sets). Not part of the API.
@@ -48,6 +60,12 @@ pub mod fuzzing {
     /// encodes back to the same bytes. `Err` describes a broken invariant.
     pub fn ledger_decode(data: &[u8]) -> Result<(), String> {
         crate::ledger::codec::fuzz_check(data)
+    }
+
+    /// Decodes `data` as a pipeline definition: never panics, and whatever
+    /// decodes encodes back to the same bytes.
+    pub fn spec_decode(data: &[u8]) -> Result<(), String> {
+        crate::pipeline::Spec::fuzz_check(data)
     }
 }
 

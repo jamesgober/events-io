@@ -1,13 +1,14 @@
 # events-io - API Reference
 
 > Reference for every public item in `events-io`, with examples.
-> **Status: draft for the `0.2.0` design lock, not yet approved.** Only the items under [What `0.1.0` ships](#what-010-ships) exist today; everything else is the proposed API, with the version that delivers it. Defaults are proposals. The design and the reasons behind it are in [`../dev/PLAN.md`](../dev/PLAN.md) (sections 6 and 7).
+> **Status: approved at the `0.2.0` design lock (2026-12-12).** Items marked with a version later than the current release are the agreed API, not yet built; [What each version adds](#what-each-version-adds) says which version delivers each one. The design and the reasons behind it are in [`../dev/PLAN.md`](../dev/PLAN.md) (sections 6 and 7).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
 ## Table of contents
 
 - [What `0.1.0` ships](#what-010-ships)
+- [What `0.2.0` ships](#what-020-ships)
 - [What each version adds](#what-each-version-adds)
 - [Tier 1: the defaults](#tier-1-the-defaults)
 - [`Engine`](#engine)
@@ -24,6 +25,7 @@
 - [Errors](#errors)
 - [Tier 3: seams](#tier-3-seams)
 - [Defaults and their reasons](#defaults-and-their-reasons)
+- [Limits](#limits)
 - [`VERSION`](#version)
 
 ---
@@ -43,15 +45,39 @@ The foundation the engine is built on. The ledger itself is internal; what is pu
 
 Internally, 0.1.0 has the ledger: its record format and bounded decoder (fuzzed), the directory lock, epochs, a single committer thread with group commit, recovery under wal-db's strict open, and compaction by snapshot, crash-tested with the outage kit.
 
+## What `0.2.0` ships
+
+The local engine: every Tier 1 item, pipelines in code, retries, the dead-letter queue and the inline runner.
+
+| Item | What it is |
+|---|---|
+| [`Engine`](#engine), [`Builder`](#builder) | open, memory, builder; `on`, `handler`, `pipeline`; `emit`, `emit_with`; `dead_letters`; `run_until_idle`; `shutdown` |
+| [`EmitBuilder`](#emitting-with-options), `Emitted` | an emit with a dedupe key, headers, strict matching; what it started |
+| [`Ctx`](#handlers-ctx-and-steperror), [`StepError`](#handlers-ctx-and-steperror) | a handler's input, ids, attempt, key, outputs and follow-up events; how it failed |
+| [`Pipeline`](#pipelines-and-steps), `Step`, `Retry`, [`Policy`](#step-policy-per-engine-per-pipeline-per-step) | ordered and DAG pipelines, versioned; retry settings per engine, pipeline and step |
+| `PipelineVersion` | the version a definition produced, and whether it was new |
+| [`DeadLetters`](#dead-letter-queue), `DeadLetter` | list, replay, discard |
+| `ShutdownReport` | workers still busy when the deadline passed |
+| [Errors](#errors) | `DefineError`, `EmitError`, `CtxError`, `DeadLetterError`, `RunError`, `ShutdownError` |
+| [Limits](#limits) | `MAX_PAYLOAD`, `MAX_HEADERS`, `MAX_HEADER_VALUE`, `MAX_KEY`, `MAX_OUTPUT`, `MAX_EMITS`, `MAX_EMIT_BYTES`, `MAX_REASON`, `MAX_STEPS`, `MAX_TRIGGERS`, `MAX_ATTEMPTS`, `NAME_MAX` |
+
+Where 0.2.0 differs from the draft approved at the design lock:
+
+- `Engine::memory()` returns `Result<Engine, OpenError>`: it starts threads, and starting a thread can fail.
+- `on` and `handler` take any `F: Fn(&mut Ctx) -> Result<(), StepError> + Send + Sync + 'static` instead of `H: Handler`. A bound on a trait of our own stops Rust from inferring a closure's argument type, so `engine.on("t", |ctx| ...)` would need `|ctx: &mut Ctx|`; the `Fn` bound keeps the one-line form.
+- Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention` move to 0.3.0, where the task monitor that enforces timeouts and the run history that retention trims arrive. In 0.2.0 a step has no time limit.
+- `DeadLetters::list` returns the entries directly (it cannot fail), and each entry carries the failed step, its attempt count and the last reason. The full history of every attempt comes with the monitor's run detail in 0.3.0.
+- `ShutdownError::Handler` is dropped: a panic in a handler is always caught as a failed attempt, during shutdown too.
+
 ## What each version adds
 
 | Area | Items | In |
 |---|---|---|
 | Engine | `Engine::open`, `memory`, `builder`, `on`, `handler`, `pipeline`, `emit`, `emit_with`, `shutdown` | 0.2.0 |
 | Steps | `Ctx` (input, outputs, ids, attempt, key, `emit`), `StepError`, retries, dead letters, dedupe keys | 0.2.0 |
-| Pipelines in code | `Pipeline`, `Step` (`run`, `after`, `timeout`, `retries`) | 0.2.0 |
+| Pipelines in code | `Pipeline`, `Step` (`run`, `after`, `input`, `retries`), `Retry`, `Policy` | 0.2.0 |
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
-| Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor` | 0.3.0 |
+| Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::email`, `notify`, `db`, `http`; `Effect`; sealing; `Database`, `Notifier` | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
@@ -73,6 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**The guarantee:** an `emit` that returned `Ok` is never lost, and every step's completion is recorded at most once, so its effects run once per idempotency key wherever the target honours the key. Email cannot honour one, so an email step is at least once or at most once by its effect policy ([Built-in steps](#built-in-steps)).
+
 `open` takes the ledger lock, recovers every run that was in flight, and starts dispatching. `on` defines a one-step pipeline triggered by the topic. `emit` returns once the event and the runs it starts are durable. `shutdown` stops taking events, waits for running steps up to the deadline, and closes the ledger; anything still running is resumed at the next open.
 
 ---
@@ -82,11 +110,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 impl Engine {
     pub fn open(dir: impl AsRef<Path>) -> Result<Engine, OpenError>;
-    pub fn memory() -> Engine;
+    pub fn memory() -> Result<Engine, OpenError>;
     pub fn builder() -> Builder;
 
-    pub fn on<H: Handler>(&self, topic: &str, handler: H) -> Result<(), DefineError>;
-    pub fn handler<H: Handler>(&self, name: &str, handler: H) -> Result<(), DefineError>;
+    pub fn on<F>(&self, topic_pattern: &str, handler: F) -> Result<(), DefineError>
+    where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
+    pub fn handler<F>(&self, name: &str, handler: F) -> Result<(), DefineError>
+    where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError>;
 
     pub fn emit(&self, topic: &str, payload: &[u8]) -> Result<Emitted, EmitError>;
@@ -105,9 +135,17 @@ impl Engine {
 
 - **`open`**: a durable single-node engine in `dir`. Fails with `OpenError::Locked` when another engine holds the directory.
 - **`memory`**: the same engine over an in-memory log. Nothing survives the process; for tests and for work that may be lost.
-- **`on`**: shorthand for a pipeline named after the topic with one step that runs `handler`.
-- **`handler`**: registers a named handler that pipeline steps refer to by name (`Step::run("name")`, or `run = "name"` in a file).
-- **`pipeline`**: defines a pipeline, or a new version of one. Runs in flight finish on the version they started on.
+- **`on`**: shorthand for a one-step pipeline named `on:<pattern>` whose step runs `handler`.
+- **`handler`**: registers a named handler that pipeline steps refer to by name (`Step::run("name")`, or `run = "name"` in a file). Register every handler at start, before the pipelines that use it: after a restart, a recovered step waits until its handler is registered.
+- **`pipeline`**: defines a pipeline, or a new version of one. An identical definition (as at every start) is the same version and records nothing. Runs in flight finish on the version they started on.
+
+```rust
+pub struct PipelineVersion {
+    pub name: String,
+    pub version: u32, // from 1
+    pub new: bool,    // false when the definition matched the latest version
+}
+```
 - **`emit`**: records the event and starts every pipeline whose trigger matches. Returns the run ids. An event that matches nothing is recorded and starts nothing.
 
 ```rust
@@ -168,7 +206,8 @@ impl Ctx {
 - **`heartbeat`** costs one atomic load and two stores; nothing reaches the disk. `progress` and `checkpoint` heartbeat too.
 - **`checkpoint`** returns once the state is durable. A worker that replaces this one after a health scan starts the step again with `resume()` returning this state.
 - **`subtask`** runs `f` at most once per run for effect: its output is recorded, and a later attempt gets the recorded output back without calling `f`. The key passed to `f` is the step's key plus the sub-task name.
-- **`CtxError::Fenced`** means the task was given to another worker. Return at once; whatever this attempt does next is refused.
+- **`CtxError::Fenced`** (0.3.0) means the task was given to another worker. Return at once; whatever this attempt does next is refused. In 0.2.0 a late completion from a replaced attempt is refused silently.
+- **Limits:** an output up to 64 KiB; up to 256 follow-up events and 4 MiB of their payloads per step.
 
 ```rust
 impl StepError {
@@ -191,7 +230,7 @@ use events_io::{Pipeline, Retry, Step};
 
 let pipeline = Pipeline::new("listing_published")
     .on("listing.published")
-    .step(Step::new("thumbnails").run("media.thumbnails").timeout(Duration::from_secs(120)))
+    .step(Step::new("thumbnails").run("media.thumbnails").retries(Retry::attempts(8)))
     .step(Step::new("index").run("search.index").after(["thumbnails"]))
     .step(Step::new("tell_seller").run("notify.seller").after(["index"]).retries(Retry::attempts(3)));
 engine.pipeline(pipeline)?;
@@ -204,6 +243,7 @@ impl Pipeline {
     pub fn cron(self, expr: &str) -> Pipeline;          // 0.4.0, UTC
     pub fn catch_up(self, policy: CatchUp) -> Pipeline; // 0.4.0: One (default) or None
     pub fn compensate_on_cancel(self, yes: bool) -> Pipeline; // 0.4.0
+    pub fn policy(self, policy: Policy) -> Pipeline;    // defaults for this pipeline's steps
     pub fn sealed(self, yes: bool) -> Pipeline;         // 0.5.0
     pub fn step(self, step: Step) -> Pipeline;
 }
@@ -213,7 +253,7 @@ impl Step {
     pub fn run(self, handler: &str) -> Step;
     pub fn after<const N: usize>(self, steps: [&str; N]) -> Step;
     pub fn input(self, step: &str) -> Step;             // read another step's output as input
-    pub fn timeout(self, d: Duration) -> Step;
+    pub fn timeout(self, d: Duration) -> Step;          // 0.3.0
     pub fn retries(self, r: Retry) -> Step;
     pub fn compensate(self, handler: &str) -> Step;     // 0.4.0
     pub fn when(self, c: Condition) -> Step;            // 0.4.0
@@ -223,7 +263,8 @@ impl Step {
 
 - With no `after` on any step, a pipeline is **ordered**: each step comes after the one before. With any `after`, it is a **DAG**, checked for cycles when it is defined. Steps whose dependencies are all met run at the same time.
 - A step runs when every step it comes after has completed or been skipped.
-- `Retry::attempts(n)`, `Retry::backoff(min, max)`, `Retry::none()`. The default is 5 attempts, exponential backoff with full jitter from 1 s to 10 min.
+- `Retry::attempts(n)` (1 to 100), `Retry::backoff(min, max)` (each up to 365 days, `min` not above `max`; zero retries at once), `Retry::none()`. The default is 5 attempts, exponential backoff with full jitter from 1 s to 10 min. `StepError::retry_after(d, ..)` overrides the backoff for one attempt and still counts as one.
+- A step's `input` must be a step it comes after, directly or not. Names are 1 to 128 bytes of ASCII letters, digits and `_ . - : * #`. Up to 256 steps and 64 triggers.
 - `Condition::header(name).equals(value)`, `Condition::output(step).exists()`, `Condition::named("is_premium")` (a predicate registered in code). A false condition skips the step, and a skipped step satisfies the steps after it.
 - **Sagas** (0.4.0): when a step fails for good, every completed step with a `compensate` handler is compensated in reverse order of completion, with the original step's key and output. The run ends `Compensated`, or in the dead-letter queue as `CompensationFailed` if a compensation fails for good.
 
@@ -250,7 +291,7 @@ A repeat with the same key inside the dedupe window (default 24 h) returns the f
 let engine = Engine::builder()
     .dir("data/events")
     .workers(8)
-    .heartbeat_timeout(Duration::from_secs(15))
+    .dedupe_window(Duration::from_secs(3600))
     .max_in_flight(100_000)
     .build()?;
 ```
@@ -261,9 +302,10 @@ let engine = Engine::builder()
 | `ledger_store(impl wal_db::WalStore)` | segmented files in `dir` | 0.2.0 |
 | `workers(n)` | available parallelism, at least 2 | 0.2.0 |
 | `inline()` | off: run steps on the caller's thread in `run_until_idle` | 0.2.0 |
+| `policy(Policy)` | the defaults below | 0.2.0 |
 | `max_in_flight(n)` | 100,000 runs | 0.2.0 |
 | `dedupe_window(d)` | 24 h | 0.2.0 |
-| `retention(d)` | 7 days | 0.2.0 |
+| `retention(d)` | 7 days | 0.3.0 |
 | `compact_after(bytes)` | 256 MiB | 0.2.0 |
 | `heartbeat_timeout(d)` | 15 s | 0.3.0 |
 | `stall_timeout(d)` | 60 s | 0.3.0 |
@@ -275,6 +317,38 @@ let engine = Engine::builder()
 | `smtp(SmtpConfig)` | none | 0.5.0 |
 | `listen(addr)`, `service_key(service, id, key)`, `routes(..)` | none | 0.6.0 |
 
+### Step policy: per engine, per pipeline, per step
+
+Every setting that governs how a step runs is a `Policy`, and can be set at three levels. The most specific one wins: a step's own setting, then its pipeline's policy, then the engine's, then the default.
+
+```rust
+use events_io::{Engine, Pipeline, Policy, Retry, Step};
+
+let engine = Engine::builder()
+    .dir("data/events")
+    .policy(Policy::new().retries(Retry::attempts(3)))         // every pipeline
+    .build()?;
+
+engine.pipeline(
+    Pipeline::new("transcode")
+        .on("media.uploaded")
+        .policy(Policy::new().retries(Retry::attempts(8)))     // this pipeline
+        .step(Step::new("probe").run("media.probe").retries(Retry::none())) // this step
+        .step(Step::new("encode").run("media.encode").after(["probe"])),
+)?;
+```
+
+| `Policy` setting | Default | Also on `Step` | In |
+|---|---|---|---|
+| `timeout(d)` | 5 min | yes | 0.3.0 |
+| `retries(Retry)` | 5 attempts, 1 s to 10 min, full jitter | yes | 0.2.0 |
+| `heartbeat_timeout(d)` | 15 s | yes | 0.3.0 |
+| `stall_timeout(d)` | 60 s | yes | 0.3.0 |
+| `max_replacements(n)` | 3 | yes | 0.3.0 |
+| `effect(Effect)` | `AtLeastOnce` | yes | 0.5.0 |
+
+`Builder::heartbeat_timeout`, `stall_timeout` and `max_replacements` above are shorthands for the engine's policy. The other builder settings belong to the engine as a whole and have no per-pipeline form: `workers`, `max_in_flight` and `zombie_cap` size shared resources; `dedupe_window` applies before an event is matched to any pipeline; `retention` and `compact_after` govern the one ledger.
+
 ---
 
 ## Built-in steps
@@ -283,7 +357,7 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 
 | Constructor | What it does | Exactly once when |
 |---|---|---|
-| `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect` |
+| `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` comes from the idempotency key, so a resend usually collapses into the first message in the recipient's client |
 | `Step::notify(name)` | hands a `Notification` to the application's `Notifier` with the key | the notifier honours the key |
 | `Step::db(name)` | hands a `DbWrite` to the application's `Database` with the key | always, by the trait's contract |
 | `Step::http(name)` | sends a request with an `Idempotency-Key` header, over tls-net | the endpoint honours the header |
@@ -331,7 +405,7 @@ remote = "media-workers"
 
 ## Monitoring
 
-Delivered in 0.3.0. Reading a snapshot never blocks dispatch.
+Delivered in 0.3.0. Reading a snapshot never blocks dispatch. `watch` pushes each change to its sink the moment it happens (a task starts, beats late, is fenced, completes; a worker is replaced; a component's health changes). Nothing polls, and with no change nothing is sent.
 
 ```rust
 let monitor = engine.monitor();
@@ -348,7 +422,7 @@ impl Monitor {
     pub fn snapshot(&self) -> Snapshot;
     pub fn run(&self, id: RunId) -> Option<RunDetail>;       // full detail and audit trail
     pub fn tasks(&self, filter: TaskFilter) -> Vec<TaskInfo>;
-    pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle;
+    pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle; // pushed as changes happen
 }
 ```
 
@@ -361,14 +435,27 @@ A `Snapshot` holds: runs in flight by pipeline and state; every live task (run, 
 ## Dead-letter queue
 
 ```rust
-for dead in engine.dead_letters().list()? {
-    println!("{} {} {}", dead.run, dead.pipeline, dead.reason);
+for dead in engine.dead_letters().list() {
+    println!("{} {} {} {}", dead.run, dead.pipeline, dead.step, dead.reason);
 }
-engine.dead_letters().replay(run_id)?;   // a new attempt series from the first incomplete step
-engine.dead_letters().discard(run_id)?;  // recorded in the audit trail
+engine.dead_letters().replay(run_id)?;   // a new attempt series from the failed steps
+engine.dead_letters().discard(run_id)?;  // recorded in the ledger
 ```
 
-Each entry carries every attempt with its reason and every scan verdict. List and replay are in 0.2.0; scan verdicts appear from 0.3.0.
+```rust
+pub struct DeadLetter {
+    pub run: RunId,
+    pub event: EventId,
+    pub pipeline: String,
+    pub version: u32,
+    pub step: String,   // the step that failed
+    pub reason: String, // why, with the attempt count
+    pub attempts: u32,  // attempts in the last series
+    pub at_ms: u64,     // when, in milliseconds since the Unix epoch
+}
+```
+
+A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts. The full history of every attempt, with scan verdicts, comes with the monitor's run detail in 0.3.0.
 
 ---
 
@@ -473,14 +560,23 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `EpochsExhausted` | more than four billion opens; move to a fresh ledger directory |
 | `Closed` | the ledger was closed |
 
-### Proposed
+### Shipped in 0.2.0
 
-| Type | Variants (draft) | In |
+| Type | Variants |
+|---|---|
+| `DefineError` | `InvalidName { name }`, `NoTrigger { pipeline }`, `TooManyTriggers { limit }`, `InvalidPattern { pattern, reason }`, `NoSteps { pipeline }`, `TooManySteps { limit }`, `DuplicateStep { name }`, `UnknownStep { name }`, `InputNotBefore { step, input }`, `Cycle { steps }`, `UnknownHandler { name }`, `DuplicateHandler { name }`, `InvalidPolicy { step, reason }`, `ShuttingDown`, `Ledger(LedgerError)` |
+| `EmitError` | `InvalidTopic { topic, reason }`, `TooLarge { what, size, limit }`, `InvalidHeader { reason }`, `NoPipeline { topic }` (strict only), `TooManyRuns { limit }`, `Busy { limit }` (the in-flight limit is reached; retry later or raise `max_in_flight`), `ShuttingDown`, `Ledger(LedgerError)` |
+| `CtxError` | `TooLarge { what, size, limit }`, `InvalidTopic { topic, reason }`, `TooManyEmits { limit }` |
+| `DeadLetterError` | `UnknownRun { run }`, `Busy { limit }`, `ShuttingDown`, `Ledger(LedgerError)` |
+| `RunError` | `NotInline` (`run_until_idle` on an engine with workers), `Ledger(LedgerError)` |
+| `ShutdownError` | `Ledger(LedgerError)` |
+
+### Planned
+
+| Type | Variants | In |
 |---|---|---|
-| `DefineError` | `InvalidName`, `UnknownHandler { name }`, `Cycle { steps }`, `UnknownStep { name }`, `TooManySteps { limit }`, `Duplicate`, `SealedWithoutKey`, `UnknownRoute`, `File(FileError)` | 0.2.0 |
-| `EmitError` | `InvalidTopic`, `TooLarge { size, limit }`, `NoPipeline` (strict only), `Busy` (the in-flight limit is reached; retry later or raise `max_in_flight`), `ShuttingDown`, `Ledger(LedgerError)` | 0.2.0 |
-| `CtxError` | `Fenced` (the task was given to another worker; return now), `TooLarge`, `Ledger` | 0.2.0 |
-| `ShutdownError` | `Handler` (a handler panicked during drain), `Ledger` | 0.2.0 |
+| `CtxError` | `Fenced` (the task was given to another worker; return now), `Ledger` | 0.3.0 |
+| `DefineError` | `File(FileError)`, `SealedWithoutKey`, `UnknownRoute` | 0.4.0 to 0.6.0 |
 | `CancelError` | `UnknownRun`, `Finished`, `Ledger` | 0.4.0 |
 | `FileError` | `Syntax { line, column, reason }`, `UnknownKey`, `Duplicate`, `Limit` | 0.4.0 |
 
@@ -520,7 +616,7 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 
 | Setting | Default | Why |
 |---|---|---|
-| step timeout | 5 min | long enough for an upload or a slow API; short enough that a hung step is found the same hour |
+| step timeout (0.3.0) | 5 min | long enough for an upload or a slow API; short enough that a hung step is found the same hour |
 | retries | 5 attempts, 1 s to 10 min, full jitter | rides out a deploy or a short outage without a thundering herd |
 | heartbeat timeout | 15 s | three missed heartbeats at a 5 s interval; local heartbeats are free |
 | stall timeout | 60 s | longer than any one blocking call a handler should make between progress reports |
@@ -530,7 +626,27 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 | max in flight | 100,000 runs | bounded memory; `EmitError::Busy` past it |
 | segment size | 64 MiB | compaction drops whole segments |
 | compact after | 256 MiB, at least half dead | compaction is rare and always worth it |
-| retention | 7 days | audit queries for a week of finished runs |
+| retention (0.3.0) | 7 days | audit queries for a week of finished runs |
+
+---
+
+## Limits
+
+*Shipped in 0.2.0.* Every input is bounded; past a limit the call returns an error naming it.
+
+| Constant | Value | Applies to |
+|---|---|---|
+| `MAX_PAYLOAD` | 1 MiB | an event's payload |
+| `MAX_HEADERS`, `MAX_HEADER_VALUE` | 64, 4 KiB | an event's headers (names 1 to 128 bytes of ASCII letters, digits and `_ . -`) |
+| `MAX_KEY` | 256 bytes | a dedupe key |
+| `MAX_OUTPUT` | 64 KiB | one step's output |
+| `MAX_EMITS`, `MAX_EMIT_BYTES` | 256, 4 MiB | one step's follow-up events |
+| `MAX_REASON` | 1 KiB | a failure reason (longer ones are cut at a character boundary) |
+| `MAX_STEPS`, `MAX_TRIGGERS` | 256, 64 | one pipeline |
+| `MAX_ATTEMPTS` | 100 | `Retry::attempts` |
+| `NAME_MAX` | 128 bytes | pipeline, step and handler names |
+| (topics) | 128 bytes | a topic or trigger pattern: `[a-z0-9_-]` segments joined by dots |
+| (runs) | 256 | the pipelines one event may start |
 
 ---
 

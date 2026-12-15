@@ -293,19 +293,38 @@ fn test_ledger_entry_over_record_limit_is_refused_and_ledger_keeps_working() -> 
 }
 
 #[test]
-fn test_ledger_batch_larger_than_a_record_is_split() -> Result<(), OpenError> {
+fn test_ledger_submit_is_one_unit_and_too_large_unit_is_refused() -> Result<(), OpenError> {
     let store = SharedMem::default();
     let cfg = LedgerConfig {
         max_record: 256,
         ..LedgerConfig::default()
     };
     let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+    // Forty entries cannot share one 256-byte record, and a unit is never
+    // split, so the batch is refused whole and nothing of it is written.
     let batch: Vec<Entry<'_>> = (0..40).map(run_started).collect();
-    ledger.commit(&batch)?;
-    assert!(ledger.stats().records > 2);
+    assert!(matches!(
+        ledger.commit(&batch),
+        Err(LedgerError::TooLarge { limit: 256, .. })
+    ));
+    // Separate units still spread over as many records as they need.
+    let before = ledger.stats().records;
+    let tickets: Vec<_> = (0..40)
+        .map(|n| ledger.submit(&[run_started(n)]))
+        .collect::<Result<_, _>>()?;
+    for t in tickets {
+        ledger.wait(t)?;
+    }
+    assert!(ledger.stats().records - before >= 2);
+    // An empty unit waits only for what came before it.
+    ledger.commit(&[])?;
+    // A unit of a few entries lands in one record.
+    ledger.commit(&[run_started(50), run_started(51), run_started(52)])?;
     ledger.close()?;
     let (_l, _, log) = open_mem(&store)?;
-    assert_eq!(runs(&log), (0..40).collect::<Vec<_>>());
+    let mut want: Vec<u8> = (0..40).collect();
+    want.extend([50, 51, 52]);
+    assert_eq!(runs(&log), want);
     Ok(())
 }
 
