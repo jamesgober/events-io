@@ -28,10 +28,10 @@ use std::{
 };
 
 pub use ctx::{
-    Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON, MAX_SUBTASK_BYTES,
-    MAX_SUBTASKS, StepError,
+    Check, Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON,
+    MAX_SUBTASK_BYTES, MAX_SUBTASKS, StepError,
 };
-use ctx::{ErrorKind, FollowUp, HandlerFn, Task, panic_message};
+use ctx::{CondFn, ErrorKind, FollowUp, HandlerFn, Task, panic_message};
 use mod_rand::tier1::Xoshiro256;
 pub use monitor::{
     AttemptFailure, ComponentHealth, Health, LedgerInfo, Monitor, MonitorEvent, MonitorSink,
@@ -53,7 +53,7 @@ use crate::{
         codec::{KEY_MAX, RUNS_MAX},
         entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
     },
-    pipeline::{Pipeline, Policy, Spec, Step, name_ok},
+    pipeline::{CondSpec, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
     topic::check_topic,
 };
 
@@ -102,14 +102,6 @@ fn update(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> bool {
 fn shard_of(run: &RunId) -> usize {
     let b = run.to_bytes();
     usize::from(b[15] ^ b[7]) % SHARDS
-}
-
-fn header_name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
 /// What `emit` did.
@@ -610,6 +602,8 @@ impl Builder {
 #[derive(Default)]
 struct Handlers {
     map: HashMap<Arc<str>, HandlerFn>,
+    /// Condition predicates, by name.
+    conds: HashMap<Arc<str>, CondFn>,
     /// Ordered by run id, which follows creation order within one open.
     parked: HashMap<Arc<str>, BTreeSet<(RunId, u16)>>,
 }
@@ -789,6 +783,44 @@ impl Engine {
         F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
     {
         self.inner.register(name, Arc::new(handler))
+    }
+
+    /// Registers the condition predicate `name`, for steps defined with
+    /// [`Condition::named`](crate::Condition::named). Register it before
+    /// defining a pipeline that names it, and at every start: a step whose
+    /// predicate is not registered waits for it, as for a missing handler.
+    ///
+    /// A predicate runs on a worker just before the step would; when it
+    /// returns `false`, the step is skipped. It should be quick and decide
+    /// only from what [`Check`] shows it. One that panics counts as a
+    /// temporary failure of its step, which is retried.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError::InvalidName`], or [`DefineError::DuplicateCondition`]
+    /// if the name is taken.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use events_io::{Condition, Pipeline, Step};
+    ///
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.condition("is_premium", |c| c.header("tier") == Some(&b"gold"[..]))?;
+    /// engine.handler("gift", |_ctx| Ok(()))?;
+    /// engine.pipeline(
+    ///     Pipeline::new("welcome")
+    ///         .on("user.created")
+    ///         .step(Step::new("gift").when(Condition::named("is_premium"))),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    pub fn condition<F>(&self, name: &str, predicate: F) -> Result<(), DefineError>
+    where
+        F: Fn(&Check<'_>) -> bool + Send + Sync + 'static,
+    {
+        self.inner.register_condition(name, Arc::new(predicate))
     }
 
     /// Defines a pipeline, or a new version of one. An identical definition
@@ -1450,6 +1482,29 @@ impl Inner {
 
     // ------------------------------------------------------------ define
 
+    fn register_condition(&self, name: &str, f: CondFn) -> Result<(), DefineError> {
+        if !name_ok(name) {
+            return Err(DefineError::InvalidName {
+                name: name.to_owned(),
+            });
+        }
+        let parked = {
+            let mut h = lock(&self.handlers);
+            if h.conds.contains_key(name) {
+                return Err(DefineError::DuplicateCondition {
+                    name: name.to_owned(),
+                });
+            }
+            let key: Arc<str> = name.into();
+            h.conds.insert(Arc::clone(&key), f);
+            h.parked.remove(&key).unwrap_or_default()
+        };
+        for (run, step) in parked {
+            self.dispatch(run, &[step]);
+        }
+        Ok(())
+    }
+
     fn register(&self, name: &str, f: HandlerFn) -> Result<(), DefineError> {
         if !name_ok(name) {
             return Err(DefineError::InvalidName {
@@ -1480,7 +1535,9 @@ impl Inner {
         {
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
-                p.resolve(&self.policy, &|name| h.map.contains_key(name))?;
+                p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                    h.conds.contains_key(name)
+                })?;
             }
         }
         loaded.pipelines.iter().map(|p| self.define(p)).collect()
@@ -1492,7 +1549,9 @@ impl Inner {
         }
         let spec = {
             let h = lock(&self.handlers);
-            p.resolve(&self.policy, &|name| h.map.contains_key(name))?
+            p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                h.conds.contains_key(name)
+            })?
         };
         let encoded = spec.encode();
         let mut reg = self
@@ -1881,18 +1940,31 @@ impl Inner {
                 }
                 let spec = Arc::clone(&r.spec);
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
-                let handler = {
+                let (handler, check) = {
                     let mut h = lock(&self.handlers);
-                    match h.map.get(&handler_name) {
-                        Some(f) => Arc::clone(f),
-                        None => {
-                            h.parked
-                                .entry(handler_name)
-                                .or_default()
-                                .insert((run, step));
-                            continue;
-                        }
-                    }
+                    let Some(f) = h.map.get(&handler_name).map(Arc::clone) else {
+                        h.parked
+                            .entry(handler_name)
+                            .or_default()
+                            .insert((run, step));
+                        continue;
+                    };
+                    // A step whose predicate is not registered yet waits for
+                    // it, as for its handler.
+                    let check = match &spec.steps[usize::from(step)].when {
+                        Some(CondSpec::Named(name)) => match h.conds.get(name) {
+                            Some(c) => Some(Arc::clone(c)),
+                            None => {
+                                h.parked
+                                    .entry(Arc::clone(name))
+                                    .or_default()
+                                    .insert((run, step));
+                                continue;
+                            }
+                        },
+                        _ => None,
+                    };
+                    (f, check)
                 };
                 let Ok(token) = self.ledger.next_token() else {
                     return;
@@ -1940,6 +2012,7 @@ impl Inner {
                     outputs,
                     key: IdempotencyKey::new(run, step),
                     handler,
+                    check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
                 });
@@ -1978,6 +2051,21 @@ impl Inner {
                 return;
             }
             (false, _) => return,
+        }
+        if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
+            let check = ctx::Check::new(task);
+            match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.skip(task);
+                    return;
+                }
+                Err(p) => {
+                    let reason = format!("the step's condition panicked: {}", panic_message(&*p));
+                    self.fail(task, slot, &StepError::retry(reason));
+                    return;
+                }
+            }
         }
         let started = Instant::now();
         let mut ctx = Ctx::new(task, self, slot);
@@ -2084,6 +2172,71 @@ impl Inner {
             run: task.run,
             ready,
             outbox: !emits.is_empty(),
+            retry: None,
+            compact: finished,
+        });
+    }
+
+    /// Records that a step's condition was false, if the task still holds
+    /// its step. A skipped step satisfies the steps after it.
+    fn skip(&self, task: &Task) {
+        let now = now_ms();
+        let (ticket, ready, finished) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.live.get(&task.run) else {
+                return;
+            };
+            let holds = r
+                .steps
+                .get(usize::from(task.step))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            if !holds {
+                return;
+            }
+            let finished = r.remaining == 1 && r.outbox_pending == 0;
+            let mut entries = vec![Entry::StepSkipped {
+                run: task.run,
+                step: task.step,
+            }];
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished)
+        };
+        self.publish(|| MonitorEvent::StepSkipped {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+        });
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::Completed,
+            });
+        }
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready,
+            outbox: false,
             retry: None,
             compact: finished,
         });

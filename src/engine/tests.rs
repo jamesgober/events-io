@@ -708,3 +708,221 @@ fn test_a_loaded_file_runs_and_a_file_with_one_mistake_defines_nothing() -> R {
     ));
     Ok(())
 }
+
+/// The steps that ran, with the input each saw.
+type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// Records the steps that ran, and the input each saw.
+fn recorder(engine: &Engine, names: &[&str]) -> Result<Seen, DefineError> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    for name in names {
+        let s = Arc::clone(&seen);
+        engine.handler(name, move |ctx| {
+            s.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push((ctx.step().to_owned(), ctx.input().to_vec()));
+            let out = format!("out-{}", ctx.step());
+            ctx.set_output(out.as_bytes())?;
+            Ok(())
+        })?;
+    }
+    Ok(seen)
+}
+
+fn ran(seen: &Mutex<Vec<(String, Vec<u8>)>>) -> Vec<String> {
+    let mut v: Vec<String> = seen
+        .lock()
+        .map(|s| s.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn test_header_and_output_conditions_skip_steps_and_a_skip_satisfies_what_comes_after() -> R {
+    use crate::pipeline::Condition;
+    let engine = inline()?;
+    let seen = recorder(
+        &engine,
+        &[
+            "a",
+            "gold",
+            "not_free",
+            "has_a",
+            "a_is_x",
+            "after_skip",
+            "reads_gold",
+        ],
+    )?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("u.*")
+            .step(Step::new("a"))
+            .step(
+                Step::new("gold")
+                    .after(["a"])
+                    .when(Condition::header("tier").equals("gold")),
+            )
+            .step(
+                Step::new("not_free")
+                    .after(["a"])
+                    .when(Condition::header("tier").not_equals("free")),
+            )
+            .step(
+                Step::new("has_a")
+                    .after(["a"])
+                    .when(Condition::output("a").exists()),
+            )
+            .step(
+                Step::new("a_is_x")
+                    .after(["a"])
+                    .when(Condition::output("a").equals("x")),
+            )
+            .step(Step::new("after_skip").after(["a_is_x"]))
+            .step(Step::new("reads_gold").after(["gold"]).input("gold")),
+    )?;
+    engine
+        .emit_with("u.free", b"")
+        .header("tier", b"free")
+        .send()?;
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a", "after_skip", "has_a", "reads_gold"]);
+    // A skipped step has no output, so a step reading it gets empty input.
+    let input = seen
+        .lock()
+        .map_err(|_| "poisoned")?
+        .iter()
+        .find(|(n, _)| n == "reads_gold")
+        .map(|(_, i)| i.clone());
+    assert_eq!(input, Some(Vec::new()));
+    let snap = engine.monitor().snapshot();
+    assert_eq!(
+        snap.live_runs, 0,
+        "a run whose last steps were skipped completes"
+    );
+
+    seen.lock().map_err(|_| "poisoned")?.clear();
+    engine
+        .emit_with("u.gold", b"")
+        .header("tier", b"gold")
+        .send()?;
+    engine.run_until_idle()?;
+    assert_eq!(
+        ran(&seen),
+        ["a", "after_skip", "gold", "has_a", "not_free", "reads_gold"]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_named_condition_waits_for_its_predicate_and_a_panicking_one_retries() -> R {
+    use crate::pipeline::Condition;
+    let dir = TempDir::new("cond-named");
+    {
+        let engine = at_dir(&dir)?;
+        engine.condition("big", |c| c.payload().len() > 3)?;
+        let _ = recorder(&engine, &["a", "b"])?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .step(
+                    Step::new("a")
+                        .when(Condition::named("big"))
+                        .retries(now_retry()),
+                )
+                .step(Step::new("b")),
+        )?;
+        assert!(matches!(
+            engine.pipeline(Pipeline::new("q").on("x.y").step(Step::new("a").when(Condition::named("nope")))),
+            Err(DefineError::UnknownCondition { name }) if name == "nope"
+        ));
+        assert!(matches!(
+            engine.condition("big", |_| true),
+            Err(DefineError::DuplicateCondition { .. })
+        ));
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    // After a restart the pipeline is back, but the predicate is not: the
+    // step waits for it, then runs once it is registered.
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["a", "b"])?;
+    let e = engine.emit("x.y", b"long payload")?;
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty(), "no predicate yet, so nothing ran");
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.condition("big", move |check| {
+        // The first call panics: a temporary failure, retried at once.
+        assert!(c.fetch_add(1, Ordering::SeqCst) > 0, "first call");
+        check.payload().len() > 3
+    })?;
+    engine.run_until_idle()?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ran(&seen), ["a", "b"]);
+    let detail = engine.monitor().run(e.runs[0]).ok_or("no run")?;
+    assert_eq!(detail.steps[0].attempts, 2);
+    Ok(())
+}
+
+#[test]
+fn test_a_skip_survives_a_restart_a_compaction_and_a_dead_letter_replay() -> R {
+    use crate::pipeline::Condition;
+    let dir = TempDir::new("cond-restart");
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let open = |fail: &Arc<std::sync::atomic::AtomicBool>| -> Result<(Engine, Seen), Box<dyn std::error::Error>> {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["a", "skipped"])?;
+        let f = Arc::clone(fail);
+        engine.handler("last", move |_ctx| {
+            if f.load(Ordering::SeqCst) {
+                Err(StepError::permanent("not yet"))
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok((engine, seen))
+    };
+    let run = {
+        let (engine, _) = open(&fail)?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .step(Step::new("a"))
+                .step(Step::new("skipped").when(Condition::header("h").exists()))
+                .step(Step::new("last")),
+        )?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        run
+    };
+    let states = |engine: &Engine| -> Vec<StepStatus> {
+        engine
+            .monitor()
+            .run(run)
+            .map(|d| d.steps.iter().map(|s| s.state).collect())
+            .unwrap_or_default()
+    };
+    let want = [StepStatus::Done, StepStatus::Skipped, StepStatus::Failed];
+    {
+        let (engine, _) = open(&fail)?;
+        assert_eq!(states(&engine), want, "replayed from the log");
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    fail.store(false, Ordering::SeqCst);
+    let (engine, seen) = open(&fail)?;
+    assert_eq!(states(&engine), want, "restated by the snapshot");
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert!(
+        ran(&seen).is_empty(),
+        "the replay runs only the failed step"
+    );
+    assert_eq!(
+        engine.monitor().run(run).map(|d| d.steps[1].state),
+        Some(StepStatus::Skipped)
+    );
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}

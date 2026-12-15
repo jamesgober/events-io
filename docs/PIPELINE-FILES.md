@@ -63,7 +63,23 @@ Pipeline::new("listing_published")
 | `run` | string | the handler to run; without it, the handler named like the step |
 | `after` | a string or an array of strings | the steps this one waits for. With no `after` anywhere, steps run in order; with any, the pipeline is a graph |
 | `input` | string | a step whose output is this step's input, instead of the event payload |
+| `when` | string | a condition predicate registered with `Engine::condition` |
+| `when_header`, `when_output` | string | a condition on an event header, or on the output of a step that comes before |
+| `equals`, `not_equals` | string | what `when_header` or `when_output` compares with; with neither, the condition is that the header exists or the step completed |
 | policy keys | see below | this step's own settings |
+
+A step has at most one condition. When it is false the step is skipped: it has no output, and the steps after it run as if it had completed.
+
+```toml
+[[pipeline.welcome.step]]
+name = "gift"
+when_header = "tier"
+equals = "gold"
+
+[[pipeline.welcome.step]]
+name = "survey"
+when = "is_new_customer"
+```
 
 ## Policy keys
 

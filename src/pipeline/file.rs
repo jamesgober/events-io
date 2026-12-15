@@ -11,7 +11,9 @@
 
 use std::{collections::HashMap, collections::HashSet, io::Read, path::Path, time::Duration};
 
-use super::{MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry, Step, name_ok};
+use super::{
+    Condition, MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry, Step, name_ok,
+};
 use crate::error::FileError;
 
 /// The largest file, in bytes: 1 MiB.
@@ -735,8 +737,44 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut after = Vec::new();
     let mut input = None;
     let mut keys = PolicyKeys::default();
+    // The condition: `when` names a predicate; `when_header` or
+    // `when_output` names what to test, with `equals` or `not_equals` (or
+    // neither, for exists).
+    let mut subject: Option<(&Pair, bool)> = None;
+    let mut named: Option<&Pair> = None;
+    let mut test: Option<&Pair> = None;
     for p in &s.pairs {
+        let one_condition = || {
+            invalid(
+                p,
+                "a step has one condition: use one of when, when_header and when_output",
+            )
+        };
         match p.key.as_str() {
+            "when" => {
+                if subject.is_some() {
+                    return Err(one_condition());
+                }
+                string(p)?;
+                named = Some(p);
+            }
+            k @ ("when_header" | "when_output") => {
+                if subject.is_some() || named.is_some() {
+                    return Err(one_condition());
+                }
+                string(p)?;
+                subject = Some((p, k == "when_header"));
+            }
+            "equals" | "not_equals" => {
+                if test.is_some() {
+                    return Err(invalid(
+                        p,
+                        "a condition has one test: use equals or not_equals",
+                    ));
+                }
+                string(p)?;
+                test = Some(p);
+            }
             "name" => {
                 let n = string(p)?;
                 if !name_ok(n) {
@@ -759,7 +797,32 @@ fn step(s: &Section) -> Result<Step, FileError> {
             reason: "is required in every step".into(),
         });
     };
+    let when = match (named, subject, test) {
+        (Some(p), None, None) => Some(Condition::named(string(p)?)),
+        (None, Some((p, header)), test) => {
+            let on = string(p)?;
+            let subject = if header {
+                Condition::header(on)
+            } else {
+                Condition::output(on)
+            };
+            Some(match test {
+                None => subject.exists(),
+                Some(t) if t.key == "equals" => subject.equals(string(t)?),
+                Some(t) => subject.not_equals(string(t)?),
+            })
+        }
+        (_, _, Some(t)) => {
+            return Err(invalid(
+                t,
+                "needs when_header or when_output to say what it tests",
+            ));
+        }
+        (None, None, None) => None,
+        (Some(_), Some(_), None) => None,
+    };
     let mut step = Step::new(&name);
+    step.when = when;
     step.handler = handler;
     step.after = after;
     step.input = input;
@@ -837,7 +900,7 @@ pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     match read(text) {
         Ok(loaded) => {
             for p in &loaded.pipelines {
-                let _ = p.resolve(&Policy::new(), &|_| true);
+                let _ = p.resolve(&Policy::new(), &|_| true, &|_| true);
             }
             Ok(())
         }
@@ -1075,6 +1138,51 @@ on = "a\u0062\U00000063\t\"\\"
         }
         assert!(read("[node]\nmode = \"single\"\n").is_ok_and(|l| l.pipelines.is_empty()));
         assert!(read("").is_ok_and(|l| l.pipelines.is_empty()));
+    }
+
+    #[test]
+    fn test_condition_keys_read_into_the_builder_conditions() {
+        let step = |keys: &str| {
+            let p = one(&format!("[[pipeline.p.step]]\nname = \"s\"\n{keys}"));
+            p.steps[0].when.clone()
+        };
+        assert_eq!(
+            step("when = \"is_premium\"\n"),
+            Some(Condition::named("is_premium"))
+        );
+        assert_eq!(
+            step("when_header = \"tier\"\n"),
+            Some(Condition::header("tier").exists())
+        );
+        assert_eq!(
+            step("when_header = \"tier\"\nequals = \"gold\"\n"),
+            Some(Condition::header("tier").equals("gold"))
+        );
+        assert_eq!(
+            step("not_equals = \"ok\"\nwhen_output = \"check\"\n"),
+            Some(Condition::output("check").not_equals("ok"))
+        );
+        assert_eq!(step(""), None);
+        for (keys, reason) in [
+            ("when = \"a\"\nwhen_header = \"h\"\n", "one condition"),
+            (
+                "when_header = \"h\"\nwhen_output = \"o\"\n",
+                "one condition",
+            ),
+            (
+                "when_output = \"o\"\nequals = \"a\"\nnot_equals = \"b\"\n",
+                "one test",
+            ),
+            ("equals = \"a\"\n", "needs when_header or when_output"),
+            (
+                "when = \"a\"\nequals = \"b\"\n",
+                "needs when_header or when_output",
+            ),
+            ("when = 1\n", "must be a string"),
+        ] {
+            let e = err(&format!("[[pipeline.p.step]]\nname = \"s\"\n{keys}"));
+            assert!(e.contains(reason), "{keys:?} gave {e:?}, not {reason:?}");
+        }
     }
 
     #[test]

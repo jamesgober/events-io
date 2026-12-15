@@ -41,12 +41,12 @@ mod pipeline;
 mod topic;
 
 pub use engine::{
-    AttemptFailure, Builder, ComponentHealth, Ctx, DeadLetter, DeadLetters, EmitBuilder, Emitted,
-    Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_HEADER_VALUE,
-    MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, MAX_SUBTASK_BYTES, MAX_SUBTASKS,
-    Monitor, MonitorEvent, MonitorSink, PipelineRuns, PipelineVersion, RetiredWorker, RunDetail,
-    RunStatus, ShutdownReport, Snapshot, StepDetail, StepError, StepLatency, StepStatus, Stuck,
-    TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
+    AttemptFailure, Builder, Check, ComponentHealth, Ctx, DeadLetter, DeadLetters, EmitBuilder,
+    Emitted, Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS,
+    MAX_HEADER_VALUE, MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, MAX_SUBTASK_BYTES,
+    MAX_SUBTASKS, Monitor, MonitorEvent, MonitorSink, PipelineRuns, PipelineVersion, RetiredWorker,
+    RunDetail, RunStatus, ShutdownReport, Snapshot, StepDetail, StepError, StepLatency, StepStatus,
+    Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
 };
 pub use error::{
     CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError, OpenError, RunError,
@@ -54,8 +54,8 @@ pub use error::{
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{
-    MAX_ATTEMPTS, MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry,
-    Step,
+    Condition, ConditionSubject, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_REPLACEMENTS, MAX_STEPS,
+    MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under

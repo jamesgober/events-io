@@ -28,7 +28,7 @@ use super::{Engine, Policy, StepError, Verdict};
 use crate::{
     core::StepState,
     id::RunId,
-    pipeline::{Pipeline, Retry, Step},
+    pipeline::{Condition, Pipeline, Retry, Step},
 };
 
 /// An in-memory store that outlives the engine using it, and can be copied.
@@ -209,13 +209,26 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         .map_err(|e| e.to_string())?;
     let err = |e: crate::DefineError| e.to_string();
     engine
+        .condition("even", |c| runs_c(c.payload()))
+        .map_err(err)?;
+    engine
         .pipeline(
             Pipeline::new("dag")
                 .on("t.dag")
                 .step(Step::new("a").run("h"))
                 .step(Step::new("b").run("h").after(["a"]).input("a"))
-                .step(Step::new("c").run("h").after(["a"]))
-                .step(Step::new("d").run("h").after(["b", "c"])),
+                .step(
+                    Step::new("c")
+                        .run("h")
+                        .after(["a"])
+                        .when(Condition::named("even")),
+                )
+                .step(
+                    Step::new("d")
+                        .run("h")
+                        .after(["b", "c"])
+                        .when(Condition::output("b").exists()),
+                ),
         )
         .map_err(err)?;
     engine
@@ -331,7 +344,15 @@ fn plan(input: &[u8], index: usize) -> u8 {
 /// a's output, which is a's input).
 fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
     let steps = if pipeline == "dag" { 4 } else { 1 };
-    (0..steps).any(|i| plan(payload, i) == 2)
+    // Step c of "dag" (index 2) is skipped unless its condition holds, and
+    // a skipped step cannot fail.
+    (0..steps).any(|i| plan(payload, i) == 2 && (i != 2 || runs_c(payload)))
+}
+
+/// Step c of "dag" runs when the payload's first byte is even (or there is
+/// none).
+fn runs_c(payload: &[u8]) -> bool {
+    payload.first().is_none_or(|b| b % 2 == 0)
 }
 
 /// The pipelines a topic starts, in the order the engine reports their runs.

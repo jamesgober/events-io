@@ -1,8 +1,8 @@
 //! The engine's crash suite: a power cut at every operation of a workload
 //! that crosses every step boundary the engine has (emit, dispatch,
 //! completion, retry, dead letter, replay, discard, follow-up through the
-//! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, compaction,
-//! shutdown), with the outage kit's in-process
+//! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, a condition that
+//! skips a step, compaction, shutdown), with the outage kit's in-process
 //! disk, and a second cut during the recovery the check does. Run with
 //! `RUSTFLAGS="--cfg outage" cargo test --lib crash`.
 //!
@@ -18,6 +18,8 @@
 //!   still answers with its first runs;
 //! - an acknowledged sub-task never runs again, and a step that runs again
 //!   resumes from its last acknowledged checkpoint or a later one;
+//! - a step with a condition runs exactly when its condition holds, and a
+//!   skipped one never runs;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -37,7 +39,7 @@ use super::{Engine, Policy, StepError};
 use crate::{
     RunId,
     ledger::crash_tests::{model, serial, sync_points},
-    pipeline::{Pipeline, Retry, Step},
+    pipeline::{Condition, Pipeline, Retry, Step},
 };
 
 const SEGMENT: u64 = 4096;
@@ -61,6 +63,9 @@ enum Ack {
     Subtask(&'static str, RunId),
     /// The migrate step of this run checkpointed this far, durably.
     Checkpoint(RunId, u8),
+    /// This order run was accepted; its gift step must run exactly when
+    /// this says (its condition holds), and never otherwise.
+    Gift(RunId, bool),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
@@ -147,15 +152,24 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
         }
     };
     let err = |e: crate::DefineError| e.to_string();
-    for name in ["reserve", "charge", "ship"] {
+    for name in ["reserve", "charge", "ship", "gift"] {
         engine.handler(name, record(name, log)).map_err(err)?;
     }
+    engine
+        .condition("first_order", |c| c.payload() == [1])
+        .map_err(err)?;
     engine
         .pipeline(
             Pipeline::new("order")
                 .on("order.placed")
                 .step(Step::new("reserve").run("reserve"))
-                .step(Step::new("charge").run("charge").after(["reserve"])),
+                .step(Step::new("charge").run("charge").after(["reserve"]))
+                .step(
+                    Step::new("gift")
+                        .run("gift")
+                        .after(["reserve"])
+                        .when(Condition::named("first_order")),
+                ),
         )
         .map_err(err)?;
     engine
@@ -252,6 +266,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     for i in 0..3u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
+        acks.push(Ack::Gift(em.runs[0], i == 1));
     }
     let keyed = engine
         .emit_with("order.placed", b"k")
@@ -259,6 +274,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .send()
         .map_err(e)?;
     acks.push(Ack::Run(keyed.runs[0], ORDER));
+    acks.push(Ack::Gift(keyed.runs[0], false));
     acks.push(Ack::Key(b"key-1", keyed.runs.clone()));
     for _ in 0..2 {
         let em = engine.emit("job.flaky", b"").map_err(e)?;
@@ -291,6 +307,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     // without waiting for the fence to be durable (PLAN D-044).
     let em = engine.emit("order.placed", &[9]).map_err(e)?;
     acks.push(Ack::Run(em.runs[0], ORDER));
+    acks.push(Ack::Gift(em.runs[0], false));
     if let Some(stale) = engine.inner().queue.try_pop() {
         let lease = engine.inner().lease_of(&stale);
         let _ = engine
@@ -305,6 +322,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     for i in 3..5u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
+        acks.push(Ack::Gift(em.runs[0], false));
     }
     if let Some(task) = engine.inner().queue.try_pop() {
         engine.inner().run_inline(&task);
@@ -387,6 +405,12 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             Ack::Subtask(name, run) if count.contains_key(&(*name, *run)) => {
                 return Err(format!(
                     "sub-task {name} of run {run} ran again after it was acknowledged"
+                ));
+            }
+            Ack::Gift(run, want) if has("gift", *run) != *want => {
+                return Err(format!(
+                    "the gift step of order run {run} ran: {}, but its condition says {want}",
+                    !want
                 ));
             }
             Ack::Checkpoint(run, n) => {

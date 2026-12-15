@@ -142,6 +142,8 @@ impl Engine {
 
     pub fn on<F>(&self, topic_pattern: &str, handler: F) -> Result<(), DefineError>
     where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
+    pub fn condition<F>(&self, name: &str, predicate: F) -> Result<(), DefineError> // 0.4.0
+    where F: Fn(&Check<'_>) -> bool + Send + Sync + 'static;
     pub fn handler<F>(&self, name: &str, handler: F) -> Result<(), DefineError>
     where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError>;
@@ -304,7 +306,8 @@ impl Step {
 - A step runs when every step it comes after has completed or been skipped.
 - `Retry::attempts(n)` (1 to 100), `Retry::backoff(min, max)` (each up to 365 days, `min` not above `max`; zero retries at once), `Retry::none()`. The default is 5 attempts, exponential backoff with full jitter from 1 s to 10 min. `StepError::retry_after(d, ..)` overrides the backoff for one attempt and still counts as one.
 - A step's `input` must be a step it comes after, directly or not. Names are 1 to 128 bytes of ASCII letters, digits and `_ . - : * #`. Up to 256 steps and 64 triggers.
-- `Condition::header(name).equals(value)`, `Condition::output(step).exists()`, `Condition::named("is_premium")` (a predicate registered in code). A false condition skips the step, and a skipped step satisfies the steps after it.
+- **Conditions** (0.4.0): `Condition::header(name)` and `Condition::output(step)`, each followed by `.equals(value)`, `.not_equals(value)` or `.exists()`; `Condition::named("is_premium")` for a predicate registered with `Engine::condition` before the pipeline is defined. A false condition skips the step: it records `StepSkipped`, has no output, and satisfies the steps after it, as a completed step does. An output condition reads a step that comes before; a step that was skipped has no output, so `exists` is false for it and `not_equals` true. Values are at most 4 KiB (`MAX_CONDITION_VALUE`).
+- The condition is checked on a worker just before the handler would run (PLAN D-048). A predicate sees a `Check`: the event's topic, payload and headers, and the outputs of completed steps. It should be quick and decide only from those. One that panics is a temporary failure of the step, retried as usual; one not registered after a restart parks the step until it is, as a missing handler does.
 - **Sagas** (0.4.0): when a step fails for good, every completed step with a `compensate` handler is compensated in reverse order of completion, with the original step's key and output. The run ends `Compensated`, or in the dead-letter queue as `CompensationFailed` if a compensation fails for good.
 
 ---

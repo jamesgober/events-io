@@ -1383,6 +1383,7 @@ impl Monitor {
                     StepState::Running { .. } => StepStatus::Running,
                     StepState::Retry { at_ms } => StepStatus::Retrying { at_ms },
                     StepState::Done => StepStatus::Done,
+                    StepState::Skipped => StepStatus::Skipped,
                     StepState::Failed => StepStatus::Failed,
                 },
                 attempts: if s.state == StepState::Waiting {
@@ -1607,6 +1608,15 @@ pub enum MonitorEvent {
         /// How long its handler ran, in microseconds.
         micros: u64,
     },
+    /// A step's condition was false, so the step was skipped.
+    StepSkipped {
+        /// The run.
+        run: RunId,
+        /// Its pipeline.
+        pipeline: String,
+        /// The step.
+        step: String,
+    },
     /// An attempt of a step failed.
     StepFailed {
         /// The run.
@@ -1701,6 +1711,8 @@ pub enum StepStatus {
     },
     /// Completed.
     Done,
+    /// Its condition was false.
+    Skipped,
     /// Failed for good.
     Failed,
 }

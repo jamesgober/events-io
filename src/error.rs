@@ -241,6 +241,26 @@ pub enum DefineError {
         /// The handler name.
         name: String,
     },
+    /// A step's condition is not valid: a bad header name, or a value over
+    /// 4 KiB.
+    InvalidCondition {
+        /// The step.
+        step: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A step's condition names a predicate that is not registered. Register
+    /// it with [`Engine::condition`](crate::Engine::condition) before
+    /// defining the pipeline.
+    UnknownCondition {
+        /// The predicate's name.
+        name: String,
+    },
+    /// A predicate of this name is already registered.
+    DuplicateCondition {
+        /// The predicate's name.
+        name: String,
+    },
     /// A step's policy is out of range.
     InvalidPolicy {
         /// The step.
@@ -294,6 +314,16 @@ impl fmt::Display for DefineError {
             ),
             Self::DuplicateHandler { name } => {
                 write!(f, "a handler named {name:?} is already registered")
+            }
+            Self::InvalidCondition { step, reason } => {
+                write!(f, "the condition of step {step:?} is not valid: {reason}")
+            }
+            Self::UnknownCondition { name } => write!(
+                f,
+                "no condition named {name:?}; register it with `condition` before defining the pipeline"
+            ),
+            Self::DuplicateCondition { name } => {
+                write!(f, "a condition named {name:?} is already registered")
             }
             Self::InvalidPolicy { step, reason } => {
                 write!(f, "the policy of step {step:?} is out of range: {reason}")

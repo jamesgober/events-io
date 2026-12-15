@@ -381,7 +381,7 @@ Entries that need no durability before acting are appended without waiting: a ta
 | `SubtaskDone { run, step, token, name, output }` | `Ctx::subtask` | yes |
 | `StepCompleted { run, step, token, output, outbox }` | completion | yes |
 | `StepFailed { run, step, token, reason, retry_at \| permanent }` | failure | yes |
-| `StepSkipped { run, step }` | condition false | yes, with the record that made the step ready |
+| `StepSkipped { run, step }` | condition false | yes (D-048) |
 | `TaskFenced { run, step, token, verdict }` | health scan replaces a worker | yes |
 | `OutboxDone { run, step, index }` | an outbox effect acknowledged | yes |
 | `RunFinished { run, state, reason }` | completed, compensated, failed, cancelled, dead-lettered | yes |
@@ -868,6 +868,7 @@ Raised with each crate; events-io does not edit them.
 | D-045 | 2026-12-15 | A pipeline file says `attempts = 5`, not `retries = 5`, and `backoff = "1s..10m"`; together they are one retry setting, as `Retry::attempts(n).backoff(min, max)` | `retries = 5` reads as six attempts; the file uses the builder's word for the builder's number |
 | D-046 | 2026-12-15 | A pipeline file has no `version` key; the engine numbers versions when a definition changes (FR-11) | a version written by hand either repeats what the engine knows or disagrees with it, and nothing could act on the disagreement |
 | D-047 | 2026-12-15 | `Engine::load` checks every pipeline in a file before it defines any, so a file with one mistake defines nothing; `after` and `on` take a string or an array of strings; a file may hold `[node]` next to its pipelines | a half-loaded file is a state nobody wrote; one string for one name is the common case |
+| D-048 | 2026-12-15 | A step's condition is checked on a worker, just before its handler would run, and a false one records `StepSkipped` as a unit of its own (with `RunFinished` when it was the last step), not in the unit that made the step ready. A named predicate (`Engine::condition`) that is not registered parks the step, as a missing handler does; one that panics is a temporary failure of its step. A skipped step has no output and satisfies the steps after it | a predicate is application code: run under the shard lock, it would hold every run of the shard while it runs. Ready but not yet checked is a state recovery already handles: the step is dispatched and checked again |
 
 ---
 

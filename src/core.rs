@@ -117,8 +117,18 @@ pub(crate) enum StepState {
     Retry { at_ms: u64 },
     /// Completed.
     Done,
+    /// Its condition was false. Satisfies the steps after it, as `Done`
+    /// does.
+    Skipped,
     /// Failed for good (its run is in the dead-letter queue).
     Failed,
+}
+
+impl StepState {
+    /// Done or skipped: the steps after it may run.
+    pub(crate) fn settled(self) -> bool {
+        matches!(self, Self::Done | Self::Skipped)
+    }
 }
 
 /// One recorded failure.
@@ -257,7 +267,7 @@ impl Run {
             && self.spec.steps[i]
                 .deps
                 .iter()
-                .all(|d| self.steps[usize::from(*d)].state == StepState::Done)
+                .all(|d| self.steps[usize::from(*d)].state.settled())
         {
             self.steps[i].state = StepState::Ready;
         }
@@ -425,6 +435,9 @@ impl Run {
                     name,
                     output,
                 });
+            }
+            if s.state == StepState::Skipped {
+                out.push(Entry::StepSkipped { run: self.id, step });
             }
             if s.state == StepState::Done {
                 out.push(Entry::StepCompleted {
@@ -606,7 +619,7 @@ impl Shard {
             } => {
                 if let Some(r) = self.run_mut(run)
                     && let Some(s) = r.step_mut(*step)
-                    && s.state != StepState::Done
+                    && !s.state.settled()
                 {
                     s.state = StepState::Done;
                     s.output = Some((*output).into());
@@ -631,6 +644,22 @@ impl Shard {
                     }
                 }
             }
+            Entry::StepSkipped { run, step } => {
+                if let Some(r) = self.run_mut(run)
+                    && let Some(s) = r.step_mut(*step)
+                    && !s.state.settled()
+                {
+                    s.state = StepState::Skipped;
+                    s.output = None;
+                    s.checkpoint = None;
+                    s.subtasks = Vec::new();
+                    r.remaining -= 1;
+                    let deps: Vec<u16> = r.spec.steps[usize::from(*step)].dependents.to_vec();
+                    for i in deps {
+                        r.refresh(usize::from(i));
+                    }
+                }
+            }
             Entry::StepFailed {
                 run,
                 step,
@@ -640,7 +669,7 @@ impl Shard {
                 ..
             } => {
                 if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
-                    && s.state != StepState::Done
+                    && !s.state.settled()
                 {
                     if s.failures.len() >= FAILURES_KEPT {
                         s.failures.remove(0);
@@ -665,7 +694,7 @@ impl Shard {
                 ..
             } => {
                 if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
-                    && s.state != StepState::Done
+                    && !s.state.settled()
                     && s.checkpoint.as_ref().is_none_or(|(last, _)| *seq > *last)
                 {
                     s.checkpoint = Some((*seq, (*state).into()));
@@ -679,7 +708,7 @@ impl Shard {
                 ..
             } => {
                 if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
-                    && s.state != StepState::Done
+                    && !s.state.settled()
                     && s.subtask(name).is_none()
                 {
                     s.subtasks.push(((*name).into(), (*output).into()));
@@ -692,7 +721,7 @@ impl Shard {
                 verdict,
             } => {
                 if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
-                    && s.state != StepState::Done
+                    && !s.state.settled()
                 {
                     if s.fences.len() >= FAILURES_KEPT {
                         s.fences.remove(0);
@@ -1003,7 +1032,7 @@ mod tests {
             .step(Step::new("b"))
             .step(Step::new("c").after(["a", "b"]));
         Arc::new(
-            p.resolve(&Policy::new(), &|_| true)
+            p.resolve(&Policy::new(), &|_| true, &|_| true)
                 .unwrap_or_else(|_| unreachable!()),
         )
     }
@@ -1312,7 +1341,7 @@ mod tests {
             Pipeline::new("p")
                 .on("y")
                 .step(Step::new("a"))
-                .resolve(&Policy::new(), &|_| true)
+                .resolve(&Policy::new(), &|_| true, &|_| true)
                 .unwrap_or_else(|_| unreachable!()),
         );
         reg.define(1, Arc::clone(&v1), v1.encode().into());
@@ -1338,7 +1367,7 @@ mod tests {
             Pipeline::new("q")
                 .on("y")
                 .step(Step::new("a"))
-                .resolve(&Policy::new(), &|_| true)
+                .resolve(&Policy::new(), &|_| true, &|_| true)
                 .unwrap_or_else(|_| unreachable!()),
         );
         reg.define(1, Arc::clone(&q), q.encode().into());
@@ -1346,7 +1375,7 @@ mod tests {
             Pipeline::new("p")
                 .on("y")
                 .step(Step::new("z"))
-                .resolve(&Policy::new(), &|_| true)
+                .resolve(&Policy::new(), &|_| true, &|_| true)
                 .unwrap_or_else(|_| unreachable!()),
         );
         reg.define(3, Arc::clone(&v3), v3.encode().into());
