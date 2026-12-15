@@ -1,4 +1,4 @@
-//! First measurements of the 0.2 engine against the targets in dev/PLAN.md
+//! Measurements of the engine and its monitor against the targets in dev/PLAN.md
 //! section 10.1. Plain timing loops, no harness dependency: criterion and
 //! the comparison harness arrive with the 0.7 baselines.
 //!
@@ -9,7 +9,7 @@ use std::{
     error::Error,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -194,14 +194,197 @@ fn r1() -> R {
         emit_throughput(&engine, 16, n / 16, "bench.live")?;
         // Dropped with every run still waiting for its step.
     }
+    // The fastest of five opens: the first reads the ledger from the disk,
+    // the others from the page cache, so the replay itself is measured.
+    let mut opened = Duration::MAX;
+    for _ in 0..4 {
+        let t = Instant::now();
+        drop(Engine::builder().dir(&dir).inline().build()?);
+        opened = opened.min(t.elapsed());
+    }
     let t = Instant::now();
     let engine = Engine::builder().dir(&dir).inline().build()?;
-    let opened = t.elapsed();
+    let opened = opened.min(t.elapsed());
     println!(
         "R-1 open and replay {n} live runs (about {} entries): {opened:?}",
         n * 3
     );
     drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// B-6 and B-7: a heartbeat's cost inside a running handler, and a
+/// checkpoint's latency on the durable engine (target: one flush share; B-0
+/// is the flush).
+fn b6_b7() -> R {
+    let dir = bench_dir("checkpoint");
+    let engine = Engine::builder().dir(&dir).workers(2).build()?;
+    let beats = 10_000_000u32;
+    let checkpoints = 500usize;
+    // The heartbeat loop's time, and each checkpoint's.
+    type Lease = Option<(Duration, Vec<Duration>)>;
+    let out: Arc<Mutex<Lease>> = Arc::default();
+    let o = Arc::clone(&out);
+    engine.on("bench.lease", move |ctx| {
+        let t = Instant::now();
+        for _ in 0..beats {
+            ctx.heartbeat()?;
+        }
+        let beat = t.elapsed();
+        let mut lat = Vec::with_capacity(checkpoints);
+        for i in 0..checkpoints as u64 {
+            let t = Instant::now();
+            ctx.checkpoint(&i.to_le_bytes())?;
+            lat.push(t.elapsed());
+        }
+        *o.lock()
+            .map_err(|_| events_io::StepError::permanent("poisoned"))? = Some((beat, lat));
+        Ok(())
+    })?;
+    engine.emit("bench.lease", b"")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (beat, mut lat) = loop {
+        if let Some(r) = out.lock().map_err(|_| "poisoned")?.take() {
+            break r;
+        }
+        if Instant::now() > deadline {
+            return Err("lease benchmark timed out".into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    lat.sort();
+    println!(
+        "B-6 heartbeat in a running handler: {:.1} ns each ({beats} calls)",
+        beat.as_nanos() as f64 / f64::from(beats)
+    );
+    println!(
+        "B-7 checkpoint (8 bytes), durable, one at a time: p50 {:?}, p99 {:?}",
+        pct(&lat, 0.5),
+        pct(&lat, 0.99)
+    );
+    engine.shutdown(Duration::from_secs(5))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// One frozen attempt as R-2 sees it.
+#[derive(Default, Clone, Copy)]
+struct Freeze {
+    /// The frozen attempt's last heartbeat.
+    beat: Option<Instant>,
+    /// When it saw its task fenced (it spins on `is_fenced`, so this is
+    /// within microseconds of the verdict).
+    fenced: Option<Instant>,
+    /// When the replacement attempt started.
+    resumed: Option<Instant>,
+}
+
+/// R-2 and R-3: a worker that freezes after a sub-task and a checkpoint.
+/// R-2 is the verdict's lateness past the heartbeat timeout (target: within
+/// the probe timeout, 2 s) and the time from the verdict to the step running
+/// again (target: 10 ms). R-3 is how many recorded sub-tasks ran again
+/// (target: 0).
+fn r2_r3() -> R {
+    let dir = bench_dir("monitor");
+    let heartbeat = Duration::from_millis(100);
+    let engine = Engine::builder().dir(&dir).workers(4).build()?;
+    let n = 40;
+    let seen: Arc<Mutex<Vec<Freeze>>> = Arc::new(Mutex::new(vec![Freeze::default(); n]));
+    let subtasks = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let (s, sub, fin) = (
+        Arc::clone(&seen),
+        Arc::clone(&subtasks),
+        Arc::clone(&finished),
+    );
+    engine.handler("freeze", move |ctx| {
+        let i = usize::from(ctx.input()[0]);
+        ctx.subtask("copy", |_| {
+            sub.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![1])
+        })?;
+        let poisoned = |_| events_io::StepError::permanent("poisoned");
+        if ctx.resume().is_some() {
+            let now = Instant::now();
+            s.lock().map_err(poisoned)?[i].resumed = Some(now);
+            fin.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        ctx.checkpoint(b"copied")?;
+        ctx.heartbeat()?;
+        let beat = Instant::now();
+        while !ctx.is_fenced() {
+            thread::yield_now();
+        }
+        let fenced = Instant::now();
+        let mut all = s.lock().map_err(poisoned)?;
+        all[i].beat = Some(beat);
+        all[i].fenced = Some(fenced);
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("freeze").on("bench.freeze").step(
+            Step::new("freeze")
+                .run("freeze")
+                .heartbeat_timeout(heartbeat),
+        ),
+    )?;
+    for i in 0..n {
+        let want = i + 1;
+        engine.emit("bench.freeze", &[i as u8])?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while finished.load(Ordering::Relaxed) < want {
+            if Instant::now() > deadline {
+                return Err("monitor benchmark timed out".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // The frozen attempts record their figures after the replacement may
+    // have started: wait for all of them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let all = loop {
+        let all = seen.lock().map_err(|_| "poisoned")?.clone();
+        if all
+            .iter()
+            .all(|f| f.fenced.is_some() && f.resumed.is_some())
+        {
+            break all;
+        }
+        if Instant::now() > deadline {
+            return Err("the frozen attempts never saw their fence".into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let mut late = Vec::with_capacity(n);
+    let mut replace = Vec::with_capacity(n);
+    for f in &all {
+        let (Some(beat), Some(fenced), Some(resumed)) = (f.beat, f.fenced, f.resumed) else {
+            continue;
+        };
+        late.push(fenced.saturating_duration_since(beat + heartbeat));
+        replace.push(resumed.saturating_duration_since(fenced));
+    }
+    late.sort();
+    replace.sort();
+    println!(
+        "R-2 verdict past the heartbeat timeout ({heartbeat:?}), {n} frozen workers: p50 {:?}, p99 {:?}, max {:?}",
+        pct(&late, 0.5),
+        pct(&late, 0.99),
+        pct(&late, 1.0)
+    );
+    println!(
+        "R-2 verdict to the step running again, durable: p50 {:?}, p99 {:?}, max {:?}",
+        pct(&replace, 0.5),
+        pct(&replace, 0.99),
+        pct(&replace, 1.0)
+    );
+    println!(
+        "R-3 sub-tasks run again after a replacement: {}",
+        subtasks.load(Ordering::Relaxed) - n
+    );
+    engine.shutdown(Duration::from_secs(5))?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -218,11 +401,23 @@ fn main() -> R {
         std::env::consts::ARCH,
         thread::available_parallelism().map_or(0, |n| n.get())
     );
-    b0()?;
-    b3()?;
-    b4()?;
-    b1_b2()?;
-    b8()?;
-    r1()?;
+    // `EVENTS_IO_BENCH_ONLY=r1,b4` runs only those cases.
+    let only = std::env::var("EVENTS_IO_BENCH_ONLY").unwrap_or_default();
+    type Case = (&'static str, fn() -> R);
+    let cases: [Case; 8] = [
+        ("b0", b0),
+        ("b3", b3),
+        ("b4", b4),
+        ("b1", b1_b2),
+        ("b8", b8),
+        ("r1", r1),
+        ("b6", b6_b7),
+        ("r2", r2_r3),
+    ];
+    for (name, case) in cases {
+        if only.is_empty() || only.split(',').any(|o| o == name) {
+            case()?;
+        }
+    }
     Ok(())
 }

@@ -173,23 +173,49 @@ impl OutboxKind {
     }
 }
 
-/// The monitor's verdict on a worker whose task it took away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    /// Alive, no heartbeat, no progress.
+/// The task monitor's verdict on a worker: why it took a task away from the
+/// worker, or retired the worker.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::Verdict;
+/// assert_eq!(Verdict::TimedOut.to_string(), "timed out");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Verdict {
+    /// The worker is running the task but sent no heartbeat within the
+    /// step's heartbeat timeout.
     Frozen,
-    /// Heartbeats arrive but progress has not moved.
+    /// Heartbeats arrive, but the progress the task reports has not moved
+    /// within the step's stall timeout.
     Stalled,
-    /// The worker ended outside its handler.
+    /// The worker's thread ended outside its handler, holding the task.
     Crashed,
-    /// A remote worker does not answer, or its connection is gone.
+    /// A remote worker does not answer, or its connection is gone (remote
+    /// workers arrive in 0.6.0).
     Dead,
-    /// The worker answers but no longer holds the task.
+    /// The ledger says the task runs, but no worker holds it.
     Lost,
-    /// The worker's results fail validation, or it fails tasks others finish.
+    /// The worker keeps failing tasks that then succeed on another worker.
     Misbehaving,
-    /// The step ran past its timeout.
+    /// The task ran past the step's timeout.
     TimedOut,
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Frozen => "frozen",
+            Self::Stalled => "stalled",
+            Self::Crashed => "crashed",
+            Self::Dead => "dead",
+            Self::Lost => "lost",
+            Self::Misbehaving => "misbehaving",
+            Self::TimedOut => "timed out",
+        })
+    }
 }
 
 impl Verdict {

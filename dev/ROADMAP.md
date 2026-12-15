@@ -34,15 +34,17 @@ Moved to 0.3.0 (PLAN D-022): step timeouts (`Step::timeout`, `Policy::timeout`) 
 
 ## v0.3.0 - Task monitor
 Exit: every verdict produced by a fault test; replacement resumes from the last checkpoint with no sub-task repeated; loom models clean; R-2 and R-3 measured.
-- [ ] Lease table with lock-free heartbeats and progress; fencing on completion.
-- [ ] `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`.
-- [ ] Monitor thread on a deadline heap; health scans; verdicts frozen, stalled, crashed, dead, lost, misbehaving.
-- [ ] Replacement and resume; zombie cap; poison tasks (`max_replacements`).
-- [ ] Component heartbeats while busy; watchdog restart of the monitor.
-- [ ] Monitoring API: snapshot, run detail, tasks, dead letters, watch, JSON.
-- [ ] loom models: lease slot, monitor wake-up (runner hand-off done in 0.2.0).
-- [ ] Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention`, moved from 0.2.0 (PLAN D-022).
-- [ ] `docs/ARCHITECTURE.md`.
+- [x] Lease table with lock-free heartbeats and progress; fencing on completion.
+- [x] `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`.
+- [x] Monitor thread sleeping until the earliest deadline (no heap: the slots are scanned, PLAN D-038); health scans; verdicts frozen, stalled, crashed, lost, misbehaving, timed out. `Dead` is defined and comes with remote workers in 0.6.0, the only workers that can be dead.
+- [x] Replacement and resume; zombie cap; poison tasks (`max_replacements`).
+- [x] Component heartbeats while busy; watchdog restart of the monitor.
+- [x] Monitoring API: snapshot, run detail, tasks, watch, JSON. Dead letters stay on `Engine::dead_letters` and are counted in the snapshot.
+- [x] loom models: lease slot, monitor wake-up, a retiring worker passing its wake-up on (runner hand-off done in 0.2.0).
+- [x] Step timeouts (`Step::timeout`, `Policy::timeout`) and `Builder::retention`, moved from 0.2.0 (PLAN D-022); run history (`Builder::history`).
+- [x] `docs/ARCHITECTURE.md`.
+
+Moved to 0.6.0 (PLAN D-037): the `Runner` seam, whose `probe` and `retire` exist for remote workers.
 
 ## v0.4.0 - Pipeline files and sagas
 Exit: the file parser and cron fuzzed clean; saga and cancel suites pass the crash suite.
@@ -69,7 +71,7 @@ Exit: remote suites pass with worker processes killed, frozen and partitioned; a
 - [ ] `EIO/1` wire protocol, fuzz target `wire_decode`.
 - [ ] PSK handshake, HKDF session keys, sealed frames.
 - [ ] net-io transport; engine listener; worker side (`events_io::worker`).
-- [ ] Remote runner: routes, push dispatch, probes, cancel, quarantine.
+- [ ] The `Runner` seam (moved from 0.3.0, PLAN D-037); remote runner: routes, push dispatch, probes, cancel, quarantine; the `Dead` verdict.
 - [ ] Supervisor for worker processes.
 - [ ] Standby engine on the ledger lock.
 - [ ] `docs/SECURITY.md`.

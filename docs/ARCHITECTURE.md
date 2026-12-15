@@ -1,0 +1,186 @@
+# events-io - Architecture
+
+How the engine is built, as of `0.3.0`. The full design, with what later versions add, is [`../dev/PLAN.md`](../dev/PLAN.md); decisions are in its section 18 and quoted here by number (D-xxx).
+
+## Contents
+
+- [The shape of it](#the-shape-of-it)
+- [The ledger](#the-ledger)
+- [The core: shards, decide and apply](#the-core-shards-decide-and-apply)
+- [The path of a step](#the-path-of-a-step)
+- [Fencing tokens](#fencing-tokens)
+- [The task monitor](#the-task-monitor)
+- [Checkpoints and sub-tasks](#checkpoints-and-sub-tasks)
+- [Recovery and compaction](#recovery-and-compaction)
+- [Monitoring](#monitoring)
+- [Threads](#threads)
+- [How it is tested](#how-it-is-tested)
+
+---
+
+## The shape of it
+
+```text
+ emit ──▶ registry (topic → pipelines) ──▶ core shard: decide, submit, apply
+                                                │            │
+                                                │            ▼
+                                                │      ledger (wal-db, one committer)
+                                                ▼
+                       ready queue ──▶ worker threads ──▶ handler (Ctx)
+                            ▲                │
+                            │                ├─ heartbeat / progress: lease slot atomics
+                            │                ├─ checkpoint / subtask: core shard + ledger
+                            │                ▼
+                            └──── acknowledger: waits for durability, then acts
+                                              │
+               monitor thread ◀── lease slots ┘    (verdicts, fence, replace)
+```
+
+| Module | What it holds |
+|---|---|
+| `ledger/` | the entry codec (bounded, fuzzed), the directory lock, epochs, the committer thread, recovery, compaction |
+| `core.rs` | run and step state, `apply` for every entry, DAG readiness, the shards, run history |
+| `pipeline.rs` | `Pipeline`, `Step`, `Policy`, validation, the resolved `Spec` and its codec |
+| `topic.rs` | topic names and the trigger matcher (`*`, `#`) |
+| `engine/mod.rs` | `Engine`, `Builder`, emit, dispatch, completion, failure, retry timers, the outbox, dead letters, shutdown |
+| `engine/ctx.rs` | `Ctx` and `StepError` |
+| `engine/queue.rs` | the ready queue and the retry timers |
+| `engine/lease.rs` | the lease slot protocol and the monitor's wake-up |
+| `engine/monitor.rs` | the monitor thread, verdicts, fencing, worker replacement, the watchdog, `Monitor` and `watch` |
+
+## The ledger
+
+Every change is a ledger entry, written before anything depends on it. Callers submit encoded entries and wait on a ticket; one committer thread writes every pending submission as one wal-db record and syncs it before it writes the next (D-017). A submission is one unit: it is in one record, so after a crash all of it is there or none of it (D-023). A failed sync stops the ledger for good (fail-stop, D-005); the engine then refuses new work and the next open recovers.
+
+The log is wal-db's segmented store in the engine's directory, under a directory lock and wal-db's own lock, so two engines can never open one ledger (D-031).
+
+## The core: shards, decide and apply
+
+Runs live in 16 shards, chosen by run id, each behind a short mutex (D-010). Every operation follows one path:
+
+1. lock the run's shard;
+2. **decide** what changes, from the current state;
+3. **submit** the entries to the ledger;
+4. **apply** them to the shard's state (pure: no I/O, no threads);
+5. unlock;
+6. wait for the entries to be durable;
+7. **act**: dispatch ready steps, arm retry timers, send follow-ups.
+
+Apply only changes state; acting happens after durability, so the state after a restart never depends on an act whose change was lost (D-024). Every act is derived again from the recovered state at open.
+
+## The path of a step
+
+1. `emit` matches the topic to pipelines and records `EventAccepted` and one `RunStarted` per pipeline in one unit, then waits for it to be durable. The runs' first steps are dispatched.
+2. Dispatch marks each ready step `Running { token }` with a fresh token, records `TaskStarted` (not waited for, D-009), and puts the task on the ready queue.
+3. A worker takes the task, fills its lease slot, checks the step still runs under the task's token, and calls the handler with a `Ctx`.
+4. The handler's result is recorded under the shard lock, only if the step still runs under the task's token: `StepCompleted` with the step's output and outbox, or `StepFailed` with the reason and the time of the next attempt.
+5. The worker hands the durability wait to the acknowledger thread and takes its next task at once. The acknowledger waits, then acts: the next steps are dispatched, a retry timer is armed, follow-up events are emitted and marked sent.
+
+A run whose step fails for good, or runs out of attempts, goes to the dead-letter queue, where it waits for `replay` or `discard`.
+
+## Fencing tokens
+
+A token is an epoch (raised at every open) and a counter, so tokens only grow, across restarts too. A step's state names the token it runs under. Everything an attempt records (completion, failure, checkpoint) is checked against it under the shard lock: an attempt whose token is no longer the step's is refused. After a crash, a step that was running is ready again and gets a token from the new epoch, so a worker from before the crash can never complete it.
+
+## The task monitor
+
+### Lease slots
+
+Each worker thread has a lease slot: atomics for the token it holds, its last heartbeat, its progress and when progress last moved, its last checkpoint sequence, and flags for a retired, abandoned or ended worker. The monotonic clock is milliseconds since the engine opened.
+
+- **Taking a task** stores the token (sequentially consistent), the heartbeat and the deadlines, then tells the monitor's wake-up the task's earliest deadline.
+- **A heartbeat** (`Ctx::heartbeat`) loads the token, checks it is still the task's, and stores the time: one load and two relaxed stores, no lock, nothing on disk.
+- **Progress** (`Ctx::progress`) is a heartbeat that also stores the number and, if it moved, the time.
+- **A fence** compares and swaps the token to idle. It is done under the shard lock, after checking that the step still runs under that token, so a fence and a completion are ordered by the lock. A heartbeat that races a fence never revives the task, which the loom model `loom_fence_heartbeat_and_completion_are_ordered` checks.
+- **`done` is paid once.** The ready queue counts tasks in hand; whichever of the worker and the monitor swaps the slot's "owes done" flag first pays it.
+
+### The monitor thread
+
+One thread per engine (worker mode only: the inline runner has none). It loops:
+
+1. **Scan** every slot and judge the task it holds:
+
+   | Verdict | When |
+   |---|---|
+   | `TimedOut` | the task has run longer than the step's timeout (default 5 min), heartbeats or not |
+   | `Frozen` | no heartbeat for the step's heartbeat timeout (default 15 s) |
+   | `Stalled` | the task reports progress, and it has not moved for the step's stall timeout (default 60 s) |
+   | `Crashed` | the worker's thread ended outside its handler while it held the task |
+
+   The scan also records the earliest deadline still ahead.
+
+2. **Health check**, every `health_every` (default 5 s) while work is in flight: a step the ledger says is running under a token that no slot holds and no queue has, seen in two checks in a row, is **`Lost`**. The health of the ledger, the workers, the acknowledger and the monitor itself is refreshed, and changes are pushed to watchers.
+
+3. **Sleep** until the earliest deadline, or with no timeout when nothing is in hand. A worker taking a task with an earlier deadline pokes it awake; so does a worker thread ending, and shutdown.
+
+The wake-up is an atomic holding the time the monitor plans to wake, with two reserved values for "scanning" and "asleep with no timeout". A worker pokes only when its deadline is earlier than that time, so a steady stream of tasks costs the monitor nothing. The loom model `loom_a_task_taken_during_a_scan_wakes_the_monitor` checks that no wake-up is lost when a task is taken during a scan.
+
+**`Misbehaving`** is judged from evidence across workers: when a step succeeds, every other worker that failed an attempt of it is marked, and a worker marked three times is retired and replaced. Its task is not taken away (it has none at that moment), so no `TaskFenced` is recorded (D-034).
+
+`Dead` is the verdict for a remote worker that does not answer a probe; remote workers arrive in 0.6.0, so 0.3.0 never gives it.
+
+### Fence, replace, resume
+
+A verdict on a task:
+
+1. records `TaskFenced { verdict }`, which makes the step ready again;
+2. if the step's verdicts since its last attempt series now exceed `max_replacements` (default 3), or the zombie cap is reached, the same unit also records the step's permanent failure and the run goes to the dead-letter queue with every verdict in its reason: a poison task stops there instead of breaking more workers (D-015, D-036);
+3. abandons the worker if it is still inside the handler (`Frozen`, `Stalled`, `TimedOut`): its slot is marked retired and abandoned, it counts as a zombie until its handler returns, and its result, heartbeats and checkpoints are refused from then on;
+4. dispatches the step again (a new token) at once, without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
+
+A replacement is not a retry attempt: the step did not fail (D-015). A worker that ends abandoned leaves without joining anything; shutdown does not wait for it.
+
+### Watchdog
+
+The monitor marks its own loop; a worker taking a task and every snapshot check it. If the monitor thread has ended, or has not been seen for twice `health_every` while it should have been, a new monitor thread starts. A generation counter makes the old one exit if it ever wakes.
+
+## Checkpoints and sub-tasks
+
+- **`Ctx::checkpoint(state)`** records `Checkpoint { seq, state }` under the shard lock, fenced by the task's token, and returns once it is durable. The sequence only grows. It is also a heartbeat and counts as progress.
+- **`Ctx::resume()`** gives an attempt the last checkpoint recorded for its step: by an earlier attempt, a worker it replaced, or before a restart.
+- **`Ctx::subtask(name, f)`** returns the recorded output if the sub-task was finished before, by any attempt of the step. Otherwise it runs `f` with the sub-task's idempotency key and records `SubtaskDone`. The first record for a name wins; a later one is ignored, and its caller gets the first output. A task that no longer holds its step does not start a sub-task.
+
+Both are kept only until the step completes, and are restated by compaction while the step is live.
+
+## Recovery and compaction
+
+Opening the engine replays the ledger from the last complete snapshot into the shards, resets steps that were running to ready, and then acts: dispatches every ready step, arms retry timers, and sends every unsent follow-up.
+
+Compaction, once the log passes `compact_after`, writes a snapshot into the log: `SnapshotBegin`, every pipeline version, dedupe key and live or dead run restated as ordinary entries (with each step's checkpoint, sub-tasks and verdicts), and `SnapshotEnd`; then the head of the log before it is cut (D-006, D-018, D-026).
+
+**Run history.** A completed run moves from the live set into a per-shard history, stripped of its payload, outputs and outbox bodies. The history keeps the newest `history` runs (default 10,000) for at most `retention` (default 7 days); it is restated by compaction and rebuilt at open, so `Monitor::run` can show a finished run's attempts and verdicts after a restart (D-033).
+
+## Monitoring
+
+`Engine::monitor()` returns a `Monitor`, a cheap handle that only reads:
+
+- `snapshot()`: runs in flight by pipeline, live tasks with their worker, age, heartbeat, progress and checkpoint, stuck tasks with their verdicts, workers and retired workers, the dead-letter count, the ledger, component health and per-step latency (a log histogram with four buckets per power of two). It takes each shard lock briefly, one at a time.
+- `run(id)`: one run's steps, attempts, failures, checkpoint and sub-tasks, and verdicts, from the live set, the dead letters or the history.
+- `tasks(filter)`: the live tasks, by pipeline and age.
+- `watch(sink)`: events pushed as they happen. Publishing is one atomic load while nobody watches. With watchers, events go into a bounded queue (65,536) that one delivery thread drains, so a slow sink never slows a worker; on overflow, events are dropped and the sink is told how many with `Dropped`. A sink that panics is removed.
+- `Snapshot::write_json`: a snapshot as JSON, written by events-io's own small writer.
+
+## Threads
+
+| Thread | Count | Job |
+|---|---|---|
+| committer | 1 | writes and syncs ledger records |
+| workers | `workers` (default: available parallelism, at least 2) | run handlers |
+| acknowledger | 1 | waits for durability and acts on completions and failures |
+| timer | 1 | moves retry timers that are due to the ready queue |
+| monitor | 1 | scans leases, gives verdicts, fences, replaces, checks health |
+| watch delivery | 0 or 1 | started by the first `watch` |
+
+With `Builder::inline()` only the committer runs; `run_until_idle` runs steps on the caller's thread and there is no monitor.
+
+An idle engine makes no wake-ups: the queue's workers park, the timer and the monitor sleep without a timeout, and the health check runs only while work is in flight.
+
+## How it is tested
+
+- **Crash suite** (outage kit): a power cut at every crash point of an engine workload, a second cut inside recovery, the ordered-names disk model, and failed syncs spread over every sync. The workload covers every step boundary, now with sub-tasks and checkpoints: an acknowledged sub-task never runs again, and a step that runs again resumes from its last acknowledged checkpoint or a later one.
+- **Fault tests** (`engine/monitor_tests.rs`): every verdict produced for real (a frozen, a stalled, a timed-out, a crashed, a lost and a misbehaving worker), poison tasks, the zombie cap, the watchdog, watch order, the snapshot, history across a restart.
+- **Model test**: random operations against a reference model with ledger replay after every one, now with monitor fences; no step completes twice, no sub-task runs twice, and every attempt resumes from the last acknowledged checkpoint.
+- **loom**: the lease slot (heartbeat, fence and completion), the monitor's wake-up, the ready queue's hand-off (including a retired worker passing its wake-up on) and the retry timers.
+- **Fuzzing**: the ledger and pipeline spec decoders.
+
+<sub>Copyright &copy; 2026 <strong>James Gober</strong>. Licensed under Apache-2.0 OR MIT.</sub>

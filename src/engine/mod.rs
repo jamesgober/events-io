@@ -10,6 +10,8 @@
 //! the same lock sees each change either before it or after it.
 
 mod ctx;
+mod lease;
+mod monitor;
 mod queue;
 
 use std::{
@@ -22,17 +24,26 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub use ctx::{Ctx, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON, StepError};
+pub use ctx::{
+    Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON, MAX_SUBTASK_BYTES,
+    MAX_SUBTASKS, StepError,
+};
 use ctx::{ErrorKind, FollowUp, HandlerFn, Task, panic_message};
 use mod_rand::tier1::Xoshiro256;
+pub use monitor::{
+    AttemptFailure, ComponentHealth, Health, LedgerInfo, Monitor, MonitorEvent, MonitorSink,
+    PipelineRuns, RetiredWorker, RunDetail, RunStatus, Snapshot, StepDetail, StepLatency,
+    StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
+};
+use monitor::{Monitoring, WorkerSlot};
 use queue::{Queue, Timers};
 use wal_db::WalStore;
 
 use crate::{
-    core::{Dedupe, Delta, Event, Kept, Registry, Shard, StepState, run_of},
+    core::{Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
         DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError, ShutdownError,
     },
@@ -209,6 +220,10 @@ pub struct ShutdownReport {
     /// Workers still inside a handler when the deadline passed. Their tasks
     /// resume at the next open; whatever they return now is not recorded.
     pub busy_workers: usize,
+    /// Workers the monitor had abandoned (frozen, stalled or timed out)
+    /// whose handlers were still running. They are left to end on their
+    /// own; whatever they return is refused.
+    pub abandoned_workers: usize,
 }
 
 type OpenFn = Box<
@@ -253,6 +268,10 @@ pub struct Builder {
     compact_after: u64,
     policy: Policy,
     ledger: LedgerConfig,
+    health_every: Duration,
+    zombie_cap: usize,
+    retention: Duration,
+    history: usize,
 }
 
 impl fmt::Debug for Builder {
@@ -282,6 +301,10 @@ impl Default for Builder {
             compact_after: 256 * 1024 * 1024,
             ledger: LedgerConfig::default(),
             policy: Policy::new(),
+            health_every: Duration::from_secs(5),
+            zombie_cap: 16,
+            retention: Duration::from_secs(7 * 24 * 3600),
+            history: 10_000,
         }
     }
 }
@@ -422,7 +445,133 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
-        self.policy = policy;
+        self.policy = policy.over(&self.policy);
+        self
+    }
+
+    /// The default step timeout ([`Policy::timeout`], default 5 minutes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().step_timeout(std::time::Duration::from_secs(60));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn step_timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.timeout(d);
+        self
+    }
+
+    /// The default heartbeat timeout ([`Policy::heartbeat_timeout`],
+    /// default 15 seconds).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().heartbeat_timeout(std::time::Duration::from_secs(30));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn heartbeat_timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.heartbeat_timeout(d);
+        self
+    }
+
+    /// The default stall timeout ([`Policy::stall_timeout`], default 60
+    /// seconds).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().stall_timeout(std::time::Duration::from_secs(120));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn stall_timeout(mut self, d: Duration) -> Self {
+        self.policy = self.policy.stall_timeout(d);
+        self
+    }
+
+    /// The default replacement limit ([`Policy::max_replacements`], default
+    /// 3).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().max_replacements(5);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn max_replacements(mut self, n: u32) -> Self {
+        self.policy = self.policy.max_replacements(n);
+        self
+    }
+
+    /// How often the monitor checks the engine's health while work is in
+    /// flight (default 5 seconds; at least 10 ms): steps the ledger says run
+    /// but no worker holds, the health of the engine's parts. An idle
+    /// engine makes no checks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().health_every(std::time::Duration::from_secs(1));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn health_every(mut self, d: Duration) -> Self {
+        self.health_every = d.max(Duration::from_millis(10));
+        self
+    }
+
+    /// The most abandoned workers left running at once (default 16). A
+    /// worker frozen, stalled or timed out inside its handler cannot be
+    /// stopped, only left behind; past this many, a step fenced that way
+    /// goes to the dead-letter queue instead of a new worker, and no new
+    /// worker starts until abandoned ones end.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().zombie_cap(4);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn zombie_cap(mut self, n: usize) -> Self {
+        self.zombie_cap = n;
+        self
+    }
+
+    /// How long completed runs stay readable through
+    /// [`Monitor::run`] (default 7 days), up to [`history`](Self::history)
+    /// runs. They are kept without their outputs and payloads, and carried
+    /// across compactions and restarts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().retention(std::time::Duration::from_secs(3600));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn retention(mut self, d: Duration) -> Self {
+        self.retention = d;
+        self
+    }
+
+    /// The most completed runs kept for [`Monitor::run`] (default 10,000;
+    /// 0 keeps none).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().history(100_000);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn history(mut self, runs: usize) -> Self {
+        self.history = runs;
         self
     }
 
@@ -489,6 +638,9 @@ pub(crate) struct Inner {
     compact_wanted: AtomicBool,
     compacting: Mutex<()>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The start of the monotonic clock the monitor uses.
+    epoch: Instant,
+    mon: Monitoring,
 }
 
 /// The event and pipeline engine.
@@ -730,6 +882,24 @@ impl Engine {
     #[must_use]
     pub fn dead_letters(&self) -> DeadLetters<'_> {
         DeadLetters { engine: self }
+    }
+
+    /// The task monitor's view of this engine: a snapshot, one run in
+    /// detail, the tasks in hand, and a push-based watch.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// assert_eq!(engine.monitor().snapshot().dead_letters, 0);
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn monitor(&self) -> Monitor {
+        Monitor {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Runs ready steps and due retries on this thread until nothing is
@@ -1058,7 +1228,11 @@ struct Source {
 
 impl Inner {
     fn open(b: Builder) -> Result<Arc<Self>, OpenError> {
-        let mut shards: Vec<Shard> = (0..SHARDS).map(|_| Shard::default()).collect();
+        let keep = Keep {
+            runs: b.history.div_ceil(SHARDS),
+            retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),
+        };
+        let mut shards: Vec<Shard> = (0..SHARDS).map(|_| Shard::new(keep)).collect();
         let mut registry = Registry::default();
         let window_ms = u64::try_from(b.dedupe_window.as_millis()).unwrap_or(u64::MAX);
         let mut dedupe = Dedupe::new(window_ms, DEDUPE_LIMIT);
@@ -1075,6 +1249,7 @@ impl Inner {
         drop(last);
         for s in &mut shards {
             s.after_recovery();
+            s.trim_history(now_ms());
         }
         dedupe.prune(now_ms());
         let live = shards.iter().map(|s| s.live.len()).sum();
@@ -1108,6 +1283,12 @@ impl Inner {
             compact_wanted: AtomicBool::new(false),
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
+            epoch: Instant::now(),
+            mon: Monitoring::new(
+                b.zombie_cap,
+                u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
+                SHARDS,
+            ),
         });
         if !b.inline {
             let workers = b.workers.unwrap_or_else(|| {
@@ -1120,18 +1301,13 @@ impl Inner {
     }
 
     fn start_threads(inner: &Arc<Self>, workers: usize) -> Result<(), OpenError> {
+        inner
+            .start_workers(workers)
+            .map_err(|source| OpenError::Io {
+                context: "start the worker and monitor threads",
+                source,
+            })?;
         let mut threads = lock(&inner.threads);
-        for i in 0..workers {
-            let me = Arc::clone(inner);
-            let h = std::thread::Builder::new()
-                .name(format!("events-io-worker-{i}"))
-                .spawn(move || me.worker())
-                .map_err(|source| OpenError::Io {
-                    context: "start a worker thread",
-                    source,
-                })?;
-            threads.push(h);
-        }
         let me = Arc::clone(inner);
         let h = std::thread::Builder::new()
             .name("events-io-ack".into())
@@ -1479,6 +1655,15 @@ impl Inner {
         if let Some(key) = a.key {
             lock(&self.dedupe).settle(key, event_id);
         }
+        for (run, spec) in runs.iter().zip(&specs) {
+            self.publish(|| MonitorEvent::RunStarted {
+                run: *run,
+                pipeline: spec.1.name.to_string(),
+            });
+        }
+        if finished && let Some(src) = source {
+            self.publish_finished(src.run);
+        }
         for (run, steps) in ready {
             self.dispatch(run, &steps);
         }
@@ -1531,7 +1716,26 @@ impl Inner {
         }
         drop(sh);
         self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
+        if finished {
+            self.publish_finished(src.run);
+        }
         Ok(out)
+    }
+
+    /// Tells the watchers a run completed (its last follow-up was sent).
+    fn publish_finished(&self, run: RunId) {
+        self.publish(|| {
+            let pipeline = self
+                .shard(&run)
+                .find(&run)
+                .map(|r| r.spec.name.to_string())
+                .unwrap_or_default();
+            MonitorEvent::RunFinished {
+                run,
+                pipeline,
+                status: RunStatus::Completed,
+            }
+        });
     }
 
     /// Sends every follow-up of `run` not yet acknowledged, in order.
@@ -1658,6 +1862,7 @@ impl Inner {
                             .map(|o| (u16::try_from(i).unwrap_or(u16::MAX), Arc::clone(o)))
                     })
                     .collect();
+                let st = &r.steps[usize::from(step)];
                 tasks.push(Task {
                     run,
                     step,
@@ -1669,6 +1874,8 @@ impl Inner {
                     outputs,
                     key: IdempotencyKey::new(run, step),
                     handler,
+                    resume: st.checkpoint.clone(),
+                    subtasks: st.subtasks.clone(),
                 });
             }
         }
@@ -1677,9 +1884,37 @@ impl Inner {
         }
     }
 
-    /// Runs one task and records its result.
-    fn execute(&self, task: &Task) {
-        let mut ctx = Ctx::new(task);
+    /// Whether the task still holds its step (it was not fenced, and its run
+    /// was not discarded), and whether its run is still live.
+    fn current(&self, task: &Task) -> (bool, bool) {
+        let sh = self.shard(&task.run);
+        let holds = sh
+            .run(&task.run)
+            .and_then(|r| r.steps.get(usize::from(task.step)))
+            .is_some_and(|s| s.state == StepState::Running { token: task.token });
+        (holds, sh.live.contains_key(&task.run))
+    }
+
+    /// Runs one task and records its result. A task that no longer holds its
+    /// step is dropped without running its handler; one whose run went to
+    /// the dead-letter queue while it waited records a failure instead.
+    fn execute(&self, task: &Task, slot: &WorkerSlot) {
+        match self.current(task) {
+            (true, true) => {}
+            (true, false) => {
+                self.fail(
+                    task,
+                    slot,
+                    &StepError::permanent(
+                        "not run: the run went to the dead-letter queue while this step waited",
+                    ),
+                );
+                return;
+            }
+            (false, _) => return,
+        }
+        let started = Instant::now();
+        let mut ctx = Ctx::new(task, self, slot);
         let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
         let outcome = match result {
             Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
@@ -1687,16 +1922,24 @@ impl Inner {
             Err(p) => Err(StepError::retry(panic_message(&*p))),
         };
         drop(ctx);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match outcome {
-            Ok((output, emits)) => self.complete(task, output.as_deref(), &emits),
-            Err(e) => self.fail(task, &e),
+            Ok((output, emits)) => self.complete(task, slot, output.as_deref(), &emits, micros),
+            Err(e) => self.fail(task, slot, &e),
         }
     }
 
     /// Records a completion, if the task still holds its step.
-    fn complete(&self, task: &Task, output: Option<&[u8]>, emits: &[FollowUp]) {
+    fn complete(
+        &self,
+        task: &Task,
+        slot: &WorkerSlot,
+        output: Option<&[u8]>,
+        emits: &[FollowUp],
+        micros: u64,
+    ) {
         let now = now_ms();
-        let (ticket, ready, finished) = {
+        let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
             let Some(r) = sh.run(&task.run) else { return };
             let current = r
@@ -1708,6 +1951,12 @@ impl Inner {
                 // is gone. This result is not recorded.
                 return;
             }
+            let failed_on = sh
+                .run_mut(&task.run)
+                .and_then(|r| r.step_mut(task.step))
+                .map(|s| std::mem::take(&mut s.failed_on))
+                .unwrap_or_default();
+            let Some(r) = sh.run(&task.run) else { return };
             let live = sh.live.contains_key(&task.run);
             let finished = live && r.remaining == 1 && r.outbox_pending == 0 && emits.is_empty();
             let mut entries = vec![Entry::StepCompleted {
@@ -1746,8 +1995,24 @@ impl Inner {
                 .get(&task.run)
                 .map(|r| r.ready().collect())
                 .unwrap_or_default();
-            (ticket, ready, finished)
+            (ticket, ready, finished, failed_on)
         };
+        self.mon
+            .record_latency(shard_of(&task.run), &task.spec, task.step, micros);
+        self.note_success(slot, &failed_on);
+        self.publish(|| MonitorEvent::StepCompleted {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+            micros,
+        });
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::Completed,
+            });
+        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -1759,9 +2024,9 @@ impl Inner {
     }
 
     /// Records a failure: a retry at a later time, or a dead-lettered run.
-    fn fail(&self, task: &Task, err: &StepError) {
+    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
         let now = now_ms();
-        let (ticket, retry_at, dead_now) = {
+        let (ticket, retry_at, dead_now, attempt) = {
             let mut sh = self.shard(&task.run);
             let Some(r) = sh.run(&task.run) else { return };
             let Some(st) = r.steps.get(usize::from(task.step)) else {
@@ -1818,8 +2083,29 @@ impl Inner {
                 let d = sh.apply(e);
                 self.count(d);
             }
-            (ticket, retry_at, dead_now)
+            if slot.id != 0
+                && let Some(s) = sh.run_mut(&task.run).and_then(|r| r.step_mut(task.step))
+            {
+                s.failed_on.push(slot.id);
+            }
+            (ticket, retry_at, dead_now, attempt)
         };
+        slot.failed.fetch_add(1, Ordering::Relaxed);
+        self.publish(|| MonitorEvent::StepFailed {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+            attempt,
+            reason: err.reason().to_owned(),
+            retry_at_ms: retry_at,
+        });
+        if dead_now {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::DeadLettered,
+            });
+        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -2000,6 +2286,7 @@ impl Inner {
                 .live
                 .values()
                 .chain(sh.dead.values())
+                .chain(sh.history.iter())
                 .map(crate::core::Run::weight)
                 .sum::<u64>();
         }
@@ -2042,8 +2329,14 @@ impl Inner {
             }
         }
         for sh in self.shards.iter() {
-            let sh = lock(sh);
-            for r in sh.live.values().chain(sh.dead.values()) {
+            let mut sh = lock(sh);
+            sh.trim_history(now_ms());
+            for r in sh
+                .history
+                .iter()
+                .chain(sh.live.values())
+                .chain(sh.dead.values())
+            {
                 // One unit per run. `RunStarted` resets a known run, so a
                 // restatement cut short by a crash (in a snapshot that never
                 // completes, replayed over the history) would lose what the
@@ -2073,14 +2366,7 @@ impl Inner {
                 self.act(act);
             }
             self.acts.done();
-        }
-    }
-
-    fn worker(self: Arc<Self>) {
-        while let Some(task) = self.queue.pop() {
-            self.execute(&task);
-            drop(task);
-            self.queue.done();
+            self.mon.ack_beat.store(self.mono(), Ordering::Release);
         }
     }
 
@@ -2100,6 +2386,7 @@ impl Inner {
 
     fn run_until_idle(&self) -> Result<usize, RunError> {
         let mut ran = 0usize;
+        let slot = WorkerSlot::new(0);
         loop {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
@@ -2112,12 +2399,39 @@ impl Inner {
             }
             match self.queue.try_pop() {
                 Some(task) => {
-                    self.execute(&task);
+                    self.run_on(&task, &slot);
                     ran += 1;
                 }
                 None => return Ok(ran),
             }
         }
+    }
+
+    /// Runs a task on the caller's thread, which is its worker: a slot of
+    /// its own, and no monitor to fence it.
+    #[cfg(test)]
+    pub(crate) fn run_inline(&self, task: &Task) {
+        self.run_on(task, &WorkerSlot::new(0));
+    }
+
+    /// Runs a task on the caller's thread with `slot`. Nothing reads an
+    /// inline slot's lease (there is no monitor), so none is kept.
+    fn run_on(&self, task: &Task, slot: &WorkerSlot) {
+        slot.take_bare(
+            task.token.get(),
+            self.mono(),
+            task.resume.as_ref().map_or(0, |(seq, _)| *seq),
+        );
+        self.publish(|| MonitorEvent::StepStarted {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+            attempt: task.attempt,
+            worker: 0,
+        });
+        self.execute(task, slot);
+        slot.release(task.token.get());
+        let _ = slot.pay_done();
     }
 
     fn shutdown(&self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
@@ -2126,12 +2440,17 @@ impl Inner {
             .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Ok(ShutdownReport { busy_workers: 0 });
+            return Ok(ShutdownReport {
+                busy_workers: 0,
+                abandoned_workers: 0,
+            });
         }
         // Workers finish the task in hand; queued tasks stay recorded as
-        // started and resume at the next open.
+        // started and resume at the next open. The monitor stops first: a
+        // task fenced now could not be dispatched again anyway.
         self.queue.stop();
         self.timers.stop();
+        self.stop_monitor();
         let until = std::time::Instant::now() + deadline;
         let still = self.queue.wait_idle(deadline);
         // Nothing more is dispatched; the acts of what completed are carried
@@ -2141,7 +2460,8 @@ impl Inner {
         self.acts
             .wait_empty(until.saturating_duration_since(std::time::Instant::now()));
         self.acts.stop();
-        let threads = std::mem::take(&mut *lock(&self.threads));
+        let mut threads = std::mem::take(&mut *lock(&self.threads));
+        threads.extend(self.worker_handles());
         let me = std::thread::current().id();
         for t in threads {
             // Never join the calling thread (the last engine handle dropped
@@ -2155,6 +2475,7 @@ impl Inner {
         self.ledger.close().map_err(ShutdownError::Ledger)?;
         Ok(ShutdownReport {
             busy_workers: still,
+            abandoned_workers: self.zombies(),
         })
     }
 
@@ -2256,5 +2577,7 @@ fn replay_entry(
 mod crash_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod monitor_tests;
 #[cfg(test)]
 mod tests;

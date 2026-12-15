@@ -423,7 +423,7 @@ fn test_a_restart_resumes_unfinished_runs_without_repeating_completed_steps() ->
         engine.emit("go", b"")?;
         // Run one step, then stop with the other dispatched but not run.
         let task = engine.inner().queue.try_pop().ok_or("no task")?;
-        engine.inner().execute(&task);
+        engine.inner().run_inline(&task);
         engine.shutdown(Duration::from_secs(1))?;
     }
     {
@@ -465,15 +465,18 @@ fn test_a_stale_attempt_is_fenced() -> R {
     engine.inner().dispatch(run, &[0]);
     let fresh = engine.inner().queue.try_pop().ok_or("no task")?;
     assert_ne!(stale.token, fresh.token);
-    engine.inner().execute(&stale);
+    engine.inner().run_inline(&stale);
     assert_eq!(
         engine.inner().counts(),
         (1, 0),
         "a fenced completion is not recorded"
     );
-    engine.inner().execute(&fresh);
+    engine.inner().run_inline(&fresh);
     assert_eq!(engine.inner().counts(), (0, 0));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A task that lost its step before it started never runs its handler.
+    // (One that loses it while running has its result refused: see the
+    // monitor's fault tests.)
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
