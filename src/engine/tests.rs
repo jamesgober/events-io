@@ -9,7 +9,7 @@ use std::{
 
 use super::*;
 use crate::{
-    error::CtxError,
+    error::{CtxError, FileError},
     ledger::tests::TempDir,
     pipeline::{Retry, Step},
 };
@@ -665,5 +665,46 @@ fn test_workers_on_disk_run_pipelines_and_follow_ups_once_and_shut_down_clean() 
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(follow.load(Ordering::SeqCst), 200);
     engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_loaded_file_runs_and_a_file_with_one_mistake_defines_nothing() -> R {
+    let dir = TempDir::new("load-file");
+    let engine = at_dir(&dir)?;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for name in ["a", "b"] {
+        let o = Arc::clone(&order);
+        engine.handler(name, move |ctx| {
+            o.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(ctx.step().to_owned());
+            Ok(())
+        })?;
+    }
+    let text = "[pipeline.p]\non = \"x.y\"\n[[pipeline.p.step]]\nname = \"a\"\n[[pipeline.p.step]]\nname = \"b\"\nafter = [\"a\"]\n";
+    let path = dir.path().join("p.toml");
+    std::fs::write(&path, text)?;
+    let v = engine.load(&path)?;
+    assert_eq!((v.len(), v[0].version, v[0].new), (1, 1, true));
+    let again = engine.load_str(text)?;
+    assert!(!again[0].new, "an identical file records nothing new");
+    engine.emit("x.y", b"")?;
+    engine.run_until_idle()?;
+    assert_eq!(*order.lock().map_err(|_| "poisoned")?, ["a", "b"]);
+
+    // The second pipeline names a handler that does not exist, so neither
+    // pipeline is defined, not even the first one.
+    let bad = "[pipeline.q]\non = \"q.q\"\n[[pipeline.q.step]]\nname = \"a\"\n[pipeline.r]\non = \"r.r\"\n[[pipeline.r.step]]\nname = \"nope\"\n";
+    assert!(matches!(
+        engine.load_str(bad),
+        Err(DefineError::UnknownHandler { name }) if name == "nope"
+    ));
+    assert!(engine.emit("q.q", b"")?.runs.is_empty());
+    let e = engine.load_str("[pipeline.q]\non = 1\n");
+    assert!(matches!(
+        e,
+        Err(DefineError::File(FileError::Invalid { line: 2, .. }))
+    ));
     Ok(())
 }

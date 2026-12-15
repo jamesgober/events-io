@@ -49,7 +49,7 @@ pub use engine::{
     TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
 };
 pub use error::{
-    CtxError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
+    CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError, OpenError, RunError,
     ShutdownError,
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
@@ -73,6 +73,12 @@ pub mod fuzzing {
     /// decodes encodes back to the same bytes.
     pub fn spec_decode(data: &[u8]) -> Result<(), String> {
         crate::pipeline::Spec::fuzz_check(data)
+    }
+
+    /// Reads `data` as a pipeline file: never panics, and every error points
+    /// inside the text.
+    pub fn pipeline_file(data: &[u8]) -> Result<(), String> {
+        crate::pipeline::file::fuzz_check(data)
     }
 }
 

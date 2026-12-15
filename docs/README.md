@@ -6,9 +6,10 @@ Reference documentation for the `events-io` crate.
 
 - [API Reference](./API.md): every public item, with examples, and what each later version adds.
 - [Architecture](./ARCHITECTURE.md): how the engine and the task monitor are built.
+- [Pipeline files](./PIPELINE-FILES.md): defining pipelines in a file instead of code.
 - [Release notes](./release/): one file per release.
 
-Added as the crate grows: `PIPELINE-FILES.md` (0.4.0), `PERFORMANCE.md` (0.7.0), `SECURITY.md` and `PLATFORM-NOTES.md` (0.8.0), `STABILITY-1.0.md` (0.9.0).
+Added as the crate grows: `PERFORMANCE.md` (0.7.0), `SECURITY.md` and `PLATFORM-NOTES.md` (0.8.0), `STABILITY-1.0.md` (0.9.0).
 
 ## Status
 

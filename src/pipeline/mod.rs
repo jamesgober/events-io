@@ -3,6 +3,8 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+pub(crate) mod file;
+
 use crate::{
     error::DefineError,
     ledger::codec::{DecodeError, Reader, put_bytes, put_varint},

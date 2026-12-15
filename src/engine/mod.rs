@@ -822,6 +822,59 @@ impl Engine {
         self.inner.define(&pipeline)
     }
 
+    /// Defines every pipeline in the pipeline file at `path`
+    /// (`docs/PIPELINE-FILES.md`), in the order the file names them. A file
+    /// may also hold the deployment tables (`[node]`).
+    ///
+    /// Every pipeline is checked before any is defined, so a file with one
+    /// mistake defines nothing. Defining a pipeline again with the same
+    /// definition records nothing new, so loading a file twice is safe.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError::File`] if the file cannot be read or is not valid, with
+    /// the line and column; any other [`DefineError`] a pipeline would give
+    /// [`pipeline`](Self::pipeline).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let engine = events_io::Engine::open("./data/events")?;
+    /// engine.handler("media.thumbnails", |_ctx| Ok(()))?;
+    /// engine.load("pipelines/listing.toml")?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<Vec<PipelineVersion>, DefineError> {
+        let text = crate::pipeline::file::read_path(path.as_ref())?;
+        self.inner.load(&text)
+    }
+
+    /// [`load`](Self::load) from text instead of a file.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let engine = events_io::Engine::memory()?;
+    /// engine.handler("greet", |_ctx| Ok(()))?;
+    /// let defined = engine.load_str(r#"
+    /// [pipeline.welcome]
+    /// on = "user.created"
+    ///
+    /// [[pipeline.welcome.step]]
+    /// name = "greet"
+    /// attempts = 3
+    /// "#)?;
+    /// assert_eq!(defined[0].version, 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn load_str(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
+        self.inner.load(text)
+    }
+
     /// Records the event and starts every pipeline whose trigger matches its
     /// topic. Returns once the event and its runs are durable: an `Ok` emit
     /// is never lost.
@@ -1418,6 +1471,19 @@ impl Inner {
             self.dispatch(run, &[step]);
         }
         Ok(())
+    }
+
+    /// Reads a pipeline file, checks every pipeline in it, then defines them
+    /// in order.
+    fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
+        let loaded = crate::pipeline::file::read(text)?;
+        {
+            let h = lock(&self.handlers);
+            for p in &loaded.pipelines {
+                p.resolve(&self.policy, &|name| h.map.contains_key(name))?;
+            }
+        }
+        loaded.pipelines.iter().map(|p| self.define(p)).collect()
     }
 
     fn define(&self, p: &Pipeline) -> Result<PipelineVersion, DefineError> {

@@ -411,18 +411,24 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 
 ## Pipeline and deployment files
 
-Delivered in 0.4.0. A strict subset of TOML: comments, tables, arrays of tables, strings, integers, booleans and one-line arrays. Unknown and duplicate keys are errors with line and column.
+Delivered in 0.4.0; the full reference is [PIPELINE-FILES.md](PIPELINE-FILES.md). A strict subset of TOML: comments, tables, arrays of tables, strings, integers, booleans and one-line arrays. Unknown and duplicate keys are errors with line and column.
+
+```rust
+impl Engine {
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<Vec<PipelineVersion>, DefineError>;
+    pub fn load_str(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError>;
+}
+```
 
 ```toml
 [pipeline.listing_published]
 on = "listing.published"
-version = 3
 
 [[pipeline.listing_published.step]]
 name = "thumbnails"
 run = "media.thumbnails"
 timeout = "2m"
-retries = 5
+attempts = 5
 backoff = "1s..10m"
 compensate = "media.delete_thumbnails"
 
@@ -432,14 +438,17 @@ run = "search.index"
 after = ["thumbnails"]
 ```
 
-The deployment file says where handlers run. It holds no secrets; keys come from the application through the builder.
+- `attempts`, not `retries`: the file uses the builder's word for the builder's number (PLAN D-045). There is no `version` key; the engine numbers versions (D-046).
+- `load` checks every pipeline in the file before it defines any (D-047). Errors in the text are `DefineError::File(FileError)`, with line and column.
+
+The deployment tables say where handlers run, and may share a file with pipelines. They hold no secrets; keys come from the application through the builder. Until remote mode (0.6.0) the only mode is `single`.
 
 ```toml
 [node]
-mode = "remote"
+mode = "remote"                    # 0.6.0
 
 [service."media.thumbnails"]
-remote = "media-workers"
+remote = "media-workers"           # 0.6.0
 ```
 
 ---

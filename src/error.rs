@@ -252,6 +252,9 @@ pub enum DefineError {
     ShuttingDown,
     /// The definition could not be recorded.
     Ledger(LedgerError),
+    /// A pipeline file could not be read or is not valid
+    /// ([`Engine::load`](crate::Engine::load)).
+    File(FileError),
 }
 
 impl fmt::Display for DefineError {
@@ -297,6 +300,7 @@ impl fmt::Display for DefineError {
             }
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
+            Self::File(e) => write!(f, "{e}"),
         }
     }
 }
@@ -305,6 +309,116 @@ impl std::error::Error for DefineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),
+            Self::File(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<FileError> for DefineError {
+    fn from(e: FileError) -> Self {
+        Self::File(e)
+    }
+}
+
+/// A pipeline file could not be read, or is not valid. Every error found in
+/// the text names its line and column, counted from 1 (columns in
+/// characters).
+///
+/// # Examples
+///
+/// ```
+/// use events_io::FileError;
+/// let e = FileError::UnknownKey { line: 3, column: 1, key: "tmeout".into() };
+/// assert_eq!(e.to_string(), "line 3, column 1: unknown key \"tmeout\"");
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FileError {
+    /// The file could not be read.
+    Read {
+        /// The path as given.
+        path: PathBuf,
+        /// What the operating system reported.
+        source: io::Error,
+    },
+    /// The text is not in the pipeline file format.
+    Syntax {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// A key the format does not have here (often a typo).
+    UnknownKey {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+    },
+    /// A key or table given twice.
+    Duplicate {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+    },
+    /// A value of the wrong type or out of range, or a required key missing.
+    Invalid {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The file is over one of the format's limits.
+    Limit {
+        /// What is over its limit.
+        what: &'static str,
+        /// The limit.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::Syntax {
+                line,
+                column,
+                reason,
+            } => write!(f, "line {line}, column {column}: {reason}"),
+            Self::UnknownKey { line, column, key } => {
+                write!(f, "line {line}, column {column}: unknown key {key:?}")
+            }
+            Self::Duplicate { line, column, key } => {
+                write!(f, "line {line}, column {column}: {key:?} is given twice")
+            }
+            Self::Invalid {
+                line,
+                column,
+                key,
+                reason,
+            } => write!(f, "line {line}, column {column}: {key:?} {reason}"),
+            Self::Limit { what, limit } => write!(f, "{what} is over its limit of {limit}"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
             _ => None,
         }
     }

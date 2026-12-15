@@ -462,14 +462,13 @@ A pipeline file is a strict subset of TOML, so editors highlight it and people c
 ```toml
 [pipeline.listing_published]
 on = "listing.published"          # or: cron = "0 3 * * *"
-version = 3
 sealed = true                     # payloads sealed at rest
 
 [[pipeline.listing_published.step]]
 name = "thumbnails"
 run = "media.thumbnails"          # local handler or remote service, by deployment config
 timeout = "2m"
-retries = 5
+attempts = 5
 backoff = "1s..10m"
 compensate = "media.delete_thumbnails"
 
@@ -866,6 +865,9 @@ Raised with each crate; events-io does not edit them.
 | D-042 | 2026-12-12 | A local worker's verdict is given at its deadline, from its slot, with no probe: no heartbeat for the heartbeat timeout is `Frozen` at once. `probe_timeout` arrives with remote workers (0.6.0) | reading a local thread's slot is the probe: it cannot fail to answer. R-2's bound (`heartbeat_timeout` + `probe_timeout`) holds with room to spare |
 | D-043 | 2026-12-12 | The inline runner has no monitor: `run_until_idle` runs steps on the caller's thread, and nothing fences them | inline mode is for tests, which want determinism; a handler that hangs there hangs the test, where it is seen at once |
 | D-044 | 2026-12-12 | A fence dispatches the step again at once, without waiting for `TaskFenced` to be durable (a poison task's dead letter still waits, then acts). R-2's replacement time went from one flush (p50 1.5 ms on R1's USB SSD, outliers to 50 ms) to p50 about 45 us | the reasoning of D-009: the new attempt's `TaskStarted`, and everything it records after, come after `TaskFenced` in the ledger, so none of it is durable unless the fence is; after a crash the step was running and is made ready again with a token from the new epoch, either way. A crash before the fence is durable loses only that verdict's record, so the step's replacement count can be one lower after a crash; the crash suite runs a fence in its workload |
+| D-045 | 2026-12-15 | A pipeline file says `attempts = 5`, not `retries = 5`, and `backoff = "1s..10m"`; together they are one retry setting, as `Retry::attempts(n).backoff(min, max)` | `retries = 5` reads as six attempts; the file uses the builder's word for the builder's number |
+| D-046 | 2026-12-15 | A pipeline file has no `version` key; the engine numbers versions when a definition changes (FR-11) | a version written by hand either repeats what the engine knows or disagrees with it, and nothing could act on the disagreement |
+| D-047 | 2026-12-15 | `Engine::load` checks every pipeline in a file before it defines any, so a file with one mistake defines nothing; `after` and `on` take a string or an array of strings; a file may hold `[node]` next to its pipelines | a half-loaded file is a state nobody wrote; one string for one name is the common case |
 
 ---
 

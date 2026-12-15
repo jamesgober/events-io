@@ -122,6 +122,8 @@ jobs:
         run: cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode -- -max_total_time=60
       - name: Fuzz spec_decode for 60 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode -- -max_total_time=60
+      - name: Fuzz pipeline_file for 60 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu pipeline_file -- -max_total_time=60
 
   security:
     name: Security (audit + deny)
