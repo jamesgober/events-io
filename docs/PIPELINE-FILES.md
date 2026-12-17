@@ -53,6 +53,8 @@ Pipeline::new("listing_published")
 | Key | Value | Meaning |
 |---|---|---|
 | `on` | a string or an array of strings | the topic patterns that start a run: a literal topic, `*` for one segment, a trailing `#` for one or more |
+| `cron` | string | a cron expression (five fields, UTC) whose every tick starts a run; see `docs/API.md`, Cron triggers. A pipeline needs `on`, `cron` or both |
+| `catch_up` | `"one"` or `"none"` | for ticks missed while the engine was down: one run at start, for the latest (default), or none |
 | `compensate_on_cancel` | `true` or `false` | whether a cancelled run's completed steps are compensated before it ends (default `false`) |
 | `attempts`, `backoff`, `timeout`, `heartbeat_timeout`, `stall_timeout`, `max_replacements` | see [Policy keys](#policy-keys) | defaults for every step of this pipeline |
 
@@ -68,6 +70,8 @@ Pipeline::new("listing_published")
 | `when_header`, `when_output` | string | a condition on an event header, or on the output of a step that comes before |
 | `equals`, `not_equals` | string | what `when_header` or `when_output` compares with; with neither, the condition is that the header exists or the step completed |
 | `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
+| `delay` | a duration, at most `"365d"` | makes this a timer step that waits this long, then completes |
+| `wait_cron` | string | makes this a timer step that waits for the next tick of a cron expression, then completes |
 | policy keys | see below | this step's own settings |
 
 A step has at most one condition. When it is false the step is skipped: it has no output, and the steps after it run as if it had completed.
@@ -99,6 +103,26 @@ compensate = "stock.release"
 name = "charge"
 run = "payments.charge"
 compensate = "payments.refund"
+```
+
+A timer step (`delay` or `wait_cron`, not both) runs no handler, so it takes no `run`, `when` or `compensate`. Its deadline is recorded when it starts waiting and kept across restarts.
+
+```toml
+[pipeline.digest]
+cron = "0 7 * * mon-fri"
+catch_up = "none"
+
+[[pipeline.digest.step]]
+name = "build"
+run = "digest.build"
+
+[[pipeline.digest.step]]
+name = "cool_off"
+delay = "15m"
+
+[[pipeline.digest.step]]
+name = "send"
+run = "digest.send"
 ```
 
 ## Policy keys

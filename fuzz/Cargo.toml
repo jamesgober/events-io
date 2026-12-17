@@ -1,6 +1,7 @@
-# Fuzz targets for events-io's decoders (dev/PLAN.md section 11). Run with
-# `cargo +nightly fuzz run ledger_decode` (or `spec_decode`, `pipeline_file`) from the repository root. Its own
-# workspace, never a dependency of events-io, and not published.
+# Fuzz targets for events-io's decoders and parsers (dev/PLAN.md section 11).
+# Run with `cargo +nightly fuzz run ledger_decode` (or `spec_decode`,
+# `pipeline_file`, `cron`) from the repository root. Its own workspace, never
+# a dependency of events-io, and not published.
 [package]
 name = "events-io-fuzz"
 version = "0.0.0"
@@ -31,6 +32,13 @@ bench = false
 [[bin]]
 name = "pipeline_file"
 path = "fuzz_targets/pipeline_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cron"
+path = "fuzz_targets/cron.rs"
 test = false
 doc = false
 bench = false

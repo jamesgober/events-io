@@ -187,12 +187,16 @@ pub(crate) enum Next {
     Due(u64, RunId, u16),
     /// Something asked for attention (a compaction).
     Poked,
+    /// A cron trigger is due.
+    Cron,
     /// The engine is stopping.
     Stopped,
 }
 
 struct TimerState {
     heap: BinaryHeap<Reverse<(u64, RunId, u16)>>,
+    /// When the next cron trigger is due; `u64::MAX` for none.
+    cron_at: u64,
     stopped: bool,
     poked: bool,
 }
@@ -208,6 +212,7 @@ impl Timers {
         Self {
             state: Mutex::new(TimerState {
                 heap: BinaryHeap::new(),
+                cron_at: u64::MAX,
                 stopped: false,
                 poked: false,
             }),
@@ -227,6 +232,27 @@ impl Timers {
         if earliest {
             self.wake.notify_all();
         }
+    }
+
+    /// Sets when the next cron trigger is due (`u64::MAX` for none).
+    pub(crate) fn set_cron(&self, at_ms: u64) {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return;
+        }
+        st.cron_at = at_ms;
+        drop(st);
+        self.wake.notify_all();
+    }
+
+    /// Whether a cron trigger is due at `now_ms`; it is taken if so.
+    pub(crate) fn take_cron_due(&self, now_ms: u64) -> bool {
+        let mut st = lock(&self.state);
+        if st.cron_at <= now_ms {
+            st.cron_at = u64::MAX;
+            return true;
+        }
+        false
     }
 
     /// Wakes the timer thread for other work.
@@ -255,18 +281,23 @@ impl Timers {
                 st.poked = false;
                 return Next::Poked;
             }
-            let wait = match st.heap.peek() {
-                None => None,
-                Some(Reverse((at, _, _))) => {
-                    let now = now_ms();
-                    if *at <= now {
-                        if let Some(Reverse((at, run, step))) = st.heap.pop() {
-                            return Next::Due(at, run, step);
-                        }
-                        continue;
-                    }
-                    Some(Duration::from_millis(at - now))
+            let first = st.heap.peek().map(|Reverse((at, _, _))| *at);
+            let earliest = first.unwrap_or(u64::MAX).min(st.cron_at);
+            let wait = if earliest == u64::MAX {
+                None
+            } else {
+                let now = now_ms();
+                if st.cron_at <= now {
+                    st.cron_at = u64::MAX;
+                    return Next::Cron;
                 }
+                if first.is_some_and(|at| at <= now) {
+                    if let Some(Reverse((at, run, step))) = st.heap.pop() {
+                        return Next::Due(at, run, step);
+                    }
+                    continue;
+                }
+                Some(Duration::from_millis(earliest - now))
             };
             st = match wait {
                 None => self.wake.wait(st).unwrap_or_else(PoisonError::into_inner),
@@ -293,7 +324,7 @@ impl Timers {
     }
 
     /// The earliest armed retry, if any.
-    #[cfg(all(test, not(events_io_loom)))]
+    #[cfg(test)]
     pub(crate) fn earliest(&self) -> Option<u64> {
         lock(&self.state).heap.peek().map(|Reverse(e)| e.0)
     }
@@ -468,5 +499,17 @@ mod tests {
         t.add(30, rid(1), 2);
         assert_eq!(h.join().ok(), Some(Next::Due(30, rid(1), 2)));
         assert!(start.elapsed() < Duration::from_secs(30));
+    }
+    #[test]
+    fn test_a_cron_deadline_wakes_the_timer_thread_before_later_retries() {
+        let t = Timers::new();
+        t.add(50, rid(1), 0);
+        t.set_cron(40);
+        assert!(!t.take_cron_due(39));
+        assert_eq!(t.next(|| 45), Next::Cron);
+        assert_eq!(t.next(|| 60), Next::Due(50, rid(1), 0));
+        t.set_cron(70);
+        assert!(t.take_cron_due(70));
+        assert!(!t.take_cron_due(u64::MAX - 1));
     }
 }

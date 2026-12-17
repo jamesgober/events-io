@@ -180,7 +180,8 @@ pub enum DefineError {
         name: String,
     },
     /// The pipeline has no trigger, so nothing would ever start it. Add
-    /// [`Pipeline::on`](crate::Pipeline::on).
+    /// [`Pipeline::on`](crate::Pipeline::on) or
+    /// [`Pipeline::cron`](crate::Pipeline::cron).
     NoTrigger {
         /// The pipeline.
         pipeline: String,
@@ -249,6 +250,22 @@ pub enum DefineError {
         /// What is wrong with it.
         reason: &'static str,
     },
+    /// A cron expression (a pipeline's trigger, or a `wait_cron` step) is not
+    /// valid, or never fires.
+    InvalidCron {
+        /// The expression as given.
+        expr: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A `delay` or `wait_cron` step is not valid: a delay over 365 days, or
+    /// a handler, condition or compensation on a step that has none.
+    InvalidTimer {
+        /// The step.
+        step: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// A step's condition names a predicate that is not registered. Register
     /// it with [`Engine::condition`](crate::Engine::condition) before
     /// defining the pipeline.
@@ -285,7 +302,10 @@ impl fmt::Display for DefineError {
                 "the name {name:?} is not valid: use 1 to 128 bytes of ASCII letters, digits and _ . - : * #"
             ),
             Self::NoTrigger { pipeline } => {
-                write!(f, "pipeline {pipeline:?} has no trigger; add one with `on`")
+                write!(
+                    f,
+                    "pipeline {pipeline:?} has no trigger; add one with `on` or `cron`"
+                )
             }
             Self::TooManyTriggers { limit } => {
                 write!(f, "a pipeline may have at most {limit} triggers")
@@ -317,6 +337,12 @@ impl fmt::Display for DefineError {
             }
             Self::InvalidCondition { step, reason } => {
                 write!(f, "the condition of step {step:?} is not valid: {reason}")
+            }
+            Self::InvalidCron { expr, reason } => {
+                write!(f, "the cron expression {expr:?} is not valid: {reason}")
+            }
+            Self::InvalidTimer { step, reason } => {
+                write!(f, "step {step:?} is not valid: {reason}")
             }
             Self::UnknownCondition { name } => write!(
                 f,

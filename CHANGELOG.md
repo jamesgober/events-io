@@ -31,6 +31,16 @@
 - `RunStatus::Compensating`, `Compensated` and `Cancelled`;
   `MonitorEvent::Compensating` and `StepCompensated`;
   `StepDetail::compensation`.
+- Timers: `Step::delay(name, d)` waits up to 365 days and
+  `Step::wait_cron(name, expr)` waits for the next tick of a cron
+  expression, each on a durable timer that keeps its deadline across
+  restarts and compactions.
+- Cron triggers: `Pipeline::cron(expr)` (five fields, UTC) and
+  `Pipeline::catch_up(CatchUp::One | CatchUp::None)`. Each tick is recorded
+  with the run it starts, so a restart never runs a tick twice. Fuzz target
+  `cron`.
+- Pipeline file keys `cron` and `catch_up` (pipelines), `delay` and
+  `wait_cron` (steps).
 
 ### Fixed
 

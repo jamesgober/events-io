@@ -74,6 +74,10 @@ enum Ack {
     Gift(RunId, bool),
     /// This pay run was cancelled after its hold step.
     Cancelled(RunId),
+    /// The cron tick at `TICK` started this run, durably.
+    Ticked(RunId),
+    /// This run's delay step recorded this deadline, durably.
+    Deadline(RunId, u64),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
@@ -82,6 +86,10 @@ const MIGRATE: &[&str] = &["copya", "copyb", "migrate"];
 /// A pay run: its last step always fails, so both completed steps are
 /// compensated.
 const PAY: &[&str] = &["hold", "debit", "release", "refund"];
+const TALLY: &[&str] = &["tally"];
+const AFTER: &[&str] = &["after"];
+/// The tick the workload starts "nightly" for: 2100-01-01T00:00:00Z.
+const TICK: u64 = 4_102_444_800_000;
 
 /// What a handler acknowledged itself: its sub-tasks and checkpoints, each
 /// returned only once durable.
@@ -165,6 +173,7 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
     let err = |e: crate::DefineError| e.to_string();
     for name in [
         "reserve", "charge", "ship", "gift", "hold", "debit", "release", "refund", "decline",
+        "tally", "after",
     ] {
         engine.handler(name, record(name, log)).map_err(err)?;
     }
@@ -178,6 +187,26 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
                 .step(Step::new("confirm").run("decline")),
         )
         .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("nightly")
+                .cron("0 0 1 1 *")
+                .step(Step::new("tally").run("tally")),
+        )
+        .map_err(err)?;
+    for (name, topic, wait) in [
+        ("later", "job.later", Duration::ZERO),
+        ("wait", "job.wait", Duration::from_secs(3600)),
+    ] {
+        engine
+            .pipeline(
+                Pipeline::new(name)
+                    .on(topic)
+                    .step(Step::delay("wait", wait))
+                    .step(Step::new("after").run("after").after(["wait"])),
+            )
+            .map_err(err)?;
+    }
     engine
         .condition("first_order", |c| c.payload() == [1])
         .map_err(err)?;
@@ -328,8 +357,31 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
 
-    // Compaction with live, dead and keyed state.
+    // A cron tick, as the timer thread would start it, then a zero delay
+    // and an hour's delay, which the compaction must keep.
+    let ticked = engine.inner().cron_due(TICK + 1);
+    match ticked.as_slice() {
+        [run] => {
+            acks.push(Ack::Run(*run, TALLY));
+            acks.push(Ack::Ticked(*run));
+        }
+        _ if engine.inner().ledger.failure().is_some() => {
+            return Err("the ledger failed".into());
+        }
+        other => return Err(format!("the tick started {other:?}")),
+    }
+    let em = engine.emit("job.later", b"").map_err(e)?;
+    acks.push(Ack::Run(em.runs[0], AFTER));
+    let waiting = engine.emit("job.wait", b"").map_err(e)?.runs[0];
+    acks.push(Ack::Run(waiting, AFTER));
+    engine.run_until_idle().map_err(|x| x.to_string())?;
+    ack_done(&log, &hacks, &mut seen, acks);
+
+    // Compaction with live, dead, keyed and waiting state.
     engine.inner().compact().map_err(|x| x.to_string())?;
+    if let Some(at) = deadline(&engine, waiting) {
+        acks.push(Ack::Deadline(waiting, at));
+    }
 
     // A replayed run fails again; a discarded one is gone for good.
     engine
@@ -382,9 +434,64 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     Ok(())
 }
 
+/// The deadline the delay step of `run` recorded, if it is waiting.
+fn deadline(engine: &Engine, run: RunId) -> Option<u64> {
+    let sh = engine.inner().shard(&run);
+    sh.live.get(&run).and_then(|r| r.deadline(0))
+}
+
+/// Whether the delay step of `run` has not completed yet.
+fn still_waiting(engine: &Engine, run: RunId) -> bool {
+    let sh = engine.inner().shard(&run);
+    sh.live
+        .get(&run)
+        .and_then(|r| r.steps.first())
+        .is_some_and(|s| !s.state.settled())
+}
+
 fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let log: Arc<Mutex<Vec<Exec>>> = Arc::default();
     let engine = open(dir, &log, &Arc::default())?;
+    // The tick again: started already if it was acknowledged.
+    let again = engine.inner().cron_due(TICK + 1);
+    if let Some(run) = acked.iter().find_map(|a| match a {
+        Ack::Ticked(run) => Some(run),
+        _ => None,
+    }) && !again.is_empty()
+    {
+        return Err(format!(
+            "the tick that started run {run} started {again:?} too"
+        ));
+    }
+    // Every acknowledged deadline was kept by a step still waiting (an
+    // earlier recovery, cut short by a crash, may have ended the wait);
+    // then the waits end, as at their deadlines.
+    for a in acked {
+        if let Ack::Deadline(run, at) = a
+            && still_waiting(&engine, *run)
+            && deadline(&engine, *run) != Some(*at)
+        {
+            return Err(format!(
+                "run {run} waits until {:?}, not its acknowledged {at}",
+                deadline(&engine, *run)
+            ));
+        }
+    }
+    let waiting: Vec<(RunId, u64)> = engine
+        .inner()
+        .shards
+        .iter()
+        .flat_map(|sh| {
+            let sh = sh.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sh.live
+                .values()
+                .filter_map(|r| r.deadline(0).map(|at| (r.id, at)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (run, at) in waiting {
+        engine.inner().wake(run, 0, at);
+    }
     let mut rounds = 0;
     while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {
         rounds += 1;
@@ -418,6 +525,18 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
         if step == "ship" {
             *ships.entry(payload.clone()).or_default() += 1;
         }
+    }
+    let mut tallies: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for ((step, _), payload) in &made {
+        if step == "tally" {
+            *tallies.entry(payload.clone()).or_default() += 1;
+        }
+    }
+    if let Some((tick, n)) = tallies.iter().find(|(_, n)| **n > 1) {
+        return Err(format!(
+            "tick {} started {n} runs",
+            String::from_utf8_lossy(tick)
+        ));
     }
     if let Some((order, n)) = ships.iter().find(|(_, n)| **n > 1) {
         return Err(format!(

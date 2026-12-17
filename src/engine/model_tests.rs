@@ -30,7 +30,7 @@ use std::{
 use proptest::prelude::*;
 use wal_db::WalStore;
 
-use super::{Engine, Policy, RunStatus, StepError, Verdict};
+use super::{Engine, Policy, RunStatus, StepError, Verdict, now_ms};
 use crate::{
     core::StepState,
     id::RunId,
@@ -104,11 +104,14 @@ enum Op {
     /// The monitor takes the next queued task away; the stale task then
     /// runs anyway, and must change nothing.
     Fence(u8),
+    /// The clock moves on this many 30-day months, and the cron trigger
+    /// looks for a tick due.
+    Cron(u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..5, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..6, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -118,10 +121,15 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<u8>().prop_map(Op::Discard),
         2 => any::<u8>().prop_map(Op::Fence),
         1 => any::<u8>().prop_map(Op::Cancel),
+        1 => (0u8..15).prop_map(Op::Cron),
     ]
 }
 
-const TOPICS: [&str; 5] = ["t.dag", "t.one", "f.x", "none", "t.saga"];
+const TOPICS: [&str; 6] = ["t.dag", "t.one", "f.x", "none", "t.saga", "t.wait"];
+
+/// The cron trigger of pipeline "yearly". A tick a year keeps the real
+/// clock out of it: the test moves a clock of its own.
+const YEARLY: &str = "0 0 1 1 *";
 
 /// What the handlers saw, across restarts.
 #[derive(Default)]
@@ -283,6 +291,21 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .step(Step::new("c").run("h").compensate("u")),
         )
         .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("timed")
+                .on("t.wait")
+                .step(Step::delay("d", Duration::ZERO))
+                .step(Step::new("a").run("h").after(["d"])),
+        )
+        .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("yearly")
+                .cron(YEARLY)
+                .step(Step::new("a").run("h")),
+        )
+        .map_err(err)?;
     Ok(engine)
 }
 
@@ -300,6 +323,7 @@ fn undo_plan(input: &[u8]) -> u8 {
 struct Summary {
     runs: BTreeMap<RunId, String>,
     keys: BTreeMap<Vec<u8>, String>,
+    crons: Vec<(String, u64)>,
 }
 
 fn summary(engine: &Engine) -> Summary {
@@ -357,7 +381,15 @@ fn summary(engine: &Engine) -> Summary {
         .keys()
         .map(|(k, v)| (k.to_vec(), format!("{:?} {:?}", v.event, v.runs)))
         .collect();
-    Summary { runs, keys }
+    drop(dd);
+    let crons = inner
+        .crons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(n, slot)| (n.to_string(), slot.cursor))
+        .collect();
+    Summary { runs, keys, crons }
 }
 
 fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseError> {
@@ -426,6 +458,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.dag" => &["dag", "one"],
         "t.one" => &["one"],
         "t.saga" => &["one", "saga"],
+        "t.wait" => &["one", "timed"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -442,6 +475,18 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut keys: HashMap<u8, Vec<RunId>> = HashMap::new();
     let mut discarded: Vec<RunId> = Vec::new();
     let mut sagas: Vec<RunId> = Vec::new();
+    // The test's clock, and the reference cron cursor: the definition time
+    // the engine recorded, then each tick started.
+    let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
+    let mut clock = now_ms();
+    let mut cursor = engine
+        .inner()
+        .crons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get("yearly")
+        .map(|slot| slot.cursor)
+        .ok_or_else(|| fail("no cron cursor".into()))?;
     for op in ops {
         match op {
             Op::Emit {
@@ -524,6 +569,18 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     // Its end now depends on how far it got; the
                     // compensation check below still holds for it.
                     expect.remove(&run);
+                }
+            }
+            Op::Cron(months) => {
+                clock += u64::from(*months) * 30 * 86_400_000;
+                let started = engine.inner().cron_due(clock);
+                match yearly.last_in(cursor, clock) {
+                    Some(tick) => {
+                        prop_assert_eq!(started.len(), 1, "tick {} started {:?}", tick, started);
+                        expect.insert(started[0], ends_dead("yearly", tick.to_string().as_bytes()));
+                        cursor = tick;
+                    }
+                    None => prop_assert!(started.is_empty(), "no tick due, yet {:?}", started),
                 }
             }
             Op::Replay(i) | Op::Discard(i) => {

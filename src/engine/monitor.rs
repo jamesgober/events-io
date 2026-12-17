@@ -539,6 +539,11 @@ impl Inner {
                     let StepState::Running { token } = s.state else {
                         continue;
                     };
+                    // A timer step waits on the timer thread: no worker
+                    // holds it, and it is not work in flight.
+                    if r.is_timer(i) {
+                        continue;
+                    }
                     running = true;
                     let t = token.get();
                     if held.contains(&t) || queued.contains(&t) {

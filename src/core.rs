@@ -303,11 +303,25 @@ impl Run {
         usize::from(i) >= self.spec.forward
     }
 
-    /// Whether any step of the pipeline (not a compensation) is running.
+    /// Whether step `i` is a timer step (`delay`, `wait_cron`).
+    pub(crate) fn is_timer(&self, i: usize) -> bool {
+        self.spec.steps[i].wait.is_some()
+    }
+
+    /// The deadline a timer step recorded when its wait began.
+    pub(crate) fn deadline(&self, i: usize) -> Option<u64> {
+        self.steps[i]
+            .checkpoint
+            .as_ref()
+            .and_then(|(_, b)| <[u8; 8]>::try_from(&b[..]).ok())
+            .map(u64::from_be_bytes)
+    }
+
+    /// Whether any step of the pipeline (not a compensation, not a timer)
+    /// is running.
     fn forward_running(&self) -> bool {
-        self.steps[..self.spec.forward]
-            .iter()
-            .any(|s| matches!(s.state, StepState::Running { .. }))
+        (0..self.spec.forward)
+            .any(|i| !self.is_timer(i) && matches!(self.steps[i].state, StepState::Running { .. }))
     }
 
     /// The compensations of an ending run, in the order they run: the
@@ -369,8 +383,13 @@ impl Run {
         if self.ending.is_none() {
             return;
         }
-        for s in self.steps[..self.spec.forward].iter_mut() {
-            if matches!(s.state, StepState::Ready | StepState::Retry { .. }) {
+        for i in 0..self.spec.forward {
+            let timer = self.is_timer(i);
+            let s = &mut self.steps[i];
+            // A timer step stops waiting too: nothing follows it now.
+            if matches!(s.state, StepState::Ready | StepState::Retry { .. })
+                || (timer && matches!(s.state, StepState::Running { .. }))
+            {
                 s.state = StepState::Waiting;
             }
         }

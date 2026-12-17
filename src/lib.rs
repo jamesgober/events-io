@@ -16,14 +16,14 @@
 //!
 //! ## Status
 //!
-//! `0.3.0` adds the task monitor to the local engine: leases and heartbeats
-//! ([`Ctx::heartbeat`], [`Ctx::progress`]), durable checkpoints and
-//! sub-tasks ([`Ctx::checkpoint`], [`Ctx::resume`], [`Ctx::subtask`]),
-//! health scans with [`Verdict`]s, fencing, worker replacement and resume,
-//! step timeouts, and the monitoring API ([`Monitor`]) with a push-based
-//! [`Monitor::watch`]. The engine ([`Engine`]: emit, pipelines in code,
-//! retries, the outbox, dedupe keys, dead letters) came in `0.2.0`, on the
-//! ledger from `0.1.0`. The design is in `dev/PLAN.md`, the API in
+//! `0.4.0` adds pipeline files ([`Engine::load`], [`Engine::load_str`]),
+//! conditions ([`Step::when`], [`Condition`]), sagas ([`Step::compensate`])
+//! and [`Engine::cancel`], durable timers ([`Step::delay`],
+//! [`Step::wait_cron`]) and cron triggers ([`Pipeline::cron`]). The task
+//! monitor (leases, heartbeats, checkpoints, sub-tasks, verdicts, fencing,
+//! replacement, the monitoring API in [`Monitor`]) came in `0.3.0`, and the
+//! engine ([`Engine`]: emit, pipelines in code, retries, the outbox, dedupe
+//! keys, dead letters) in `0.2.0`, on the ledger from `0.1.0`. The design is in `dev/PLAN.md`, the API in
 //! `docs/API.md` and how it is built in `docs/ARCHITECTURE.md` (all in the
 //! [repository](https://github.com/jamesgober/events-io)).
 
@@ -54,8 +54,8 @@ pub use error::{
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{
-    Condition, ConditionSubject, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_REPLACEMENTS, MAX_STEPS,
-    MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
+    CatchUp, Condition, ConditionSubject, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
+    MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
@@ -79,6 +79,12 @@ pub mod fuzzing {
     /// inside the text.
     pub fn pipeline_file(data: &[u8]) -> Result<(), String> {
         crate::pipeline::file::fuzz_check(data)
+    }
+
+    /// Parses `data` as a cron expression: never panics, and each tick a
+    /// parsed expression finds is later than the last, on a minute.
+    pub fn cron(data: &[u8]) -> Result<(), String> {
+        crate::pipeline::cron::fuzz_check(data)
     }
 }
 

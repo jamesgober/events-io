@@ -12,7 +12,8 @@
 use std::{collections::HashMap, collections::HashSet, io::Read, path::Path, time::Duration};
 
 use super::{
-    Condition, MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry, Step, name_ok,
+    CatchUp, Condition, MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry, Step,
+    StepWait, name_ok,
 };
 use crate::error::FileError;
 
@@ -594,6 +595,14 @@ fn duration(p: &Pair) -> Result<Duration, FileError> {
     parse_duration(string(p)?).ok_or_else(|| invalid(p, DURATION_RULE))
 }
 
+/// A cron expression, checked here so a bad one names its line.
+fn cron(p: &Pair) -> Result<String, FileError> {
+    let text = string(p)?;
+    super::cron::Cron::parse(text)
+        .map_err(|reason| invalid(p, format!("is not valid: {reason}")))?;
+    Ok(text.to_owned())
+}
+
 /// The policy keys a pipeline or a step may set, gathered before the
 /// `Policy` is built: `attempts` and `backoff` make one retry setting.
 #[derive(Default)]
@@ -679,7 +688,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
         })
     };
     let mut steps: Vec<(usize, Step)> = Vec::new();
-    let mut tables: Vec<(usize, Vec<String>, Policy, bool)> = Vec::new();
+    let mut tables: Vec<(usize, Table)> = Vec::new();
     for s in &sections {
         let path: Vec<&str> = s.path.iter().map(String::as_str).collect();
         match (path.as_slice(), s.array) {
@@ -691,18 +700,26 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
             (["pipeline", name], false) => {
                 check_name(name, s.at)?;
                 let at = slot(name);
-                let mut triggers = Vec::new();
+                let mut t = Table::default();
                 let mut keys = PolicyKeys::default();
-                let mut on_cancel = false;
                 for p in &s.pairs {
                     match p.key.as_str() {
-                        "on" => triggers = strings(p)?,
-                        "compensate_on_cancel" => on_cancel = boolean(p)?,
+                        "on" => t.triggers = strings(p)?,
+                        "compensate_on_cancel" => t.on_cancel = boolean(p)?,
+                        "cron" => t.cron = Some(cron(p)?),
+                        "catch_up" => {
+                            t.catch_up = match string(p)? {
+                                "one" => CatchUp::One,
+                                "none" => CatchUp::None,
+                                _ => return Err(invalid(p, "must be \"one\" or \"none\"")),
+                            }
+                        }
                         _ if keys.take(p)? => {}
                         _ => return Err(unknown(p)),
                     }
                 }
-                tables.push((at, triggers, keys.build(), on_cancel));
+                t.policy = keys.build();
+                tables.push((at, t));
             }
             (["pipeline", name, "step"], true) => {
                 check_name(name, s.at)?;
@@ -728,16 +745,28 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
             }
         }
     }
-    for (at, triggers, policy, on_cancel) in tables {
+    for (at, t) in tables {
         let p = &mut pipelines[at];
-        p.triggers = triggers;
-        p.policy = policy;
-        p.compensate_on_cancel = on_cancel;
+        p.triggers = t.triggers;
+        p.policy = t.policy;
+        p.compensate_on_cancel = t.on_cancel;
+        p.cron = t.cron;
+        p.catch_up = t.catch_up;
     }
     for (at, step) in steps {
         pipelines[at].steps.push(step);
     }
     Ok(Loaded { pipelines })
+}
+
+/// The keys of one `[pipeline.NAME]` table.
+#[derive(Default)]
+struct Table {
+    triggers: Vec<String>,
+    policy: Policy,
+    on_cancel: bool,
+    cron: Option<String>,
+    catch_up: CatchUp,
 }
 
 /// One `[[pipeline.NAME.step]]`.
@@ -747,6 +776,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut after = Vec::new();
     let mut input = None;
     let mut compensate = None;
+    let mut wait: Option<(&Pair, StepWait)> = None;
     let mut keys = PolicyKeys::default();
     // The condition: `when` names a predicate; `when_header` or
     // `when_output` names what to test, with `equals` or `not_equals` (or
@@ -797,6 +827,17 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "after" => after = strings(p)?,
             "input" => input = Some(string(p)?.to_owned()),
             "compensate" => compensate = Some(string(p)?.to_owned()),
+            k @ ("delay" | "wait_cron") => {
+                if wait.is_some() {
+                    return Err(invalid(p, "a step waits once: use delay or wait_cron"));
+                }
+                let w = if k == "delay" {
+                    StepWait::Delay(duration(p)?)
+                } else {
+                    StepWait::Cron(cron(p)?)
+                };
+                wait = Some((p, w));
+            }
             _ if keys.take(p)? => {}
             _ => return Err(unknown(p)),
         }
@@ -833,7 +874,16 @@ fn step(s: &Section) -> Result<Step, FileError> {
         (None, None, None) => None,
         (Some(_), Some(_), None) => None,
     };
+    if let Some((p, _)) = &wait
+        && (handler.is_some() || when.is_some() || compensate.is_some())
+    {
+        return Err(invalid(
+            p,
+            "a delay or wait_cron step runs no handler: drop run, when and compensate",
+        ));
+    }
     let mut step = Step::new(&name);
+    step.wait = wait.map(|(_, w)| w);
     step.when = when;
     step.handler = handler;
     step.after = after;
@@ -1151,6 +1201,28 @@ on = "a\u0062\U00000063\t\"\\"
                 "[[pipeline.p.step]]\nname = \"a\"\ncompensate = 1\n",
                 "must be a string",
             ),
+            (
+                "[pipeline.p]\ncron = \"0 0 30 2 *\"\n",
+                "is not valid: it never fires",
+            ),
+            ("[pipeline.p]\ncron = 5\n", "must be a string"),
+            ("[pipeline.p]\ncatch_up = \"all\"\n", "\"one\" or \"none\""),
+            (
+                "[[pipeline.p.step]]\nname = \"a\"\ndelay = \"1h\"\nwait_cron = \"* * * * *\"\n",
+                "waits once",
+            ),
+            (
+                "[[pipeline.p.step]]\nname = \"a\"\nwait_cron = \"* * *\"\n",
+                "five fields",
+            ),
+            (
+                "[[pipeline.p.step]]\nname = \"a\"\ndelay = \"soon\"\n",
+                "not a duration",
+            ),
+            (
+                "[[pipeline.p.step]]\nname = \"a\"\ndelay = \"1h\"\nrun = \"h\"\n",
+                "runs no handler",
+            ),
             ("[node]\nmode = \"remote\"\n", "arrives in 0.6.0"),
             ("[node]\nmode = \"cluster\"\n", "\"single\" or \"remote\""),
             (
@@ -1163,6 +1235,37 @@ on = "a\u0062\U00000063\t\"\\"
         }
         assert!(read("[node]\nmode = \"single\"\n").is_ok_and(|l| l.pipelines.is_empty()));
         assert!(read("").is_ok_and(|l| l.pipelines.is_empty()));
+    }
+
+    #[test]
+    fn test_timer_keys_read_into_the_builder_timers() {
+        let text = r#"
+[pipeline.nightly]
+cron = "0 3 * * *"
+catch_up = "none"
+
+[[pipeline.nightly.step]]
+name = "cool"
+delay = "2h"
+
+[[pipeline.nightly.step]]
+name = "monday"
+wait_cron = "0 9 * * mon"
+after = ["cool"]
+
+[[pipeline.nightly.step]]
+name = "send"
+after = ["monday"]
+"#;
+        let built = Pipeline::new("nightly")
+            .cron("0 3 * * *")
+            .catch_up(CatchUp::None)
+            .step(Step::delay("cool", Duration::from_secs(7200)))
+            .step(Step::wait_cron("monday", "0 9 * * mon").after(["cool"]))
+            .step(Step::new("send").after(["monday"]));
+        assert_eq!(one(text), built);
+        let p = one("[pipeline.p]\ncron = \"* * * * *\"\ncatch_up = \"one\"\n");
+        assert_eq!(p.catch_up, CatchUp::One);
     }
 
     #[test]

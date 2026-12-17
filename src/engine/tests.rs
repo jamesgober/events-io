@@ -11,7 +11,7 @@ use super::*;
 use crate::{
     error::{CtxError, FileError},
     ledger::tests::TempDir,
-    pipeline::{Retry, Step},
+    pipeline::{CatchUp, Retry, Step, cron::Cron},
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -1235,5 +1235,261 @@ fn test_a_failure_waits_for_a_step_in_flight_and_compensates_it_first() -> R {
     ));
     assert_eq!(undone_steps(&undone), ["b", "c"]);
     engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ timers and cron
+
+fn inputs(seen: &Mutex<Vec<(String, Vec<u8>)>>) -> Vec<String> {
+    seen.lock()
+        .map(|s| {
+            s.iter()
+                .map(|(_, i)| String::from_utf8_lossy(i).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn test_a_delay_step_keeps_its_deadline_across_a_compaction_and_a_restart() -> R {
+    let dir = TempDir::new("delay");
+    let hour = 3_600_000;
+    let (run, deadline) = {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["send"])?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x")
+                .step(Step::delay("cool", Duration::from_secs(3600)))
+                .step(Step::new("send").after(["cool"])),
+        )?;
+        let before = now_ms();
+        let run = engine.emit("x", b"")?.runs[0];
+        engine.run_until_idle()?;
+        let after = now_ms();
+        assert!(ran(&seen).is_empty());
+        let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+        assert!((before + hour..=after + hour).contains(&deadline));
+        let d = engine.monitor().run(run).ok_or("no run")?;
+        assert_eq!(d.steps[0].state, StepStatus::Running);
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        (run, deadline)
+    };
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["send"])?;
+    // Re-armed for the recorded time, not an hour from the restart.
+    assert_eq!(engine.inner().timers.earliest(), Some(deadline));
+    // A stale wake does nothing; the deadline completes the step.
+    engine.inner().wake(run, 0, deadline - 1);
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty());
+    engine.inner().wake(run, 0, deadline);
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["send"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_zero_delay_and_a_wait_for_cron_and_a_cancel_while_waiting() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["a", "b"])?;
+    engine.pipeline(
+        Pipeline::new("now")
+            .on("now")
+            .step(Step::delay("d", Duration::ZERO))
+            .step(Step::new("a").after(["d"])),
+    )?;
+    let run = engine.emit("now", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+
+    engine.pipeline(
+        Pipeline::new("yearly")
+            .on("later")
+            .step(Step::wait_cron("w", "0 0 1 1 *"))
+            .step(Step::new("b").after(["w"])),
+    )?;
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let before = now_ms();
+    let run = engine.emit("later", b"")?.runs[0];
+    engine.run_until_idle()?;
+    let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+    assert_eq!(Some(deadline), yearly.next_after(before));
+    // Cancelling a run that only waits ends it at once.
+    engine.cancel(run)?;
+    assert_eq!(status(&engine, run), Some(RunStatus::Cancelled));
+    engine.inner().wake(run, 0, deadline);
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a"]);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_cron_trigger_starts_one_run_per_tick_and_never_twice_across_a_restart() -> R {
+    let dir = TempDir::new("cron");
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let next = |t: u64| yearly.next_after(t).ok_or("no tick");
+    let first = next(now_ms())?;
+    let second = next(first)?;
+    let third = next(second)?;
+    {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["tick"])?;
+        engine.pipeline(
+            Pipeline::new("yearly")
+                .cron("0 0 1 1 *")
+                .step(Step::new("tick")),
+        )?;
+        // Defining it armed the timer for the first tick.
+        assert!(!engine.inner().timers.take_cron_due(first - 1));
+        assert!(engine.inner().timers.take_cron_due(first));
+        engine.run_until_idle()?;
+        assert!(ran(&seen).is_empty(), "no tick before the definition");
+        // As the timer thread would at the tick, then once more.
+        engine.inner().cron_due(first + 5);
+        engine.inner().cron_due(first + 10);
+        engine.run_until_idle()?;
+        assert_eq!(inputs(&seen), [first.to_string()]);
+        // An emit on the topic `cron` starts nothing: the trigger is not a
+        // subscription.
+        assert!(engine.emit("cron", b"1")?.runs.is_empty());
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["tick"])?;
+        engine.inner().cron_due(first + 20);
+        engine.run_until_idle()?;
+        assert!(
+            ran(&seen).is_empty(),
+            "the tick was recorded before the restart"
+        );
+        // Down across two ticks: one run, for the latest (CatchUp::One).
+        engine.inner().cron_opened_at(third + 1);
+        engine.inner().cron_due(third + 1);
+        engine.run_until_idle()?;
+        assert_eq!(inputs(&seen), [third.to_string()]);
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_catch_up_none_skips_the_ticks_missed_while_down() -> R {
+    let dir = TempDir::new("cron-none");
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let next = |t: u64| yearly.next_after(t).ok_or("no tick");
+    let first = next(now_ms())?;
+    let second = next(first)?;
+    {
+        let engine = at_dir(&dir)?;
+        engine.handler("tick", |_| Ok(()))?;
+        engine.pipeline(
+            Pipeline::new("yearly")
+                .cron("0 0 1 1 *")
+                .catch_up(CatchUp::None)
+                .step(Step::new("tick")),
+        )?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["tick"])?;
+    engine.inner().cron_opened_at(first + 1);
+    engine.inner().cron_due(first + 1);
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty(), "the first tick passed while down");
+    engine.inner().cron_due(second);
+    engine.run_until_idle()?;
+    assert_eq!(inputs(&seen), [second.to_string()]);
+    Ok(())
+}
+
+#[test]
+fn test_runs_in_flight_finish_on_their_version_across_a_restart_and_a_compaction() -> R {
+    let dir = TempDir::new("versions");
+    let define = |engine: &Engine, steps: &[&str]| -> Result<u32, DefineError> {
+        let mut p = Pipeline::new("p").on("x");
+        for s in steps {
+            p = p.step(Step::new(s));
+        }
+        Ok(engine.pipeline(p)?.version)
+    };
+    let (old, new) = {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["a", "b", "c"])?;
+        assert_eq!(define(&engine, &["a", "b"])?, 1);
+        let old = engine.emit("x", b"one")?.runs[0];
+        // Step a of the first run completes; b is left in flight.
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        engine.inner().run_inline(&task);
+        assert_eq!(ran(&seen), ["a"]);
+        // Version 2 drops b and adds c.
+        assert_eq!(define(&engine, &["a", "c"])?, 2);
+        let new = engine.emit("x", b"two")?.runs[0];
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        (old, new)
+    };
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["a", "b", "c"])?;
+    // Redefining version 2 after the restart is not a new version.
+    assert_eq!(define(&engine, &["a", "c"])?, 2);
+    engine.run_until_idle()?;
+    let by_run = |run: RunId| -> Result<(u32, Vec<String>), Box<dyn std::error::Error>> {
+        let d = engine.monitor().run(run).ok_or("no run")?;
+        assert_eq!(d.status, RunStatus::Completed);
+        Ok((d.version, d.steps.iter().map(|s| s.name.clone()).collect()))
+    };
+    assert_eq!(by_run(old)?, (1, vec!["a".to_owned(), "b".to_owned()]));
+    assert_eq!(by_run(new)?, (2, vec!["a".to_owned(), "c".to_owned()]));
+    let mut after: Vec<(String, Vec<u8>)> = seen.lock().map_err(|_| "poisoned")?.clone();
+    after.sort();
+    assert_eq!(
+        after,
+        [
+            ("a".to_owned(), b"two".to_vec()),
+            ("b".to_owned(), b"one".to_vec()),
+            ("c".to_owned(), b"two".to_vec()),
+        ],
+        "the first run finishes on version 1, the second runs version 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_wait_that_ends_while_its_run_is_dead_lettered_is_done_on_replay() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["after"])?;
+    let fail = Arc::new(AtomicU32::new(1));
+    let f = Arc::clone(&fail);
+    engine.handler("bad", move |_| {
+        if f.fetch_sub(1, Ordering::SeqCst) == 1 {
+            return Err(StepError::permanent("not yet"));
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x")
+            .step(Step::delay("wait", Duration::from_secs(3600)))
+            .step(Step::new("bad"))
+            .step(Step::new("after").after(["wait", "bad"])),
+    )?;
+    let run = engine.emit("x", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+    engine.inner().wake(run, 0, deadline);
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["after"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }

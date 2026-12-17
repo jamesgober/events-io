@@ -298,6 +298,8 @@ impl Step {
     pub fn retries(self, r: Retry) -> Step;
     pub fn compensate(self, handler: &str) -> Step;     // 0.4.0
     pub fn when(self, c: Condition) -> Step;            // 0.4.0
+    pub fn delay(name: &str, d: Duration) -> Step;      // 0.4.0, a timer step
+    pub fn wait_cron(name: &str, expr: &str) -> Step;   // 0.4.0, a timer step
     pub fn effect(self, e: Effect) -> Step;             // 0.5.0
 }
 ```
@@ -310,6 +312,8 @@ impl Step {
 - The condition is checked on a worker just before the handler would run (PLAN D-048). A predicate sees a `Check`: the event's topic, payload and headers, and the outputs of completed steps. It should be quick and decide only from those. One that panics is a temporary failure of the step, retried as usual; one not registered after a restart parks the step until it is, as a missing handler does.
 - **Sagas** (0.4.0): when a step fails for good and a completed step of its run has a `compensate` handler, the run compensates instead of going to the dead-letter queue. No step of it runs forward any more; steps already running finish first, and what they complete is compensated too. Then each completed step's compensation runs, one at a time, the step completed last first. A compensation is a handler like any other: its input is the original step's output, its idempotency key is the original step's, and it runs under the original step's retry policy and timeouts (a fresh series of attempts), with leases, heartbeats, checkpoints and fences as for any step. It cannot send follow-up events (`CtxError::InCompensation`). The run ends `Compensated` once every compensation has run and its follow-ups are sent. A compensation that fails for good puts the run in the dead-letter queue as `CompensationFailed`; a replay runs the compensations that are left. A step that fails for good with nothing to compensate still dead-letters its run, as in 0.2.0 (PLAN D-049).
 - **Cancel** (0.4.0): `Engine::cancel(run)` stops a live run. No step of it starts any more, and the results of attempts in flight are refused (a checkpoint or sub-task in one returns `CtxError::Fenced`). With `compensate_on_cancel(true)` its completed steps are compensated first, as above. The run ends `Cancelled` once that is done and its follow-ups are sent. Cancelling a run that is already compensating changes nothing; a finished or dead-lettered run returns `CancelError::Finished` (discard a dead letter instead). PLAN D-050.
+- **Timers** (0.4.0): `Step::delay(name, d)` waits `d`, at most 365 days (`MAX_DELAY`); `Step::wait_cron(name, expr)` waits for the next tick of `expr`. The wait starts when the step becomes ready, and its deadline is recorded then, so a restart or a compaction keeps it: the step completes at the same time it would have without the restart. A timer step runs no handler, has no output, and takes no `run`, `when` or `compensate` (`DefineError::InvalidTimer`). The monitor does not watch it, and a run that is cancelled or compensating stops waiting. PLAN D-051.
+- **Cron triggers** (0.4.0): `Pipeline::cron(expr)` starts the pipeline at every tick of `expr`, in UTC: five fields (minute 0-59, hour 0-23, day of month 1-31, month 1-12 or `jan`..`dec`, day of week 0-7 or `sun`..`sat`, 0 and 7 both Sunday), each `*`, a number, a range `a-b`, either with a step `/n`, or a comma list of those. When both day fields are restricted (neither starts with `*`), a day matches if either does. An expression that never fires (`0 0 30 2 *`) is refused (`DefineError::InvalidCron`). Each tick is recorded with the run it starts, so a restart never runs one twice; ticks from before the pipeline was defined never run. When ticks were missed, one run starts, for the latest: at start with `CatchUp::One` (the default), never with `CatchUp::None`, and at once if the engine fell behind while running. The run's event has the topic `cron` and the tick's time, in milliseconds since the Unix epoch, as decimal digits; it starts only that pipeline, and `max_in_flight` does not apply. A pipeline may have both `cron` and `on`. PLAN D-052.
 
 ---
 
@@ -654,7 +658,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 
 | Type | Variants |
 |---|---|
-| `DefineError` | adds `File(FileError)`, `InvalidCondition { step, reason }`, `UnknownCondition { name }`, `DuplicateCondition { name }` |
+| `DefineError` | adds `File(FileError)`, `InvalidCondition { step, reason }`, `UnknownCondition { name }`, `DuplicateCondition { name }`, `InvalidCron { expr, reason }`, `InvalidTimer { step, reason }` |
 | `FileError` | `Read { path, source }`, `Syntax { line, column, reason }`, `UnknownKey { line, column, key }`, `Duplicate { line, column, key }`, `Invalid { line, column, key, reason }`, `Limit { what, limit }` |
 | `CancelError` | `UnknownRun { run }`, `Finished { run }`, `ShuttingDown`, `Ledger(LedgerError)` |
 | `CtxError` | adds `InCompensation` (a compensation asked to send a follow-up event) |

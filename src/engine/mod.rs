@@ -15,7 +15,7 @@ mod monitor;
 mod queue;
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -48,13 +48,13 @@ use crate::{
         CancelError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
         ShutdownError,
     },
-    id::{EventId, IdSource, IdempotencyKey, RunId},
+    id::{EventId, IdSource, IdempotencyKey, RunId, Token},
     ledger::{
         Ledger, LedgerConfig, Recovered, Ticket,
         codec::{KEY_MAX, RUNS_MAX},
         entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
     },
-    pipeline::{CondSpec, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
+    pipeline::{CatchUp, CondSpec, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
     topic::check_topic,
 };
 
@@ -623,6 +623,10 @@ pub(crate) struct Inner {
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
     timers: Timers,
+    /// Where each cron-triggered pipeline stands (D-052).
+    crons: Mutex<BTreeMap<Arc<str>, CronSlot>>,
+    /// One cron pass at a time, so the next deadline set is the latest.
+    cron_pass: Mutex<()>,
     ids: IdSource,
     rng: Mutex<Xoshiro256>,
     live: AtomicUsize,
@@ -636,6 +640,17 @@ pub(crate) struct Inner {
     /// The start of the monotonic clock the monitor uses.
     epoch: Instant,
     mon: Monitoring,
+}
+
+/// Where a cron-triggered pipeline stands.
+#[derive(Debug, Clone, Copy)]
+struct CronSlot {
+    /// The last tick recorded, or when the trigger was defined: no tick at
+    /// or before it starts a run.
+    cursor: u64,
+    /// When the engine opened: with [`CatchUp::None`], no tick before it
+    /// starts a run.
+    floor: u64,
 }
 
 /// The event and pipeline engine.
@@ -1217,6 +1232,7 @@ impl<'a> EmitBuilder<'a> {
                 headers,
                 strict: self.strict,
                 capacity: true,
+                cron: None,
             },
             None,
         )
@@ -1318,7 +1334,7 @@ struct Act {
     ready: Vec<u16>,
     /// The completion recorded follow-ups to send.
     outbox: bool,
-    /// A retry to arm: (time, step).
+    /// A timer to arm, for a retry or a timer step's wait: (time, step).
     retry: Option<(u64, u16)>,
     /// The run left the live set: a compaction may be due.
     compact: bool,
@@ -1334,6 +1350,8 @@ struct Accept<'a> {
     /// Whether the in-flight limit applies (not to follow-ups of steps that
     /// already completed).
     capacity: bool,
+    /// A cron tick: the one pipeline it starts, and the tick's time.
+    cron: Option<(&'a Arc<str>, u64)>,
 }
 
 /// The outbox item an accept settles, written in the same unit.
@@ -1355,7 +1373,13 @@ impl Inner {
         let window_ms = u64::try_from(b.dedupe_window.as_millis()).unwrap_or(u64::MAX);
         let mut dedupe = Dedupe::new(window_ms, DEDUPE_LIMIT);
         let mut last: Option<Arc<Event>> = None;
+        let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
+            if let Entry::CronTick { pipeline, tick_ms } = e {
+                let c = cursors.entry((*pipeline).into()).or_insert(0);
+                *c = (*c).max(*tick_ms);
+                return Ok(());
+            }
             replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
         };
         let cfg = b.ledger;
@@ -1365,6 +1389,19 @@ impl Inner {
             Backend::Store(open) => open(cfg, &mut apply)?,
         };
         drop(last);
+        let opened = now_ms();
+        let crons = cursors
+            .into_iter()
+            .map(|(name, cursor)| {
+                (
+                    name,
+                    CronSlot {
+                        cursor,
+                        floor: opened,
+                    },
+                )
+            })
+            .collect();
         for s in &mut shards {
             s.after_recovery();
             s.trim_history(now_ms());
@@ -1392,6 +1429,8 @@ impl Inner {
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
+            crons: Mutex::new(crons),
+            cron_pass: Mutex::new(()),
             ids,
             rng: Mutex::new(Xoshiro256::seed_from_u64(u64::from_le_bytes(seed))),
             live: AtomicUsize::new(live),
@@ -1415,6 +1454,7 @@ impl Inner {
             Self::start_threads(&inner, workers)?;
         }
         inner.resume();
+        inner.cron_due(now_ms());
         Ok(inner)
     }
 
@@ -1604,18 +1644,41 @@ impl Inner {
             });
         }
         let version = latest.map_or(1, |(v, _)| v.saturating_add(1));
-        let ticket = self
-            .ledger
-            .submit(&[Entry::PipelineDefined {
-                name: &spec.name,
-                version,
-                spec: &encoded,
-            }])
-            .map_err(DefineError::Ledger)?;
+        // A pipeline that gains a cron trigger starts counting ticks now:
+        // none before its definition starts a run (D-052).
+        let gains_cron =
+            spec.cron.is_some() && reg.latest(&spec.name).is_none_or(|v| v.spec.cron.is_none());
+        let now = now_ms();
+        let mut entries = vec![Entry::PipelineDefined {
+            name: &spec.name,
+            version,
+            spec: &encoded,
+        }];
+        if gains_cron {
+            entries.push(Entry::CronTick {
+                pipeline: &spec.name,
+                tick_ms: now,
+            });
+        }
+        let ticket = self.ledger.submit(&entries).map_err(DefineError::Ledger)?;
+        drop(entries);
         let name = spec.name.to_string();
+        let has_cron = spec.cron.is_some();
+        if gains_cron {
+            lock(&self.crons).insert(
+                Arc::clone(&spec.name),
+                CronSlot {
+                    cursor: now,
+                    floor: 0,
+                },
+            );
+        }
         reg.define(version, Arc::new(spec), encoded.into());
         drop(reg);
         self.ledger.wait(ticket).map_err(DefineError::Ledger)?;
+        if has_cron {
+            self.cron_due(now_ms());
+        }
         Ok(PipelineVersion {
             name,
             version,
@@ -1640,7 +1703,25 @@ impl Inner {
         // Lock order everywhere: registry, dedupe, shards in index order.
         let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
         let mut names: Vec<Arc<str>> = Vec::new();
-        reg.matching(a.topic, &mut names);
+        let mut crons = None;
+        match a.cron {
+            None => reg.matching(a.topic, &mut names),
+            Some((name, tick)) => {
+                let c = lock(&self.crons);
+                let fresh = c.get(name).is_none_or(|slot| slot.cursor < tick);
+                if !fresh || reg.latest(name).is_none_or(|v| v.spec.cron.is_none()) {
+                    // Already started (by another pass, or before a
+                    // restart), or no longer a cron pipeline.
+                    return Ok(Emitted {
+                        event: EventId::from_bytes([0; 16]),
+                        runs: Vec::new(),
+                        duplicate: true,
+                    });
+                }
+                names.push(Arc::clone(name));
+                crons = Some(c);
+            }
+        }
         if a.strict && names.is_empty() {
             return Err(EmitError::NoPipeline {
                 topic: a.topic.to_owned(),
@@ -1708,6 +1789,12 @@ impl Inner {
             headers: a.headers.clone(),
             payload: a.payload,
         });
+        if let Some((name, tick)) = a.cron {
+            entries.push(Entry::CronTick {
+                pipeline: name,
+                tick_ms: tick,
+            });
+        }
         for (run, (version, spec)) in runs.iter().zip(&specs) {
             entries.push(Entry::RunStarted {
                 run: *run,
@@ -1762,6 +1849,14 @@ impl Inner {
                 return Err(EmitError::Ledger(e));
             }
         };
+        if let (Some(c), Some((name, tick))) = (crons.as_mut(), a.cron) {
+            c.entry(Arc::clone(name))
+                .and_modify(|slot| slot.cursor = tick)
+                .or_insert(CronSlot {
+                    cursor: tick,
+                    floor: 0,
+                });
+        }
         // Apply: the event, its runs, the outbox acknowledgement.
         let event = Arc::new(Event {
             id: event_id,
@@ -1808,6 +1903,7 @@ impl Inner {
         }
         drop(guards);
         drop(dd);
+        drop(crons);
         drop(reg);
         self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
         if let Some(key) = a.key {
@@ -1930,6 +2026,7 @@ impl Inner {
                         headers: Vec::new(),
                         strict: false,
                         capacity: false,
+                        cron: None,
                     },
                     Some(src),
                 ),
@@ -1962,6 +2059,7 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
+        let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
         {
             let mut sh = self.shard(&run);
             for &step in steps {
@@ -1973,6 +2071,43 @@ impl Inner {
                     continue;
                 }
                 let spec = Arc::clone(&r.spec);
+                // A timer step: the wait's deadline is recorded as the
+                // step's checkpoint when it begins, and kept, so a restart
+                // arms the timer for the same time (D-051).
+                if let Some(wait) = &spec.steps[usize::from(step)].wait {
+                    let Ok(token) = self.ledger.next_token() else {
+                        return;
+                    };
+                    let now = now_ms();
+                    let recorded = r.deadline(usize::from(step));
+                    let deadline = recorded.unwrap_or_else(|| wait.deadline(now));
+                    let mark = deadline.to_be_bytes();
+                    let mut entries = vec![Entry::TaskStarted {
+                        run,
+                        step,
+                        attempt: st.attempt(),
+                        token,
+                        worker: 0,
+                        at_ms: now,
+                    }];
+                    if recorded.is_none() {
+                        entries.push(Entry::Checkpoint {
+                            run,
+                            step,
+                            token,
+                            seq: 1,
+                            state: &mark,
+                        });
+                    }
+                    let Ok(ticket) = self.ledger.submit(&entries) else {
+                        return;
+                    };
+                    for e in &entries {
+                        sh.apply(e);
+                    }
+                    timers.push((ticket, deadline, step));
+                    continue;
+                }
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
                 let (handler, check) = {
                     let mut h = lock(&self.handlers);
@@ -2057,6 +2192,17 @@ impl Inner {
         }
         for t in tasks {
             self.queue.push(t);
+        }
+        // Armed once the deadline is durable, as a retry is.
+        for (ticket, at, step) in timers {
+            self.after(Act {
+                ticket,
+                run,
+                ready: Vec::new(),
+                outbox: false,
+                retry: Some((at, step)),
+                compact: false,
+            });
         }
     }
 
@@ -2541,25 +2687,113 @@ impl Inner {
         }
     }
 
-    /// A retry timer fired.
+    /// A timer fired: a retry is due, or a timer step's wait is over.
     fn wake(&self, run: RunId, step: u16, at: u64) {
-        let ready = {
+        enum Woke {
+            Retry,
+            Timer(Token),
+            Nothing,
+        }
+        let woke = {
             let mut sh = self.shard(&run);
-            match sh
-                .live
-                .get_mut(&run)
-                .and_then(|r| r.steps.get_mut(usize::from(step)))
-            {
-                Some(s) if s.state == (StepState::Retry { at_ms: at }) => {
-                    s.state = StepState::Ready;
-                    true
+            let live = sh.live.contains_key(&run);
+            // A dead-lettered run's wait still ends, as a handler in flight
+            // still completes: a replay then finds the step done.
+            match sh.run_mut(&run) {
+                None => Woke::Nothing,
+                Some(r) => {
+                    let i = usize::from(step);
+                    let timer = i < r.steps.len() && r.is_timer(i);
+                    let deadline = if timer { r.deadline(i) } else { None };
+                    match r.steps.get_mut(i).map(|s| (s.state, s)) {
+                        Some((StepState::Retry { at_ms }, s)) if live && at_ms == at => {
+                            s.state = StepState::Ready;
+                            Woke::Retry
+                        }
+                        Some((StepState::Running { token }, _)) if deadline == Some(at) => {
+                            Woke::Timer(token)
+                        }
+                        _ => Woke::Nothing,
+                    }
                 }
-                _ => false,
             }
         };
-        if ready {
-            self.dispatch(run, &[step]);
+        match woke {
+            Woke::Retry => self.dispatch(run, &[step]),
+            Woke::Timer(token) => self.timer_done(run, step, token),
+            Woke::Nothing => {}
         }
+    }
+
+    /// Completes a timer step whose wait is over, if it still waits under
+    /// `token`.
+    fn timer_done(&self, run: RunId, step: u16, token: Token) {
+        let now = now_ms();
+        let (ticket, ready, finished, spec) = {
+            let mut sh = self.shard(&run);
+            let live = sh.live.contains_key(&run);
+            let Some(r) = sh.run(&run) else {
+                return;
+            };
+            if r.steps
+                .get(usize::from(step))
+                .is_none_or(|s| s.state != StepState::Running { token })
+            {
+                return;
+            }
+            let finished = live && r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
+            let spec = Arc::clone(&r.spec);
+            let mut entries = vec![Entry::StepCompleted {
+                run,
+                step,
+                token,
+                at_ms: now,
+                output: &[],
+                outbox: Vec::new(),
+            }];
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished, spec)
+        };
+        self.publish(|| MonitorEvent::StepCompleted {
+            run,
+            pipeline: spec.name.to_string(),
+            step: spec.steps[usize::from(step)].name.to_string(),
+            micros: 0,
+        });
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run,
+                pipeline: spec.name.to_string(),
+                status: RunStatus::Completed,
+            });
+        }
+        self.after(Act {
+            ticket,
+            run,
+            ready,
+            outbox: false,
+            retry: None,
+            compact: finished,
+        });
     }
 
     // ------------------------------------------------------------ cancel
@@ -2742,6 +2976,64 @@ impl Inner {
         Ok(())
     }
 
+    // ------------------------------------------------------------ cron
+
+    /// Starts a run of each cron-triggered pipeline with a tick due at
+    /// `now` (the latest one, however many passed: D-052), then sets when
+    /// the timer thread next looks. Returns the runs started.
+    pub(crate) fn cron_due(&self, now: u64) -> Vec<RunId> {
+        let _one = lock(&self.cron_pass);
+        let mut due: Vec<(Arc<str>, u64)> = Vec::new();
+        let mut next = u64::MAX;
+        {
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+            let crons = lock(&self.crons);
+            for (name, slot) in crons.iter() {
+                let Some(v) = reg.latest(name) else { continue };
+                let Some(cron) = &v.spec.cron else { continue };
+                let from = match v.spec.catch_up {
+                    CatchUp::None => slot.cursor.max(slot.floor),
+                    _ => slot.cursor,
+                };
+                if let Some(t) = cron.last_in(from, now) {
+                    due.push((Arc::clone(name), t));
+                }
+                if let Some(n) = cron.next_after(now.max(from)) {
+                    next = next.min(n);
+                }
+            }
+        }
+        let mut started = Vec::new();
+        for (name, tick) in &due {
+            let payload = tick.to_string();
+            // A failure here is the ledger's; the engine stops with it.
+            if let Ok(em) = self.accept(
+                &Accept {
+                    topic: "cron",
+                    payload: payload.as_bytes(),
+                    key: None,
+                    headers: Vec::new(),
+                    strict: false,
+                    capacity: false,
+                    cron: Some((name, *tick)),
+                },
+                None,
+            ) {
+                started.extend(em.runs);
+            }
+        }
+        self.timers.set_cron(next);
+        started
+    }
+
+    /// As if the engine had opened at `at`: what [`CatchUp::None`] skips.
+    #[cfg(test)]
+    pub(crate) fn cron_opened_at(&self, at: u64) {
+        for slot in lock(&self.crons).values_mut() {
+            slot.floor = at;
+        }
+    }
+
     // ------------------------------------------------------------ compaction
 
     /// Asks for a compaction when the ledger has grown past the threshold
@@ -2794,6 +3086,12 @@ impl Inner {
                     name: &v.spec.name,
                     version: v.version,
                     spec: &v.encoded,
+                }])?;
+            }
+            for (name, slot) in lock(&self.crons).iter() {
+                self.ledger.submit(&[Entry::CronTick {
+                    pipeline: name,
+                    tick_ms: slot.cursor,
                 }])?;
             }
             let mut dd = lock(&self.dedupe);
@@ -2853,6 +3151,9 @@ impl Inner {
         loop {
             match self.timers.next(now_ms) {
                 queue::Next::Due(at, run, step) => self.wake(run, step, at),
+                queue::Next::Cron => {
+                    self.cron_due(now_ms());
+                }
                 queue::Next::Poked => {
                     if self.compact_wanted.load(Ordering::Acquire) {
                         let _ = self.compact();
@@ -2872,6 +3173,9 @@ impl Inner {
             }
             for (at, run, step) in self.timers.take_due(now_ms()) {
                 self.wake(run, step, at);
+            }
+            if self.timers.take_cron_due(now_ms()) {
+                self.cron_due(now_ms());
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;
