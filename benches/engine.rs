@@ -174,24 +174,25 @@ fn b9() -> R {
     Ok(())
 }
 
-/// C-1: defining a cron pipeline whose expression needs the longest search
-/// (the 29th of February, checked from 2096 across 2100), again and again.
+/// C-1: defining a cron pipeline, again and again: one whose expression
+/// fires (12 March on a Sunday, ticks years apart), and the worst case, one
+/// that never fires and is refused after a search of the whole 400-year
+/// cycle.
 fn c1() -> R {
     let engine = Engine::builder().inline().build()?;
     engine.handler("h", |_ctx| Ok(()))?;
-    let p = Pipeline::new("leap")
-        .cron("0 0 29 2 *")
-        .step(Step::new("h"));
-    engine.pipeline(p.clone())?;
     let n = 10_000u32;
-    let t = Instant::now();
-    for _ in 0..n {
-        engine.pipeline(p.clone())?;
+    for (what, expr) in [("fires", "33 2 12 3 */7"), ("never fires", "0 0 30 2 *")] {
+        let p = Pipeline::new("c").cron(expr).step(Step::new("h"));
+        let t = Instant::now();
+        for _ in 0..n {
+            let _ = engine.pipeline(p.clone());
+        }
+        println!(
+            "C-1 define a cron pipeline, {what} ({expr}): {:?}/define",
+            t.elapsed() / n
+        );
     }
-    println!(
-        "C-1 define a cron pipeline, 29 February (longest search): {:?}/define",
-        t.elapsed() / n
-    );
     Ok(())
 }
 
