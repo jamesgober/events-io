@@ -49,8 +49,8 @@ pub use engine::{
     Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
 };
 pub use error::{
-    CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError, OpenError, RunError,
-    ShutdownError,
+    CancelError, CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError,
+    OpenError, RunError, ShutdownError,
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{

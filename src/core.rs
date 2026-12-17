@@ -215,6 +215,15 @@ impl StepRun {
     }
 }
 
+/// How a run is ending (recorded by `Compensating`): the end it takes once
+/// its compensations have run and its follow-ups are sent.
+#[derive(Debug, Clone)]
+pub(crate) struct Ending {
+    pub(crate) at_ms: u64,
+    pub(crate) end: RunEnd,
+    pub(crate) reason: Box<str>,
+}
+
 /// How a run that left the live set ended, while it sits in the dead-letter
 /// queue.
 #[derive(Debug, Clone)]
@@ -233,10 +242,16 @@ pub(crate) struct Run {
     pub(crate) event: Arc<Event>,
     pub(crate) started_ms: u64,
     pub(crate) steps: Box<[StepRun]>,
-    /// Steps not yet done.
+    /// The pipeline's steps not yet done (compensation steps not counted).
     pub(crate) remaining: usize,
     /// Outbox items not yet acknowledged.
     pub(crate) outbox_pending: usize,
+    /// The pipeline's steps in the order they completed: compensations run
+    /// in the reverse of it.
+    pub(crate) done_order: Vec<u16>,
+    /// Set once the run is ending (failed for good with something to
+    /// compensate, or cancelled): no step of it runs forward any more.
+    pub(crate) ending: Option<Ending>,
     pub(crate) end: Option<End>,
 }
 
@@ -249,21 +264,25 @@ impl Run {
             event,
             started_ms: at_ms,
             steps: (0..n).map(|_| StepRun::new()).collect(),
-            remaining: n,
+            remaining: spec.forward,
             outbox_pending: 0,
+            done_order: Vec::new(),
+            ending: None,
             end: None,
             spec,
         };
-        for i in 0..n {
+        for i in 0..run.spec.forward {
             run.refresh(i);
         }
         run
     }
 
     /// Makes step `i` ready if it waits and every step it comes after is
-    /// done.
+    /// done. Never a compensation step, and nothing once the run is ending.
     fn refresh(&mut self, i: usize) {
-        if self.steps[i].state == StepState::Waiting
+        if i < self.spec.forward
+            && self.ending.is_none()
+            && self.steps[i].state == StepState::Waiting
             && self.spec.steps[i]
                 .deps
                 .iter()
@@ -276,6 +295,99 @@ impl Run {
     fn refresh_all(&mut self) {
         for i in 0..self.steps.len() {
             self.refresh(i);
+        }
+    }
+
+    /// Whether step `i` is a compensation step.
+    pub(crate) fn is_compensation(&self, i: u16) -> bool {
+        usize::from(i) >= self.spec.forward
+    }
+
+    /// Whether any step of the pipeline (not a compensation) is running.
+    fn forward_running(&self) -> bool {
+        self.steps[..self.spec.forward]
+            .iter()
+            .any(|s| matches!(s.state, StepState::Running { .. }))
+    }
+
+    /// The compensations of an ending run, in the order they run: the
+    /// compensation step of each completed step that has one, the step
+    /// completed last first. None for a cancel, unless the pipeline
+    /// compensates on cancel.
+    pub(crate) fn compensations(&self) -> impl Iterator<Item = u16> + '_ {
+        let on = !self
+            .ending
+            .as_ref()
+            .is_some_and(|e| e.end == RunEnd::Cancelled && !self.spec.compensate_on_cancel);
+        self.done_order
+            .iter()
+            .rev()
+            .filter(move |_| on)
+            .filter_map(|f| self.spec.steps[usize::from(*f)].undo)
+    }
+
+    /// Compensations of the run not yet done.
+    pub(crate) fn compensations_left(&self) -> usize {
+        self.compensations()
+            .filter(|c| self.steps[usize::from(*c)].state != StepState::Done)
+            .count()
+    }
+
+    /// Whether the run, ending, has nothing left to run: every compensation
+    /// done and no step running. It ends once its follow-ups are sent.
+    pub(crate) fn ending_settled(&self) -> bool {
+        self.ending.is_some()
+            && self.compensations_left() == 0
+            && !self
+                .steps
+                .iter()
+                .any(|s| matches!(s.state, StepState::Running { .. }))
+    }
+
+    /// The end the run takes when its one pending follow-up is
+    /// acknowledged, if nothing else is left to it.
+    pub(crate) fn end_on_last_follow_up(&self) -> Option<(RunEnd, Box<str>)> {
+        if self.outbox_pending != 1 {
+            return None;
+        }
+        match &self.ending {
+            None if self.remaining == 0 => Some((RunEnd::Completed, Box::from(""))),
+            Some(e) if self.ending_settled() => Some((e.end, e.reason.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether any completed step has a compensation.
+    pub(crate) fn has_compensations(&self) -> bool {
+        self.compensations().next().is_some()
+    }
+
+    /// Moves an ending run on: no step of the pipeline is ready or waits
+    /// for a retry any more, and once none runs, the next compensation is
+    /// made ready (one at a time, D-049).
+    fn advance(&mut self) {
+        if self.ending.is_none() {
+            return;
+        }
+        for s in self.steps[..self.spec.forward].iter_mut() {
+            if matches!(s.state, StepState::Ready | StepState::Retry { .. }) {
+                s.state = StepState::Waiting;
+            }
+        }
+        if self.forward_running() {
+            return;
+        }
+        let next = self.compensations().find_map(|c| {
+            match self.steps[usize::from(c)].state {
+                StepState::Done => None,
+                // The current one (waiting to start, ready, running, waiting
+                // for a retry, or failed for good): nothing to start.
+                StepState::Waiting => Some(Some(c)),
+                _ => Some(None),
+            }
+        });
+        if let Some(Some(c)) = next {
+            self.steps[usize::from(c)].state = StepState::Ready;
         }
     }
 
@@ -412,12 +524,13 @@ impl Run {
                 new_run: self.id,
             });
         }
+        let step_of = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
         for (i, s) in self.steps.iter().enumerate() {
             let from = if replayed { s.series } else { 0 };
             failed(&mut out, self.id, i, &s.failures, &s.failures[from..]);
             let from = if replayed { s.fence_series } else { 0 };
             fenced(&mut out, self.id, i, &s.fences[from..]);
-            let step = u16::try_from(i).unwrap_or(u16::MAX);
+            let step = step_of(i);
             if let Some((seq, state)) = &s.checkpoint {
                 out.push(Entry::Checkpoint {
                     run: self.id,
@@ -439,32 +552,54 @@ impl Run {
             if s.state == StepState::Skipped {
                 out.push(Entry::StepSkipped { run: self.id, step });
             }
-            if s.state == StepState::Done {
-                out.push(Entry::StepCompleted {
-                    run: self.id,
-                    step,
-                    token: Token::from_u64(0),
-                    at_ms: s.done_at_ms,
-                    output: s.output.as_deref().unwrap_or(&[]),
-                    outbox: s
-                        .outbox
-                        .iter()
-                        .map(|o| Outbox {
-                            kind: o.kind,
-                            target: &o.target,
-                            key: o.key.as_deref(),
-                            body: if o.done { &[] } else { &o.body },
-                        })
-                        .collect(),
-                });
-                for (k, o) in s.outbox.iter().enumerate() {
-                    if o.done {
-                        out.push(Entry::OutboxDone {
-                            run: self.id,
-                            step,
-                            index: u16::try_from(k).unwrap_or(u16::MAX),
-                        });
-                    }
+        }
+        // Completions in the order they happened, which compensation
+        // follows.
+        for &step in &self.done_order {
+            let s = &self.steps[usize::from(step)];
+            out.push(Entry::StepCompleted {
+                run: self.id,
+                step,
+                token: Token::from_u64(0),
+                at_ms: s.done_at_ms,
+                output: s.output.as_deref().unwrap_or(&[]),
+                outbox: s
+                    .outbox
+                    .iter()
+                    .map(|o| Outbox {
+                        kind: o.kind,
+                        target: &o.target,
+                        key: o.key.as_deref(),
+                        body: if o.done { &[] } else { &o.body },
+                    })
+                    .collect(),
+            });
+            for (k, o) in s.outbox.iter().enumerate() {
+                if o.done {
+                    out.push(Entry::OutboxDone {
+                        run: self.id,
+                        step,
+                        index: u16::try_from(k).unwrap_or(u16::MAX),
+                    });
+                }
+            }
+        }
+        if let Some(e) = &self.ending {
+            out.push(Entry::Compensating {
+                run: self.id,
+                at_ms: e.at_ms,
+                end: e.end,
+                reason: &e.reason,
+            });
+            for c in self.compensations() {
+                let s = &self.steps[usize::from(c)];
+                if s.state == StepState::Done {
+                    out.push(Entry::CompensationDone {
+                        run: self.id,
+                        step: c,
+                        token: Token::from_u64(0),
+                        at_ms: s.done_at_ms,
+                    });
                 }
             }
         }
@@ -618,6 +753,7 @@ impl Shard {
                 ..
             } => {
                 if let Some(r) = self.run_mut(run)
+                    && !r.is_compensation(*step)
                     && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
@@ -638,14 +774,17 @@ impl Shard {
                         .collect();
                     r.outbox_pending += outbox.len();
                     r.remaining -= 1;
+                    r.done_order.push(*step);
                     let deps: Vec<u16> = r.spec.steps[usize::from(*step)].dependents.to_vec();
                     for i in deps {
                         r.refresh(usize::from(i));
                     }
+                    r.advance();
                 }
             }
             Entry::StepSkipped { run, step } => {
                 if let Some(r) = self.run_mut(run)
+                    && !r.is_compensation(*step)
                     && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
@@ -658,6 +797,7 @@ impl Shard {
                     for i in deps {
                         r.refresh(usize::from(i));
                     }
+                    r.advance();
                 }
             }
             Entry::StepFailed {
@@ -668,7 +808,8 @@ impl Shard {
                 retry_at_ms,
                 ..
             } => {
-                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                if let Some(r) = self.run_mut(run)
+                    && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
                     if s.failures.len() >= FAILURES_KEPT {
@@ -684,6 +825,7 @@ impl Shard {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
                     };
+                    r.advance();
                 }
             }
             Entry::Checkpoint {
@@ -720,7 +862,8 @@ impl Shard {
                 token,
                 verdict,
             } => {
-                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                if let Some(r) = self.run_mut(run)
+                    && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
                     if s.fences.len() >= FAILURES_KEPT {
@@ -731,6 +874,7 @@ impl Shard {
                     if s.state == (StepState::Running { token: *token }) {
                         s.state = StepState::Ready;
                     }
+                    r.advance();
                 }
             }
             Entry::OutboxDone { run, step, index } => {
@@ -758,7 +902,10 @@ impl Shard {
                         reason: (*reason).into(),
                         at_ms: *at_ms,
                     });
-                    if *end == RunEnd::Completed {
+                    if matches!(
+                        end,
+                        RunEnd::Completed | RunEnd::Compensated | RunEnd::Cancelled
+                    ) {
                         if self.keep.runs > 0 {
                             r.strip();
                             // Restated by a snapshot that never completed,
@@ -788,8 +935,51 @@ impl Shard {
                         }
                     }
                     r.refresh_all();
+                    r.advance();
                     self.live.insert(*run, r);
                     d.live += 1;
+                }
+            }
+            Entry::Compensating {
+                run,
+                at_ms,
+                end,
+                reason,
+            } => {
+                if let Some(r) = self.live.get_mut(run)
+                    && r.ending.is_none()
+                {
+                    r.ending = Some(Ending {
+                        at_ms: *at_ms,
+                        end: *end,
+                        reason: (*reason).into(),
+                    });
+                    // A cancel fences the steps in flight (FR-12): their
+                    // results are refused. A failure lets them finish, so
+                    // what they did is compensated too.
+                    if *end == RunEnd::Cancelled {
+                        for s in r.steps[..r.spec.forward].iter_mut() {
+                            if matches!(s.state, StepState::Running { .. }) {
+                                s.state = StepState::Waiting;
+                            }
+                        }
+                    }
+                    r.advance();
+                }
+            }
+            Entry::CompensationDone {
+                run, step, at_ms, ..
+            } => {
+                if let Some(r) = self.run_mut(run)
+                    && r.is_compensation(*step)
+                    && let Some(s) = r.step_mut(*step)
+                    && !s.state.settled()
+                {
+                    s.state = StepState::Done;
+                    s.done_at_ms = *at_ms;
+                    s.checkpoint = None;
+                    s.subtasks = Vec::new();
+                    r.advance();
                 }
             }
             Entry::DeadLetterDiscarded { run, .. } if self.dead.remove(run).is_some() => {
@@ -810,6 +1000,7 @@ impl Shard {
                     s.state = StepState::Ready;
                 }
             }
+            r.advance();
         }
     }
 }

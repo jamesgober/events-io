@@ -294,8 +294,15 @@ impl<'a> Ctx<'a> {
     /// # Errors
     ///
     /// [`CtxError::InvalidTopic`], [`CtxError::TooLarge`] (over 4 MiB of
-    /// follow-ups per step) or [`CtxError::TooManyEmits`] (over 256).
+    /// follow-ups per step), [`CtxError::TooManyEmits`] (over 256), or
+    /// [`CtxError::InCompensation`] in a compensation.
     pub fn emit(&mut self, topic: &str, payload: &[u8]) -> Result<(), CtxError> {
+        if self.task.spec.steps[usize::from(self.task.step)]
+            .undoes
+            .is_some()
+        {
+            return Err(CtxError::InCompensation);
+        }
         check_topic(topic).map_err(|f| CtxError::InvalidTopic {
             topic: topic.to_owned(),
             reason: f.describe(),

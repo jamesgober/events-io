@@ -308,7 +308,8 @@ impl Step {
 - A step's `input` must be a step it comes after, directly or not. Names are 1 to 128 bytes of ASCII letters, digits and `_ . - : * #`. Up to 256 steps and 64 triggers.
 - **Conditions** (0.4.0): `Condition::header(name)` and `Condition::output(step)`, each followed by `.equals(value)`, `.not_equals(value)` or `.exists()`; `Condition::named("is_premium")` for a predicate registered with `Engine::condition` before the pipeline is defined. A false condition skips the step: it records `StepSkipped`, has no output, and satisfies the steps after it, as a completed step does. An output condition reads a step that comes before; a step that was skipped has no output, so `exists` is false for it and `not_equals` true. Values are at most 4 KiB (`MAX_CONDITION_VALUE`).
 - The condition is checked on a worker just before the handler would run (PLAN D-048). A predicate sees a `Check`: the event's topic, payload and headers, and the outputs of completed steps. It should be quick and decide only from those. One that panics is a temporary failure of the step, retried as usual; one not registered after a restart parks the step until it is, as a missing handler does.
-- **Sagas** (0.4.0): when a step fails for good, every completed step with a `compensate` handler is compensated in reverse order of completion, with the original step's key and output. The run ends `Compensated`, or in the dead-letter queue as `CompensationFailed` if a compensation fails for good.
+- **Sagas** (0.4.0): when a step fails for good and a completed step of its run has a `compensate` handler, the run compensates instead of going to the dead-letter queue. No step of it runs forward any more; steps already running finish first, and what they complete is compensated too. Then each completed step's compensation runs, one at a time, the step completed last first. A compensation is a handler like any other: its input is the original step's output, its idempotency key is the original step's, and it runs under the original step's retry policy and timeouts (a fresh series of attempts), with leases, heartbeats, checkpoints and fences as for any step. It cannot send follow-up events (`CtxError::InCompensation`). The run ends `Compensated` once every compensation has run and its follow-ups are sent. A compensation that fails for good puts the run in the dead-letter queue as `CompensationFailed`; a replay runs the compensations that are left. A step that fails for good with nothing to compensate still dead-letters its run, as in 0.2.0 (PLAN D-049).
+- **Cancel** (0.4.0): `Engine::cancel(run)` stops a live run. No step of it starts any more, and the results of attempts in flight are refused (a checkpoint or sub-task in one returns `CtxError::Fenced`). With `compensate_on_cancel(true)` its completed steps are compensated first, as above. The run ends `Cancelled` once that is done and its follow-ups are sent. Cancelling a run that is already compensating changes nothing; a finished or dead-lettered run returns `CancelError::Finished` (discard a dead letter instead). PLAN D-050.
 
 ---
 
@@ -502,7 +503,7 @@ impl Monitor {
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 
-`RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Completed`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. A completed run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts.
+`RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Compensating`, `Completed`, `Compensated`, `Cancelled`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. The steps are listed in definition order, then the compensation of each step that has one (`StepDetail::compensation`). A completed, compensated or cancelled run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts. A saga adds two events: `MonitorEvent::Compensating { run, pipeline, reason }` when a run starts to end, and `StepCompensated { run, pipeline, step }` for each compensation.
 
 **Watch.** A sink is any `FnMut(&MonitorEvent) + Send + 'static` or an `mpsc::Sender<MonitorEvent>`. Events reach every sink in the order they happened, from one delivery thread, so a slow sink never slows a worker. When watchers fall 65,536 events behind, the newest are dropped and each sink then gets `MonitorEvent::Dropped { events }`. A sink that panics is removed. With no watcher, publishing costs one atomic load.
 
@@ -533,7 +534,7 @@ pub struct DeadLetter {
 }
 ```
 
-A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict.
+A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict. For a run dead-lettered as `CompensationFailed`, `step` names the step whose compensation failed, and a replay runs the compensations that are left, from that one.
 
 ---
 
@@ -649,13 +650,20 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `RunError` | `NotInline` (`run_until_idle` on an engine with workers), `Ledger(LedgerError)` |
 | `ShutdownError` | `Ledger(LedgerError)` |
 
+### Shipped in 0.4.0
+
+| Type | Variants |
+|---|---|
+| `DefineError` | adds `File(FileError)`, `InvalidCondition { step, reason }`, `UnknownCondition { name }`, `DuplicateCondition { name }` |
+| `FileError` | `Read { path, source }`, `Syntax { line, column, reason }`, `UnknownKey { line, column, key }`, `Duplicate { line, column, key }`, `Invalid { line, column, key, reason }`, `Limit { what, limit }` |
+| `CancelError` | `UnknownRun { run }`, `Finished { run }`, `ShuttingDown`, `Ledger(LedgerError)` |
+| `CtxError` | adds `InCompensation` (a compensation asked to send a follow-up event) |
+
 ### Planned
 
 | Type | Variants | In |
 |---|---|---|
-| `DefineError` | `File(FileError)`, `SealedWithoutKey`, `UnknownRoute` | 0.4.0 to 0.6.0 |
-| `CancelError` | `UnknownRun`, `Finished`, `Ledger` | 0.4.0 |
-| `FileError` | `Syntax { line, column, reason }`, `UnknownKey`, `Duplicate`, `Limit` | 0.4.0 |
+| `DefineError` | `SealedWithoutKey`, `UnknownRoute` | 0.5.0 to 0.6.0 |
 
 ---
 

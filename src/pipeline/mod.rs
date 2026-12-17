@@ -611,6 +611,7 @@ pub struct Step {
     after: Vec<String>,
     input: Option<String>,
     when: Option<Condition>,
+    compensate: Option<String>,
     policy: Policy,
 }
 
@@ -631,6 +632,7 @@ impl Step {
             after: Vec::new(),
             input: None,
             when: None,
+            compensate: None,
             policy: Policy::new(),
         }
     }
@@ -706,6 +708,25 @@ impl Step {
     #[must_use]
     pub fn when(mut self, condition: Condition) -> Self {
         self.when = Some(condition);
+        self
+    }
+
+    /// Undoes this step, once it has completed, if its run fails for good
+    /// (or is cancelled, with [`Pipeline::compensate_on_cancel`]): the
+    /// handler registered under `handler` runs with this step's output as
+    /// its input and this step's idempotency key. A run's compensations run
+    /// one at a time, the step completed last first, each under this step's
+    /// retry policy and timeouts. See `docs/API.md`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let s = events_io::Step::new("reserve").run("stock.reserve").compensate("stock.release");
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn compensate(mut self, handler: &str) -> Self {
+        self.compensate = Some(handler.to_owned());
         self
     }
 
@@ -808,6 +829,7 @@ pub struct Pipeline {
     triggers: Vec<String>,
     policy: Policy,
     steps: Vec<Step>,
+    compensate_on_cancel: bool,
 }
 
 impl Pipeline {
@@ -825,6 +847,7 @@ impl Pipeline {
             triggers: Vec::new(),
             policy: Policy::new(),
             steps: Vec::new(),
+            compensate_on_cancel: false,
         }
     }
 
@@ -868,6 +891,22 @@ impl Pipeline {
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Whether a cancelled run's completed steps are compensated
+    /// ([`Step::compensate`]) before it ends. Off by default: a cancelled
+    /// run then ends at once, and its completed steps stay as they are.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Pipeline::new("order").compensate_on_cancel(true);
+    /// # let _ = p;
+    /// ```
+    #[must_use]
+    pub fn compensate_on_cancel(mut self, yes: bool) -> Self {
+        self.compensate_on_cancel = yes;
         self
     }
 
@@ -1032,6 +1071,18 @@ impl Pipeline {
                 .check()
                 .map_err(invalid)?;
             let watch = policy.watch().map_err(invalid)?;
+            let compensate = match &s.compensate {
+                None => None,
+                Some(h) => {
+                    if !name_ok(h) {
+                        return Err(DefineError::InvalidName { name: h.clone() });
+                    }
+                    if !has_handler(h) {
+                        return Err(DefineError::UnknownHandler { name: h.clone() });
+                    }
+                    Some(Arc::from(h.as_str()))
+                }
+            };
             steps.push(StepSpec {
                 name: s.name.as_str().into(),
                 handler: handler.into(),
@@ -1041,13 +1092,21 @@ impl Pipeline {
                 retry,
                 watch,
                 when,
+                compensate,
+                undo: None,
+                undoes: None,
             });
         }
-        let spec = Spec::assemble(self.name.as_str().into(), triggers, steps)
-            .map_err(|steps| DefineError::Cycle { steps })?;
+        let spec = Spec::assemble(
+            self.name.as_str().into(),
+            triggers,
+            steps,
+            self.compensate_on_cancel,
+        )
+        .map_err(|steps| DefineError::Cycle { steps })?;
         // The input step, and the step an output condition reads, must come
         // before: be an ancestor of the step.
-        for (i, st) in spec.steps.iter().enumerate() {
+        for (i, st) in spec.steps[..spec.forward].iter().enumerate() {
             let i = u16::try_from(i).unwrap_or(u16::MAX);
             for src in st.reads() {
                 if !spec.is_ancestor(src, i) {
@@ -1117,6 +1176,12 @@ pub(crate) struct StepSpec {
     pub(crate) watch: WatchSpec,
     /// The condition the step runs on, if any.
     pub(crate) when: Option<CondSpec>,
+    /// The handler that undoes this step, if any.
+    pub(crate) compensate: Option<Arc<str>>,
+    /// The number of this step's compensation step (derived).
+    pub(crate) undo: Option<u16>,
+    /// For a compensation step: the step it undoes (derived).
+    pub(crate) undoes: Option<u16>,
 }
 
 impl StepSpec {
@@ -1136,12 +1201,18 @@ impl StepSpec {
 pub(crate) struct Spec {
     pub(crate) name: Arc<str>,
     pub(crate) triggers: Vec<Pattern>,
+    /// The pipeline's steps (`..forward`), then one compensation step for
+    /// each step with a compensation, in step order. A compensation step
+    /// has no dependencies: it runs only when its run is ending (D-049).
     pub(crate) steps: Box<[StepSpec]>,
+    /// The number of the pipeline's own steps.
+    pub(crate) forward: usize,
+    pub(crate) compensate_on_cancel: bool,
 }
 
 /// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
-/// settings and format 2 (0.3.0) no conditions; both still decode, with the
-/// defaults.
+/// settings and format 2 (0.3.0) no conditions or compensations; both still
+/// decode, with the defaults.
 const SPEC_FORMAT: u8 = 3;
 
 impl Spec {
@@ -1151,6 +1222,7 @@ impl Spec {
         name: Arc<str>,
         triggers: Vec<Pattern>,
         mut steps: Vec<StepSpec>,
+        compensate_on_cancel: bool,
     ) -> Result<Self, Vec<String>> {
         let n = steps.len();
         let mut dependents: Vec<Vec<u16>> = vec![Vec::new(); n];
@@ -1182,10 +1254,36 @@ impl Spec {
         for (s, d) in steps.iter_mut().zip(dependents) {
             s.dependents = d.into();
         }
+        // The compensation steps, after the pipeline's own (at most 512
+        // steps in all, so the numbers fit in a u16).
+        for i in 0..n {
+            let Some(handler) = steps[i].compensate.clone() else {
+                continue;
+            };
+            let at = u16::try_from(steps.len()).unwrap_or(u16::MAX);
+            let i16 = u16::try_from(i).unwrap_or(u16::MAX);
+            steps[i].undo = Some(at);
+            let s = &steps[i];
+            steps.push(StepSpec {
+                name: s.name.clone(),
+                handler,
+                deps: Box::new([]),
+                dependents: Box::new([]),
+                input: Some(i16),
+                retry: s.retry,
+                watch: s.watch,
+                when: None,
+                compensate: None,
+                undo: None,
+                undoes: Some(i16),
+            });
+        }
         Ok(Self {
             name,
             triggers,
             steps: steps.into(),
+            forward: n,
+            compensate_on_cancel,
         })
     }
 
@@ -1215,8 +1313,8 @@ impl Spec {
         for t in &self.triggers {
             let _ = put_bytes(&mut out, t.as_str().as_bytes(), TOPIC_MAX, "");
         }
-        put_varint(&mut out, self.steps.len() as u64);
-        for s in self.steps.iter() {
+        put_varint(&mut out, self.forward as u64);
+        for s in &self.steps[..self.forward] {
             let _ = put_bytes(&mut out, s.name.as_bytes(), NAME_MAX, "");
             let _ = put_bytes(&mut out, s.handler.as_bytes(), NAME_MAX, "");
             put_varint(&mut out, s.deps.len() as u64);
@@ -1255,7 +1353,15 @@ impl Spec {
                     let _ = put_bytes(&mut out, name.as_bytes(), NAME_MAX, "");
                 }
             }
+            match &s.compensate {
+                None => out.push(0),
+                Some(h) => {
+                    out.push(1);
+                    let _ = put_bytes(&mut out, h.as_bytes(), NAME_MAX, "");
+                }
+            }
         }
+        out.push(u8::from(self.compensate_on_cancel));
         out
     }
 
@@ -1383,6 +1489,21 @@ impl Spec {
                     _ => return Err(bad("unknown condition kind")),
                 }
             };
+            let compensate = if format < 3 {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let h = r.str(NAME_MAX, "compensation name over its limit")?;
+                        if !name_ok(h) {
+                            return Err(bad("compensation name is not valid"));
+                        }
+                        Some(Arc::from(h))
+                    }
+                    _ => return Err(bad("unknown compensation kind")),
+                }
+            };
             steps.push(StepSpec {
                 name: sname.into(),
                 handler: handler.into(),
@@ -1396,14 +1517,26 @@ impl Spec {
                 },
                 watch,
                 when,
+                compensate,
+                undo: None,
+                undoes: None,
             });
         }
+        let compensate_on_cancel = if format < 3 {
+            false
+        } else {
+            match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(bad("unknown pipeline flags")),
+            }
+        };
         if !r.is_empty() {
             return Err(bad("bytes after the spec"));
         }
-        let spec = Self::assemble(name.into(), triggers, steps)
+        let spec = Self::assemble(name.into(), triggers, steps, compensate_on_cancel)
             .map_err(|_| bad("pipeline steps form a cycle"))?;
-        for (i, st) in spec.steps.iter().enumerate() {
+        for (i, st) in spec.steps[..spec.forward].iter().enumerate() {
             let i = u16::try_from(i).unwrap_or(u16::MAX);
             if st.reads().any(|src| !spec.is_ancestor(src, i)) {
                 return Err(bad("input or condition step does not come before"));
@@ -1639,6 +1772,55 @@ mod tests {
         })?;
         assert_eq!(back, plain);
         assert_eq!(Spec::fuzz_check(&old), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_compensations_become_hidden_steps_and_round_trip() -> Result<(), DefineError> {
+        let spec = resolve(
+            &Pipeline::new("p")
+                .on("x")
+                .compensate_on_cancel(true)
+                .step(Step::new("a").compensate("undo_a"))
+                .step(Step::new("b"))
+                .step(
+                    Step::new("c")
+                        .compensate("undo_c")
+                        .retries(Retry::attempts(7)),
+                ),
+        )?;
+        assert_eq!(spec.forward, 3);
+        assert_eq!(spec.steps.len(), 5);
+        assert_eq!(spec.steps[0].undo, Some(3));
+        assert_eq!(spec.steps[1].undo, None);
+        assert_eq!(spec.steps[2].undo, Some(4));
+        let c = &spec.steps[4];
+        assert_eq!(
+            (&*c.name, &*c.handler, c.undoes, c.input),
+            ("c", "undo_c", Some(2), Some(2))
+        );
+        assert!(c.deps.is_empty() && c.dependents.is_empty());
+        assert_eq!(c.retry.attempts, 7);
+        // Only the pipeline's own steps are encoded.
+        let bytes = spec.encode();
+        assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        assert!(spec.compensate_on_cancel);
+
+        let unknown = Pipeline::new("p")
+            .on("x")
+            .step(Step::new("a").compensate("nobody"));
+        assert!(matches!(
+            unknown.resolve(&Policy::new(), &|n| n != "nobody", &all),
+            Err(DefineError::UnknownHandler { name }) if name == "nobody"
+        ));
+        let bad = Pipeline::new("p")
+            .on("x")
+            .step(Step::new("a").compensate("no good"));
+        assert!(matches!(
+            resolve(&bad),
+            Err(DefineError::InvalidName { name }) if name == "no good"
+        ));
         Ok(())
     }
 

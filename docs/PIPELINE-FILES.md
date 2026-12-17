@@ -53,6 +53,7 @@ Pipeline::new("listing_published")
 | Key | Value | Meaning |
 |---|---|---|
 | `on` | a string or an array of strings | the topic patterns that start a run: a literal topic, `*` for one segment, a trailing `#` for one or more |
+| `compensate_on_cancel` | `true` or `false` | whether a cancelled run's completed steps are compensated before it ends (default `false`) |
 | `attempts`, `backoff`, `timeout`, `heartbeat_timeout`, `stall_timeout`, `max_replacements` | see [Policy keys](#policy-keys) | defaults for every step of this pipeline |
 
 ## Steps
@@ -66,6 +67,7 @@ Pipeline::new("listing_published")
 | `when` | string | a condition predicate registered with `Engine::condition` |
 | `when_header`, `when_output` | string | a condition on an event header, or on the output of a step that comes before |
 | `equals`, `not_equals` | string | what `when_header` or `when_output` compares with; with neither, the condition is that the header exists or the step completed |
+| `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
 | policy keys | see below | this step's own settings |
 
 A step has at most one condition. When it is false the step is skipped: it has no output, and the steps after it run as if it had completed.
@@ -79,6 +81,24 @@ equals = "gold"
 [[pipeline.welcome.step]]
 name = "survey"
 when = "is_new_customer"
+```
+
+A run that fails for good with completed steps to undo runs their `compensate` handlers, one at a time, the step completed last first. Each gets the step's output as its input and the step's idempotency key, under the step's own policy. The run then ends compensated, or in the dead-letter queue if a compensation fails for good (`docs/API.md`, Sagas).
+
+```toml
+[pipeline.order]
+on = "order.placed"
+compensate_on_cancel = true
+
+[[pipeline.order.step]]
+name = "reserve"
+run = "stock.reserve"
+compensate = "stock.release"
+
+[[pipeline.order.step]]
+name = "charge"
+run = "payments.charge"
+compensate = "payments.refund"
 ```
 
 ## Policy keys

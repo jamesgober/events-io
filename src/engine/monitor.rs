@@ -654,7 +654,7 @@ impl Inner {
             );
         let now = now_ms();
         let token = Token::from_u64(lease.token);
-        let (ticket, dead, pipeline, step) = {
+        let (ticket, dead, pipeline, step, ready) = {
             let mut sh = self.shard(&lease.run);
             let r = sh.live.get(&lease.run)?;
             let st = r.steps.get(usize::from(lease.step))?;
@@ -667,6 +667,7 @@ impl Inner {
                 return None;
             }
             let spec = &r.spec.steps[usize::from(lease.step)];
+            let compensation = r.is_compensation(lease.step);
             let fences = st.replacements().saturating_add(1);
             let zombies = self.mon.zombies.load(Ordering::Acquire);
             let why = if fences > spec.watch.replacements {
@@ -676,7 +677,12 @@ impl Inner {
                     .collect();
                 all.push(verdict.to_string());
                 Some(format!(
-                    "step {:?} is a poison task: its worker was replaced {} time{} ({})",
+                    "{} {:?} is a poison task: its worker was replaced {} time{} ({})",
+                    if compensation {
+                        "the compensation of step"
+                    } else {
+                        "step"
+                    },
                     &*spec.name,
                     fences,
                     if fences == 1 { "" } else { "s" },
@@ -709,7 +715,11 @@ impl Inner {
                 entries.push(Entry::RunFinished {
                     run: lease.run,
                     at_ms: now,
-                    end: RunEnd::DeadLettered,
+                    end: if compensation {
+                        RunEnd::CompensationFailed
+                    } else {
+                        RunEnd::DeadLettered
+                    },
                     reason: why,
                 });
             }
@@ -722,7 +732,13 @@ impl Inner {
                 let d = sh.apply(e);
                 self.count(d);
             }
-            (ticket, why.is_some(), pipeline, step)
+            // The step again, or, in an ending run, whatever comes next.
+            let ready: Vec<u16> = sh
+                .live
+                .get(&lease.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, why.is_some(), pipeline, step, ready)
         };
         push_recent(
             &self.mon.stuck,
@@ -778,7 +794,7 @@ impl Inner {
             // everything it records come after `TaskFenced` in the ledger,
             // so none of it is durable before the fence is; after a crash
             // the step is ready again either way.
-            self.dispatch(lease.run, &[lease.step]);
+            self.dispatch(lease.run, &ready);
         }
         if abandon {
             self.top_up();
@@ -1367,9 +1383,9 @@ impl Monitor {
         let sh = self.inner.shard(&id);
         let r = sh.find(&id)?;
         let status = match &r.end {
+            None if r.ending.is_some() => RunStatus::Compensating,
             None => RunStatus::Running,
-            Some(e) if e.kind == RunEnd::Completed => RunStatus::Completed,
-            Some(_) => RunStatus::DeadLettered,
+            Some(e) => RunStatus::of(e.kind),
         };
         let steps = r
             .steps
@@ -1377,6 +1393,7 @@ impl Monitor {
             .zip(r.spec.steps.iter())
             .map(|(s, spec)| StepDetail {
                 name: spec.name.to_string(),
+                compensation: spec.undoes.is_some(),
                 state: match s.state {
                     StepState::Waiting => StepStatus::Waiting,
                     StepState::Ready => StepStatus::Ready,
@@ -1422,6 +1439,7 @@ impl Monitor {
                 .end
                 .as_ref()
                 .map(|e| e.reason.to_string())
+                .or_else(|| r.ending.as_ref().map(|e| e.reason.to_string()))
                 .filter(|s| !s.is_empty()),
             steps,
         })
@@ -1645,6 +1663,26 @@ pub enum MonitorEvent {
         /// The worker it was taken from, if one held it.
         worker: Option<u32>,
     },
+    /// A run is ending: a step failed for good with completed steps to
+    /// compensate, or the run was cancelled. No step of it runs forward
+    /// any more.
+    Compensating {
+        /// The run.
+        run: RunId,
+        /// Its pipeline.
+        pipeline: String,
+        /// Why it is ending.
+        reason: String,
+    },
+    /// A step's compensation completed.
+    StepCompensated {
+        /// The run.
+        run: RunId,
+        /// Its pipeline.
+        pipeline: String,
+        /// The step that was undone.
+        step: String,
+    },
     /// A run finished.
     RunFinished {
         /// The run.
@@ -1688,10 +1726,30 @@ pub enum MonitorEvent {
 pub enum RunStatus {
     /// In flight.
     Running,
+    /// Ending: running its compensations, or sending its last follow-ups,
+    /// after a step failed for good or a cancel.
+    Compensating,
     /// Every step completed and every follow-up was sent.
     Completed,
-    /// In the dead-letter queue.
+    /// A step failed for good, and every completed step with a compensation
+    /// was compensated.
+    Compensated,
+    /// Cancelled ([`Engine::cancel`](crate::Engine::cancel)).
+    Cancelled,
+    /// In the dead-letter queue: a step, or a compensation, failed for good.
     DeadLettered,
+}
+
+impl RunStatus {
+    /// The status of a run that ended this way.
+    pub(crate) fn of(end: RunEnd) -> Self {
+        match end {
+            RunEnd::Completed => Self::Completed,
+            RunEnd::Compensated => Self::Compensated,
+            RunEnd::Cancelled => Self::Cancelled,
+            _ => Self::DeadLettered,
+        }
+    }
 }
 
 /// How a step of a run stands.
@@ -2141,9 +2199,11 @@ pub struct RunDetail {
     pub status: RunStatus,
     /// When it finished, if it did.
     pub ended_ms: Option<u64>,
-    /// Why it was dead-lettered, if it was.
+    /// Why it is ending or ended, if not by completing: the failure that
+    /// dead-lettered it or that it compensated for, or its cancel.
     pub reason: Option<String>,
-    /// Its steps, in definition order.
+    /// Its steps, in definition order, then the compensations of those
+    /// that have one ([`StepDetail::compensation`]).
     pub steps: Vec<StepDetail>,
 }
 
@@ -2153,6 +2213,10 @@ pub struct RunDetail {
 pub struct StepDetail {
     /// The step.
     pub name: String,
+    /// Whether this is the compensation of the step of that name. A run
+    /// lists its pipeline's steps, then the compensation of each step that
+    /// has one; a compensation stays `Waiting` unless its run compensates.
+    pub compensation: bool,
     /// How it stands.
     pub state: StepStatus,
     /// Attempts made in the current attempt series (a dead-letter replay

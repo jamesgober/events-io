@@ -43,9 +43,10 @@ use queue::{Queue, Timers};
 use wal_db::WalStore;
 
 use crate::{
-    core::{Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
+    core::{self, Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
-        DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError, ShutdownError,
+        CancelError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
+        ShutdownError,
     },
     id::{EventId, IdSource, IdempotencyKey, RunId},
     ledger::{
@@ -969,6 +970,38 @@ impl Engine {
         DeadLetters { engine: self }
     }
 
+    /// Cancels a run: no step of it starts any more, and the results of
+    /// the attempts in flight are refused (a checkpoint or sub-task in one
+    /// returns [`CtxError::Fenced`](crate::CtxError::Fenced)). If its pipeline compensates on cancel
+    /// ([`Pipeline::compensate_on_cancel`](crate::Pipeline::compensate_on_cancel)),
+    /// its completed steps' compensations run first. The run ends
+    /// [`RunStatus::Cancelled`] once they have run and its follow-ups are
+    /// sent. Cancelling a run that is already ending (compensating) changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::UnknownRun`], [`CancelError::Finished`] for a run
+    /// that finished or is in the dead-letter queue,
+    /// [`CancelError::ShuttingDown`], or [`CancelError::Ledger`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.on("a.b", |_| Ok(()))?;
+    /// let sent = engine.emit("a.b", b"")?;
+    /// engine.cancel(sent.runs[0])?;
+    /// engine.run_until_idle()?;
+    /// let run = engine.monitor().run(sent.runs[0]).ok_or("no run")?;
+    /// assert_eq!(run.status, events_io::RunStatus::Cancelled);
+    /// # Ok(()) }
+    /// ```
+    pub fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+        self.inner.cancel(run)
+    }
+
     /// The task monitor's view of this engine: a snapshot, one run in
     /// detail, the tasks in hand, and a push-based watch.
     ///
@@ -1684,7 +1717,7 @@ impl Inner {
                 event: event_id,
             });
         }
-        let mut finished = false;
+        let mut finish: Option<(RunEnd, Box<str>)> = None;
         if let Some(src) = source {
             let g = guards
                 .iter_mut()
@@ -1710,15 +1743,15 @@ impl Inner {
                 step: src.step,
                 index: src.index,
             });
-            finished = g
+            finish = g
                 .and_then(|g| g.live.get(&src.run))
-                .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
-            if finished {
+                .and_then(core::Run::end_on_last_follow_up);
+            if let Some((end, reason)) = &finish {
                 entries.push(Entry::RunFinished {
                     run: src.run,
                     at_ms: now,
-                    end: RunEnd::Completed,
-                    reason: "",
+                    end: *end,
+                    reason,
                 });
             }
         }
@@ -1757,7 +1790,7 @@ impl Inner {
         if let Some(src) = source
             && let Some((_, g)) = guards.iter_mut().find(|(i, _)| *i == shard_of(&src.run))
         {
-            for e in &entries[entries.len() - 1 - usize::from(finished)..] {
+            for e in &entries[entries.len() - 1 - usize::from(finish.is_some())..] {
                 let d = g.apply(e);
                 self.count(d);
             }
@@ -1786,13 +1819,13 @@ impl Inner {
                 pipeline: spec.1.name.to_string(),
             });
         }
-        if finished && let Some(src) = source {
-            self.publish_finished(src.run);
+        if let (Some((end, _)), Some(src)) = (&finish, source) {
+            self.publish_finished(src.run, RunStatus::of(*end));
         }
         for (run, steps) in ready {
             self.dispatch(run, &steps);
         }
-        if finished {
+        if finish.is_some() {
             self.maybe_compact();
         }
         Ok(Emitted {
@@ -1817,21 +1850,22 @@ impl Inner {
         if !pending {
             return Ok(out);
         }
+        // The last follow-up of a run with nothing else left ends it.
         let finished = sh
             .live
             .get(&src.run)
-            .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
+            .and_then(core::Run::end_on_last_follow_up);
         let mut entries = vec![Entry::OutboxDone {
             run: src.run,
             step: src.step,
             index: src.index,
         }];
-        if finished {
+        if let Some((end, reason)) = &finished {
             entries.push(Entry::RunFinished {
                 run: src.run,
                 at_ms: now_ms(),
-                end: RunEnd::Completed,
-                reason: "",
+                end: *end,
+                reason,
             });
         }
         let ticket = self.ledger.submit(&entries).map_err(EmitError::Ledger)?;
@@ -1841,14 +1875,14 @@ impl Inner {
         }
         drop(sh);
         self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
-        if finished {
-            self.publish_finished(src.run);
+        if let Some((end, _)) = finished {
+            self.publish_finished(src.run, RunStatus::of(end));
         }
         Ok(out)
     }
 
-    /// Tells the watchers a run completed (its last follow-up was sent).
-    fn publish_finished(&self, run: RunId) {
+    /// Tells the watchers a run finished (its last follow-up was sent).
+    fn publish_finished(&self, run: RunId, status: RunStatus) {
         self.publish(|| {
             let pipeline = self
                 .shard(&run)
@@ -1858,7 +1892,7 @@ impl Inner {
             MonitorEvent::RunFinished {
                 run,
                 pipeline,
-                status: RunStatus::Completed,
+                status,
             }
         });
     }
@@ -2001,6 +2035,9 @@ impl Inner {
                     })
                     .collect();
                 let st = &r.steps[usize::from(step)];
+                // A compensation carries the key of the step it undoes.
+                let key =
+                    IdempotencyKey::new(run, spec.steps[usize::from(step)].undoes.unwrap_or(step));
                 tasks.push(Task {
                     run,
                     step,
@@ -2010,7 +2047,7 @@ impl Inner {
                     spec,
                     input,
                     outputs,
-                    key: IdempotencyKey::new(run, step),
+                    key,
                     handler,
                     check,
                     resume: st.checkpoint.clone(),
@@ -2078,6 +2115,9 @@ impl Inner {
         drop(ctx);
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match outcome {
+            Ok(_) if task.spec.steps[usize::from(task.step)].undoes.is_some() => {
+                self.compensated(task, slot, micros);
+            }
             Ok((output, emits)) => self.complete(task, slot, output.as_deref(), &emits, micros),
             Err(e) => self.fail(task, slot, &e),
         }
@@ -2112,7 +2152,11 @@ impl Inner {
                 .unwrap_or_default();
             let Some(r) = sh.run(&task.run) else { return };
             let live = sh.live.contains_key(&task.run);
-            let finished = live && r.remaining == 1 && r.outbox_pending == 0 && emits.is_empty();
+            let finished = live
+                && r.ending.is_none()
+                && r.remaining == 1
+                && r.outbox_pending == 0
+                && emits.is_empty();
             let mut entries = vec![Entry::StepCompleted {
                 run: task.run,
                 step: task.step,
@@ -2177,6 +2221,85 @@ impl Inner {
         });
     }
 
+    /// Records a compensation's completion, if the task still holds its
+    /// step, with the run's end when nothing else is left to it. The next
+    /// compensation, if any, is dispatched once this is durable.
+    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) {
+        let now = now_ms();
+        let (ticket, ready, finished, failed_on) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.live.get(&task.run) else {
+                return;
+            };
+            let holds = r
+                .steps
+                .get(usize::from(task.step))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            let Some(ending) = r.ending.clone().filter(|_| holds) else {
+                return;
+            };
+            // Compensations run one at a time, with no step of the pipeline
+            // running: this one is the last thing the run waits for if it
+            // is the last compensation and no follow-up is pending.
+            let last = r.compensations_left() == 1 && r.outbox_pending == 0;
+            let failed_on = sh
+                .run_mut(&task.run)
+                .and_then(|r| r.step_mut(task.step))
+                .map(|s| std::mem::take(&mut s.failed_on))
+                .unwrap_or_default();
+            let mut entries = vec![Entry::CompensationDone {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+            }];
+            if last {
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: ending.end,
+                    reason: &ending.reason,
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, last.then_some(ending.end), failed_on)
+        };
+        self.mon
+            .record_latency(shard_of(&task.run), &task.spec, task.step, micros);
+        self.note_success(slot, &failed_on);
+        self.publish(|| MonitorEvent::StepCompensated {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+        });
+        if let Some(end) = finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::of(end),
+            });
+        }
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready,
+            outbox: false,
+            retry: None,
+            compact: finished.is_some(),
+        });
+    }
+
     /// Records that a step's condition was false, if the task still holds
     /// its step. A skipped step satisfies the steps after it.
     fn skip(&self, task: &Task) {
@@ -2193,7 +2316,7 @@ impl Inner {
             if !holds {
                 return;
             }
-            let finished = r.remaining == 1 && r.outbox_pending == 0;
+            let finished = r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
             let mut entries = vec![Entry::StepSkipped {
                 run: task.run,
                 step: task.step,
@@ -2242,10 +2365,19 @@ impl Inner {
         });
     }
 
-    /// Records a failure: a retry at a later time, or a dead-lettered run.
+    /// Records a failure: a retry at a later time, or, for good, the run's
+    /// compensation (when a completed step has one), its dead letter, or,
+    /// in a run already ending, nothing more.
     fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
+        /// What a failure for good does to its run.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Then {
+            Nothing,
+            Compensate,
+            Dead(RunEnd),
+        }
         let now = now_ms();
-        let (ticket, retry_at, dead_now, attempt) = {
+        let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
             let Some(r) = sh.run(&task.run) else { return };
             let Some(st) = r.steps.get(usize::from(task.step)) else {
@@ -2255,10 +2387,16 @@ impl Inner {
                 return;
             }
             let live = sh.live.contains_key(&task.run);
+            let compensation = r.is_compensation(task.step);
+            // A step of an ending run is not tried again (its compensations
+            // are waiting for it); a compensation is, under its policy.
+            let ending = r.ending.is_some() && !compensation;
             let spec = &r.spec.steps[usize::from(task.step)];
             let attempt = st.attempt();
-            let permanent =
-                err.kind == ErrorKind::Permanent || attempt >= spec.retry.attempts || !live;
+            let permanent = err.kind == ErrorKind::Permanent
+                || attempt >= spec.retry.attempts
+                || !live
+                || ending;
             let retry_at = if permanent {
                 None
             } else {
@@ -2271,7 +2409,26 @@ impl Inner {
                 };
                 Some(now.saturating_add(wait))
             };
-            let why;
+            let then = if !permanent || !live || ending {
+                Then::Nothing
+            } else if compensation {
+                Then::Dead(RunEnd::CompensationFailed)
+            } else if r.has_compensations() {
+                Then::Compensate
+            } else {
+                Then::Dead(RunEnd::DeadLettered)
+            };
+            let why = format!(
+                "{} {:?} failed after {attempt} attempt{}: {}",
+                if compensation {
+                    "the compensation of step"
+                } else {
+                    "step"
+                },
+                &*spec.name,
+                if attempt == 1 { "" } else { "s" },
+                err.reason()
+            );
             let mut entries = vec![Entry::StepFailed {
                 run: task.run,
                 step: task.step,
@@ -2280,20 +2437,20 @@ impl Inner {
                 reason: err.reason(),
                 retry_at_ms: retry_at,
             }];
-            let dead_now = permanent && live;
-            if dead_now {
-                why = format!(
-                    "step {:?} failed after {attempt} attempt{}: {}",
-                    &*spec.name,
-                    if attempt == 1 { "" } else { "s" },
-                    err.reason()
-                );
-                entries.push(Entry::RunFinished {
+            match then {
+                Then::Nothing => {}
+                Then::Compensate => entries.push(Entry::Compensating {
                     run: task.run,
                     at_ms: now,
-                    end: RunEnd::DeadLettered,
+                    end: RunEnd::Compensated,
                     reason: &why,
-                });
+                }),
+                Then::Dead(end) => entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end,
+                    reason: &why,
+                }),
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
                 return;
@@ -2307,7 +2464,15 @@ impl Inner {
             {
                 s.failed_on.push(slot.id);
             }
-            (ticket, retry_at, dead_now, attempt)
+            // In an ending run, the failure may let the next compensation
+            // start.
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .filter(|r| r.ending.is_some())
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, retry_at, then, attempt, ready)
         };
         slot.failed.fetch_add(1, Ordering::Relaxed);
         self.publish(|| MonitorEvent::StepFailed {
@@ -2318,20 +2483,30 @@ impl Inner {
             reason: err.reason().to_owned(),
             retry_at_ms: retry_at,
         });
-        if dead_now {
-            self.publish(|| MonitorEvent::RunFinished {
+        match then {
+            Then::Nothing => {}
+            Then::Compensate => self.publish(|| MonitorEvent::Compensating {
                 run: task.run,
                 pipeline: task.spec.name.to_string(),
-                status: RunStatus::DeadLettered,
-            });
+                reason: format!(
+                    "step {:?} failed: {}",
+                    &*task.spec.steps[usize::from(task.step)].name,
+                    err.reason()
+                ),
+            }),
+            Then::Dead(end) => self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::of(end),
+            }),
         }
         self.after(Act {
             ticket,
             run: task.run,
-            ready: Vec::new(),
+            ready,
             outbox: false,
             retry: retry_at.map(|at| (at, task.step)),
-            compact: dead_now,
+            compact: matches!(then, Then::Dead(_)),
         });
     }
 
@@ -2387,6 +2562,78 @@ impl Inner {
         }
     }
 
+    // ------------------------------------------------------------ cancel
+
+    fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+        if !self.running() {
+            return Err(CancelError::ShuttingDown);
+        }
+        let reason = "cancelled";
+        let (ticket, ready, finished, pipeline) = {
+            let mut sh = self.shard(&run);
+            let Some(r) = sh.live.get(&run) else {
+                return Err(if sh.find(&run).is_some() {
+                    CancelError::Finished { run }
+                } else {
+                    CancelError::UnknownRun { run }
+                });
+            };
+            if r.ending.is_some() {
+                return Ok(());
+            }
+            let pipeline = r.spec.name.to_string();
+            let now = now_ms();
+            // With nothing to compensate and no follow-up to send, the run
+            // ends now; otherwise it ends once they are done.
+            let compensate = r.spec.compensate_on_cancel && r.has_compensations();
+            let finished = !compensate && r.outbox_pending == 0;
+            let entry = if finished {
+                Entry::RunFinished {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Cancelled,
+                    reason,
+                }
+            } else {
+                Entry::Compensating {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Cancelled,
+                    reason,
+                }
+            };
+            let ticket = self
+                .ledger
+                .submit(std::slice::from_ref(&entry))
+                .map_err(CancelError::Ledger)?;
+            let d = sh.apply(&entry);
+            self.count(d);
+            let ready: Vec<u16> = sh
+                .live
+                .get(&run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished, pipeline)
+        };
+        self.ledger.wait(ticket).map_err(CancelError::Ledger)?;
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run,
+                pipeline: pipeline.clone(),
+                status: RunStatus::Cancelled,
+            });
+            self.maybe_compact();
+        } else {
+            self.publish(|| MonitorEvent::Compensating {
+                run,
+                pipeline: pipeline.clone(),
+                reason: reason.to_owned(),
+            });
+            self.dispatch(run, &ready);
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ dead letters
 
     fn dead_list(&self) -> Vec<DeadLetter> {
@@ -2394,11 +2641,24 @@ impl Inner {
         for sh in self.shards.iter() {
             let sh = lock(sh);
             for r in sh.dead.values() {
-                let failed = r
+                // The step whose failure put it here: a compensation's comes
+                // after the step failure that started the compensating.
+                let compensation = r
+                    .end
+                    .as_ref()
+                    .is_some_and(|e| e.kind == RunEnd::CompensationFailed);
+                let mut failed_steps = r
                     .steps
                     .iter()
-                    .position(|s| s.state == StepState::Failed)
-                    .unwrap_or(0);
+                    .enumerate()
+                    .filter(|(_, s)| s.state == StepState::Failed)
+                    .map(|(i, _)| i);
+                let failed = if compensation {
+                    failed_steps.next_back()
+                } else {
+                    failed_steps.next()
+                }
+                .unwrap_or(0);
                 let st = &r.steps[failed];
                 let end = r.end.as_ref();
                 out.push(DeadLetter {

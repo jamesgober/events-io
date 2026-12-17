@@ -2,7 +2,9 @@
 //! that crosses every step boundary the engine has (emit, dispatch,
 //! completion, retry, dead letter, replay, discard, follow-up through the
 //! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, a condition that
-//! skips a step, compaction, shutdown), with the outage kit's in-process
+//! skips a step, a failure that compensates, a cancel that compensates,
+//! compaction with a run compensating, shutdown), with the outage kit's
+//! in-process
 //! disk, and a second cut during the recovery the check does. Run with
 //! `RUSTFLAGS="--cfg outage" cargo test --lib crash`.
 //!
@@ -20,6 +22,10 @@
 //!   resumes from its last acknowledged checkpoint or a later one;
 //! - a step with a condition runs exactly when its condition holds, and a
 //!   skipped one never runs;
+//! - a run that fails for good has every completed step compensated, and
+//!   an acknowledged compensation never runs again;
+//! - after an acknowledged cancel no step of the run runs forward, and its
+//!   completed steps are compensated;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -66,11 +72,16 @@ enum Ack {
     /// This order run was accepted; its gift step must run exactly when
     /// this says (its condition holds), and never otherwise.
     Gift(RunId, bool),
+    /// This pay run was cancelled after its hold step.
+    Cancelled(RunId),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
 const FLAKY: &[&str] = &["run"];
 const MIGRATE: &[&str] = &["copya", "copyb", "migrate"];
+/// A pay run: its last step always fails, so both completed steps are
+/// compensated.
+const PAY: &[&str] = &["hold", "debit", "release", "refund"];
 
 /// What a handler acknowledged itself: its sub-tasks and checkpoints, each
 /// returned only once durable.
@@ -137,7 +148,7 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
             if name == "flaky" && ctx.attempt() == 1 {
                 return Err(StepError::retry("first attempt fails"));
             }
-            if name == "bad" {
+            if name == "bad" || name == "decline" {
                 return Err(StepError::permanent("always fails"));
             }
             let step = match name {
@@ -152,9 +163,21 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
         }
     };
     let err = |e: crate::DefineError| e.to_string();
-    for name in ["reserve", "charge", "ship", "gift"] {
+    for name in [
+        "reserve", "charge", "ship", "gift", "hold", "debit", "release", "refund", "decline",
+    ] {
         engine.handler(name, record(name, log)).map_err(err)?;
     }
+    engine
+        .pipeline(
+            Pipeline::new("pay")
+                .on("pay.placed")
+                .compensate_on_cancel(true)
+                .step(Step::new("hold").run("hold").compensate("release"))
+                .step(Step::new("debit").run("debit").compensate("refund"))
+                .step(Step::new("confirm").run("decline")),
+        )
+        .map_err(err)?;
     engine
         .condition("first_order", |c| c.payload() == [1])
         .map_err(err)?;
@@ -284,6 +307,24 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .map(|_| engine.emit("job.bad", b"").map(|em| em.runs[0]))
         .collect::<Result<_, _>>()
         .map_err(e)?;
+    let em = engine.emit("pay.placed", &[1]).map_err(e)?;
+    acks.push(Ack::Run(em.runs[0], PAY));
+    engine.run_until_idle().map_err(|x| x.to_string())?;
+    ack_done(&log, &hacks, &mut seen, acks);
+
+    // A cancel after the first step: its compensation is pending through a
+    // compaction.
+    let pay = engine.emit("pay.placed", &[2]).map_err(e)?.runs[0];
+    if let Some(task) = engine.inner().queue.try_pop() {
+        engine.inner().run_inline(&task);
+    }
+    if engine.inner().ledger.failure().is_some() {
+        return Err("the ledger failed".into());
+    }
+    ack_done(&log, &hacks, &mut seen, acks);
+    engine.cancel(pay).map_err(|x| x.to_string())?;
+    acks.push(Ack::Cancelled(pay));
+    engine.inner().compact().map_err(|x| x.to_string())?;
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
 
@@ -405,6 +446,14 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             Ack::Subtask(name, run) if count.contains_key(&(*name, *run)) => {
                 return Err(format!(
                     "sub-task {name} of run {run} ran again after it was acknowledged"
+                ));
+            }
+            Ack::Cancelled(run) if has("debit", *run) || has("confirm", *run) => {
+                return Err(format!("pay run {run} ran a step forward after its cancel"));
+            }
+            Ack::Cancelled(run) if has("hold", *run) && !has("release", *run) => {
+                return Err(format!(
+                    "pay run {run} was cancelled after its hold, which was never released"
                 ));
             }
             Ack::Gift(run, want) if has("gift", *run) != *want => {

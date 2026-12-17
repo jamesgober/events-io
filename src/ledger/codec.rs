@@ -329,15 +329,28 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             out.push(end.code());
             put_bytes(out, reason.as_bytes(), REASON_MAX, "finish reason too long")?;
         }
-        Entry::Compensating { run, at_ms } => {
+        Entry::Compensating {
+            run,
+            at_ms,
+            end,
+            reason,
+        } => {
             out.push(TAG_COMPENSATING);
             put_run(out, *run);
             put_varint(out, *at_ms);
+            out.push(end.code());
+            put_bytes(out, reason.as_bytes(), REASON_MAX, "finish reason too long")?;
         }
-        Entry::CompensationDone { run, step, token } => {
+        Entry::CompensationDone {
+            run,
+            step,
+            token,
+            at_ms,
+        } => {
             out.push(TAG_COMPENSATION_DONE);
             put_step(out, *run, *step);
             put_varint(out, token.get());
+            put_varint(out, *at_ms);
         }
         Entry::DeadLetterReplayed { run, new_run } => {
             out.push(TAG_DEAD_LETTER_REPLAYED);
@@ -703,14 +716,25 @@ impl<'a> Decoder<'a> {
                     reason,
                 }
             }
-            TAG_COMPENSATING => Entry::Compensating {
-                run: r.run()?,
-                at_ms: r.varint()?,
-            },
+            TAG_COMPENSATING => {
+                let run = r.run()?;
+                let at_ms = r.varint()?;
+                let Some(end) = RunEnd::from_code(r.u8()?) else {
+                    return r.err("unknown run end");
+                };
+                let reason = r.str(REASON_MAX, "finish reason too long")?;
+                Entry::Compensating {
+                    run,
+                    at_ms,
+                    end,
+                    reason,
+                }
+            }
             TAG_COMPENSATION_DONE => Entry::CompensationDone {
                 run: r.run()?,
                 step: r.u16()?,
                 token: r.token()?,
+                at_ms: r.varint()?,
             },
             TAG_DEAD_LETTER_REPLAYED => Entry::DeadLetterReplayed {
                 run: r.run()?,
@@ -970,11 +994,21 @@ pub(crate) mod tests {
                     reason,
                 }
             }),
-            (run(), any::<u64>()).prop_map(|(run, at_ms)| Entry::Compensating { run, at_ms }),
-            (run(), any::<u16>(), token()).prop_map(|(run, step, token)| Entry::CompensationDone {
-                run,
-                step,
-                token
+            (run(), any::<u64>(), 1u8..=7, name()).prop_map(|(run, at_ms, e, reason)| {
+                Entry::Compensating {
+                    run,
+                    at_ms,
+                    end: RunEnd::from_code(e).unwrap_or(RunEnd::Compensated),
+                    reason,
+                }
+            }),
+            (run(), any::<u16>(), token(), any::<u64>()).prop_map(|(run, step, token, at_ms)| {
+                Entry::CompensationDone {
+                    run,
+                    step,
+                    token,
+                    at_ms,
+                }
             }),
             (run(), run()).prop_map(|(run, new_run)| Entry::DeadLetterReplayed { run, new_run }),
             (run(), name()).prop_map(|(run, actor)| Entry::DeadLetterDiscarded { run, actor }),

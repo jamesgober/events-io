@@ -13,6 +13,12 @@
 //! dead-letter queue and which finish, and what each dedupe key answers. At
 //! the end the engine, run to idle, must agree with it.
 //!
+//! The "saga" pipeline compensates: every step has a compensation, which
+//! may fail once or for good (by the payload). Runs may be cancelled. At the
+//! end every compensated or cancelled saga run has undone exactly the steps
+//! it completed, the last one first, each once; a dead-lettered one has
+//! undone a prefix of them.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -24,7 +30,7 @@ use std::{
 use proptest::prelude::*;
 use wal_db::WalStore;
 
-use super::{Engine, Policy, StepError, Verdict};
+use super::{Engine, Policy, RunStatus, StepError, Verdict};
 use crate::{
     core::StepState,
     id::RunId,
@@ -93,6 +99,8 @@ enum Op {
     Reopen,
     Replay(u8),
     Discard(u8),
+    /// Cancels one of the live runs.
+    Cancel(u8),
     /// The monitor takes the next queued task away; the stale task then
     /// runs anyway, and must change nothing.
     Fence(u8),
@@ -100,7 +108,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..4, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..5, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -109,10 +117,11 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<u8>().prop_map(Op::Replay),
         1 => any::<u8>().prop_map(Op::Discard),
         2 => any::<u8>().prop_map(Op::Fence),
+        1 => any::<u8>().prop_map(Op::Cancel),
     ]
 }
 
-const TOPICS: [&str; 4] = ["t.dag", "t.one", "f.x", "none"];
+const TOPICS: [&str; 5] = ["t.dag", "t.one", "f.x", "none", "t.saga"];
 
 /// What the handlers saw, across restarts.
 #[derive(Default)]
@@ -125,6 +134,10 @@ struct Seen {
     checkpoints: HashMap<(RunId, String), Vec<u8>>,
     /// Attempts that resumed from anything else.
     wrong_resume: Vec<String>,
+    /// The steps of each run in the order they completed.
+    completed: HashMap<RunId, Vec<String>>,
+    /// The steps of each run in the order they were undone.
+    undone: HashMap<RunId, Vec<String>>,
 }
 
 type Done = Arc<Mutex<Seen>>;
@@ -199,11 +212,30 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 _ => {}
             }
             ctx.set_output(&input)?;
-            *d.lock()
-                .map_err(|_| StepError::permanent("poisoned"))?
-                .done
-                .entry(at)
-                .or_default() += 1;
+            let mut seen = d.lock().map_err(|_| StepError::permanent("poisoned"))?;
+            *seen.done.entry(at.clone()).or_default() += 1;
+            seen.completed.entry(at.0).or_default().push(at.1);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    let d = Arc::clone(done);
+    engine
+        .handler("u", move |ctx| {
+            let input = ctx.input().to_vec();
+            // A compensation's checkpoint is refused once it is fenced.
+            ctx.checkpoint(&[1])?;
+            match undo_plan(&input) {
+                UNDO_NEVER => return Err(StepError::permanent("cannot undo")),
+                UNDO_ONCE if ctx.attempt() == 1 => return Err(StepError::retry("once")),
+                _ => {}
+            }
+            let mut seen = d.lock().map_err(|_| StepError::permanent("poisoned"))?;
+            let at = (ctx.run_id(), format!("undo {}", ctx.step()));
+            *seen.done.entry(at).or_default() += 1;
+            seen.undone
+                .entry(ctx.run_id())
+                .or_default()
+                .push(ctx.step().to_owned());
             Ok(())
         })
         .map_err(|e| e.to_string())?;
@@ -241,7 +273,26 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .step(Step::new("a").run("h")),
         )
         .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("saga")
+                .on("t.saga")
+                .compensate_on_cancel(true)
+                .step(Step::new("a").run("h").compensate("u"))
+                .step(Step::new("b").run("h").compensate("u"))
+                .step(Step::new("c").run("h").compensate("u")),
+        )
+        .map_err(err)?;
     Ok(engine)
+}
+
+const UNDO_ONCE: u8 = 1;
+const UNDO_NEVER: u8 = 3;
+
+/// The compensation's plan for a payload: fail once, fail for good, or
+/// succeed.
+fn undo_plan(input: &[u8]) -> u8 {
+    input.last().copied().unwrap_or(0) % 7
 }
 
 /// What a recovered engine must agree on.
@@ -288,10 +339,14 @@ fn summary(engine: &Engine) -> Summary {
             runs.insert(
                 r.id,
                 format!(
-                    "{}@{} dead={dead} end={:?} {:?}",
+                    "{}@{} dead={dead} end={:?} ending={:?} order={:?} {:?}",
                     r.spec.name,
                     r.version,
                     r.end.as_ref().map(|e| (e.kind, e.reason.to_string())),
+                    r.ending
+                        .as_ref()
+                        .map(|e| (e.at_ms, e.end, e.reason.to_string())),
+                    r.done_order,
                     steps
                 ),
             );
@@ -343,6 +398,16 @@ fn plan(input: &[u8], index: usize) -> u8 {
 /// within two attempts. In "dag" every step's input is the payload (b reads
 /// a's output, which is a's input).
 fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
+    if pipeline == "saga" {
+        // An ordered pipeline: the first step that fails for good stops it.
+        // With a completed step before it, the run compensates, and ends
+        // dead only if a compensation fails for good.
+        return match (0..3).find(|i| plan(payload, *i) == 2) {
+            None => false,
+            Some(0) => true,
+            Some(_) => undo_plan(payload) == UNDO_NEVER,
+        };
+    }
     let steps = if pipeline == "dag" { 4 } else { 1 };
     // Step c of "dag" (index 2) is skipped unless its condition holds, and
     // a skipped step cannot fail.
@@ -360,6 +425,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
     match topic {
         "t.dag" => &["dag", "one"],
         "t.one" => &["one"],
+        "t.saga" => &["one", "saga"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -375,6 +441,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut expect: BTreeMap<RunId, bool> = BTreeMap::new();
     let mut keys: HashMap<u8, Vec<RunId>> = HashMap::new();
     let mut discarded: Vec<RunId> = Vec::new();
+    let mut sagas: Vec<RunId> = Vec::new();
     for op in ops {
         match op {
             Op::Emit {
@@ -400,6 +467,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                         prop_assert_eq!(em.runs.len(), names.len());
                         for (run, name) in em.runs.iter().zip(names) {
                             expect.insert(*run, ends_dead(name, payload));
+                            if *name == "saga" {
+                                sagas.push(*run);
+                            }
                         }
                         if let Some(k) = key {
                             keys.insert(*k, em.runs.clone());
@@ -437,6 +507,25 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     inner.run_inline(&task);
                 }
             }
+            Op::Cancel(i) => {
+                let mut live: Vec<RunId> = engine
+                    .inner()
+                    .shards
+                    .iter()
+                    .flat_map(|sh| {
+                        let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
+                        sh.live.keys().copied().collect::<Vec<_>>()
+                    })
+                    .collect();
+                live.sort();
+                if !live.is_empty() {
+                    let run = live[usize::from(*i) % live.len()];
+                    engine.cancel(run).map_err(|e| fail(e.to_string()))?;
+                    // Its end now depends on how far it got; the
+                    // compensation check below still holds for it.
+                    expect.remove(&run);
+                }
+            }
             Op::Replay(i) | Op::Discard(i) => {
                 let dead = engine.dead_letters().list();
                 if !dead.is_empty() {
@@ -465,6 +554,31 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             prop_assert!(!is_dead, "discarded run {} is back", run);
         } else {
             prop_assert_eq!(is_dead, *must_die, "run {} ends dead = {}", run, is_dead);
+        }
+    }
+    // Compensation: the completed steps, the last one first, each once.
+    let seen = done.lock().unwrap_or_else(PoisonError::into_inner);
+    for run in &sagas {
+        let undone = seen.undone.get(run).cloned().unwrap_or_default();
+        let mut want = seen.completed.get(run).cloned().unwrap_or_default();
+        want.reverse();
+        let Some(d) = engine.monitor().run(*run) else {
+            // Discarded, or past the history kept.
+            continue;
+        };
+        match d.status {
+            RunStatus::Completed => prop_assert!(undone.is_empty(), "{} undid {:?}", run, undone),
+            RunStatus::Compensated | RunStatus::Cancelled => {
+                prop_assert_eq!(&undone, &want, "run {} undid the wrong steps", run);
+            }
+            RunStatus::DeadLettered => prop_assert!(
+                want.starts_with(&undone),
+                "run {} undid {:?}, not a prefix of {:?}",
+                run,
+                undone,
+                want
+            ),
+            other => prop_assert!(false, "run {} left {:?}", run, other),
         }
     }
     Ok(())

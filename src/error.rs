@@ -587,6 +587,8 @@ pub enum CtxError {
         /// What went wrong.
         reason: String,
     },
+    /// A compensation cannot send follow-up events: its run is ending.
+    InCompensation,
 }
 
 impl fmt::Display for CtxError {
@@ -605,6 +607,9 @@ impl fmt::Display for CtxError {
                 "the task monitor took this task away; another worker runs the step now",
             ),
             Self::Ledger { reason } => write!(f, "the ledger could not record it: {reason}"),
+            Self::InCompensation => {
+                f.write_str("a compensation cannot send follow-up events: its run is ending")
+            }
         }
     }
 }
@@ -656,6 +661,58 @@ impl fmt::Display for DeadLetterError {
 }
 
 impl std::error::Error for DeadLetterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// A cancel was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{CancelError, RunId};
+/// let e = CancelError::Finished { run: RunId::from_bytes([0; 16]) };
+/// assert!(e.to_string().contains("finished"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CancelError {
+    /// The engine does not know this run.
+    UnknownRun {
+        /// The run.
+        run: crate::RunId,
+    },
+    /// The run has finished, or is in the dead-letter queue (discard it
+    /// there instead).
+    Finished {
+        /// The run.
+        run: crate::RunId,
+    },
+    /// The engine is shutting down.
+    ShuttingDown,
+    /// The cancel could not be recorded.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownRun { run } => write!(f, "run {run} is not known to this engine"),
+            Self::Finished { run } => write!(
+                f,
+                "run {run} has finished or is in the dead-letter queue; it cannot be cancelled"
+            ),
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Ledger(e) => write!(f, "the cancel could not be recorded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CancelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),

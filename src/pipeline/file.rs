@@ -556,6 +556,13 @@ fn strings(p: &Pair) -> Result<Vec<String>, FileError> {
     }
 }
 
+fn boolean(p: &Pair) -> Result<bool, FileError> {
+    match p.value {
+        Value::Bool(b) => Ok(b),
+        _ => Err(invalid(p, "must be true or false")),
+    }
+}
+
 fn integer(p: &Pair, min: i64, max: i64) -> Result<i64, FileError> {
     match p.value {
         Value::Int(n) if (min..=max).contains(&n) => Ok(n),
@@ -672,7 +679,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
         })
     };
     let mut steps: Vec<(usize, Step)> = Vec::new();
-    let mut tables: Vec<(usize, Vec<String>, Policy)> = Vec::new();
+    let mut tables: Vec<(usize, Vec<String>, Policy, bool)> = Vec::new();
     for s in &sections {
         let path: Vec<&str> = s.path.iter().map(String::as_str).collect();
         match (path.as_slice(), s.array) {
@@ -686,14 +693,16 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
                 let at = slot(name);
                 let mut triggers = Vec::new();
                 let mut keys = PolicyKeys::default();
+                let mut on_cancel = false;
                 for p in &s.pairs {
                     match p.key.as_str() {
                         "on" => triggers = strings(p)?,
+                        "compensate_on_cancel" => on_cancel = boolean(p)?,
                         _ if keys.take(p)? => {}
                         _ => return Err(unknown(p)),
                     }
                 }
-                tables.push((at, triggers, keys.build()));
+                tables.push((at, triggers, keys.build(), on_cancel));
             }
             (["pipeline", name, "step"], true) => {
                 check_name(name, s.at)?;
@@ -719,10 +728,11 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
             }
         }
     }
-    for (at, triggers, policy) in tables {
+    for (at, triggers, policy, on_cancel) in tables {
         let p = &mut pipelines[at];
         p.triggers = triggers;
         p.policy = policy;
+        p.compensate_on_cancel = on_cancel;
     }
     for (at, step) in steps {
         pipelines[at].steps.push(step);
@@ -736,6 +746,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut handler = None;
     let mut after = Vec::new();
     let mut input = None;
+    let mut compensate = None;
     let mut keys = PolicyKeys::default();
     // The condition: `when` names a predicate; `when_header` or
     // `when_output` names what to test, with `equals` or `not_equals` (or
@@ -785,6 +796,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "run" => handler = Some(string(p)?.to_owned()),
             "after" => after = strings(p)?,
             "input" => input = Some(string(p)?.to_owned()),
+            "compensate" => compensate = Some(string(p)?.to_owned()),
             _ if keys.take(p)? => {}
             _ => return Err(unknown(p)),
         }
@@ -826,6 +838,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     step.handler = handler;
     step.after = after;
     step.input = input;
+    step.compensate = compensate;
     step.policy = keys.build();
     Ok(step)
 }
@@ -945,10 +958,12 @@ mod tests {
 [pipeline.listing_published]
 on = "listing.published"
 timeout = "10m"
+compensate_on_cancel = true
 
 [[pipeline.listing_published.step]]
 name = "thumbnails"
 run = "media.thumbnails"
+compensate = "media.delete_thumbnails"
 timeout = "2m"
 attempts = 5
 backoff = "1s..10m"
@@ -967,9 +982,11 @@ max_replacements = 2
         let built = Pipeline::new("listing_published")
             .on("listing.published")
             .policy(Policy::new().timeout(Duration::from_secs(600)))
+            .compensate_on_cancel(true)
             .step(
                 Step::new("thumbnails")
                     .run("media.thumbnails")
+                    .compensate("media.delete_thumbnails")
                     .timeout(Duration::from_secs(120))
                     .retries(
                         Retry::attempts(5)
@@ -1126,6 +1143,14 @@ on = "a\u0062\U00000063\t\"\\"
                 "not a duration",
             ),
             ("[pipeline.p]\ntimeout = \"10 s\"\n", "not a duration"),
+            (
+                "[pipeline.p]\ncompensate_on_cancel = \"yes\"\n",
+                "must be true or false",
+            ),
+            (
+                "[[pipeline.p.step]]\nname = \"a\"\ncompensate = 1\n",
+                "must be a string",
+            ),
             ("[node]\nmode = \"remote\"\n", "arrives in 0.6.0"),
             ("[node]\nmode = \"cluster\"\n", "\"single\" or \"remote\""),
             (

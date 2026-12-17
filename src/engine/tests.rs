@@ -926,3 +926,314 @@ fn test_a_skip_survives_a_restart_a_compaction_and_a_dead_letter_replay() -> R {
     assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }
+
+/// The compensation handlers named, recording (step, input, key step) and
+/// whether a follow-up was refused; each fails while its flag in `fail` is
+/// set.
+type Undone = Arc<Mutex<Vec<(String, Vec<u8>, u16, bool)>>>;
+
+fn undoers(
+    engine: &Engine,
+    names: &[&str],
+    fail: &Arc<Mutex<Vec<String>>>,
+) -> Result<Undone, DefineError> {
+    let undone: Undone = Arc::new(Mutex::new(Vec::new()));
+    for name in names {
+        let u = Arc::clone(&undone);
+        let f = Arc::clone(fail);
+        let me = (*name).to_owned();
+        engine.handler(name, move |ctx| {
+            if f.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .contains(&me)
+            {
+                return Err(StepError::permanent("cannot undo now"));
+            }
+            let refused = matches!(ctx.emit("x.undone", b""), Err(CtxError::InCompensation));
+            u.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push((
+                    ctx.step().to_owned(),
+                    ctx.input().to_vec(),
+                    ctx.idempotency_key().step(),
+                    refused,
+                ));
+            Ok(())
+        })?;
+    }
+    Ok(undone)
+}
+
+fn undone_steps(u: &Undone) -> Vec<String> {
+    u.lock()
+        .map(|v| v.iter().map(|x| x.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn status(engine: &Engine, run: RunId) -> Option<RunStatus> {
+    engine.monitor().run(run).map(|d| d.status)
+}
+
+#[test]
+fn test_a_failed_run_compensates_its_completed_steps_in_reverse_order() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["a", "b", "c"])?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_a", "undo_c"], &fail)?;
+    engine.handler("d", |_| Err(StepError::permanent("card declined")))?;
+    engine.pipeline(
+        Pipeline::new("order")
+            .on("order.placed")
+            .step(Step::new("a").compensate("undo_a"))
+            .step(Step::new("b"))
+            .step(Step::new("c").compensate("undo_c"))
+            .step(Step::new("d")),
+    )?;
+    let run = engine.emit("order.placed", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a", "b", "c"]);
+    let u = undone.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        u,
+        [
+            ("c".to_owned(), b"out-c".to_vec(), 2, true),
+            ("a".to_owned(), b"out-a".to_vec(), 0, true),
+        ],
+        "the step completed last is undone first, with its output and key"
+    );
+    let d = engine.monitor().run(run).ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Compensated);
+    let reason = d.reason.clone().unwrap_or_default();
+    assert!(reason.contains("card declined"), "{reason}");
+    let comps: Vec<(&str, StepStatus)> = d
+        .steps
+        .iter()
+        .filter(|s| s.compensation)
+        .map(|s| (s.name.as_str(), s.state))
+        .collect();
+    assert_eq!(comps, [("a", StepStatus::Done), ("c", StepStatus::Done)]);
+    assert!(engine.dead_letters().list().is_empty());
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_failure_with_nothing_to_compensate_still_dead_letters() -> R {
+    let engine = inline()?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_b"], &fail)?;
+    engine.handler("a", |_| Err(StepError::permanent("no")))?;
+    engine.handler("b", |_| Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("a"))
+            .step(Step::new("b").compensate("undo_b")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert!(undone_steps(&undone).is_empty());
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    Ok(())
+}
+
+#[test]
+fn test_a_failed_compensation_dead_letters_and_a_replay_after_a_restart_finishes_it() -> R {
+    let dir = TempDir::new("compensation-restart");
+    let fail = Arc::new(Mutex::new(vec!["undo_a".to_owned()]));
+    let open = || -> Result<(Engine, Undone), Box<dyn std::error::Error>> {
+        let engine = at_dir(&dir)?;
+        recorder(&engine, &["a", "b"])?;
+        engine.handler("c", |_| Err(StepError::permanent("no stock")))?;
+        let undone = undoers(&engine, &["undo_a", "undo_b"], &fail)?;
+        Ok((engine, undone))
+    };
+    let p = Pipeline::new("p")
+        .on("x.y")
+        .step(Step::new("a").compensate("undo_a").retries(Retry::none()))
+        .step(Step::new("b").compensate("undo_b"))
+        .step(Step::new("c"));
+    let run = {
+        let (engine, undone) = open()?;
+        engine.pipeline(p)?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(undone_steps(&undone), ["b"]);
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].step, "a", "the compensation that failed");
+        assert!(
+            dead[0].reason.contains("compensation of step \"a\""),
+            "{}",
+            dead[0].reason
+        );
+        engine.shutdown(Duration::from_secs(1))?;
+        run
+    };
+    let comps = |engine: &Engine| -> Vec<StepStatus> {
+        engine
+            .monitor()
+            .run(run)
+            .map(|d| {
+                d.steps
+                    .iter()
+                    .filter(|s| s.compensation)
+                    .map(|s| s.state)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let want = [StepStatus::Failed, StepStatus::Done];
+    {
+        let (engine, _) = open()?;
+        assert_eq!(comps(&engine), want, "replayed from the log");
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    fail.lock().map_err(|_| "poisoned")?.clear();
+    let (engine, undone) = open()?;
+    assert_eq!(comps(&engine), want, "restated by the snapshot");
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert_eq!(undone_steps(&undone), ["a"], "only what was left");
+    assert_eq!(status(&engine, run), Some(RunStatus::Compensated));
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_cancel_ends_a_run_and_compensates_only_when_its_pipeline_asks() -> R {
+    for on_cancel in [false, true] {
+        let engine = inline()?;
+        recorder(&engine, &["a"])?;
+        let fail = Arc::new(Mutex::new(Vec::new()));
+        let undone = undoers(&engine, &["undo_a"], &fail)?;
+        let tries = Arc::new(AtomicU32::new(0));
+        let t = Arc::clone(&tries);
+        engine.handler("b", move |_| {
+            t.fetch_add(1, Ordering::SeqCst);
+            Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+        })?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .compensate_on_cancel(on_cancel)
+                .step(Step::new("a").compensate("undo_a"))
+                .step(Step::new("b")),
+        )?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Running));
+        engine.cancel(run)?;
+        engine.run_until_idle()?;
+        let want: &[&str] = if on_cancel { &["a"] } else { &[] };
+        assert_eq!(
+            undone_steps(&undone),
+            want,
+            "compensate_on_cancel: {on_cancel}"
+        );
+        assert_eq!(status(&engine, run), Some(RunStatus::Cancelled));
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "b is not tried again");
+        assert!(matches!(
+            engine.cancel(run),
+            Err(CancelError::Finished { run: r }) if r == run
+        ));
+        assert_eq!(engine.inner().counts(), (0, 0));
+    }
+    let engine = inline()?;
+    let nobody = RunId::from_bytes([7; 16]);
+    assert!(matches!(
+        engine.cancel(nobody),
+        Err(CancelError::UnknownRun { .. })
+    ));
+    Ok(())
+}
+
+/// Waits up to five seconds for `f` to hold.
+fn eventually(f: impl Fn() -> bool) -> bool {
+    for _ in 0..500 {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}
+
+#[test]
+fn test_cancel_refuses_the_result_of_a_step_in_flight() -> R {
+    let engine = Engine::builder().memory().workers(2).build()?;
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let started_tx = Mutex::new(started_tx);
+    let checkpoint = Arc::new(Mutex::new(None));
+    let cp = Arc::clone(&checkpoint);
+    engine.handler("slow", move |ctx| {
+        let _ = started_tx.lock().map(|t| t.send(()));
+        let _ = go_rx.lock().map(|r| r.recv_timeout(Duration::from_secs(5)));
+        let r = ctx.checkpoint(b"half");
+        *cp.lock().map_err(|_| StepError::permanent("poisoned"))? = Some(r.is_err());
+        Ok(())
+    })?;
+    let after = Arc::new(AtomicU32::new(0));
+    let a = Arc::clone(&after);
+    engine.handler("after", move |_| {
+        a.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("slow"))
+            .step(Step::new("after")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    started_rx.recv_timeout(Duration::from_secs(5))?;
+    engine.cancel(run)?;
+    go_tx.send(())?;
+    assert!(eventually(|| checkpoint.lock().is_ok_and(|c| c.is_some())));
+    assert_eq!(*checkpoint.lock().map_err(|_| "poisoned")?, Some(true));
+    std::thread::sleep(Duration::from_millis(50));
+    let d = engine.monitor().run(run).ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Cancelled);
+    assert_ne!(d.steps[0].state, StepStatus::Done, "its result was refused");
+    assert_eq!(after.load(Ordering::SeqCst), 0);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_failure_waits_for_a_step_in_flight_and_compensates_it_first() -> R {
+    let engine = Engine::builder().memory().workers(3).build()?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_b", "undo_c"], &fail)?;
+    recorder(&engine, &["c"])?;
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    engine.handler("b", move |ctx| {
+        let _ = go_rx.lock().map(|r| r.recv_timeout(Duration::from_secs(5)));
+        ctx.set_output(b"out-b")?;
+        Ok(())
+    })?;
+    engine.handler("a", |_| Err(StepError::permanent("refused")))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("c").compensate("undo_c"))
+            .step(Step::new("a").after(["c"]))
+            .step(Step::new("b").after(["c"]).compensate("undo_b")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    assert!(eventually(
+        || status(&engine, run) == Some(RunStatus::Compensating)
+    ));
+    assert!(undone_steps(&undone).is_empty(), "b is still running");
+    go_tx.send(())?;
+    assert!(eventually(
+        || status(&engine, run) == Some(RunStatus::Compensated)
+    ));
+    assert_eq!(undone_steps(&undone), ["b", "c"]);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
