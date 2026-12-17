@@ -10,9 +10,12 @@
 //!
 //! The text is hostile input (pipeline files): its length is capped, every
 //! number is range-checked, and an expression that never fires is refused.
-//! The next-tick search jumps a whole month, day or hour at a time where a
-//! field does not match, and gives up after eight years, which is enough to
-//! find the 29th of February across 2100 (PLAN T-12, D-052).
+//! The Gregorian calendar repeats every 400 years (146,097 days, a whole
+//! number of weeks), so an expression that fires at all fires in every
+//! window that long; the next-tick search looks that far and no further.
+//! It jumps to the next allowed month, day, hour or minute where a field
+//! does not match, so even ticks 40 years apart (the 29th of February on a
+//! Sunday, across 2100) take a few hundred steps (PLAN T-12, D-052).
 
 use std::sync::Arc;
 
@@ -22,8 +25,8 @@ pub(crate) const CRON_MAX: usize = 256;
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
-/// How far the next-tick search looks.
-const SEARCH_MS: u64 = 8 * 366 * DAY_MS;
+/// How far the next-tick search looks: one Gregorian cycle, and a day.
+const SEARCH_MS: u64 = (146_097 + 1) * DAY_MS;
 
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -186,11 +189,8 @@ impl Cron {
             dow_any,
         };
         // A day of month no chosen month has (the 30th of February) never
-        // fires; the search from a leap year's start finds every other.
-        if cron
-            .next_after(days_from_civil(2096, 1, 1) * DAY_MS)
-            .is_none()
-        {
+        // fires; a search over one whole cycle finds every other.
+        if cron.next_after(0).is_none() {
             return Err("it never fires".into());
         }
         Ok(cron)
@@ -215,32 +215,59 @@ impl Cron {
     }
 
     /// The first tick strictly after `ms` (milliseconds since the Unix
-    /// epoch, UTC), if there is one within eight years.
+    /// epoch, UTC). `None` only for an expression that never fires, which
+    /// parsing refuses.
     pub(crate) fn next_after(&self, ms: u64) -> Option<u64> {
         let limit = ms.saturating_add(SEARCH_MS);
         let mut t = (ms / MINUTE_MS).checked_add(1)?.checked_mul(MINUTE_MS)?;
         while t <= limit {
             let day = t / DAY_MS;
-            let (y, m, _) = civil_from_days(day);
+            let (y, m, d) = civil_from_days(day);
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let next_month = days_from_civil(ny, nm, 1);
             if self.months & (1 << m) == 0 {
-                // The first day of the next month.
-                let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                t = days_from_civil(ny, nm, 1).checked_mul(DAY_MS)?;
+                t = next_month.checked_mul(DAY_MS)?;
                 continue;
             }
             if !self.day_matches(day) {
-                t = (day + 1).checked_mul(DAY_MS)?;
+                // When the day of month must match, go straight to the next
+                // one allowed, or to the next month.
+                let mut skip = 1;
+                if self.dom_any || self.dow_any {
+                    let rest = u32::try_from(d + 1)
+                        .ok()
+                        .and_then(|n| self.doms.checked_shr(n))
+                        .unwrap_or(0);
+                    skip = if rest == 0 {
+                        next_month - day
+                    } else {
+                        (u64::from(rest.trailing_zeros()) + 1).min(next_month - day)
+                    };
+                }
+                t = (day + skip).checked_mul(DAY_MS)?;
                 continue;
             }
             let in_day = t % DAY_MS;
             let h = in_day / HOUR_MS;
-            if self.hours & (1 << h) == 0 {
-                t = t - in_day % HOUR_MS + HOUR_MS;
+            let hours = self.hours >> h;
+            if hours & 1 == 0 {
+                let start = day * DAY_MS;
+                t = if hours == 0 {
+                    start + DAY_MS
+                } else {
+                    start + (h + u64::from(hours.trailing_zeros())) * HOUR_MS
+                };
                 continue;
             }
             let min = (in_day % HOUR_MS) / MINUTE_MS;
-            if self.minutes & (1 << min) == 0 {
-                t += MINUTE_MS;
+            let minutes = self.minutes >> min;
+            if minutes & 1 == 0 {
+                let start = day * DAY_MS + h * HOUR_MS;
+                t = if minutes == 0 {
+                    start + HOUR_MS
+                } else {
+                    start + (min + u64::from(minutes.trailing_zeros())) * MINUTE_MS
+                };
                 continue;
             }
             return Some(t);
@@ -248,28 +275,28 @@ impl Cron {
         None
     }
 
-    /// The last tick in `(after, now]`, if there is one. Looks back in
-    /// growing windows (an hour, a day, a month, a year, eight years) and
-    /// walks forward through the first window that holds a tick, so a dense
-    /// expression is walked over a short window only.
+    /// The last tick in `(after, now]`, if there is one: a binary search
+    /// with [`next_after`](Self::next_after), so a long window costs about
+    /// as many searches as it has bits.
     pub(crate) fn last_in(&self, after: u64, now: u64) -> Option<u64> {
         if now <= after {
             return None;
         }
-        for back in [HOUR_MS, DAY_MS, 31 * DAY_MS, 366 * DAY_MS, SEARCH_MS] {
-            let from = now.saturating_sub(back).max(after);
-            let Some(mut t) = self.next_after(from).filter(|t| *t <= now) else {
-                if from == after {
-                    return None;
-                }
-                continue;
-            };
-            while let Some(n) = self.next_after(t).filter(|n| *n <= now) {
-                t = n;
+        // `lo` is a tick in the window; no tick is in `(hi, now]`.
+        let mut lo = self.next_after(after).filter(|t| *t <= now)?;
+        let mut hi = now;
+        while hi - lo > MINUTE_MS {
+            let mid = lo + (hi - lo) / 2;
+            match self.next_after(mid).filter(|t| *t <= now) {
+                Some(t) => lo = t,
+                None => hi = mid,
             }
-            return Some(t);
         }
-        None
+        // Ticks are a minute apart at least: at most one is left between.
+        while let Some(t) = self.next_after(lo).filter(|t| *t <= now) {
+            lo = t;
+        }
+        Some(lo)
     }
 }
 
@@ -388,6 +415,79 @@ mod tests {
         );
     }
 
+    /// Whether minute `t` is a tick, field by field.
+    fn is_tick(c: &Cron, t: u64) -> bool {
+        let day = t / DAY_MS;
+        let (_, m, _) = civil_from_days(day);
+        let h = (t % DAY_MS) / HOUR_MS;
+        let min = (t % HOUR_MS) / MINUTE_MS;
+        c.months & (1 << m) != 0
+            && c.day_matches(day)
+            && c.hours & (1 << h) != 0
+            && c.minutes & (1 << min) != 0
+    }
+
+    #[test]
+    fn test_the_jumps_find_every_tick_a_minute_by_minute_scan_finds() -> Result<(), String> {
+        let start = at(2027, 2, 20, 22, 0);
+        for expr in [
+            "* * * * *",
+            "*/13 */5 * * *",
+            "59 23 * * *",
+            "0,30 9-17 * * mon-fri",
+            "15 3 */2 * fri",
+            "0 0 1,15,31 * *",
+            "7 1 29 2,3 *",
+            "0 12 * 3 sun",
+            "45 6 */10 * */3",
+            "5/20 22-23 28-31 * 6",
+        ] {
+            let c = Cron::parse(expr)?;
+            let mut t = start;
+            let mut want = start;
+            for _ in 0..60 * 24 * 45 {
+                want += MINUTE_MS;
+                if is_tick(&c, want) {
+                    let got = c.next_after(t);
+                    assert_eq!(got, Some(want), "{expr} after {t}");
+                    t = want;
+                }
+            }
+            if let Some(next) = c.next_after(t) {
+                assert!(next > want, "{expr}: a tick at {next} was skipped");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ticks_decades_apart_are_found() -> Result<(), String> {
+        // 12 March on a Sunday: 2034, then 2045.
+        let c = Cron::parse("33 2 12 3 */7")?;
+        assert_eq!(
+            c.next_after(at(2034, 3, 12, 2, 33)),
+            Some(at(2045, 3, 12, 2, 33))
+        );
+        // 29 February on a Sunday: 2088, then 2128 (2100 has none).
+        let c = Cron::parse("0 0 29 2 */7")?;
+        assert_eq!(
+            c.next_after(at(2088, 3, 1, 0, 0)),
+            Some(at(2128, 2, 29, 0, 0))
+        );
+        assert_eq!(
+            c.last_in(at(2088, 3, 1, 0, 0), at(2200, 1, 1, 0, 0)),
+            Some(at(2184, 2, 29, 0, 0))
+        );
+        // Every minute of January, looked for from December: the binary
+        // search lands on the last one without walking the month.
+        let c = Cron::parse("* * * 1 *")?;
+        assert_eq!(
+            c.last_in(0, at(2026, 12, 17, 0, 0)),
+            Some(at(2026, 1, 31, 23, 59))
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_last_in_finds_the_latest_missed_tick() -> Result<(), String> {
         let c = Cron::parse("0 3 * * *")?;
@@ -453,5 +553,7 @@ mod tests {
             assert_eq!(fuzz_check(seed.as_bytes()), Ok(()), "{seed}");
         }
         assert_eq!(fuzz_check(&[0xff, 0xfe]), Ok(()));
+        // Found by the fuzzer: ticks years apart (12 March on a Sunday).
+        assert_eq!(fuzz_check(b"33\r2\r12\r3\r*/7"), Ok(()));
     }
 }
