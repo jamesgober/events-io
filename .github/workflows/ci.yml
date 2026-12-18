@@ -121,8 +121,15 @@ jobs:
       # sanitizer refuses; name the host target.
       - name: Fuzz ledger_decode for 60 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode -- -max_total_time=60
+      # Seeded with committed specs in every format, so the minute goes on
+      # the step fields (the effect byte last) rather than on finding a
+      # valid header.
       - name: Fuzz spec_decode for 60 seconds
-        run: cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode -- -max_total_time=60
+        # libFuzzer will not start without the first corpus directory, which
+        # cargo-fuzz makes only when no corpus is named.
+        run: |
+          mkdir -p fuzz/corpus/spec_decode
+          cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode fuzz/corpus/spec_decode fuzz/seeds/spec_decode -- -max_total_time=60
       - name: Fuzz pipeline_file for 300 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu pipeline_file -- -max_total_time=300
       - name: Fuzz cron for 300 seconds

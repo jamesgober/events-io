@@ -41,8 +41,8 @@ mod pipeline;
 mod topic;
 
 pub use engine::{
-    AttemptFailure, Builder, Check, ComponentHealth, Ctx, DeadLetter, DeadLetters, EmitBuilder,
-    Emitted, Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS,
+    AttemptFailure, Builder, Check, ComponentHealth, Ctx, DeadLetter, DeadLetterKind, DeadLetters,
+    EmitBuilder, Emitted, Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS,
     MAX_HEADER_VALUE, MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, MAX_SUBTASK_BYTES,
     MAX_SUBTASKS, Monitor, MonitorEvent, MonitorSink, PipelineRuns, PipelineVersion, RetiredWorker,
     RunDetail, RunStatus, ShutdownReport, Snapshot, StepDetail, StepError, StepLatency, StepStatus,
@@ -54,7 +54,7 @@ pub use error::{
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{
-    CatchUp, Condition, ConditionSubject, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
+    CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
 

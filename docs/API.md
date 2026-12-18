@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::email`, `notify`, `db`, `http`; `Effect`; sealing; `Database`, `Notifier` | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::email`, `notify`, `db`, `http`; sealing; `Database`, `Notifier` | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -255,11 +255,12 @@ impl StepError {
     pub fn retry(reason: impl fmt::Display) -> StepError;
     pub fn retry_after(delay: Duration, reason: impl fmt::Display) -> StepError;
     pub fn permanent(reason: impl fmt::Display) -> StepError;
+    pub fn unknown(reason: impl fmt::Display) -> StepError; // 0.5.0
 }
 impl<E: std::error::Error> From<E> for StepError { /* a retry */ }
 ```
 
-Reasons are kept up to 1 KiB. A panic in a handler is caught and counts as a retry with the panic message.
+Reasons are kept up to 1 KiB. A panic in a handler is caught and counts as a retry with the panic message. `unknown` says the handler cannot tell whether its effect happened (a timeout after the request went out): a retry for an `AtLeastOnce` step, and the end of an `AtMostOnce` one, as a panic is too (see Effect policies).
 
 ---
 
@@ -413,7 +414,27 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 | `Step::delay(name, d)` | waits up to 365 days on a durable timer | always |
 | `Step::wait_cron(name, expr)` | waits for the next tick of a cron expression (UTC) | always |
 
-`Effect::AtLeastOnce` (default) retries until the effect is acknowledged. `Effect::AtMostOnce` records "effect started" durably first; after a crash between that mark and the result, the step is not repeated and the run goes to the dead-letter queue as `EffectUnknown` for an operator to settle.
+### Effect policies
+
+Delivered in 0.5.0, for every step, built-in or not.
+
+```rust
+#[non_exhaustive]
+pub enum Effect { AtLeastOnce /* default */, AtMostOnce }
+
+impl Step { pub fn effect(self, effect: Effect) -> Step; }
+```
+
+```rust
+let pipeline = Pipeline::new("payout")
+    .on("payout.approved")
+    .step(Step::new("wire").run("bank.wire").effect(Effect::AtMostOnce));
+```
+
+- **`AtLeastOnce`** retries until the result is recorded. A crash between the effect and the record makes the effect again, with the same idempotency key, so the step runs exactly once where the target honours the key.
+- **`AtMostOnce`** records `EffectStarted` and waits for it to be durable before the handler runs (one more flush per attempt). If the result is not recorded (the engine stopped, the monitor replaced the worker) or the handler panics or returns `StepError::unknown`, the step is not run again: the run goes to the dead-letter queue at once as `DeadLetterKind::EffectUnknown`, with no compensation. An operator finds out whether the effect happened, then replays (the step runs again) or discards. A failure the handler reports (`retry`, `permanent`) is a result, and is retried or not as usual.
+- Compensations always run at least once. A timer step takes no effect policy (`DefineError::InvalidTimer`).
+- B-10 (pinned to two cores, five runs): one step in memory, inline, 1.7 us at least once and 2.7 us at most once; on disk, inline, 2.3 ms and 4.5 ms, the one flush more. With workers the flush is shared by the steps in flight.
 
 ---
 
@@ -535,7 +556,11 @@ pub struct DeadLetter {
     pub reason: String, // why, with the attempt count
     pub attempts: u32,  // attempts in the last series
     pub at_ms: u64,     // when, in milliseconds since the Unix epoch
+    pub kind: DeadLetterKind, // 0.5.0
 }
+
+#[non_exhaustive]
+pub enum DeadLetterKind { StepFailed, CompensationFailed, EffectUnknown }
 ```
 
 A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict. For a run dead-lettered as `CompensationFailed`, `step` names the step whose compensation failed, and a replay runs the compensations that are left, from that one.

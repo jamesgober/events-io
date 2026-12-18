@@ -11,6 +11,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Effect policies (FR-27). `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before its handler runs; if its result is never recorded (a restart, a replaced worker), or the handler panics or returns the new `StepError::unknown`, the step is not run again and the run goes to the dead-letter queue as `EffectUnknown` for an operator to settle. `Effect::AtLeastOnce` stays the default. Pipeline files take `effect = "at_most_once"`.
+- `DeadLetter::kind` says why a run is in the dead-letter queue: `StepFailed`, `CompensationFailed` or `EffectUnknown`.
+- Spec format 4 records each step's effect policy; specs recorded by 0.2.0 to 0.4.x decode as at least once.
+- A seed corpus for the `spec_decode` fuzz target, in every spec format.
+
 ## [0.4.1] - 2026-12-18
 
 ### Fixed

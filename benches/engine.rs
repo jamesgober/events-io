@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use events_io::{Engine, Pipeline, Step};
+use events_io::{Effect, Engine, Pipeline, Step};
 
 type R<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -171,6 +171,47 @@ fn b9() -> R {
         took / n as u32,
         rate(n, took)
     );
+    Ok(())
+}
+
+/// B-10: a one-step run at least once, then at most once, inline: the
+/// at-most-once step records its start and waits for it to be durable
+/// before its handler runs. In memory that is the entry; on disk, one more
+/// flush per step.
+fn b10() -> R {
+    for durable in [false, true] {
+        let dir = bench_dir("effect");
+        let mut each = Vec::new();
+        for effect in [Effect::AtLeastOnce, Effect::AtMostOnce] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = if durable {
+                Engine::builder().inline().dir(&dir).build()?
+            } else {
+                Engine::builder().inline().build()?
+            };
+            engine.handler("h", |_ctx| Ok(()))?;
+            engine.pipeline(
+                Pipeline::new("bench")
+                    .on("bench.effect")
+                    .step(Step::new("h").effect(effect)),
+            )?;
+            let n: u32 = if durable { 2_000 } else { 100_000 };
+            for i in 0..u64::from(n) {
+                engine.emit("bench.effect", &i.to_le_bytes())?;
+            }
+            let t = Instant::now();
+            assert_eq!(engine.run_until_idle()?, n as usize);
+            each.push(t.elapsed() / n);
+            drop(engine);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "B-10 one step, {}, inline: at least once {:?}/step, at most once {:?}/step",
+            if durable { "durable" } else { "memory" },
+            each[0],
+            each[1]
+        );
+    }
     Ok(())
 }
 
@@ -453,7 +494,7 @@ fn main() -> R {
     // `EVENTS_IO_BENCH_ONLY=r1,b4` runs only those cases.
     let only = std::env::var("EVENTS_IO_BENCH_ONLY").unwrap_or_default();
     type Case = (&'static str, fn() -> R);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         ("b0", b0),
         ("b3", b3),
         ("b4", b4),
@@ -464,6 +505,7 @@ fn main() -> R {
         ("r2", r2_r3),
         ("b9", b9),
         ("c1", c1),
+        ("b10", b10),
     ];
     for (name, case) in cases {
         if only.is_empty() || only.split(',').any(|o| o == name) {

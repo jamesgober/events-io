@@ -177,6 +177,9 @@ pub(crate) struct StepRun {
     /// The workers that failed attempts of the current series, for the
     /// monitor's misbehaving check. In memory only: not restated.
     pub(crate) failed_on: Vec<u32>,
+    /// An at-most-once step's effect started (`EffectStarted`) and no result
+    /// has been recorded since: it must not run again (FR-27).
+    pub(crate) effect_started: bool,
 }
 
 impl StepRun {
@@ -194,6 +197,7 @@ impl StepRun {
             fences: Vec::new(),
             fence_series: 0,
             failed_on: Vec::new(),
+            effect_started: false,
         }
     }
 
@@ -569,6 +573,14 @@ impl Run {
             let from = if replayed { s.fence_series } else { 0 };
             fenced(&mut out, self.id, i, &s.fences[from..]);
             let step = step_of(i);
+            // After the failures, which clear it.
+            if s.effect_started {
+                out.push(Entry::EffectStarted {
+                    run: self.id,
+                    step,
+                    token: Token::from_u64(0),
+                });
+            }
             if let Some((seq, state)) = &s.checkpoint {
                 out.push(Entry::Checkpoint {
                     run: self.id,
@@ -798,6 +810,7 @@ impl Shard {
                     s.state = StepState::Done;
                     s.output = Some((*output).into());
                     s.done_at_ms = *at_ms;
+                    s.effect_started = false;
                     s.checkpoint = None;
                     s.subtasks = Vec::new();
                     s.outbox = outbox
@@ -860,11 +873,24 @@ impl Shard {
                         reason: (*reason).into(),
                         retry_at_ms: *retry_at_ms,
                     });
+                    // A failure is a result: the next attempt marks again.
+                    s.effect_started = false;
                     s.state = match retry_at_ms {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
                     };
                     r.advance();
+                }
+            }
+            // Written only by the attempt that holds the step, checked under
+            // the shard lock, so it is not checked against the step's token
+            // here: a compaction may have restated the step as not running
+            // since (its `TaskStarted` is not restated).
+            Entry::EffectStarted { run, step, .. } => {
+                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
+                    && !s.state.settled()
+                {
+                    s.effect_started = true;
                 }
             }
             Entry::Checkpoint {
@@ -969,6 +995,8 @@ impl Shard {
                         s.series = s.failures.len();
                         s.fence_series = s.fences.len();
                         s.failed_on.clear();
+                        // The operator settled it: the step may run again.
+                        s.effect_started = false;
                         if matches!(s.state, StepState::Failed | StepState::Retry { .. }) {
                             s.state = StepState::Waiting;
                         }

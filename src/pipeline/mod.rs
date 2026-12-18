@@ -618,7 +618,43 @@ pub struct Step {
     when: Option<Condition>,
     compensate: Option<String>,
     wait: Option<StepWait>,
+    effect: Effect,
     policy: Policy,
+}
+
+/// What a step promises about its effect when the engine restarts, or its
+/// worker is replaced, before its result is recorded (PLAN FR-27).
+///
+/// Delivery is at least once: a step that started may run again. Whether
+/// its effect then happens twice depends on the target. One that honours
+/// the step's idempotency key ([`Ctx::idempotency_key`](crate::Ctx::idempotency_key)) applies it
+/// once, so most steps need nothing more than the default.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{Effect, Step};
+/// let s = Step::new("charge").effect(Effect::AtMostOnce);
+/// # let _ = s;
+/// assert_eq!(Effect::default(), Effect::AtLeastOnce);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Effect {
+    /// The default: a step whose result was not recorded runs again, and is
+    /// retried until it reports one. Exactly once where the target honours
+    /// the idempotency key.
+    #[default]
+    AtLeastOnce,
+    /// Never runs twice. The engine records, durably, that the step's effect
+    /// started before its handler runs. A step that started and has no
+    /// result, because the engine stopped or its worker was replaced, is
+    /// not run again: its run goes to the dead-letter queue as
+    /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown)
+    /// for an operator to settle, by replaying or discarding it. So does a
+    /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
+    /// Costs one ledger flush before the handler runs.
+    AtMostOnce,
 }
 
 /// What a timer step waits for.
@@ -667,6 +703,7 @@ impl Step {
             when: None,
             compensate: None,
             wait: None,
+            effect: Effect::AtLeastOnce,
             policy: Policy::new(),
         }
     }
@@ -780,6 +817,25 @@ impl Step {
     #[must_use]
     pub fn when(mut self, condition: Condition) -> Self {
         self.when = Some(condition);
+        self
+    }
+
+    /// What the step promises about its effect if it is interrupted
+    /// ([`Effect`]); [`Effect::AtLeastOnce`] by default. A compensation
+    /// always runs at least once, under the step's idempotency key. A
+    /// `delay` or `wait_cron` step has no effect, and takes no policy
+    /// ([`DefineError::InvalidTimer`](crate::DefineError::InvalidTimer)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Effect, Step};
+    /// let s = Step::new("send").effect(Effect::AtMostOnce);
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn effect(mut self, effect: Effect) -> Self {
+        self.effect = effect;
         self
     }
 
@@ -1129,6 +1185,9 @@ impl Pipeline {
                     if s.compensate.is_some() {
                         return Err(bad("a delay or wait_cron step has nothing to compensate"));
                     }
+                    if s.effect != Effect::AtLeastOnce {
+                        return Err(bad("a delay or wait_cron step has no effect policy"));
+                    }
                     Some(match w {
                         StepWait::Delay(d) if *d > MAX_DELAY => {
                             return Err(bad("a delay is at most 365 days"));
@@ -1252,6 +1311,7 @@ impl Pipeline {
                 undo: None,
                 undoes: None,
                 wait,
+                effect: s.effect,
             });
         }
         let spec = Spec::assemble(
@@ -1345,6 +1405,9 @@ pub(crate) struct StepSpec {
     pub(crate) undoes: Option<u16>,
     /// For a timer step: what it waits for. It runs no handler.
     pub(crate) wait: Option<Wait>,
+    /// What the step promises if it is interrupted. Always at least once
+    /// for a compensation step.
+    pub(crate) effect: Effect,
 }
 
 /// What a timer step waits for.
@@ -1410,9 +1473,10 @@ pub(crate) struct Spec {
 }
 
 /// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
-/// settings and format 2 (0.3.0) no conditions or compensations; both still
-/// decode, with the defaults.
-const SPEC_FORMAT: u8 = 3;
+/// settings, format 2 (0.3.0) no conditions, compensations or timers, and
+/// format 3 (0.4.0) no effect policies; all still decode, with the
+/// defaults.
+const SPEC_FORMAT: u8 = 4;
 
 impl Spec {
     /// Fills in the dependents and checks the graph is acyclic. On a cycle,
@@ -1476,6 +1540,7 @@ impl Spec {
                 undo: None,
                 undoes: Some(i16),
                 wait: None,
+                effect: Effect::AtLeastOnce,
             });
         }
         Ok(Self {
@@ -1508,7 +1573,13 @@ impl Spec {
 
     /// Encodes the spec for the ledger.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = vec![SPEC_FORMAT];
+        self.encode_in(SPEC_FORMAT)
+    }
+
+    /// Encodes the spec in `format`: 3 or the current one. Tests write the
+    /// older format with it.
+    fn encode_in(&self, format: u8) -> Vec<u8> {
+        let mut out = vec![format];
         // Every field was checked against its limit at resolve or decode
         // time, so the length checks below cannot fail.
         put_varint(&mut out, self.triggers.len() as u64);
@@ -1572,6 +1643,12 @@ impl Spec {
                     out.push(2);
                     let _ = put_bytes(&mut out, c.as_str().as_bytes(), cron::CRON_MAX, "");
                 }
+            }
+            if format >= 4 {
+                out.push(match s.effect {
+                    Effect::AtLeastOnce => 0,
+                    Effect::AtMostOnce => 1,
+                });
             }
         }
         // Flags: compensate on cancel, a cron trigger, catch-up none.
@@ -1748,6 +1825,16 @@ impl Spec {
             if wait.is_some() && (when.is_some() || compensate.is_some()) {
                 return Err(bad("a timer step has a condition or a compensation"));
             }
+            let effect = if format < 4 {
+                Effect::AtLeastOnce
+            } else {
+                match r.u8()? {
+                    0 => Effect::AtLeastOnce,
+                    1 if wait.is_none() => Effect::AtMostOnce,
+                    1 => return Err(bad("a timer step has an effect policy")),
+                    _ => return Err(bad("unknown effect policy")),
+                }
+            };
             steps.push(StepSpec {
                 name: sname.into(),
                 handler: handler.into(),
@@ -1765,6 +1852,7 @@ impl Spec {
                 undo: None,
                 undoes: None,
                 wait,
+                effect,
             });
         }
         let extra = if format < 3 {
@@ -2040,6 +2128,111 @@ mod tests {
         })?;
         assert_eq!(back, plain);
         assert_eq!(Spec::fuzz_check(&old), Ok(()));
+        Ok(())
+    }
+
+    /// Specs that reach every part of the current format, for the fuzz
+    /// target's seed corpus.
+    fn seed_specs() -> Result<Vec<Spec>, DefineError> {
+        Ok(vec![
+            resolve(
+                &Pipeline::new("p")
+                    .on("mail.send")
+                    .step(Step::new("render"))
+                    .step(
+                        Step::new("send")
+                            .effect(Effect::AtMostOnce)
+                            .after(["render"]),
+                    )
+                    .step(
+                        Step::new("log")
+                            .after(["send"])
+                            .when(Condition::output("send").exists()),
+                    ),
+            )?,
+            resolve(
+                &Pipeline::new("p")
+                    .on("pay.*")
+                    .compensate_on_cancel(true)
+                    .step(Step::new("hold").compensate("release"))
+                    .step(
+                        Step::new("debit")
+                            .compensate("refund")
+                            .effect(Effect::AtMostOnce)
+                            .when(Condition::header("tier").equals("gold")),
+                    ),
+            )?,
+            resolve(
+                &Pipeline::new("p")
+                    .cron("0 3 * * *")
+                    .catch_up(CatchUp::None)
+                    .step(Step::delay("wait", Duration::from_secs(60)))
+                    .step(Step::wait_cron("night", "0 0 * * *"))
+                    .step(Step::new("go").when(Condition::named("open"))),
+            )?,
+        ])
+    }
+
+    #[test]
+    fn test_effects_round_trip_and_a_0_4_spec_decodes_at_least_once() -> Result<(), DefineError> {
+        let err = |_| DefineError::NoSteps {
+            pipeline: String::new(),
+        };
+        for spec in seed_specs()? {
+            let bytes = spec.encode();
+            assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+            assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+            // Format 3 has no effect byte: every step decodes at least once.
+            let old = spec.encode_in(3);
+            assert_eq!(old.len() + spec.forward, bytes.len());
+            let back = Spec::decode("p", &old).map_err(err)?;
+            assert!(back.steps.iter().all(|s| s.effect == Effect::AtLeastOnce));
+            assert_eq!(back.encode()[0], SPEC_FORMAT);
+            assert_eq!(Spec::fuzz_check(&old), Ok(()));
+        }
+        // An unknown policy, and at most once on a timer step, are refused.
+        let spec = &seed_specs()?[2];
+        let bytes = spec.encode();
+        let effect_at = |step: usize| {
+            // The effect byte ends each step: find it from the next step's
+            // start by re-encoding with that step's effect flipped.
+            let mut flipped = spec.clone();
+            flipped.steps[step].effect = Effect::AtMostOnce;
+            let other = flipped.encode();
+            bytes.iter().zip(&other).position(|(a, b)| a != b)
+        };
+        let (step, timer) = (effect_at(2), effect_at(0));
+        assert!(step.is_some() && timer.is_some());
+        let mut bad = bytes.clone();
+        bad[step.unwrap_or(0)] = 2;
+        assert!(Spec::decode("p", &bad).is_err());
+        let mut bad = bytes.clone();
+        bad[timer.unwrap_or(0)] = 1;
+        assert!(Spec::decode("p", &bad).is_err());
+        Ok(())
+    }
+
+    /// Writes the fuzz target's seed corpus, `fuzz/seeds/spec_decode/`,
+    /// when `EVENTS_IO_WRITE_SEEDS` is set; otherwise checks that every
+    /// committed seed still decodes.
+    #[test]
+    fn test_spec_decode_seeds_decode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/spec_decode");
+        if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
+            std::fs::create_dir_all(&dir)?;
+            for (i, spec) in seed_specs()?.iter().enumerate() {
+                std::fs::write(dir.join(format!("format4-{i}")), spec.encode())?;
+                std::fs::write(dir.join(format!("format3-{i}")), spec.encode_in(3))?;
+            }
+        }
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir)? {
+            let bytes = std::fs::read(entry?.path())?;
+            assert!(Spec::decode("p", &bytes).is_ok());
+            assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+            seen += 1;
+        }
+        assert!(seen > 0, "no seeds in {}", dir.display());
         Ok(())
     }
 

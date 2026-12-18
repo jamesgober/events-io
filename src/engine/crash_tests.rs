@@ -26,6 +26,10 @@
 //!   an acknowledged compensation never runs again;
 //! - after an acknowledged cancel no step of the run runs forward, and its
 //!   completed steps are compensated;
+//! - an at-most-once step either completed with its effect made or is
+//!   dead-lettered as an unknown effect; a recovery never runs one whose
+//!   effect is on disk, and one whose start was acknowledged never runs
+//!   again;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -41,11 +45,11 @@ use outage::{
     fs,
 };
 
-use super::{Engine, Policy, StepError};
+use super::{DeadLetterKind, Engine, Policy, StepError};
 use crate::{
     RunId,
     ledger::crash_tests::{model, serial, sync_points},
-    pipeline::{Condition, Pipeline, Retry, Step},
+    pipeline::{Condition, Effect, Pipeline, Retry, Step},
 };
 
 const SEGMENT: u64 = 4096;
@@ -78,6 +82,10 @@ enum Ack {
     Ticked(RunId),
     /// This run's delay step recorded this deadline, durably.
     Deadline(RunId, u64),
+    /// An emit started this mail run, whose one step runs at most once.
+    Mail(RunId),
+    /// The effect of this mail run's step was recorded as started, durably.
+    Marked(RunId),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
@@ -231,6 +239,26 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
                 .step(Step::new("ship").run("ship")),
         )
         .map_err(err)?;
+    // At most once: a target that cannot say whether it made the effect
+    // reports the outcome unknown.
+    let (l, d) = (Arc::clone(log), dir.to_path_buf());
+    engine
+        .handler("send", move |ctx| {
+            effect(&d, "send", ctx.run_id(), ctx.input())
+                .map_err(|e| StepError::unknown(e.to_string()))?;
+            l.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(("send", ctx.run_id(), ctx.input().to_vec()));
+            Ok(())
+        })
+        .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("mail")
+                .on("mail.send")
+                .step(Step::new("send").effect(Effect::AtMostOnce)),
+        )
+        .map_err(err)?;
     engine.on("job.flaky", record("flaky", log)).map_err(err)?;
     engine.on("job.bad", record("bad", log)).map_err(err)?;
     // Two sub-tasks with a checkpoint after each, then a failed first
@@ -338,6 +366,10 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .map_err(e)?;
     let em = engine.emit("pay.placed", &[1]).map_err(e)?;
     acks.push(Ack::Run(em.runs[0], PAY));
+    for i in 0..2u8 {
+        let em = engine.emit("mail.send", &[i]).map_err(e)?;
+        acks.push(Ack::Mail(em.runs[0]));
+    }
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
 
@@ -410,6 +442,15 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     }
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
+
+    // A mail step's effect starts, and the engine stops before its result.
+    let mail = engine.emit("mail.send", &[7]).map_err(e)?.runs[0];
+    acks.push(Ack::Mail(mail));
+    if let Some(task) = engine.inner().queue.try_pop()
+        && engine.inner().mark_effect(&task)
+    {
+        acks.push(Ack::Marked(mail));
+    }
 
     // Two more orders; stop with work in flight.
     for i in 3..5u8 {
@@ -492,6 +533,9 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     for (run, at) in waiting {
         engine.inner().wake(run, 0, at);
     }
+    // What the earlier runs made: an at-most-once step whose effect is here
+    // started durably before it ran, so this recovery must not run it.
+    let before = effects(dir)?;
     let mut rounds = 0;
     while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {
         rounds += 1;
@@ -613,7 +657,13 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             }
         }
     }
-    let dead: Vec<RunId> = engine.dead_letters().list().iter().map(|d| d.run).collect();
+    let letters = engine.dead_letters().list();
+    let dead: Vec<RunId> = letters.iter().map(|d| d.run).collect();
+    let unknown = |run: &RunId| {
+        letters
+            .iter()
+            .any(|d| d.run == *run && d.kind == DeadLetterKind::EffectUnknown)
+    };
     for a in acked {
         if let Ack::Discarded(run) = a
             && dead.contains(run)
@@ -621,6 +671,35 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             return Err(format!(
                 "discarded run {run} is back in the dead-letter queue"
             ));
+        }
+        match a {
+            Ack::Mail(run) => {
+                if before.contains_key(&("send".to_owned(), run.to_string()))
+                    && count.contains_key(&("send", *run))
+                {
+                    return Err(format!(
+                        "the at-most-once step of run {run} ran again after its effect"
+                    ));
+                }
+                if !unknown(run) && (dead.contains(run) || !has("send", *run)) {
+                    return Err(format!(
+                        "mail run {run} neither made its effect nor ended as an unknown effect"
+                    ));
+                }
+            }
+            Ack::Marked(run) => {
+                if count.contains_key(&("send", *run)) {
+                    return Err(format!(
+                        "the at-most-once step of run {run} ran after its start was acknowledged"
+                    ));
+                }
+                if !unknown(run) {
+                    return Err(format!(
+                        "run {run} started an at-most-once effect and is not an unknown effect"
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     let (live, _) = engine.inner().counts();
