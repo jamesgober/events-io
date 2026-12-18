@@ -12,8 +12,8 @@
 use std::{collections::HashMap, collections::HashSet, io::Read, path::Path, time::Duration};
 
 use super::{
-    CatchUp, Condition, MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry, Step,
-    StepWait, name_ok,
+    CatchUp, Condition, Effect, MAX_ATTEMPTS, MAX_REPLACEMENTS, NAME_MAX, Pipeline, Policy, Retry,
+    Step, StepWait, name_ok,
 };
 use crate::error::FileError;
 
@@ -777,6 +777,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut input = None;
     let mut compensate = None;
     let mut wait: Option<(&Pair, StepWait)> = None;
+    let mut effect: Option<(&Pair, Effect)> = None;
     let mut keys = PolicyKeys::default();
     // The condition: `when` names a predicate; `when_header` or
     // `when_output` names what to test, with `equals` or `not_equals` (or
@@ -827,6 +828,14 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "after" => after = strings(p)?,
             "input" => input = Some(string(p)?.to_owned()),
             "compensate" => compensate = Some(string(p)?.to_owned()),
+            "effect" => {
+                let e = match string(p)? {
+                    "at_least_once" => Effect::AtLeastOnce,
+                    "at_most_once" => Effect::AtMostOnce,
+                    _ => return Err(invalid(p, "must be \"at_least_once\" or \"at_most_once\"")),
+                };
+                effect = Some((p, e));
+            }
             k @ ("delay" | "wait_cron") => {
                 if wait.is_some() {
                     return Err(invalid(p, "a step waits once: use delay or wait_cron"));
@@ -882,6 +891,12 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "a delay or wait_cron step runs no handler: drop run, when and compensate",
         ));
     }
+    if let (Some(_), Some((p, Effect::AtMostOnce))) = (&wait, &effect) {
+        return Err(invalid(
+            p,
+            "a delay or wait_cron step has no effect: drop effect",
+        ));
+    }
     let mut step = Step::new(&name);
     step.wait = wait.map(|(_, w)| w);
     step.when = when;
@@ -889,6 +904,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     step.after = after;
     step.input = input;
     step.compensate = compensate;
+    step.effect = effect.map_or(Effect::AtLeastOnce, |(_, e)| e);
     step.policy = keys.build();
     Ok(step)
 }
@@ -1269,6 +1285,30 @@ after = ["monday"]
     }
 
     #[test]
+    fn test_the_effect_key_reads_into_the_builder_effect() {
+        let step = |keys: &str| one(&format!("[[pipeline.p.step]]\nname = \"s\"\n{keys}"));
+        assert_eq!(
+            step("effect = \"at_most_once\"\n"),
+            Pipeline::new("p").step(Step::new("s").effect(Effect::AtMostOnce))
+        );
+        assert_eq!(
+            step("effect = \"at_least_once\"\n"),
+            Pipeline::new("p").step(Step::new("s"))
+        );
+        let e = err("[[pipeline.p.step]]\nname = \"s\"\neffect = \"once\"\n");
+        assert!(e.contains("line 3") && e.contains("at_most_once"), "{e}");
+        let e =
+            err("[[pipeline.p.step]]\nname = \"s\"\ndelay = \"1s\"\neffect = \"at_most_once\"\n");
+        assert!(e.contains("line 4") && e.contains("no effect"), "{e}");
+        // At least once on a timer step says what a timer step does anyway.
+        let p = step("delay = \"1s\"\neffect = \"at_least_once\"\n");
+        assert_eq!(
+            p,
+            Pipeline::new("p").step(Step::delay("s", Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
     fn test_condition_keys_read_into_the_builder_conditions() {
         let step = |keys: &str| {
             let p = one(&format!("[[pipeline.p.step]]\nname = \"s\"\n{keys}"));
@@ -1357,6 +1397,7 @@ after = ["monday"]
             "a=[",
             "a=\"\\U0010FFFF\"",
             "[pipeline.p]\non=-0\n",
+            "[[pipeline.p.step]]\nname = \"s\"\neffect = \"at_most_once\"\n",
         ] {
             assert_eq!(fuzz_check(seed.as_bytes()), Ok(()), "{seed:?}");
         }

@@ -540,6 +540,8 @@ pub(crate) enum ErrorKind {
     Retry,
     RetryAfter(Duration),
     Permanent,
+    /// The handler cannot tell whether its effect happened.
+    Unknown,
 }
 
 /// How a step failed, as its handler reports it.
@@ -610,6 +612,29 @@ impl StepError {
         }
     }
 
+    /// The handler cannot tell whether its effect happened: a request timed
+    /// out after it was sent, or a mail server dropped the connection after
+    /// the message. An [`Effect::AtMostOnce`](crate::Effect::AtMostOnce)
+    /// step is not tried again: its run goes to the dead-letter queue as
+    /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown).
+    /// An at-least-once step treats it as a temporary failure and retries.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::StepError;
+    /// let e = StepError::unknown("timed out after the request was sent");
+    /// assert!(!e.is_permanent());
+    /// assert!(e.to_string().contains("outcome unknown"));
+    /// ```
+    #[must_use]
+    pub fn unknown(reason: impl fmt::Display) -> Self {
+        Self {
+            kind: ErrorKind::Unknown,
+            reason: bounded(reason.to_string()),
+        }
+    }
+
     /// Whether the failure is permanent.
     #[must_use]
     pub fn is_permanent(&self) -> bool {
@@ -637,6 +662,7 @@ impl fmt::Display for StepError {
                 write!(f, "temporary failure, retry after {d:?}: {}", self.reason)
             }
             ErrorKind::Permanent => write!(f, "permanent failure: {}", self.reason),
+            ErrorKind::Unknown => write!(f, "outcome unknown: {}", self.reason),
         }
     }
 }

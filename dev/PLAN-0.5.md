@@ -46,14 +46,14 @@ This needs your review: a seam now, with the deny list as the only guard events-
 One stack: tls-net 0.13 with aws-lc, the portfolio default (tls-net D-004, post-quantum key exchange on). ring stays out.
 - events-io passes tls-net's `prebuilt-nasm` feature through as its own feature, and the README build section says so for Windows builders.
 - CMake is needed only for `fips`, which events-io does not turn on. This is to be checked on a clean Windows CI job without CMake before the docs say it.
-- smtp-net moves to tls-net 0.13 upstream (the coordinator asks its owner). The email step waits for that release if it has not shipped by item 4.
+- smtp-net 0.9.0 is on tls-net 0.13 (aws-lc, webpki-roots, net-io), so the tree has one tls-net. Use `smtp-net = "0.9"`; its `prebuilt-nasm` feature goes through events-io's. Both crates take net-io `>= 0.7.2, < 0.9`: if a build reports `ClientSession: TlsSession` unsatisfied, two net-io copies got in (`cargo update -p net-io`). A job worker follows smtp-net's API guide: one shared pool, `Timeouts::total` under the lease, its outcome mapping.
 
 ## Decisions (D-053 onward; proposals unless marked)
 
 - **D-a TLS:** decided, as above.
 - **D-b Value encoding.** `Email`, `Notification`, `Write` and the HTTP body are built by the previous step's handler. Each type gets `encode()` and a strict `decode()` in a small length-prefixed binary format, with no JSON parser (zero dependencies) and limits checked before allocation. Each decoder is fuzzed.
 - **D-c HTTP URLs come only from definitions.** No templates from payloads in 0.5.
-- **D-d Built-in steps are kinds.** `Step::email(name)`, `Step::notify(name)`, `Step::db_write(name)`, `Step::http(name, Http::post(url))`, or `kind = "..."` in files. This is spec format 3 (new kind and effect bytes); format 2 specs still decode.
+- **D-d Built-in steps are kinds.** `Step::email(name)`, `Step::notify(name)`, `Step::db_write(name)`, `Step::http(name, Http::post(url))`, or `kind = "..."` in files. Item 1 already took spec format 4 for the effect byte (D-055), so the kind byte joins format 4 if nothing is released between them, or takes format 5; older formats still decode.
 - **D-e What sealing covers.** The PLAN's list, plus header values and the dedupe key, since either can hold personal data (an email address used as a dedupe key). Topic, pipeline and step names stay plain: they are definitions, and the monitor needs them.
 - **D-f at most once on a handler step** costs one flush before the handler runs. Documented and measured.
 - **D-g Sealing nonces.** Random, not derived as nex-db derives them from a record id: an events-io entry has no stable id across a compaction's restatement, and GCM-SIV keeps an accidental repeat harmless beyond equality.

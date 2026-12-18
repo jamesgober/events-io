@@ -19,6 +19,12 @@
 //! it completed, the last one first, each once; a dead-lettered one has
 //! undone a prefix of them.
 //!
+//! The "once" pipeline's step runs at most once. An operation records its
+//! effect as started without running it, then replaces its worker or
+//! restarts the engine: the run must end in the dead-letter queue as an
+//! unknown effect, as must one whose handler panics, until a replay settles
+//! it.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -34,7 +40,7 @@ use super::{Engine, Policy, RunStatus, StepError, Verdict, now_ms};
 use crate::{
     core::StepState,
     id::RunId,
-    pipeline::{Condition, Pipeline, Retry, Step},
+    pipeline::{Condition, Effect, Pipeline, Retry, Step},
 };
 
 /// An in-memory store that outlives the engine using it, and can be copied.
@@ -107,11 +113,15 @@ enum Op {
     /// The clock moves on this many 30-day months, and the cron trigger
     /// looks for a tick due.
     Cron(u8),
+    /// The next queued task, if it is an at-most-once step, records that
+    /// its effect started and goes no further; then its worker is replaced
+    /// (even) or the engine restarts (odd). Any other task runs.
+    Mark(u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..6, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..7, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -122,10 +132,13 @@ fn op() -> impl Strategy<Value = Op> {
         2 => any::<u8>().prop_map(Op::Fence),
         1 => any::<u8>().prop_map(Op::Cancel),
         1 => (0u8..15).prop_map(Op::Cron),
+        1 => any::<u8>().prop_map(Op::Mark),
     ]
 }
 
-const TOPICS: [&str; 6] = ["t.dag", "t.one", "f.x", "none", "t.saga", "t.wait"];
+const TOPICS: [&str; 7] = [
+    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once",
+];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
 /// clock out of it: the test moves a clock of its own.
@@ -306,6 +319,13 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .step(Step::new("a").run("h")),
         )
         .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("once")
+                .on("t.once")
+                .step(Step::new("a").run("h").effect(Effect::AtMostOnce)),
+        )
+        .map_err(err)?;
     Ok(engine)
 }
 
@@ -348,7 +368,8 @@ fn summary(engine: &Engine) -> Summary {
                         other => other,
                     };
                     format!(
-                        "{state:?}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}",
+                        "{state:?}/{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}",
+                        s.effect_started,
                         s.failures.len(),
                         s.attempt(),
                         s.output,
@@ -440,6 +461,10 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
             Some(_) => undo_plan(payload) == UNDO_NEVER,
         };
     }
+    if pipeline == "once" {
+        // A panic is an unknown outcome for an at-most-once step.
+        return matches!(plan(payload, 0), 2 | 3);
+    }
     let steps = if pipeline == "dag" { 4 } else { 1 };
     // Step c of "dag" (index 2) is skipped unless its condition holds, and
     // a skipped step cannot fail.
@@ -459,6 +484,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.one" => &["one"],
         "t.saga" => &["one", "saga"],
         "t.wait" => &["one", "timed"],
+        "t.once" => &["one", "once"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -475,6 +501,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut keys: HashMap<u8, Vec<RunId>> = HashMap::new();
     let mut discarded: Vec<RunId> = Vec::new();
     let mut sagas: Vec<RunId> = Vec::new();
+    // Runs of "once": their payload, and those an operation marked.
+    let mut once: HashMap<RunId, Vec<u8>> = HashMap::new();
+    let mut marked: Vec<RunId> = Vec::new();
     // The test's clock, and the reference cron cursor: the definition time
     // the engine recorded, then each tick started.
     let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
@@ -514,6 +543,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                             expect.insert(*run, ends_dead(name, payload));
                             if *name == "saga" {
                                 sagas.push(*run);
+                            }
+                            if *name == "once" {
+                                once.insert(*run, payload.clone());
                             }
                         }
                         if let Some(k) = key {
@@ -583,10 +615,43 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     None => prop_assert!(started.is_empty(), "no tick due, yet {:?}", started),
                 }
             }
+            Op::Mark(v) => {
+                let inner = engine.inner();
+                if let Some(task) = inner.queue.try_pop() {
+                    let spec = &task.spec.steps[usize::from(task.step)];
+                    if spec.effect != Effect::AtMostOnce {
+                        inner.run_inline(&task);
+                    } else if inner.mark_effect(&task) {
+                        prop_assert!(once.contains_key(&task.run));
+                        expect.insert(task.run, true);
+                        marked.push(task.run);
+                        if v % 2 == 0 {
+                            let lease = inner.lease_of(&task);
+                            if let Some(t) = inner.fence(&lease, Verdict::Frozen, None) {
+                                let _ = inner.ledger.wait(t);
+                            }
+                        } else {
+                            engine
+                                .shutdown(Duration::from_secs(1))
+                                .map_err(|e| fail(e.to_string()))?;
+                            engine = open(&store, Some(&done)).map_err(fail)?;
+                        }
+                    }
+                }
+            }
             Op::Replay(i) | Op::Discard(i) => {
                 let dead = engine.dead_letters().list();
                 if !dead.is_empty() {
                     let run = dead[usize::from(*i) % dead.len()].run;
+                    // A replay settles a marked run: it runs again.
+                    if matches!(op, Op::Replay(_))
+                        && let Some(at) = marked.iter().position(|r| *r == run)
+                    {
+                        marked.remove(at);
+                        if let Some(p) = once.get(&run) {
+                            expect.insert(run, ends_dead("once", p));
+                        }
+                    }
                     if matches!(op, Op::Replay(_)) {
                         engine.dead_letters().replay(run)
                     } else {

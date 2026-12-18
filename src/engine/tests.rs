@@ -1493,3 +1493,183 @@ fn test_a_wait_that_ends_while_its_run_is_dead_lettered_is_done_on_replay() -> R
     assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }
+
+/// A pipeline "send" on topic "send" with one step running handler "send"
+/// under `effect`; the handler counts its calls and does what `act` says
+/// for each call (0 succeed, 1 unknown, 2 panic, 3 retry).
+fn effect_pipeline(
+    engine: &Engine,
+    effect: Effect,
+    act: &[u8],
+) -> Result<Arc<AtomicU32>, DefineError> {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    let act = act.to_vec();
+    engine.handler("send", move |_ctx| {
+        let n = c.fetch_add(1, Ordering::SeqCst) as usize;
+        match act.get(n).copied().unwrap_or(0) {
+            1 => Err(StepError::unknown("timed out after sending")),
+            2 => panic!("the mail server library panicked"),
+            3 => Err(StepError::retry("not sent")),
+            _ => Ok(()),
+        }
+    })?;
+    engine.pipeline(
+        Pipeline::new("send")
+            .on("send")
+            .policy(Policy::new().retries(now_retry()))
+            .step(Step::new("send").effect(effect)),
+    )?;
+    Ok(calls)
+}
+
+#[test]
+fn test_an_at_most_once_step_runs_and_retries_after_a_reported_failure() -> R {
+    let engine = inline()?;
+    // A reported failure is a result: the next attempt marks again.
+    let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[3, 0])?;
+    let run = engine.emit("send", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    Ok(())
+}
+
+#[test]
+fn test_an_unknown_outcome_or_a_panic_dead_letters_an_at_most_once_step() -> R {
+    for act in [1u8, 2] {
+        let engine = inline()?;
+        let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[act, 0])?;
+        let run = engine.emit("send", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "never tried again");
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
+        assert!(
+            dead[0].reason.contains("outcome is unknown"),
+            "{}",
+            dead[0].reason
+        );
+        assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+        // The operator settles it: a replay runs the step again.
+        engine.dead_letters().replay(run)?;
+        engine.run_until_idle()?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
+    for act in [1u8, 2] {
+        let engine = inline()?;
+        let calls = effect_pipeline(&engine, Effect::AtLeastOnce, &[act, 0])?;
+        let run = engine.emit("send", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    }
+    // A permanent failure is still a plain one.
+    let engine = inline()?;
+    engine.on("bad", |_ctx| Err(StepError::permanent("bad input")))?;
+    engine.emit("bad", b"")?;
+    engine.run_until_idle()?;
+    assert_eq!(
+        engine.dead_letters().list()[0].kind,
+        DeadLetterKind::StepFailed
+    );
+    Ok(())
+}
+
+#[test]
+fn test_an_effect_started_before_a_restart_is_never_run_again() -> R {
+    // With and without a compaction between the mark and the restart.
+    for compact in [false, true] {
+        let dir = TempDir::new("effect-restart");
+        let run = {
+            let engine = at_dir(&dir)?;
+            let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[])?;
+            let run = engine.emit("send", b"")?.runs[0];
+            let task = engine.inner().queue.try_pop().ok_or("no task")?;
+            // The effect starts, and the engine stops before its result.
+            assert!(engine.inner().mark_effect(&task));
+            if compact {
+                engine.inner().compact()?;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            run
+        };
+        let engine = at_dir(&dir)?;
+        let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[])?;
+        engine.run_until_idle()?;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "compact = {compact}");
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 1, "compact = {compact}");
+        assert_eq!(dead[0].run, run);
+        assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
+        assert!(
+            dead[0].reason.contains("engine stopped"),
+            "{}",
+            dead[0].reason
+        );
+        // An at-least-once step in the same place runs again.
+        drop(engine);
+        let dir = TempDir::new("effect-restart-least");
+        {
+            let engine = at_dir(&dir)?;
+            effect_pipeline(&engine, Effect::AtLeastOnce, &[])?;
+            engine.emit("send", b"")?;
+            let _task = engine.inner().queue.try_pop().ok_or("no task")?;
+        }
+        let engine = at_dir(&dir)?;
+        let calls = effect_pipeline(&engine, Effect::AtLeastOnce, &[])?;
+        engine.run_until_idle()?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(engine.dead_letters().list().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_an_effect_started_then_fenced_is_never_run_again() -> R {
+    let engine = inline()?;
+    let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[])?;
+    let run = engine.emit("send", b"")?.runs[0];
+    let inner = engine.inner();
+    let task = inner.queue.try_pop().ok_or("no task")?;
+    assert!(inner.mark_effect(&task));
+    // The worker is replaced before the result: the step is not dispatched
+    // again, and the stale task changes nothing.
+    let lease = inner.lease_of(&task);
+    if let Some(t) = inner.fence(&lease, Verdict::Frozen, None) {
+        inner.ledger.wait(t)?;
+    }
+    inner.run_inline(&task);
+    assert!(inner.queue.try_pop().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        engine.dead_letters().list()[0].kind,
+        DeadLetterKind::EffectUnknown
+    );
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    // A stale task cannot mark a step it no longer holds.
+    assert!(!inner.mark_effect(&task));
+    Ok(())
+}
+
+#[test]
+fn test_a_timer_step_takes_no_effect_policy() -> R {
+    let engine = inline()?;
+    let err = engine
+        .pipeline(
+            Pipeline::new("p")
+                .on("t")
+                .step(Step::delay("wait", Duration::ZERO).effect(Effect::AtMostOnce)),
+        )
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(err, DefineError::InvalidTimer { .. }), "{err}");
+    Ok(())
+}

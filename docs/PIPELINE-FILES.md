@@ -72,6 +72,7 @@ Pipeline::new("listing_published")
 | `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
 | `delay` | a duration, at most `"365d"` | makes this a timer step that waits this long, then completes |
 | `wait_cron` | string | makes this a timer step that waits for the next tick of a cron expression, then completes |
+| `effect` | `"at_least_once"` (default) or `"at_most_once"` | what happens when the engine cannot tell whether the step's effect happened (below) |
 | policy keys | see below | this step's own settings |
 
 A step has at most one condition. When it is false the step is skipped: it has no output, and the steps after it run as if it had completed.
@@ -105,7 +106,16 @@ run = "payments.charge"
 compensate = "payments.refund"
 ```
 
-A timer step (`delay` or `wait_cron`, not both) runs no handler, so it takes no `run`, `when` or `compensate`. Its deadline is recorded when it starts waiting and kept across restarts.
+A step is retried until its result is recorded, so a crash between its effect and the record makes the effect again: at least once, and exactly once where the target honours the step's idempotency key. A step whose target cannot, and whose effect must not happen twice, says `effect = "at_most_once"`. Its start is recorded, durably, before its handler runs; if the engine stops or the worker is replaced before the result is recorded, or the handler panics or returns `StepError::unknown`, the step is not run again and the run goes to the dead-letter queue as `EffectUnknown`. Find out whether the effect happened, then replay the run (the step runs again) or discard it. A failure the handler reports is still retried. Compensations always run at least once.
+
+```toml
+[[pipeline.order.step]]
+name = "wire"
+run = "bank.wire"
+effect = "at_most_once"
+```
+
+A timer step (`delay` or `wait_cron`, not both) runs no handler, so it takes no `run`, `when`, `compensate` or `effect = "at_most_once"`. Its deadline is recorded when it starts waiting and kept across restarts.
 
 ```toml
 [pipeline.digest]

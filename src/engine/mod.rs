@@ -54,7 +54,7 @@ use crate::{
         codec::{KEY_MAX, RUNS_MAX},
         entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
     },
-    pipeline::{CatchUp, CondSpec, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
+    pipeline::{CatchUp, CondSpec, Effect, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
     topic::check_topic,
 };
 
@@ -194,6 +194,43 @@ pub struct DeadLetter {
     pub attempts: u32,
     /// When the run was dead-lettered (milliseconds since the Unix epoch).
     pub at_ms: u64,
+    /// Why it is here, in short.
+    pub kind: DeadLetterKind,
+}
+
+/// Why a run is in the dead-letter queue.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{DeadLetterKind, Effect, Engine, Step, StepError};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = Engine::builder().inline().build()?;
+/// engine.handler("send", |_ctx| Err(StepError::unknown("timed out after sending")))?;
+/// engine.pipeline(
+///     events_io::Pipeline::new("mail")
+///         .on("mail.send")
+///         .step(Step::new("send").effect(Effect::AtMostOnce)),
+/// )?;
+/// engine.emit("mail.send", b"")?;
+/// engine.run_until_idle()?;
+/// assert_eq!(engine.dead_letters().list()[0].kind, DeadLetterKind::EffectUnknown);
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeadLetterKind {
+    /// A step failed for good, with nothing to compensate: a permanent
+    /// error, its attempts used up, a poison task or the zombie cap.
+    StepFailed,
+    /// A compensation failed for good. A replay runs the compensations left.
+    CompensationFailed,
+    /// An [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step started and
+    /// its outcome is unknown: the engine stopped or its worker was replaced
+    /// before its result was recorded, or its handler panicked or returned
+    /// [`StepError::unknown`]. Find out whether the effect happened, then
+    /// replay the run (the step runs again) or discard it.
+    EffectUnknown,
 }
 
 /// What shutdown left behind.
@@ -2062,6 +2099,65 @@ impl Inner {
         let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
         {
             let mut sh = self.shard(&run);
+            // An at-most-once step that started and has no result, after a
+            // restart or a replacement, is never run again: its run goes to
+            // the dead-letter queue instead (FR-27).
+            let marked = sh.live.get(&run).and_then(|r| {
+                steps.iter().copied().find(|&i| {
+                    r.steps
+                        .get(usize::from(i))
+                        .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
+                })
+            });
+            if let Some(step) = marked {
+                let Some(r) = sh.live.get(&run) else { return };
+                let pipeline = r.spec.name.to_string();
+                let why = format!(
+                    "step {:?} runs at most once and its outcome is unknown: it started, and \
+                     the engine stopped or its worker was replaced before its result was \
+                     recorded",
+                    &*r.spec.steps[usize::from(step)].name
+                );
+                let now = now_ms();
+                let entries = [
+                    Entry::StepFailed {
+                        run,
+                        step,
+                        token: Token::from_u64(0),
+                        at_ms: now,
+                        reason: &why,
+                        retry_at_ms: None,
+                    },
+                    Entry::RunFinished {
+                        run,
+                        at_ms: now,
+                        end: RunEnd::EffectUnknown,
+                        reason: &why,
+                    },
+                ];
+                let Ok(ticket) = self.ledger.submit(&entries) else {
+                    return;
+                };
+                for e in &entries {
+                    let d = sh.apply(e);
+                    self.count(d);
+                }
+                drop(sh);
+                self.publish(|| MonitorEvent::RunFinished {
+                    run,
+                    pipeline,
+                    status: RunStatus::DeadLettered,
+                });
+                self.after(Act {
+                    ticket,
+                    run,
+                    ready: Vec::new(),
+                    outbox: false,
+                    retry: None,
+                    compact: true,
+                });
+                return;
+            }
             for &step in steps {
                 let Some(r) = sh.live.get(&run) else { break };
                 let Some(st) = r.steps.get(usize::from(step)) else {
@@ -2250,12 +2346,21 @@ impl Inner {
                 }
             }
         }
+        let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
+        if at_most_once && !self.mark_effect(task) {
+            return;
+        }
         let started = Instant::now();
         let mut ctx = Ctx::new(task, self, slot);
         let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
         let outcome = match result {
             Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
             Ok(Err(e)) => Err(e),
+            // A handler that panicked may have had its effect.
+            Err(p) if at_most_once => Err(StepError::unknown(format!(
+                "the handler panicked: {}",
+                panic_message(&*p)
+            ))),
             Err(p) => Err(StepError::retry(panic_message(&*p))),
         };
         drop(ctx);
@@ -2267,6 +2372,35 @@ impl Inner {
             Ok((output, emits)) => self.complete(task, slot, output.as_deref(), &emits, micros),
             Err(e) => self.fail(task, slot, &e),
         }
+    }
+
+    /// Records that an at-most-once step's effect is starting, and waits
+    /// until the record is durable, so a restart or a replacement can never
+    /// run the step again without knowing (FR-27). False if the task no
+    /// longer holds its step or the ledger failed: the handler must not run.
+    fn mark_effect(&self, task: &Task) -> bool {
+        let ticket = {
+            let mut sh = self.shard(&task.run);
+            let holds = sh
+                .live
+                .get(&task.run)
+                .and_then(|r| r.steps.get(usize::from(task.step)))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            if !holds {
+                return false;
+            }
+            let entry = Entry::EffectStarted {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+            };
+            let Ok(ticket) = self.ledger.submit(std::slice::from_ref(&entry)) else {
+                return false;
+            };
+            sh.apply(&entry);
+            ticket
+        };
+        self.ledger.wait(ticket).is_ok()
     }
 
     /// Records a completion, if the task still holds its step.
@@ -2539,7 +2673,11 @@ impl Inner {
             let ending = r.ending.is_some() && !compensation;
             let spec = &r.spec.steps[usize::from(task.step)];
             let attempt = st.attempt();
+            // An at-most-once step whose outcome is unknown is never tried
+            // again (FR-27).
+            let unknown = err.kind == ErrorKind::Unknown && spec.effect == Effect::AtMostOnce;
             let permanent = err.kind == ErrorKind::Permanent
+                || unknown
                 || attempt >= spec.retry.attempts
                 || !live
                 || ending;
@@ -2557,6 +2695,8 @@ impl Inner {
             };
             let then = if !permanent || !live || ending {
                 Then::Nothing
+            } else if unknown {
+                Then::Dead(RunEnd::EffectUnknown)
             } else if compensation {
                 Then::Dead(RunEnd::CompensationFailed)
             } else if r.has_compensations() {
@@ -2564,17 +2704,25 @@ impl Inner {
             } else {
                 Then::Dead(RunEnd::DeadLettered)
             };
-            let why = format!(
-                "{} {:?} failed after {attempt} attempt{}: {}",
-                if compensation {
-                    "the compensation of step"
-                } else {
-                    "step"
-                },
-                &*spec.name,
-                if attempt == 1 { "" } else { "s" },
-                err.reason()
-            );
+            let why = if unknown {
+                format!(
+                    "step {:?} runs at most once and its outcome is unknown: {}",
+                    &*spec.name,
+                    err.reason()
+                )
+            } else {
+                format!(
+                    "{} {:?} failed after {attempt} attempt{}: {}",
+                    if compensation {
+                        "the compensation of step"
+                    } else {
+                        "step"
+                    },
+                    &*spec.name,
+                    if attempt == 1 { "" } else { "s" },
+                    err.reason()
+                )
+            };
             let mut entries = vec![Entry::StepFailed {
                 run: task.run,
                 step: task.step,
@@ -2904,6 +3052,11 @@ impl Inner {
                     reason: end.map(|e| e.reason.to_string()).unwrap_or_default(),
                     attempts: st.attempt().saturating_sub(1),
                     at_ms: end.map_or(0, |e| e.at_ms),
+                    kind: match end.map(|e| e.kind) {
+                        Some(RunEnd::CompensationFailed) => DeadLetterKind::CompensationFailed,
+                        Some(RunEnd::EffectUnknown) => DeadLetterKind::EffectUnknown,
+                        _ => DeadLetterKind::StepFailed,
+                    },
                 });
             }
         }
