@@ -778,7 +778,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut compensate = None;
     let mut wait: Option<(&Pair, StepWait)> = None;
     let mut effect: Option<(&Pair, Effect)> = None;
-    let mut kind: Option<&Pair> = None;
+    let mut kind: Option<(&Pair, &str)> = None;
     let mut keys = PolicyKeys::default();
     // The condition: `when` names a predicate; `when_header` or
     // `when_output` names what to test, with `equals` or `not_equals` (or
@@ -830,11 +830,12 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "input" => input = Some(string(p)?.to_owned()),
             "compensate" => compensate = Some(string(p)?.to_owned()),
             "kind" => {
-                match string(p)? {
-                    "db_write" => {}
-                    _ => return Err(invalid(p, "must be \"db_write\"")),
-                }
-                kind = Some(p);
+                let builtin = match string(p)? {
+                    "db_write" => crate::steps::DB_WRITE,
+                    "notify" => crate::steps::NOTIFY,
+                    _ => return Err(invalid(p, "must be \"db_write\" or \"notify\"")),
+                };
+                kind = Some((p, builtin));
             }
             "effect" => {
                 let e = match string(p)? {
@@ -899,14 +900,14 @@ fn step(s: &Section) -> Result<Step, FileError> {
             "a delay or wait_cron step runs no handler: drop run, when and compensate",
         ));
     }
-    if let Some(p) = kind {
+    if let Some((p, builtin)) = kind {
         if handler.is_some() || wait.is_some() {
             return Err(invalid(
                 p,
                 "a built-in step runs no handler and waits for nothing: drop run, delay and wait_cron",
             ));
         }
-        handler = Some(crate::steps::DB_WRITE.to_owned());
+        handler = Some(builtin.to_owned());
     }
     if let (Some(_), Some((p, Effect::AtMostOnce))) = (&wait, &effect) {
         return Err(invalid(
@@ -1212,7 +1213,7 @@ on = "a\u0062\U00000063\t\"\\"
             ),
             (
                 "[[pipeline.p.step]]\nname = \"a\"\nkind = \"email\"\n",
-                "must be \"db_write\"",
+                "must be \"db_write\" or \"notify\"",
             ),
             ("[[pipeline.p.step]]\nname = \"a b\"\n", "not a valid name"),
             ("[pipeline.\"a b\"]\n", "not a valid name"),
@@ -1334,6 +1335,8 @@ after = ["monday"]
             .step(Step::new("build"))
             .step(Step::db_write("save").input("build"));
         assert_eq!(one(text), built);
+        let p = one("[[pipeline.p.step]]\nname = \"tell\"\nkind = \"notify\"\n");
+        assert_eq!(p, Pipeline::new("p").step(Step::notify("tell")));
         for (keys, line, want) in [
             ("kind = \"email\"\n", 3, "db_write"),
             ("run = \"h\"\nkind = \"db_write\"\n", 4, "runs no handler"),

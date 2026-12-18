@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::email`, `notify`, `http`; sealing; `Notifier` | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `http`; sealing | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -363,7 +363,7 @@ let engine = Engine::builder()
 | `max_replacements(n)` | 3 | 0.3.0 |
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
 | `seal_key(id, key)` | none | 0.5.0 |
-| `notifier(impl Notifier)`, `database(impl Database)` | none | 0.5.0 |
+| `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(SmtpConfig)` | none | 0.5.0 |
 | `listen(addr)`, `service_key(service, id, key)`, `routes(..)` | none | 0.6.0 |
 
@@ -408,13 +408,13 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 | Constructor | What it does | Exactly once when |
 |---|---|---|
 | `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` comes from the idempotency key, so a resend usually collapses into the first message in the recipient's client |
-| `Step::notify(name)` | hands a `Notification` to the application's `Notifier` with the key | the notifier honours the key |
+| `Step::notify(name)` | hands the `Notification` the `input` step produced to the application's `Notifier` with the key, or sends it as an event on a topic | the notifier honours the key; always, on a topic |
 | `Step::db_write(name)` | applies the `Write` the `input` step produced through the application's `Database`, with the key | always, by the trait's contract |
 | `Step::http(name)` | sends a request with an `Idempotency-Key` header, over tls-net | the endpoint honours the header |
 | `Step::delay(name, d)` | waits up to 365 days on a durable timer | always |
 | `Step::wait_cron(name, expr)` | waits for the next tick of a cron expression (UTC) | always |
 
-Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"` (and later `"notify"`, `"email"`, `"http"`) takes the place of `run`.
+Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"` or `"notify"` (and later `"email"`, `"http"`) takes the place of `run`.
 
 ### Database writes
 
@@ -456,6 +456,32 @@ engine.pipeline(
 - `DbError::Temporary` retries, `Permanent` fails the step for good, and `Unknown` (sent, no answer) is a retry at least once and the end of an at-most-once step. An input that is not a write fails the step for good.
 - Limits, checked before anything is allocated: a table is a valid name, a row key is 1 to 1,024 bytes (`MAX_ROW_KEY`), the bytes at most 62 KiB (`MAX_ROW_BYTES`), so the whole write fits a step's output. `Debug` for a `Write` shows the lengths, not the bytes.
 - B-11 (pinned, five runs): building a write and applying it costs 6.6 us per run through `db_write` and `MemoryDatabase`, against 4.7 us through a handler that only decodes it; most of the difference is the maps the reference database keeps.
+
+### Notifications
+
+Delivered in 0.5.0 (FR-29).
+
+```rust
+impl Builder {
+    pub fn notifier(self, notifier: impl Notifier) -> Builder;   // the application delivers
+    pub fn notify_topic(self, topic: &str) -> Builder;           // or an event on a topic
+}
+impl Step { pub fn notify(name: &str) -> Step; }
+
+pub struct Notification { /* channel, recipient, title, body, data */ }
+impl Notification {
+    pub fn new(channel: &str, recipient: &str, title: &str) -> Notification;
+    pub fn with_body(self, body: &str) -> Notification;
+    pub fn with_data(self, data: &[u8]) -> Notification;
+    pub fn encode(&self) -> Vec<u8>;
+    pub fn decode(bytes: &[u8]) -> Result<Notification, ValueError>;
+}
+#[non_exhaustive] pub enum NotifyError { Temporary(String), Permanent(String), Unknown(String) }
+```
+
+- With `notifier`, the step hands the notification over with its idempotency key; a notifier that honours the key (passing it to the provider as its deduplication id) notifies once. `NotifyError` behaves as `DbError` does.
+- With `notify_topic`, the step sends the encoded notification as an event on the topic, through its outbox: exactly once, with nothing outside to trust, for a pipeline of the same engine to deliver. A topic that is not valid fails `build` with `OpenError::InvalidConfig`. The later of the two settings wins.
+- Limits, checked before anything is allocated: the channel is a valid name; the recipient is 1 to 512 bytes, the title up to 1 KiB and the body up to 16 KiB of UTF-8; the data up to 40 KiB. `Debug` shows the channel and lengths only.
 
 ### Effect policies
 
@@ -753,8 +779,8 @@ pub trait Database: Send + Sync + 'static {                     // shipped in 0.
     fn apply(&self, write: &Write, key: &IdempotencyKey) -> Result<Applied, DbError>;
 }
 
-pub trait Notifier: Send + Sync + 'static {                     // 0.5.0
-    fn notify(&self, key: &IdempotencyKey, n: &Notification) -> Result<(), NotifyError>;
+pub trait Notifier: Send + Sync + 'static {                     // shipped in 0.5.0
+    fn notify(&self, n: &Notification, key: &IdempotencyKey) -> Result<(), NotifyError>;
 }
 
 pub trait MonitorSink: Send + 'static {                         // shipped in 0.3.0

@@ -19,6 +19,8 @@
 - A seed corpus for the `spec_decode` fuzz target, in every spec format.
 - Database writes (FR-30). `Step::db_write(name)` applies the `Write` its input holds through the engine's `Database` (`Builder::database`), with the step's idempotency key; the output is `new` or `already`. `MemoryDatabase` is a key-honouring reference. `DbError` retries, fails, or is an unknown outcome. Pipeline files take `kind = "db_write"`. A built-in step whose seam is not configured is refused at definition (`DefineError::NotConfigured`).
 - A `db_write_value` fuzz target for the `Write` decoder.
+- Notifications (FR-29). `Step::notify(name)` sends the `Notification` its input holds: to the engine's `Notifier` (`Builder::notifier`) with the step's idempotency key, or as an event on a topic through the step's outbox (`Builder::notify_topic`), exactly once. `NotifyError` retries, fails, or is an unknown outcome. Pipeline files take `kind = "notify"`. A `notification_value` fuzz target covers the decoder.
+- `OpenError::InvalidConfig` for a builder setting that is not valid.
 
 ## [0.4.1] - 2026-12-18
 

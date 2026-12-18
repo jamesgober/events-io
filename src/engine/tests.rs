@@ -1873,3 +1873,207 @@ fn test_a_db_write_pipeline_survives_a_restart_and_keeps_its_key() -> R {
     assert_eq!((db.rows("t"), db.applied()), (1, 1));
     Ok(())
 }
+
+/// A notifier that fails as `plan` says, once per call in order (0 take,
+/// 1 temporary, 2 permanent, 3 unknown), and keeps what it took by key.
+#[derive(Default)]
+struct Inbox {
+    plan: Vec<u8>,
+    calls: Mutex<usize>,
+    took: Mutex<HashMap<IdempotencyKey, crate::Notification>>,
+}
+
+impl crate::Notifier for Inbox {
+    fn notify(
+        &self,
+        n: &crate::Notification,
+        key: &IdempotencyKey,
+    ) -> Result<(), crate::NotifyError> {
+        let call = {
+            let mut c = self
+                .calls
+                .lock()
+                .map_err(|_| crate::NotifyError::Temporary("poisoned".into()))?;
+            *c += 1;
+            *c - 1
+        };
+        match self.plan.get(call).copied().unwrap_or(0) {
+            1 => return Err(crate::NotifyError::Temporary("provider down".into())),
+            2 => return Err(crate::NotifyError::Permanent("no such device".into())),
+            3 => {
+                return Err(crate::NotifyError::Unknown(
+                    "timed out after sending".into(),
+                ));
+            }
+            _ => {}
+        }
+        self.took
+            .lock()
+            .map_err(|_| crate::NotifyError::Temporary("poisoned".into()))?
+            .entry(key.clone())
+            .or_insert_with(|| n.clone());
+        Ok(())
+    }
+}
+
+fn compose(engine: &Engine) -> Result<(), DefineError> {
+    engine.handler("compose", |ctx| {
+        let to = String::from_utf8_lossy(ctx.input()).into_owned();
+        let n = crate::Notification::new("push", &to, "Shipped").with_data(b"/orders/7");
+        ctx.set_output(&n.encode())?;
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("tell")
+            .on("order.shipped")
+            .policy(Policy::new().retries(now_retry()))
+            .step(Step::new("compose"))
+            .step(Step::notify("tell").input("compose")),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn test_a_notify_step_hands_its_notification_over_with_its_key() -> R {
+    let inbox = Arc::new(Inbox {
+        plan: vec![1, 0],
+        ..Inbox::default()
+    });
+    let engine = Engine::builder()
+        .inline()
+        .notifier(Arc::clone(&inbox))
+        .build()?;
+    compose(&engine)?;
+    let run = engine.emit("order.shipped", b"user-42")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    let took = inbox.took.lock().map_err(|_| "poisoned")?;
+    let n = took
+        .get(&IdempotencyKey::new(run, 1))
+        .ok_or("not notified")?;
+    assert_eq!(
+        (n.recipient(), n.title(), n.data()),
+        ("user-42", "Shipped", &b"/orders/7"[..])
+    );
+    assert_eq!(*inbox.calls.lock().map_err(|_| "poisoned")?, 2);
+    Ok(())
+}
+
+#[test]
+fn test_a_notify_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R {
+    for (plan, effect, kind) in [
+        (vec![2], Effect::AtLeastOnce, DeadLetterKind::StepFailed),
+        (vec![3], Effect::AtMostOnce, DeadLetterKind::EffectUnknown),
+    ] {
+        let inbox = Arc::new(Inbox {
+            plan,
+            ..Inbox::default()
+        });
+        let engine = Engine::builder()
+            .inline()
+            .notifier(Arc::clone(&inbox))
+            .build()?;
+        engine.handler("compose", |ctx| {
+            ctx.set_output(&crate::Notification::new("push", "u", "t").encode())?;
+            Ok(())
+        })?;
+        engine.pipeline(
+            Pipeline::new("tell")
+                .on("x")
+                .step(Step::new("compose"))
+                .step(Step::notify("tell").input("compose").effect(effect)),
+        )?;
+        engine.emit("x", b"")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!((dead[0].kind, dead[0].attempts), (kind, 1));
+    }
+    // An input that is not a notification fails for good.
+    let engine = Engine::builder().inline().notify_topic("out").build()?;
+    engine.pipeline(Pipeline::new("p").on("x").step(Step::notify("tell")))?;
+    engine.emit("x", b"not a notification")?;
+    engine.run_until_idle()?;
+    assert!(
+        engine.dead_letters().list()[0]
+            .reason
+            .contains("not a notification")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_notify_topic_sends_each_notification_once_through_the_outbox() -> R {
+    let dir = TempDir::new("notify-topic");
+    let got: Seen = Arc::default();
+    let open = |got: &Seen| -> Result<Engine, Box<dyn std::error::Error>> {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .notify_topic("notify.out")
+            .build()?;
+        compose(&engine)?;
+        let g = Arc::clone(got);
+        engine.on("notify.out", move |ctx| {
+            let n = crate::Notification::decode(ctx.input())
+                .map_err(|e| StepError::permanent(e.to_string()))?;
+            g.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push((n.recipient().to_owned(), ctx.input().to_vec()));
+            Ok(())
+        })?;
+        Ok(engine)
+    };
+    {
+        let engine = open(&got)?;
+        engine.emit("order.shipped", b"user-1")?;
+        engine.emit("order.shipped", b"user-2")?;
+        // One run's compose step, then stop with the rest in flight.
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        engine.inner().run_inline(&task);
+    }
+    let engine = open(&got)?;
+    engine.run_until_idle()?;
+    let mut to: Vec<String> = got
+        .lock()
+        .map_err(|_| "poisoned")?
+        .iter()
+        .map(|(r, _)| r.clone())
+        .collect();
+    to.sort();
+    assert_eq!(to, ["user-1", "user-2"]);
+    Ok(())
+}
+
+#[test]
+fn test_a_notify_step_needs_a_target_and_a_bad_topic_is_refused_at_open() -> R {
+    let engine = inline()?;
+    let err = engine
+        .pipeline(Pipeline::new("p").on("x").step(Step::notify("tell")))
+        .err()
+        .ok_or("defined")?;
+    assert!(err.to_string().contains("Builder::notifier"), "{err}");
+    let err = Engine::builder()
+        .inline()
+        .notify_topic("Bad Topic")
+        .build()
+        .err()
+        .ok_or("opened")?;
+    assert!(
+        matches!(
+            err,
+            OpenError::InvalidConfig {
+                what: "notify topic",
+                ..
+            }
+        ),
+        "{err}"
+    );
+    // The later setting wins.
+    let engine = Engine::builder()
+        .inline()
+        .notify_topic("Bad Topic")
+        .notifier(Inbox::default())
+        .build()?;
+    engine.pipeline(Pipeline::new("p").on("x").step(Step::notify("tell")))?;
+    Ok(())
+}

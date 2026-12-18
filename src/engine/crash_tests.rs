@@ -32,6 +32,8 @@
 //!   again;
 //! - a database write is applied under one idempotency key per run, and
 //!   every acknowledged one is applied (C-2, with a key-honouring target);
+//! - a notification sent to a topic is delivered once for every
+//!   acknowledged notify run, and never twice;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -90,6 +92,8 @@ enum Ack {
     Marked(RunId),
     /// An emit started this store run, whose second step writes a row.
     Stored(RunId),
+    /// An emit started this notify run, whose notification goes to a topic.
+    Told(RunId),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
@@ -176,6 +180,7 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
         .dir(dir)
         .segment_size(SEGMENT)
         .database(FileDatabase(dir.to_path_buf()))
+        .notify_topic("note.out")
         // Three attempts: `job.flaky` fails its first by design, and the
         // failed-sync test may fail one more in the effect target, which
         // the engine must retry like any other handler failure.
@@ -303,6 +308,30 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
                 .step(Step::db_write("save").input("row")),
         )
         .map_err(err)?;
+    engine
+        .handler("compose", |ctx| {
+            let n = crate::Notification::new("push", "u", "t").with_data(&ctx.run_id().to_bytes());
+            ctx.set_output(&n.encode())?;
+            Ok(())
+        })
+        .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("tell")
+                .on("note.send")
+                .step(Step::new("compose"))
+                .step(Step::notify("tell").input("compose")),
+        )
+        .map_err(err)?;
+    let d = dir.to_path_buf();
+    engine
+        .on("note.out", move |ctx| {
+            let n = crate::Notification::decode(ctx.input())
+                .map_err(|e| StepError::permanent(e.to_string()))?;
+            effect(&d, "deliver", ctx.run_id(), n.data())?;
+            Ok(())
+        })
+        .map_err(err)?;
     engine.on("job.flaky", record("flaky", log)).map_err(err)?;
     engine.on("job.bad", record("bad", log)).map_err(err)?;
     // Two sub-tasks with a checkpoint after each, then a failed first
@@ -415,6 +444,8 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         acks.push(Ack::Mail(em.runs[0]));
         let em = engine.emit("row.put", &[b'r', i]).map_err(e)?;
         acks.push(Ack::Stored(em.runs[0]));
+        let em = engine.emit("note.send", &[i]).map_err(e)?;
+        acks.push(Ack::Told(em.runs[0]));
     }
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
@@ -628,6 +659,17 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             String::from_utf8_lossy(tick)
         ));
     }
+    let mut delivered: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for ((step, _), payload) in &made {
+        if step == "deliver" {
+            *delivered.entry(payload.clone()).or_default() += 1;
+        }
+    }
+    if let Some((src, n)) = delivered.iter().find(|(_, n)| **n > 1) {
+        return Err(format!(
+            "the notification of run {src:?} was delivered {n} times"
+        ));
+    }
     if let Some((order, n)) = ships.iter().find(|(_, n)| **n > 1) {
         return Err(format!(
             "order {order:?} has {n} ship runs: a follow-up was sent twice"
@@ -732,6 +774,11 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
                         "mail run {run} neither made its effect nor ended as an unknown effect"
                     ));
                 }
+            }
+            Ack::Told(run) if !delivered.contains_key(run.to_bytes().as_slice()) => {
+                return Err(format!(
+                    "the notification of acknowledged run {run} was never delivered"
+                ));
             }
             Ack::Stored(run) => {
                 // The key's file, and no other, for this run (one key: C-2).

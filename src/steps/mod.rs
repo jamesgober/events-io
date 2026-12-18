@@ -6,19 +6,24 @@
 use std::fmt;
 
 pub(crate) mod db;
+pub(crate) mod notify;
 
 /// The handler name of [`Step::db_write`](crate::Step::db_write).
 pub(crate) const DB_WRITE: &str = "@db_write";
 
+/// The handler name of [`Step::notify`](crate::Step::notify).
+pub(crate) const NOTIFY: &str = "@notify";
+
 /// Whether `name` is a built-in step's handler name.
 pub(crate) fn builtin(name: &str) -> bool {
-    name == DB_WRITE
+    matches!(name, DB_WRITE | NOTIFY)
 }
 
 /// What the application must configure for the built-in `name`.
 pub(crate) fn needs(name: &str) -> &'static str {
     match name {
         DB_WRITE => "Builder::database",
+        NOTIFY => "Builder::notifier or Builder::notify_topic",
         _ => "a built-in this version does not have",
     }
 }

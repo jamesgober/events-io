@@ -752,6 +752,29 @@ impl Step {
         Self::new(name).run(crate::steps::DB_WRITE)
     }
 
+    /// A built-in step that sends a [`Notification`](crate::Notification):
+    /// to the engine's [`Notifier`](crate::Notifier) with the step's
+    /// idempotency key, or as an event on a topic through the step's
+    /// outbox, which is exactly once with nothing outside to trust. Its
+    /// input, usually another step's output, is the encoded notification;
+    /// an input that is not one fails the step for good. Defining one needs
+    /// [`Builder::notifier`](crate::Builder::notifier) or
+    /// [`Builder::notify_topic`](crate::Builder::notify_topic).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Pipeline, Step};
+    /// let p = Pipeline::new("shipped")
+    ///     .on("order.shipped")
+    ///     .step(Step::new("compose"))
+    ///     .step(Step::notify("tell").input("compose"));
+    /// ```
+    #[must_use]
+    pub fn notify(name: &str) -> Self {
+        Self::new(name).run(crate::steps::NOTIFY)
+    }
+
     /// A step that waits for the next tick of a cron expression (five
     /// fields, UTC; see `docs/API.md`), counted from when the step became
     /// ready, on a durable timer, then completes. Like

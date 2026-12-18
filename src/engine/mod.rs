@@ -303,6 +303,7 @@ pub struct Builder {
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
+    notify: Option<crate::steps::notify::Target>,
 }
 
 impl fmt::Debug for Builder {
@@ -318,6 +319,7 @@ impl fmt::Debug for Builder {
             .field("inline", &self.inline)
             .field("max_in_flight", &self.max_in_flight)
             .field("database", &self.database.is_some())
+            .field("notify", &self.notify.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -338,6 +340,7 @@ impl Default for Builder {
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
+            notify: None,
         }
     }
 }
@@ -632,6 +635,53 @@ impl Builder {
         self
     }
 
+    /// Sets where [`Step::notify`](crate::Step::notify) steps hand their
+    /// notifications. Replaces an earlier
+    /// [`notify_topic`](Self::notify_topic). Without either, defining such
+    /// a step is refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{IdempotencyKey, Notification, Notifier, NotifyError};
+    /// struct Quiet;
+    /// impl Notifier for Quiet {
+    ///     fn notify(&self, _: &Notification, _: &IdempotencyKey) -> Result<(), NotifyError> {
+    ///         Ok(())
+    ///     }
+    /// }
+    /// let engine = events_io::Engine::builder().inline().notifier(Quiet).build()?;
+    /// # Ok::<(), events_io::OpenError>(())
+    /// ```
+    #[must_use]
+    pub fn notifier(mut self, notifier: impl crate::Notifier) -> Self {
+        self.notify = Some(crate::steps::notify::Target::Notifier(Arc::new(notifier)));
+        self
+    }
+
+    /// Makes [`Step::notify`](crate::Step::notify) steps send their
+    /// notifications as events on `topic`, through the step's outbox:
+    /// exactly once, for pipelines of this engine to deliver. The event's
+    /// payload is the encoded [`Notification`](crate::Notification).
+    /// Replaces an earlier [`notifier`](Self::notifier).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails with [`OpenError::InvalidConfig`] if
+    /// `topic` is not a valid topic.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let engine = events_io::Engine::builder().inline().notify_topic("notify.out").build()?;
+    /// # Ok::<(), events_io::OpenError>(())
+    /// ```
+    #[must_use]
+    pub fn notify_topic(mut self, topic: &str) -> Self {
+        self.notify = Some(crate::steps::notify::Target::Topic(topic.into()));
+        self
+    }
+
     /// Opens the ledger, recovers every run that was in flight, and starts
     /// the engine.
     ///
@@ -667,12 +717,21 @@ struct Handlers {
 
 impl Handlers {
     /// The handlers of the built-in steps whose seams are configured.
-    fn builtin(database: Option<Arc<dyn crate::Database>>) -> Self {
+    fn builtin(
+        database: Option<Arc<dyn crate::Database>>,
+        notify: Option<crate::steps::notify::Target>,
+    ) -> Self {
         let mut h = Self::default();
         if let Some(db) = database {
             h.map.insert(
                 Arc::from(crate::steps::DB_WRITE),
                 Arc::new(crate::steps::db::handler(db)),
+            );
+        }
+        if let Some(target) = notify {
+            h.map.insert(
+                Arc::from(crate::steps::NOTIFY),
+                Arc::new(crate::steps::notify::handler(target)),
             );
         }
         h
@@ -1433,7 +1492,16 @@ struct Source {
 }
 
 impl Inner {
-    fn open(b: Builder) -> Result<Arc<Self>, OpenError> {
+    fn open(mut b: Builder) -> Result<Arc<Self>, OpenError> {
+        if let Some(crate::steps::notify::Target::Topic(topic)) = &b.notify
+            && let Err(fault) = crate::topic::check_topic(topic)
+        {
+            return Err(OpenError::InvalidConfig {
+                what: "notify topic",
+                reason: fault.describe().to_owned(),
+            });
+        }
+        let builtins = Handlers::builtin(b.database.take(), b.notify.take());
         let keep = Keep {
             runs: b.history.div_ceil(SHARDS),
             retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),
@@ -1495,7 +1563,7 @@ impl Inner {
             shards: shards.into_iter().map(Mutex::new).collect(),
             registry: RwLock::new(registry),
             dedupe: Mutex::new(dedupe),
-            handlers: Mutex::new(Handlers::builtin(b.database)),
+            handlers: Mutex::new(builtins),
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
