@@ -46,6 +46,10 @@
 
 ### Fixed
 
+- A monitor snapshot taken while a task was being fenced could show its run
+  dead-lettered, or the fence recorded, without the stuck task in
+  `Snapshot::stuck`. The stuck task is now recorded under the same lock as
+  the fence.
 - A ledger crash test could fail when the number of syncs in its workload
   varied by one with thread timing.
 

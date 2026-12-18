@@ -103,6 +103,9 @@ pub(crate) struct Faults {
     pub(crate) lose: AtomicBool,
     /// The monitor panics at its next wake-up.
     pub(crate) monitor: AtomicBool,
+    /// The next fence, once its entries are applied and the shard is
+    /// unlocked, says so on the first channel and waits on the second.
+    pub(crate) fence_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// The monitor's state, part of the engine.
@@ -737,6 +740,21 @@ impl Inner {
                 let d = sh.apply(e);
                 self.count(d);
             }
+            // Recorded before the shard is unlocked: a reader that sees the
+            // fence or the dead letter sees the stuck task too (`stuck` is
+            // only ever locked after a shard, or alone).
+            push_recent(
+                &self.mon.stuck,
+                Stuck {
+                    run: lease.run,
+                    pipeline: pipeline.to_string(),
+                    step: step.clone(),
+                    verdict,
+                    worker: slot.map(|s| s.id),
+                    at_ms: now,
+                    dead_lettered: why.is_some(),
+                },
+            );
             // The step again, or, in an ending run, whatever comes next.
             let ready: Vec<u16> = sh
                 .live
@@ -745,18 +763,11 @@ impl Inner {
                 .unwrap_or_default();
             (ticket, why.is_some(), pipeline, step, ready)
         };
-        push_recent(
-            &self.mon.stuck,
-            Stuck {
-                run: lease.run,
-                pipeline: pipeline.to_string(),
-                step: step.clone(),
-                verdict,
-                worker: slot.map(|s| s.id),
-                at_ms: now,
-                dead_lettered: dead,
-            },
-        );
+        #[cfg(test)]
+        if let Some((reached, release)) = lock(&self.mon.faults.fence_hold).take() {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
         self.publish(|| MonitorEvent::TaskFenced {
             run: lease.run,
             pipeline: pipeline.to_string(),
