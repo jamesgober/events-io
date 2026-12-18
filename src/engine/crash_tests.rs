@@ -30,6 +30,8 @@
 //!   dead-lettered as an unknown effect; a recovery never runs one whose
 //!   effect is on disk, and one whose start was acknowledged never runs
 //!   again;
+//! - a database write is applied under one idempotency key per run, and
+//!   every acknowledged one is applied (C-2, with a key-honouring target);
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -86,6 +88,8 @@ enum Ack {
     Mail(RunId),
     /// The effect of this mail run's step was recorded as started, durably.
     Marked(RunId),
+    /// An emit started this store run, whose second step writes a row.
+    Stored(RunId),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
@@ -119,6 +123,30 @@ fn effect(dir: &Path, step: &str, run: RunId, payload: &[u8]) -> std::io::Result
     made
 }
 
+/// A database on the simulated disk that honours keys, as C-2 asks of
+/// one: a row is a file named after its idempotency key, synced before
+/// `apply` returns; a key whose file exists is `Already`.
+struct FileDatabase(std::path::PathBuf);
+
+impl crate::Database for FileDatabase {
+    fn apply(
+        &self,
+        write: &crate::Write,
+        key: &crate::IdempotencyKey,
+    ) -> Result<crate::Applied, crate::DbError> {
+        let path = self.0.join("effects").join(format!("db-{key}"));
+        if fs::exists(&path).map_err(|e| crate::DbError::Temporary(e.to_string()))? {
+            return Ok(crate::Applied::Already);
+        }
+        let run = key.run();
+        effect(&self.0, "db", run, write.bytes())
+            .and_then(|()| fs::rename(self.0.join("effects").join(format!("db-{run}")), &path))
+            .and_then(|()| fs::File::open(self.0.join("effects"))?.sync_all())
+            .map_err(|e| crate::DbError::Temporary(e.to_string()))?;
+        Ok(crate::Applied::New)
+    }
+}
+
 /// Every durable effect: (step, run) to payload.
 fn effects(dir: &Path) -> Result<BTreeMap<(String, String), Vec<u8>>, String> {
     let mut out = BTreeMap::new();
@@ -147,6 +175,7 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
         .inline()
         .dir(dir)
         .segment_size(SEGMENT)
+        .database(FileDatabase(dir.to_path_buf()))
         // Three attempts: `job.flaky` fails its first by design, and the
         // failed-sync test may fail one more in the effect target, which
         // the engine must retry like any other handler failure.
@@ -259,6 +288,21 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
                 .step(Step::new("send").effect(Effect::AtMostOnce)),
         )
         .map_err(err)?;
+    engine
+        .handler("row", |ctx| {
+            let w = crate::Write::upsert("rows", ctx.input(), ctx.input());
+            ctx.set_output(&w.encode())?;
+            Ok(())
+        })
+        .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("store")
+                .on("row.put")
+                .step(Step::new("row"))
+                .step(Step::db_write("save").input("row")),
+        )
+        .map_err(err)?;
     engine.on("job.flaky", record("flaky", log)).map_err(err)?;
     engine.on("job.bad", record("bad", log)).map_err(err)?;
     // Two sub-tasks with a checkpoint after each, then a failed first
@@ -369,6 +413,8 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     for i in 0..2u8 {
         let em = engine.emit("mail.send", &[i]).map_err(e)?;
         acks.push(Ack::Mail(em.runs[0]));
+        let em = engine.emit("row.put", &[b'r', i]).map_err(e)?;
+        acks.push(Ack::Stored(em.runs[0]));
     }
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
@@ -684,6 +730,19 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
                 if !unknown(run) && (dead.contains(run) || !has("send", *run)) {
                     return Err(format!(
                         "mail run {run} neither made its effect nor ended as an unknown effect"
+                    ));
+                }
+            }
+            Ack::Stored(run) => {
+                // The key's file, and no other, for this run (one key: C-2).
+                let rows: Vec<&String> = made
+                    .keys()
+                    .filter(|(step, r)| step == "db" && r.starts_with(&run.to_string()))
+                    .map(|(_, r)| r)
+                    .collect();
+                if rows != [&format!("{run}.1")] {
+                    return Err(format!(
+                        "store run {run} wrote rows {rows:?}, not one under its key"
                     ));
                 }
             }

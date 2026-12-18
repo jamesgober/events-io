@@ -302,6 +302,7 @@ pub struct Builder {
     zombie_cap: usize,
     retention: Duration,
     history: usize,
+    database: Option<Arc<dyn crate::Database>>,
 }
 
 impl fmt::Debug for Builder {
@@ -316,6 +317,7 @@ impl fmt::Debug for Builder {
             .field("workers", &self.workers)
             .field("inline", &self.inline)
             .field("max_in_flight", &self.max_in_flight)
+            .field("database", &self.database.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -335,6 +337,7 @@ impl Default for Builder {
             zombie_cap: 16,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
+            database: None,
         }
     }
 }
@@ -613,6 +616,22 @@ impl Builder {
         self
     }
 
+    /// Sets where [`Step::db_write`](crate::Step::db_write) steps apply
+    /// their writes. Without it, defining such a step is refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Engine, MemoryDatabase};
+    /// let engine = Engine::builder().inline().database(MemoryDatabase::new()).build()?;
+    /// # Ok::<(), events_io::OpenError>(())
+    /// ```
+    #[must_use]
+    pub fn database(mut self, db: impl crate::Database) -> Self {
+        self.database = Some(Arc::new(db));
+        self
+    }
+
     /// Opens the ledger, recovers every run that was in flight, and starts
     /// the engine.
     ///
@@ -644,6 +663,20 @@ struct Handlers {
     conds: HashMap<Arc<str>, CondFn>,
     /// Ordered by run id, which follows creation order within one open.
     parked: HashMap<Arc<str>, BTreeSet<(RunId, u16)>>,
+}
+
+impl Handlers {
+    /// The handlers of the built-in steps whose seams are configured.
+    fn builtin(database: Option<Arc<dyn crate::Database>>) -> Self {
+        let mut h = Self::default();
+        if let Some(db) = database {
+            h.map.insert(
+                Arc::from(crate::steps::DB_WRITE),
+                Arc::new(crate::steps::db::handler(db)),
+            );
+        }
+        h
+    }
 }
 
 pub(crate) struct Inner {
@@ -1462,7 +1495,7 @@ impl Inner {
             shards: shards.into_iter().map(Mutex::new).collect(),
             registry: RwLock::new(registry),
             dedupe: Mutex::new(dedupe),
-            handlers: Mutex::new(Handlers::default()),
+            handlers: Mutex::new(Handlers::builtin(b.database)),
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),

@@ -17,6 +17,8 @@
 - `DeadLetter::kind` says why a run is in the dead-letter queue: `StepFailed`, `CompensationFailed` or `EffectUnknown`.
 - Spec format 4 records each step's effect policy; specs recorded by 0.2.0 to 0.4.x decode as at least once.
 - A seed corpus for the `spec_decode` fuzz target, in every spec format.
+- Database writes (FR-30). `Step::db_write(name)` applies the `Write` its input holds through the engine's `Database` (`Builder::database`), with the step's idempotency key; the output is `new` or `already`. `MemoryDatabase` is a key-honouring reference. `DbError` retries, fails, or is an unknown outcome. Pipeline files take `kind = "db_write"`. A built-in step whose seam is not configured is refused at definition (`DefineError::NotConfigured`).
+- A `db_write_value` fuzz target for the `Write` decoder.
 
 ## [0.4.1] - 2026-12-18
 

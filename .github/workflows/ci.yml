@@ -134,6 +134,8 @@ jobs:
         run: cargo fuzz run --target x86_64-unknown-linux-gnu pipeline_file -- -max_total_time=300
       - name: Fuzz cron for 300 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu cron -- -max_total_time=300
+      - name: Fuzz db_write_value for 60 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu db_write_value -- -max_total_time=60
 
   security:
     name: Security (audit + deny)

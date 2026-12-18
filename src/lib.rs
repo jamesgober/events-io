@@ -38,6 +38,7 @@ mod error;
 mod id;
 mod ledger;
 mod pipeline;
+mod steps;
 mod topic;
 
 pub use engine::{
@@ -56,6 +57,10 @@ pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{
     CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
+};
+pub use steps::{
+    ValueError,
+    db::{Applied, Database, DbError, MAX_ROW_BYTES, MAX_ROW_KEY, MemoryDatabase, Write, WriteOp},
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
@@ -79,6 +84,12 @@ pub mod fuzzing {
     /// inside the text.
     pub fn pipeline_file(data: &[u8]) -> Result<(), String> {
         crate::pipeline::file::fuzz_check(data)
+    }
+
+    /// Decodes `data` as a database write: never panics, and whatever
+    /// decodes encodes back to the same bytes.
+    pub fn db_write_value(data: &[u8]) -> Result<(), String> {
+        crate::steps::db::fuzz_check(data)
     }
 
     /// Parses `data` as a cron expression: never panics, and each tick a
