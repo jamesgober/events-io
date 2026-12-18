@@ -61,6 +61,7 @@ pub use pipeline::{
 pub use steps::{
     ValueError,
     db::{Applied, Database, DbError, MAX_ROW_BYTES, MAX_ROW_KEY, MemoryDatabase, Write, WriteOp},
+    notify::{MAX_BODY, MAX_DATA, MAX_RECIPIENT, MAX_TITLE, Notification, Notifier, NotifyError},
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
@@ -90,6 +91,12 @@ pub mod fuzzing {
     /// decodes encodes back to the same bytes.
     pub fn db_write_value(data: &[u8]) -> Result<(), String> {
         crate::steps::db::fuzz_check(data)
+    }
+
+    /// Decodes `data` as a notification: never panics, and whatever
+    /// decodes encodes back to the same bytes.
+    pub fn notification_value(data: &[u8]) -> Result<(), String> {
+        crate::steps::notify::fuzz_check(data)
     }
 
     /// Parses `data` as a cron expression: never panics, and each tick a

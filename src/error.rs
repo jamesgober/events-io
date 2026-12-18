@@ -114,6 +114,14 @@ pub enum OpenError {
         /// The format version found.
         version: u8,
     },
+    /// A setting given to the [`Builder`](crate::Builder) is not valid, such
+    /// as a notify topic that is not a valid topic. Nothing was opened.
+    InvalidConfig {
+        /// The setting.
+        what: &'static str,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// The ledger failed while it was being opened (writing the new epoch).
     Ledger(LedgerError),
 }
@@ -139,6 +147,9 @@ impl fmt::Display for OpenError {
                     f,
                     "the ledger uses format version {version}, newer than this events-io reads; upgrade events-io"
                 )
+            }
+            Self::InvalidConfig { what, reason } => {
+                write!(f, "the {what} setting is not valid: {reason}")
             }
             Self::Ledger(e) => write!(f, "the ledger failed while opening: {e}"),
         }

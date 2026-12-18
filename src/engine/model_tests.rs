@@ -29,6 +29,9 @@
 //! outlives restarts: every run the reference expects to finish has its
 //! row at the end, and the database applied each key once.
 //!
+//! The "tell" pipeline sends a notification to a topic: every run the
+//! reference expects to finish has it delivered exactly once.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -125,7 +128,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..8, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..9, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -140,8 +143,8 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const TOPICS: [&str; 8] = [
-    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db",
+const TOPICS: [&str; 9] = [
+    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell",
 ];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
@@ -165,6 +168,8 @@ struct Seen {
     undone: HashMap<RunId, Vec<String>>,
     /// The database the "store" pipeline writes to, across restarts.
     db: Arc<crate::MemoryDatabase>,
+    /// Notifications delivered, by the run that sent them.
+    told: HashMap<Vec<u8>, u32>,
 }
 
 type Done = Arc<Mutex<Seen>>;
@@ -185,6 +190,7 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         builder = builder.database(db);
     }
     let engine = builder
+        .notify_topic("n.out")
         .inline()
         .ledger_store(store.clone())
         .history(64)
@@ -346,6 +352,34 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         )
         .map_err(err)?;
     engine
+        .handler("compose", |ctx| {
+            let n = crate::Notification::new("push", "u", "t").with_data(&ctx.run_id().to_bytes());
+            ctx.set_output(&n.encode())?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    engine
+        .pipeline(
+            Pipeline::new("tell")
+                .on("t.tell")
+                .step(Step::new("compose"))
+                .step(Step::notify("n").input("compose")),
+        )
+        .map_err(err)?;
+    let d = Arc::clone(done);
+    engine
+        .on("n.out", move |ctx| {
+            let n = crate::Notification::decode(ctx.input())
+                .map_err(|e| StepError::permanent(e.to_string()))?;
+            *d.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .told
+                .entry(n.data().to_vec())
+                .or_default() += 1;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    engine
         .pipeline(
             Pipeline::new("once")
                 .on("t.once")
@@ -487,7 +521,7 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
             Some(_) => undo_plan(payload) == UNDO_NEVER,
         };
     }
-    if pipeline == "store" {
+    if pipeline == "store" || pipeline == "tell" {
         return false;
     }
     if pipeline == "once" {
@@ -515,6 +549,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.wait" => &["one", "timed"],
         "t.once" => &["one", "once"],
         "t.db" => &["one", "store"],
+        "t.tell" => &["one", "tell"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -535,6 +570,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut once: HashMap<RunId, Vec<u8>> = HashMap::new();
     let mut marked: Vec<RunId> = Vec::new();
     let mut stored: Vec<RunId> = Vec::new();
+    let mut told: Vec<RunId> = Vec::new();
     // The test's clock, and the reference cron cursor: the definition time
     // the engine recorded, then each tick started.
     let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
@@ -581,6 +617,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                             if *name == "store" {
                                 stored.push(*run);
                             }
+                            if *name == "tell" {
+                                told.push(*run);
+                            }
                         }
                         if let Some(k) = key {
                             keys.insert(*k, em.runs.clone());
@@ -625,7 +664,13 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     .iter()
                     .flat_map(|sh| {
                         let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
-                        sh.live.keys().copied().collect::<Vec<_>>()
+                        // A delivery run is the application's: cancelling it
+                        // would drop a notification the reference expects.
+                        sh.live
+                            .values()
+                            .filter(|r| &*r.spec.name != "on:n.out")
+                            .map(|r| r.id)
+                            .collect::<Vec<_>>()
                     })
                     .collect();
                 live.sort();
@@ -725,6 +770,26 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         }
     }
     prop_assert_eq!(seen.db.applied(), rows, "the database applied a key twice");
+    // Each notification is delivered at most once, and exactly once for a
+    // run the reference expects to finish.
+    if let Some((src, n)) = seen.told.iter().find(|(_, n)| **n > 1) {
+        return Err(TestCaseError::fail(format!(
+            "notification {src:?} delivered {n} times"
+        )));
+    }
+    for run in &told {
+        let got = seen
+            .told
+            .get(run.to_bytes().as_slice())
+            .copied()
+            .unwrap_or(0);
+        prop_assert!(
+            got == 1 || !expect.contains_key(run),
+            "run {} delivered {} times",
+            run,
+            got
+        );
+    }
     for run in &sagas {
         let undone = seen.undone.get(run).cloned().unwrap_or_default();
         let mut want = seen.completed.get(run).cloned().unwrap_or_default();

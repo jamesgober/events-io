@@ -72,7 +72,7 @@ Pipeline::new("listing_published")
 | `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
 | `delay` | a duration, at most `"365d"` | makes this a timer step that waits this long, then completes |
 | `wait_cron` | string | makes this a timer step that waits for the next tick of a cron expression, then completes |
-| `kind` | `"db_write"` | makes this a built-in step, in place of `run`; it needs the seam configured in code (`Builder::database`) |
+| `kind` | `"db_write"` or `"notify"` | makes this a built-in step, in place of `run`; it needs its seam configured in code (`Builder::database`; `Builder::notifier` or `notify_topic`) |
 | `effect` | `"at_least_once"` (default) or `"at_most_once"` | what happens when the engine cannot tell whether the step's effect happened (below) |
 | policy keys | see below | this step's own settings |
 
