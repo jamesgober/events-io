@@ -39,7 +39,13 @@ So events-io writes no guard of its own beyond what the HTTP step cannot do with
   - The step fails for good, with the refusal as its reason.
   - Until `dispatch-io` exists, the application wires the sink to whatever it has. When it ships, a `DispatchSink` connects it in process, so security objects are never isolated.
 
-This needs your review: a seam now, with the deny list as the only guard events-io holds, against waiting for shield-sec's egress and `dispatch-io` before the HTTP step ships.
+Reviewed and approved (2026-12-18): the seam is built now, without waiting for shield-sec or `dispatch-io`. The default `EgressPolicy` also:
+- denies the IPv6 forms that embed an IPv4 address (NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`, IPv4-compatible `::/96`), checking the embedded address against the same list;
+- denies `0.0.0.0/8`, `100.64.0.0/10`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` and the broadcast address;
+- allows ports 80 and 443 only, configurable through the policy;
+- never reads `HTTP_PROXY`, `HTTPS_PROXY` or any other proxy variable;
+- and every HTTP request has a total timeout (connect plus response), a required setting with a default.
+Each of these has a test.
 
 ## TLS (decided)
 
@@ -54,10 +60,14 @@ One stack: tls-net 0.13 with aws-lc, the portfolio default (tls-net D-004, post-
 - **D-b Value encoding.** `Email`, `Notification`, `Write` and the HTTP body are built by the previous step's handler. Each type gets `encode()` and a strict `decode()` in a small length-prefixed binary format, with no JSON parser (zero dependencies) and limits checked before allocation. Each decoder is fuzzed.
 - **D-c HTTP URLs come only from definitions.** No templates from payloads in 0.5.
 - **D-d Built-in steps are kinds.** `Step::email(name)`, `Step::notify(name)`, `Step::db_write(name)`, `Step::http(name, Http::post(url))`, or `kind = "..."` in files. Item 1 already took spec format 4 for the effect byte (D-055), so the kind byte joins format 4 if nothing is released between them, or takes format 5; older formats still decode.
-- **D-e What sealing covers.** The PLAN's list, plus header values and the dedupe key, since either can hold personal data (an email address used as a dedupe key). Topic, pipeline and step names stay plain: they are definitions, and the monitor needs them.
+- **D-e What sealing covers.** The PLAN's list, plus header values and the dedupe key, since either can hold personal data (an email address used as a dedupe key). An HTTP response body kept as a step's output is sealed like any other output. Topic, pipeline and step names stay plain: they are definitions, and the monitor needs them.
+- **Sealing, as reviewed.** An unknown key id on open is a specific error, never a fall back to plaintext. Keys are held in crypt-io's wiping types. A pipeline that becomes sealed has its old plaintext entries sealed at the next compaction (documented). Going from sealed back to unsealed is refused unless an explicit `unseal` is run (tested). The associated data is stable across a compaction's restatement: a test seals, compacts, reopens and opens everything.
+- **Quotas, as reviewed.** An event with no `tenant` header counts against a default tenant bucket (documented and tested).
 - **D-f at most once on a handler step** costs one flush before the handler runs. Documented and measured.
 - **D-g Sealing nonces.** Random, not derived as nex-db derives them from a record id: an events-io entry has no stable id across a compaction's restatement, and GCM-SIV keeps an accidental repeat harmless beyond equality.
-- **D-h** The SSRF seam and the security sink, above. This one needs your review.
+- **D-h** The SSRF seam and the security sink, above. Approved, with the additions listed there.
+- **D-i Keys sent to third parties.** The email `Message-ID` and the HTTP `Idempotency-Key` never carry the raw idempotency key, which can hold a run id or personal data. Each is a keyed hash (crypt-io) of the key and the destination (the SMTP domain, the HTTP host): stable across retries, opaque, and not linkable across destinations. A test checks the raw key never appears on the wire.
+- **D-j Built-in steps are reserved handler names.** In place of D-d's kind byte, a built-in step resolves to a handler name no application can register (it starts with `@`, which `name_ok` refuses), and the engine registers it when the seam is configured (`Builder::database` registers `@db_write`). A built-in then runs through the same path as a handler: leases, retries, effect policies, the monitor, the context. A built-in step whose seam is not configured is refused when it is defined. The spec format does not change for it; the HTTP step adds its definition (method, URL, headers) to format 4.
 
 ## Tests and fuzzing
 
@@ -81,6 +91,6 @@ One stack: tls-net 0.13 with aws-lc, the portfolio default (tls-net D-004, post-
 
 ## Delivery
 
-One PR per item, each with its D-entries and its model and crash coverage, released as the coordinator decides. Item 8 is the version bump, the docs and the release notes.
+One PR per item, each with its D-entries and its model and crash coverage, merged when green. No pre-release per item: 0.5.0 ships at item 8. Item 8 is the version bump, the docs and the release notes.
 
 Exit (ROADMAP): each built-in step passes its integration suite and the crash suite; C-2 holds for DB write and HTTP with key-honouring targets; email behaviour per policy is proven by crash tests.
