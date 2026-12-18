@@ -237,6 +237,15 @@ pub enum DefineError {
         /// The handler name.
         name: String,
     },
+    /// A built-in step needs a seam the engine was built without, such as
+    /// [`Builder::database`](crate::Builder::database) for
+    /// [`Step::db_write`](crate::Step::db_write).
+    NotConfigured {
+        /// The step.
+        step: String,
+        /// What to configure.
+        needs: &'static str,
+    },
     /// A handler of this name is already registered.
     DuplicateHandler {
         /// The handler name.
@@ -331,6 +340,10 @@ impl fmt::Display for DefineError {
             Self::UnknownHandler { name } => write!(
                 f,
                 "no handler named {name:?}; register it with `handler` before defining the pipeline"
+            ),
+            Self::NotConfigured { step, needs } => write!(
+                f,
+                "step {step:?} is a built-in step that needs {needs}, which this engine was built without"
             ),
             Self::DuplicateHandler { name } => {
                 write!(f, "a handler named {name:?} is already registered")

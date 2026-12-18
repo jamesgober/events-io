@@ -25,6 +25,10 @@
 //! unknown effect, as must one whose handler panics, until a replay settles
 //! it.
 //!
+//! The "store" pipeline writes a row through a key-honouring database that
+//! outlives restarts: every run the reference expects to finish has its
+//! row at the end, and the database applied each key once.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -121,7 +125,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..7, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..8, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -136,8 +140,8 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const TOPICS: [&str; 7] = [
-    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once",
+const TOPICS: [&str; 8] = [
+    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db",
 ];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
@@ -159,6 +163,8 @@ struct Seen {
     completed: HashMap<RunId, Vec<String>>,
     /// The steps of each run in the order they were undone.
     undone: HashMap<RunId, Vec<String>>,
+    /// The database the "store" pipeline writes to, across restarts.
+    db: Arc<crate::MemoryDatabase>,
 }
 
 type Done = Arc<Mutex<Seen>>;
@@ -173,7 +179,12 @@ const VERDICTS: [Verdict; 6] = [
 ];
 
 fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
-    let engine = Engine::builder()
+    let mut builder = Engine::builder();
+    if let Some(d) = done {
+        let db = Arc::clone(&d.lock().unwrap_or_else(PoisonError::into_inner).db);
+        builder = builder.database(db);
+    }
+    let engine = builder
         .inline()
         .ledger_store(store.clone())
         .history(64)
@@ -320,6 +331,21 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         )
         .map_err(err)?;
     engine
+        .handler("w", |ctx| {
+            let w = crate::Write::upsert("rows", &ctx.run_id().to_bytes(), ctx.input());
+            ctx.set_output(&w.encode())?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    engine
+        .pipeline(
+            Pipeline::new("store")
+                .on("t.db")
+                .step(Step::new("w"))
+                .step(Step::db_write("s").input("w")),
+        )
+        .map_err(err)?;
+    engine
         .pipeline(
             Pipeline::new("once")
                 .on("t.once")
@@ -461,6 +487,9 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
             Some(_) => undo_plan(payload) == UNDO_NEVER,
         };
     }
+    if pipeline == "store" {
+        return false;
+    }
     if pipeline == "once" {
         // A panic is an unknown outcome for an at-most-once step.
         return matches!(plan(payload, 0), 2 | 3);
@@ -485,6 +514,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.saga" => &["one", "saga"],
         "t.wait" => &["one", "timed"],
         "t.once" => &["one", "once"],
+        "t.db" => &["one", "store"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -504,6 +534,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     // Runs of "once": their payload, and those an operation marked.
     let mut once: HashMap<RunId, Vec<u8>> = HashMap::new();
     let mut marked: Vec<RunId> = Vec::new();
+    let mut stored: Vec<RunId> = Vec::new();
     // The test's clock, and the reference cron cursor: the definition time
     // the engine recorded, then each tick started.
     let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
@@ -546,6 +577,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                             }
                             if *name == "once" {
                                 once.insert(*run, payload.clone());
+                            }
+                            if *name == "store" {
+                                stored.push(*run);
                             }
                         }
                         if let Some(k) = key {
@@ -680,6 +714,17 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     }
     // Compensation: the completed steps, the last one first, each once.
     let seen = done.lock().unwrap_or_else(PoisonError::into_inner);
+    // Every store run the reference still expects to finish wrote its row,
+    // and the database applied no key twice (C-2): one key per run.
+    let mut rows = 0;
+    for run in &stored {
+        if seen.db.get("rows", &run.to_bytes()).is_some() {
+            rows += 1;
+        } else {
+            prop_assert!(!expect.contains_key(run), "store run {} wrote no row", run);
+        }
+    }
+    prop_assert_eq!(seen.db.applied(), rows, "the database applied a key twice");
     for run in &sagas {
         let undone = seen.undone.get(run).cloned().unwrap_or_default();
         let mut want = seen.completed.get(run).cloned().unwrap_or_default();

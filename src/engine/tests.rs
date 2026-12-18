@@ -1673,3 +1673,203 @@ fn test_a_timer_step_takes_no_effect_policy() -> R {
     assert!(matches!(err, DefineError::InvalidTimer { .. }), "{err}");
     Ok(())
 }
+
+/// A database that fails as `plan` says, once per call in order (0 apply,
+/// 1 temporary, 2 permanent, 3 unknown), over a `MemoryDatabase`; it
+/// records every key it was asked with.
+struct Flaky {
+    db: crate::MemoryDatabase,
+    plan: Vec<u8>,
+    calls: Mutex<Vec<IdempotencyKey>>,
+}
+
+impl crate::Database for Flaky {
+    fn apply(
+        &self,
+        write: &crate::Write,
+        key: &IdempotencyKey,
+    ) -> Result<crate::Applied, crate::DbError> {
+        let n = {
+            let mut c = self
+                .calls
+                .lock()
+                .map_err(|_| crate::DbError::Temporary("poisoned".into()))?;
+            c.push(key.clone());
+            c.len() - 1
+        };
+        match self.plan.get(n).copied().unwrap_or(0) {
+            1 => Err(crate::DbError::Temporary("pool exhausted".into())),
+            2 => Err(crate::DbError::Permanent("no such table".into())),
+            3 => Err(crate::DbError::Unknown(
+                "connection lost after the write".into(),
+            )),
+            _ => self.db.apply(write, key),
+        }
+    }
+}
+
+fn db_engine(
+    plan: &[u8],
+    effect: Effect,
+) -> Result<(Engine, Arc<Flaky>), Box<dyn std::error::Error>> {
+    let db = Arc::new(Flaky {
+        db: crate::MemoryDatabase::new(),
+        plan: plan.to_vec(),
+        calls: Mutex::default(),
+    });
+    let engine = Engine::builder()
+        .inline()
+        .policy(Policy::new().retries(now_retry()))
+        .database(Arc::clone(&db))
+        .build()?;
+    engine.handler("build", |ctx| {
+        let w = crate::Write::upsert("users", ctx.input(), b"row");
+        ctx.set_output(&w.encode())?;
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("save")
+            .on("user")
+            .step(Step::new("build"))
+            .step(Step::db_write("save").input("build").effect(effect))
+            .step(
+                Step::new("after")
+                    .run("build")
+                    .when(crate::Condition::output("save").equals("new")),
+            ),
+    )?;
+    Ok((engine, db))
+}
+
+#[test]
+fn test_a_db_write_step_applies_its_write_once_with_its_key() -> R {
+    let (engine, db) = db_engine(&[1, 0], Effect::AtLeastOnce)?;
+    let run = engine.emit("user", b"42")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(db.db.get("users", b"42").as_deref(), Some(&b"row"[..]));
+    // The temporary failure retried with the same key, the step's.
+    let calls = db.calls.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(calls, vec![IdempotencyKey::new(run, 1); 2]);
+    // Its output is "new", which the condition after it saw.
+    let detail = engine.monitor().run(run).ok_or("no run")?;
+    assert_eq!(detail.steps[2].state, StepStatus::Done);
+    Ok(())
+}
+
+#[test]
+fn test_a_db_write_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R {
+    let (engine, _db) = db_engine(&[2], Effect::AtLeastOnce)?;
+    engine.emit("user", b"1")?;
+    engine.run_until_idle()?;
+    let dead = engine.dead_letters().list();
+    assert_eq!(
+        (dead[0].kind, dead[0].attempts),
+        (DeadLetterKind::StepFailed, 1)
+    );
+    assert!(
+        dead[0].reason.contains("no such table"),
+        "{}",
+        dead[0].reason
+    );
+
+    // Unknown: retried at least once, and the key makes it a no-op.
+    let (engine, db) = db_engine(&[3, 0], Effect::AtLeastOnce)?;
+    let run = engine.emit("user", b"2")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(db.calls.lock().map_err(|_| "poisoned")?.len(), 2);
+
+    // ...and the end of an at-most-once write.
+    let (engine, db) = db_engine(&[3, 0], Effect::AtMostOnce)?;
+    engine.emit("user", b"3")?;
+    engine.run_until_idle()?;
+    assert_eq!(
+        engine.dead_letters().list()[0].kind,
+        DeadLetterKind::EffectUnknown
+    );
+    assert_eq!(db.calls.lock().map_err(|_| "poisoned")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_a_db_write_step_refuses_an_input_that_is_not_a_write() -> R {
+    let engine = Engine::builder()
+        .inline()
+        .database(crate::MemoryDatabase::new())
+        .build()?;
+    engine.pipeline(Pipeline::new("p").on("x").step(Step::db_write("save")))?;
+    engine.emit("x", b"not a write")?;
+    engine.run_until_idle()?;
+    let dead = engine.dead_letters().list();
+    assert_eq!(dead[0].attempts, 1);
+    assert!(dead[0].reason.contains("not a write"), "{}", dead[0].reason);
+    Ok(())
+}
+
+#[test]
+fn test_a_db_write_step_needs_a_database_and_its_name_is_reserved() -> R {
+    let engine = inline()?;
+    let err = engine
+        .pipeline(Pipeline::new("p").on("x").step(Step::db_write("save")))
+        .err()
+        .ok_or("defined")?;
+    assert!(
+        matches!(&err, DefineError::NotConfigured { step, .. } if step == "save"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("Builder::database"));
+    // No application can register the built-in's handler name.
+    assert!(matches!(
+        engine.handler(crate::steps::DB_WRITE, |_| Ok(())),
+        Err(DefineError::InvalidName { .. })
+    ));
+    // Nor name a compensation with it.
+    let engine = Engine::builder()
+        .inline()
+        .database(crate::MemoryDatabase::new())
+        .build()?;
+    engine.handler("a", |_| Ok(()))?;
+    assert!(matches!(
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a").compensate(crate::steps::DB_WRITE))
+        ),
+        Err(DefineError::InvalidName { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_a_db_write_pipeline_survives_a_restart_and_keeps_its_key() -> R {
+    let dir = TempDir::new("db-restart");
+    let db = Arc::new(crate::MemoryDatabase::new());
+    let open = |db: &Arc<crate::MemoryDatabase>| -> Result<Engine, Box<dyn std::error::Error>> {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .database(Arc::clone(db))
+            .build()?;
+        engine.pipeline(Pipeline::new("p").on("x").step(Step::db_write("save")))?;
+        Ok(engine)
+    };
+    let run = {
+        let engine = open(&db)?;
+        let run = engine
+            .emit("x", &crate::Write::insert("t", b"k", b"v").encode())?
+            .runs[0];
+        // The write is applied, and the engine stops before its completion
+        // is recorded: the task ran outside the engine's bookkeeping.
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        let key = IdempotencyKey::new(run, task.step);
+        crate::Database::apply(&*db, &crate::Write::insert("t", b"k", b"v"), &key)?;
+        run
+    };
+    let engine = open(&db)?;
+    engine.run_until_idle()?;
+    // The step ran again with the same key, so the insert did not fail.
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!((db.rows("t"), db.applied()), (1, 1));
+    Ok(())
+}

@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use events_io::{Effect, Engine, Pipeline, Step};
+use events_io::{Effect, Engine, MemoryDatabase, Pipeline, Step, StepError, Write};
 
 type R<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -212,6 +212,56 @@ fn b10() -> R {
             each[1]
         );
     }
+    Ok(())
+}
+
+/// B-11: a handler that builds a write, then the write: through a plain
+/// handler that decodes it, then through `Step::db_write` and a
+/// `MemoryDatabase`, memory, inline. The difference is the built-in step's
+/// own cost plus the map insert and the key kept.
+fn b11() -> R {
+    let mut each = Vec::new();
+    for builtin in [false, true] {
+        let db = Arc::new(MemoryDatabase::new());
+        let engine = Engine::builder()
+            .inline()
+            .database(Arc::clone(&db))
+            .build()?;
+        engine.handler("build", |ctx| {
+            ctx.set_output(&Write::upsert("rows", ctx.input(), b"row bytes").encode())?;
+            Ok(())
+        })?;
+        engine.handler("plain", |ctx| {
+            let w = Write::decode(ctx.input()).map_err(|e| StepError::permanent(e.to_string()))?;
+            ctx.set_output(w.key())?;
+            Ok(())
+        })?;
+        let save = if builtin {
+            Step::db_write("save")
+        } else {
+            Step::new("save").run("plain")
+        };
+        engine.pipeline(
+            Pipeline::new("bench")
+                .on("bench.db")
+                .step(Step::new("build"))
+                .step(save.input("build")),
+        )?;
+        let n: u32 = 100_000;
+        for i in 0..u64::from(n) {
+            engine.emit("bench.db", &i.to_le_bytes())?;
+        }
+        let t = Instant::now();
+        assert_eq!(engine.run_until_idle()?, 2 * n as usize);
+        each.push(t.elapsed() / n);
+        if builtin {
+            assert_eq!(db.rows("rows"), n as usize);
+        }
+    }
+    println!(
+        "B-11 build a write then apply it, memory, inline: plain handler {:?}/run, db_write {:?}/run",
+        each[0], each[1]
+    );
     Ok(())
 }
 
@@ -494,7 +544,7 @@ fn main() -> R {
     // `EVENTS_IO_BENCH_ONLY=r1,b4` runs only those cases.
     let only = std::env::var("EVENTS_IO_BENCH_ONLY").unwrap_or_default();
     type Case = (&'static str, fn() -> R);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         ("b0", b0),
         ("b3", b3),
         ("b4", b4),
@@ -506,6 +556,7 @@ fn main() -> R {
         ("b9", b9),
         ("c1", c1),
         ("b10", b10),
+        ("b11", b11),
     ];
     for (name, case) in cases {
         if only.is_empty() || only.split(',').any(|o| o == name) {

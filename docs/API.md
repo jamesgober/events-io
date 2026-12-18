@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::email`, `notify`, `db`, `http`; sealing; `Database`, `Notifier` | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::email`, `notify`, `http`; sealing; `Notifier` | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -409,10 +409,53 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 |---|---|---|
 | `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` comes from the idempotency key, so a resend usually collapses into the first message in the recipient's client |
 | `Step::notify(name)` | hands a `Notification` to the application's `Notifier` with the key | the notifier honours the key |
-| `Step::db(name)` | hands a `DbWrite` to the application's `Database` with the key | always, by the trait's contract |
+| `Step::db_write(name)` | applies the `Write` the `input` step produced through the application's `Database`, with the key | always, by the trait's contract |
 | `Step::http(name)` | sends a request with an `Idempotency-Key` header, over tls-net | the endpoint honours the header |
 | `Step::delay(name, d)` | waits up to 365 days on a durable timer | always |
 | `Step::wait_cron(name, expr)` | waits for the next tick of a cron expression (UTC) | always |
+
+Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"` (and later `"notify"`, `"email"`, `"http"`) takes the place of `run`.
+
+### Database writes
+
+Delivered in 0.5.0 (FR-30).
+
+```rust
+impl Builder { pub fn database(self, db: impl Database) -> Builder; }
+impl Step { pub fn db_write(name: &str) -> Step; }
+
+pub struct Write { /* op, table, key, bytes */ }
+impl Write {
+    pub fn insert(table: &str, key: &[u8], bytes: &[u8]) -> Write;
+    pub fn upsert(table: &str, key: &[u8], bytes: &[u8]) -> Write;
+    pub fn delete(table: &str, key: &[u8]) -> Write;
+    pub fn encode(&self) -> Vec<u8>;
+    pub fn decode(bytes: &[u8]) -> Result<Write, ValueError>;
+}
+#[non_exhaustive] pub enum WriteOp { Insert, Upsert, Delete }
+#[non_exhaustive] pub enum Applied { New, Already }
+#[non_exhaustive] pub enum DbError { Temporary(String), Permanent(String), Unknown(String) }
+```
+
+```rust
+let db = Arc::new(MemoryDatabase::new());
+let engine = Engine::builder().database(Arc::clone(&db)).build()?;
+engine.handler("build", |ctx| {
+    ctx.set_output(&Write::upsert("users", b"42", ctx.input()).encode())?;
+    Ok(())
+})?;
+engine.pipeline(
+    Pipeline::new("signup")
+        .on("user.signed_up")
+        .step(Step::new("build"))
+        .step(Step::db_write("save").input("build")),
+)?;
+```
+
+- The step's input is an encoded `Write`, usually the output of the step before it. It is applied with the step's idempotency key, so a step that runs again after a crash is answered `Already` by a key-honouring database (C-2). The step's output is `new` or `already`.
+- `DbError::Temporary` retries, `Permanent` fails the step for good, and `Unknown` (sent, no answer) is a retry at least once and the end of an at-most-once step. An input that is not a write fails the step for good.
+- Limits, checked before anything is allocated: a table is a valid name, a row key is 1 to 1,024 bytes (`MAX_ROW_KEY`), the bytes at most 62 KiB (`MAX_ROW_BYTES`), so the whole write fits a step's output. `Debug` for a `Write` shows the lengths, not the bytes.
+- B-11 (pinned, five runs): building a write and applying it costs 6.6 us per run through `db_write` and `MemoryDatabase`, against 4.7 us through a handler that only decodes it; most of the difference is the maps the reference database keeps.
 
 ### Effect policies
 
@@ -706,8 +749,8 @@ pub trait Runner: Send + Sync + 'static {                       // 0.6.0 (PLAN D
     fn health(&self) -> ComponentHealth;
 }
 
-pub trait Database: Send + Sync + 'static {                     // 0.5.0
-    fn write(&self, key: &IdempotencyKey, write: &DbWrite) -> Result<Applied, DbError>;
+pub trait Database: Send + Sync + 'static {                     // shipped in 0.5.0
+    fn apply(&self, write: &Write, key: &IdempotencyKey) -> Result<Applied, DbError>;
 }
 
 pub trait Notifier: Send + Sync + 'static {                     // 0.5.0
@@ -721,7 +764,7 @@ pub trait MonitorSink: Send + 'static {                         // shipped in 0.
 pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-memory for tests */ }
 ```
 
-- `Database::write` must apply each key once and say so: `Applied::New` or `Applied::Already`. A reference in-memory database ships for tests.
+- `Database::apply` must apply each key once and say so: `Applied::New` or `Applied::Already`. Store the key with the row, in the same transaction. `MemoryDatabase` is the reference, for tests.
 - Any `wal_db::WalStore` can hold the ledger through `Builder::ledger_store`: files, segments, memory, or an adapter's store.
 
 ---

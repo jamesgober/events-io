@@ -728,6 +728,30 @@ impl Step {
         s
     }
 
+    /// A built-in step that applies a [`Write`](crate::Write) through the
+    /// engine's [`Database`](crate::Database), with the step's idempotency
+    /// key. Its input, usually another step's output
+    /// ([`input`](Self::input)), is the encoded write; its output is `new`,
+    /// or `already` when the database had applied the key before. A
+    /// [`DbError`](crate::DbError) retries the step, fails it for good, or
+    /// is an unknown outcome, as its kind says; an input that is not a
+    /// write fails it for good. Defining one needs
+    /// [`Builder::database`](crate::Builder::database).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Pipeline, Step};
+    /// let p = Pipeline::new("signup")
+    ///     .on("user.signed_up")
+    ///     .step(Step::new("build"))
+    ///     .step(Step::db_write("save").input("build"));
+    /// ```
+    #[must_use]
+    pub fn db_write(name: &str) -> Self {
+        Self::new(name).run(crate::steps::DB_WRITE)
+    }
+
     /// A step that waits for the next tick of a cron expression (five
     /// fields, UTC; see `docs/API.md`), counted from when the step became
     /// ready, on a durable timer, then completes. Like
@@ -1164,9 +1188,16 @@ impl Pipeline {
         let mut steps = Vec::with_capacity(self.steps.len());
         for (i, s) in self.steps.iter().enumerate() {
             let handler = s.handler.as_deref().unwrap_or(&s.name);
-            if !name_ok(handler) {
+            let builtin = crate::steps::builtin(handler);
+            if !name_ok(handler) && !builtin {
                 return Err(DefineError::InvalidName {
                     name: handler.to_owned(),
+                });
+            }
+            if builtin && !has_handler(handler) {
+                return Err(DefineError::NotConfigured {
+                    step: s.name.clone(),
+                    needs: crate::steps::needs(handler),
                 });
             }
             let wait = match &s.wait {
@@ -1691,7 +1722,8 @@ impl Spec {
         for _ in 0..n {
             let sname = r.str(NAME_MAX, "step name over its limit")?;
             let handler = r.str(NAME_MAX, "handler name over its limit")?;
-            if !name_ok(sname) || !name_ok(handler) || names.contains(&sname) {
+            let handler_ok = name_ok(handler) || crate::steps::builtin(handler);
+            if !name_ok(sname) || !handler_ok || names.contains(&sname) {
                 return Err(bad("step or handler name is not valid"));
             }
             names.push(sname);

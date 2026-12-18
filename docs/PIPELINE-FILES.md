@@ -72,6 +72,7 @@ Pipeline::new("listing_published")
 | `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
 | `delay` | a duration, at most `"365d"` | makes this a timer step that waits this long, then completes |
 | `wait_cron` | string | makes this a timer step that waits for the next tick of a cron expression, then completes |
+| `kind` | `"db_write"` | makes this a built-in step, in place of `run`; it needs the seam configured in code (`Builder::database`) |
 | `effect` | `"at_least_once"` (default) or `"at_most_once"` | what happens when the engine cannot tell whether the step's effect happened (below) |
 | policy keys | see below | this step's own settings |
 
@@ -113,6 +114,15 @@ A step is retried until its result is recorded, so a crash between its effect an
 name = "wire"
 run = "bank.wire"
 effect = "at_most_once"
+```
+
+A built-in step names its kind and the step whose output it takes, and no handler:
+
+```toml
+[[pipeline.signup.step]]
+name = "save"
+kind = "db_write"
+input = "build"
 ```
 
 A timer step (`delay` or `wait_cron`, not both) runs no handler, so it takes no `run`, `when`, `compensate` or `effect = "at_most_once"`. Its deadline is recorded when it starts waiting and kept across restarts.
