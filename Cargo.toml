@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "events-io"
-version = "0.4.0"
+version = "0.4.1"
 
 # Minimum Supported Rust Version (MSRV). 1.89 for std's File::try_lock, the
 # ledger's single-writer lock (dev/PLAN.md D-003).

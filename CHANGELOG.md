@@ -11,6 +11,20 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-18
+
+### Fixed
+
+- Step completion was about 14% slower than in 0.3.0, and replay 2 to
+  5%, measured alternately on one pinned core. 0.4.0 added two fields to
+  every run, a list that allocated on each run's first completion and the
+  state of a compensating run, and a second timer lock for each task the
+  inline runner ran. The completion order is now a number on each step,
+  the compensating state is boxed (a run is 120 bytes, from 168), and the
+  inline runner takes due retries and cron ticks under one lock.
+  Completion is within 3% of 0.3.0 and replay matches it. Nothing written
+  to the ledger changed.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
@@ -196,7 +210,8 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/jamesgober/events-io/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jamesgober/events-io/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/events-io/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/events-io/compare/v0.1.0...v0.2.0

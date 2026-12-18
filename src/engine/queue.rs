@@ -245,16 +245,6 @@ impl Timers {
         self.wake.notify_all();
     }
 
-    /// Whether a cron trigger is due at `now_ms`; it is taken if so.
-    pub(crate) fn take_cron_due(&self, now_ms: u64) -> bool {
-        let mut st = lock(&self.state);
-        if st.cron_at <= now_ms {
-            st.cron_at = u64::MAX;
-            return true;
-        }
-        false
-    }
-
     /// Wakes the timer thread for other work.
     pub(crate) fn poke(&self) {
         lock(&self.state).poked = true;
@@ -311,8 +301,9 @@ impl Timers {
         }
     }
 
-    /// Removes and returns every retry due by `now_ms` (the inline runner).
-    pub(crate) fn take_due(&self, now_ms: u64) -> Vec<(u64, RunId, u16)> {
+    /// The retries due at `now_ms`, taken, and whether a cron trigger is
+    /// due (taken too): one lock for the inline loop's every task.
+    pub(crate) fn take_all_due(&self, now_ms: u64) -> (Vec<(u64, RunId, u16)>, bool) {
         let mut st = lock(&self.state);
         let mut out = Vec::new();
         while st.heap.peek().is_some_and(|Reverse(e)| e.0 <= now_ms) {
@@ -320,7 +311,11 @@ impl Timers {
                 out.push(e);
             }
         }
-        out
+        let cron = st.cron_at <= now_ms;
+        if cron {
+            st.cron_at = u64::MAX;
+        }
+        (out, cron)
     }
 
     /// The earliest armed retry, if any.
@@ -476,7 +471,7 @@ mod tests {
         t.add(10, rid(1), 0);
         t.add(20, rid(2), 1);
         assert_eq!(t.earliest(), Some(10));
-        assert_eq!(t.take_due(15), vec![(10, rid(1), 0)]);
+        assert_eq!(t.take_all_due(15).0, vec![(10, rid(1), 0)]);
         assert_eq!(t.next(|| 100), Next::Due(20, rid(2), 1));
         assert_eq!(t.next(|| 100), Next::Due(30, rid(3), 0));
         t.poke();
@@ -505,11 +500,11 @@ mod tests {
         let t = Timers::new();
         t.add(50, rid(1), 0);
         t.set_cron(40);
-        assert!(!t.take_cron_due(39));
+        assert!(!t.take_all_due(39).1);
         assert_eq!(t.next(|| 45), Next::Cron);
         assert_eq!(t.next(|| 60), Next::Due(50, rid(1), 0));
         t.set_cron(70);
-        assert!(t.take_cron_due(70));
-        assert!(!t.take_cron_due(u64::MAX - 1));
+        assert!(t.take_all_due(70).1);
+        assert!(!t.take_all_due(u64::MAX - 1).1);
     }
 }

@@ -159,6 +159,9 @@ pub(crate) struct StepRun {
     pub(crate) series: usize,
     pub(crate) output: Option<Arc<[u8]>>,
     pub(crate) done_at_ms: u64,
+    /// Its place in the run's completion order, once done: compensations
+    /// run in the reverse of it.
+    pub(crate) done_seq: u16,
     pub(crate) outbox: Vec<OutItem>,
     /// The last durable checkpoint: its sequence number and state. Kept
     /// across attempts and replacements until the step completes.
@@ -184,6 +187,7 @@ impl StepRun {
             series: 0,
             output: None,
             done_at_ms: 0,
+            done_seq: 0,
             outbox: Vec::new(),
             checkpoint: None,
             subtasks: Vec::new(),
@@ -246,12 +250,13 @@ pub(crate) struct Run {
     pub(crate) remaining: usize,
     /// Outbox items not yet acknowledged.
     pub(crate) outbox_pending: usize,
-    /// The pipeline's steps in the order they completed: compensations run
-    /// in the reverse of it.
-    pub(crate) done_order: Vec<u16>,
+    /// The pipeline's steps completed so far: the next completion's
+    /// `done_seq`.
+    pub(crate) done_count: u16,
     /// Set once the run is ending (failed for good with something to
     /// compensate, or cancelled): no step of it runs forward any more.
-    pub(crate) ending: Option<Ending>,
+    /// Boxed: most runs never end this way, and every run carries the field.
+    pub(crate) ending: Option<Box<Ending>>,
     pub(crate) end: Option<End>,
 }
 
@@ -266,7 +271,7 @@ impl Run {
             steps: (0..n).map(|_| StepRun::new()).collect(),
             remaining: spec.forward,
             outbox_pending: 0,
-            done_order: Vec::new(),
+            done_count: 0,
             ending: None,
             end: None,
             spec,
@@ -333,11 +338,25 @@ impl Run {
             .ending
             .as_ref()
             .is_some_and(|e| e.end == RunEnd::Cancelled && !self.spec.compensate_on_cancel);
-        self.done_order
-            .iter()
+        let order = if on { self.done_order() } else { Vec::new() };
+        order
+            .into_iter()
             .rev()
-            .filter(move |_| on)
-            .filter_map(|f| self.spec.steps[usize::from(*f)].undo)
+            .filter_map(|f| self.spec.steps[usize::from(f)].undo)
+    }
+
+    /// The pipeline's completed steps in the order they completed. Built
+    /// when asked, only for an ending run or a restatement, so a completion
+    /// records a number and allocates nothing.
+    pub(crate) fn done_order(&self) -> Vec<u16> {
+        let mut done: Vec<(u16, u16)> = self.steps[..self.spec.forward]
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == StepState::Done)
+            .map(|(i, s)| (s.done_seq, u16::try_from(i).unwrap_or(u16::MAX)))
+            .collect();
+        done.sort_unstable();
+        done.into_iter().map(|(_, i)| i).collect()
     }
 
     /// Compensations of the run not yet done.
@@ -574,7 +593,7 @@ impl Run {
         }
         // Completions in the order they happened, which compensation
         // follows.
-        for &step in &self.done_order {
+        for step in self.done_order() {
             let s = &self.steps[usize::from(step)];
             out.push(Entry::StepCompleted {
                 run: self.id,
@@ -793,7 +812,8 @@ impl Shard {
                         .collect();
                     r.outbox_pending += outbox.len();
                     r.remaining -= 1;
-                    r.done_order.push(*step);
+                    r.steps[usize::from(*step)].done_seq = r.done_count;
+                    r.done_count = r.done_count.saturating_add(1);
                     let deps: Vec<u16> = r.spec.steps[usize::from(*step)].dependents.to_vec();
                     for i in deps {
                         r.refresh(usize::from(i));
@@ -968,11 +988,11 @@ impl Shard {
                 if let Some(r) = self.live.get_mut(run)
                     && r.ending.is_none()
                 {
-                    r.ending = Some(Ending {
+                    r.ending = Some(Box::new(Ending {
                         at_ms: *at_ms,
                         end: *end,
                         reason: (*reason).into(),
-                    });
+                    }));
                     // A cancel fences the steps in flight (FR-12): their
                     // results are refused. A failure lets them finish, so
                     // what they did is compensated too.
