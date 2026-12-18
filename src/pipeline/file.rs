@@ -1212,7 +1212,7 @@ on = "a\u0062\U00000063\t\"\\"
             ),
             (
                 "[[pipeline.p.step]]\nname = \"a\"\nkind = \"email\"\n",
-                "unknown key \"kind\"",
+                "must be \"db_write\"",
             ),
             ("[[pipeline.p.step]]\nname = \"a b\"\n", "not a valid name"),
             ("[pipeline.\"a b\"]\n", "not a valid name"),
