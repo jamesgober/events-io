@@ -15,7 +15,7 @@ mod monitor;
 mod queue;
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -28,10 +28,10 @@ use std::{
 };
 
 pub use ctx::{
-    Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON, MAX_SUBTASK_BYTES,
-    MAX_SUBTASKS, StepError,
+    Check, Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON,
+    MAX_SUBTASK_BYTES, MAX_SUBTASKS, StepError,
 };
-use ctx::{ErrorKind, FollowUp, HandlerFn, Task, panic_message};
+use ctx::{CondFn, ErrorKind, FollowUp, HandlerFn, Task, panic_message};
 use mod_rand::tier1::Xoshiro256;
 pub use monitor::{
     AttemptFailure, ComponentHealth, Health, LedgerInfo, Monitor, MonitorEvent, MonitorSink,
@@ -43,17 +43,18 @@ use queue::{Queue, Timers};
 use wal_db::WalStore;
 
 use crate::{
-    core::{Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
+    core::{self, Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
-        DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError, ShutdownError,
+        CancelError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
+        ShutdownError,
     },
-    id::{EventId, IdSource, IdempotencyKey, RunId},
+    id::{EventId, IdSource, IdempotencyKey, RunId, Token},
     ledger::{
         Ledger, LedgerConfig, Recovered, Ticket,
         codec::{KEY_MAX, RUNS_MAX},
         entry::{Entry, Header, Outbox, OutboxKind, RunEnd},
     },
-    pipeline::{Pipeline, Policy, Spec, Step, name_ok},
+    pipeline::{CatchUp, CondSpec, Pipeline, Policy, Spec, Step, header_name_ok, name_ok},
     topic::check_topic,
 };
 
@@ -102,14 +103,6 @@ fn update(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> bool {
 fn shard_of(run: &RunId) -> usize {
     let b = run.to_bytes();
     usize::from(b[15] ^ b[7]) % SHARDS
-}
-
-fn header_name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
 /// What `emit` did.
@@ -610,6 +603,8 @@ impl Builder {
 #[derive(Default)]
 struct Handlers {
     map: HashMap<Arc<str>, HandlerFn>,
+    /// Condition predicates, by name.
+    conds: HashMap<Arc<str>, CondFn>,
     /// Ordered by run id, which follows creation order within one open.
     parked: HashMap<Arc<str>, BTreeSet<(RunId, u16)>>,
 }
@@ -628,6 +623,10 @@ pub(crate) struct Inner {
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
     timers: Timers,
+    /// Where each cron-triggered pipeline stands (D-052).
+    crons: Mutex<BTreeMap<Arc<str>, CronSlot>>,
+    /// One cron pass at a time, so the next deadline set is the latest.
+    cron_pass: Mutex<()>,
     ids: IdSource,
     rng: Mutex<Xoshiro256>,
     live: AtomicUsize,
@@ -641,6 +640,17 @@ pub(crate) struct Inner {
     /// The start of the monotonic clock the monitor uses.
     epoch: Instant,
     mon: Monitoring,
+}
+
+/// Where a cron-triggered pipeline stands.
+#[derive(Debug, Clone, Copy)]
+struct CronSlot {
+    /// The last tick recorded, or when the trigger was defined: no tick at
+    /// or before it starts a run.
+    cursor: u64,
+    /// When the engine opened: with [`CatchUp::None`], no tick before it
+    /// starts a run.
+    floor: u64,
 }
 
 /// The event and pipeline engine.
@@ -791,6 +801,44 @@ impl Engine {
         self.inner.register(name, Arc::new(handler))
     }
 
+    /// Registers the condition predicate `name`, for steps defined with
+    /// [`Condition::named`](crate::Condition::named). Register it before
+    /// defining a pipeline that names it, and at every start: a step whose
+    /// predicate is not registered waits for it, as for a missing handler.
+    ///
+    /// A predicate runs on a worker just before the step would; when it
+    /// returns `false`, the step is skipped. It should be quick and decide
+    /// only from what [`Check`] shows it. One that panics counts as a
+    /// temporary failure of its step, which is retried.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError::InvalidName`], or [`DefineError::DuplicateCondition`]
+    /// if the name is taken.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use events_io::{Condition, Pipeline, Step};
+    ///
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.condition("is_premium", |c| c.header("tier") == Some(&b"gold"[..]))?;
+    /// engine.handler("gift", |_ctx| Ok(()))?;
+    /// engine.pipeline(
+    ///     Pipeline::new("welcome")
+    ///         .on("user.created")
+    ///         .step(Step::new("gift").when(Condition::named("is_premium"))),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    pub fn condition<F>(&self, name: &str, predicate: F) -> Result<(), DefineError>
+    where
+        F: Fn(&Check<'_>) -> bool + Send + Sync + 'static,
+    {
+        self.inner.register_condition(name, Arc::new(predicate))
+    }
+
     /// Defines a pipeline, or a new version of one. An identical definition
     /// (as at every start) returns the latest version and records nothing;
     /// a changed one records the next version, and runs in flight finish on
@@ -820,6 +868,59 @@ impl Engine {
     /// ```
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError> {
         self.inner.define(&pipeline)
+    }
+
+    /// Defines every pipeline in the pipeline file at `path`
+    /// (`docs/PIPELINE-FILES.md`), in the order the file names them. A file
+    /// may also hold the deployment tables (`[node]`).
+    ///
+    /// Every pipeline is checked before any is defined, so a file with one
+    /// mistake defines nothing. Defining a pipeline again with the same
+    /// definition records nothing new, so loading a file twice is safe.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError::File`] if the file cannot be read or is not valid, with
+    /// the line and column; any other [`DefineError`] a pipeline would give
+    /// [`pipeline`](Self::pipeline).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let engine = events_io::Engine::open("./data/events")?;
+    /// engine.handler("media.thumbnails", |_ctx| Ok(()))?;
+    /// engine.load("pipelines/listing.toml")?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<Vec<PipelineVersion>, DefineError> {
+        let text = crate::pipeline::file::read_path(path.as_ref())?;
+        self.inner.load(&text)
+    }
+
+    /// [`load`](Self::load) from text instead of a file.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let engine = events_io::Engine::memory()?;
+    /// engine.handler("greet", |_ctx| Ok(()))?;
+    /// let defined = engine.load_str(r#"
+    /// [pipeline.welcome]
+    /// on = "user.created"
+    ///
+    /// [[pipeline.welcome.step]]
+    /// name = "greet"
+    /// attempts = 3
+    /// "#)?;
+    /// assert_eq!(defined[0].version, 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn load_str(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
+        self.inner.load(text)
     }
 
     /// Records the event and starts every pipeline whose trigger matches its
@@ -882,6 +983,38 @@ impl Engine {
     #[must_use]
     pub fn dead_letters(&self) -> DeadLetters<'_> {
         DeadLetters { engine: self }
+    }
+
+    /// Cancels a run: no step of it starts any more, and the results of
+    /// the attempts in flight are refused (a checkpoint or sub-task in one
+    /// returns [`CtxError::Fenced`](crate::CtxError::Fenced)). If its pipeline compensates on cancel
+    /// ([`Pipeline::compensate_on_cancel`](crate::Pipeline::compensate_on_cancel)),
+    /// its completed steps' compensations run first. The run ends
+    /// [`RunStatus::Cancelled`] once they have run and its follow-ups are
+    /// sent. Cancelling a run that is already ending (compensating) changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::UnknownRun`], [`CancelError::Finished`] for a run
+    /// that finished or is in the dead-letter queue,
+    /// [`CancelError::ShuttingDown`], or [`CancelError::Ledger`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let engine = events_io::Engine::builder().inline().build()?;
+    /// engine.on("a.b", |_| Ok(()))?;
+    /// let sent = engine.emit("a.b", b"")?;
+    /// engine.cancel(sent.runs[0])?;
+    /// engine.run_until_idle()?;
+    /// let run = engine.monitor().run(sent.runs[0]).ok_or("no run")?;
+    /// assert_eq!(run.status, events_io::RunStatus::Cancelled);
+    /// # Ok(()) }
+    /// ```
+    pub fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+        self.inner.cancel(run)
     }
 
     /// The task monitor's view of this engine: a snapshot, one run in
@@ -1099,6 +1232,7 @@ impl<'a> EmitBuilder<'a> {
                 headers,
                 strict: self.strict,
                 capacity: true,
+                cron: None,
             },
             None,
         )
@@ -1200,7 +1334,7 @@ struct Act {
     ready: Vec<u16>,
     /// The completion recorded follow-ups to send.
     outbox: bool,
-    /// A retry to arm: (time, step).
+    /// A timer to arm, for a retry or a timer step's wait: (time, step).
     retry: Option<(u64, u16)>,
     /// The run left the live set: a compaction may be due.
     compact: bool,
@@ -1216,6 +1350,8 @@ struct Accept<'a> {
     /// Whether the in-flight limit applies (not to follow-ups of steps that
     /// already completed).
     capacity: bool,
+    /// A cron tick: the one pipeline it starts, and the tick's time.
+    cron: Option<(&'a Arc<str>, u64)>,
 }
 
 /// The outbox item an accept settles, written in the same unit.
@@ -1237,7 +1373,13 @@ impl Inner {
         let window_ms = u64::try_from(b.dedupe_window.as_millis()).unwrap_or(u64::MAX);
         let mut dedupe = Dedupe::new(window_ms, DEDUPE_LIMIT);
         let mut last: Option<Arc<Event>> = None;
+        let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
+            if let Entry::CronTick { pipeline, tick_ms } = e {
+                let c = cursors.entry((*pipeline).into()).or_insert(0);
+                *c = (*c).max(*tick_ms);
+                return Ok(());
+            }
             replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
         };
         let cfg = b.ledger;
@@ -1247,6 +1389,19 @@ impl Inner {
             Backend::Store(open) => open(cfg, &mut apply)?,
         };
         drop(last);
+        let opened = now_ms();
+        let crons = cursors
+            .into_iter()
+            .map(|(name, cursor)| {
+                (
+                    name,
+                    CronSlot {
+                        cursor,
+                        floor: opened,
+                    },
+                )
+            })
+            .collect();
         for s in &mut shards {
             s.after_recovery();
             s.trim_history(now_ms());
@@ -1274,6 +1429,8 @@ impl Inner {
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
+            crons: Mutex::new(crons),
+            cron_pass: Mutex::new(()),
             ids,
             rng: Mutex::new(Xoshiro256::seed_from_u64(u64::from_le_bytes(seed))),
             live: AtomicUsize::new(live),
@@ -1297,6 +1454,7 @@ impl Inner {
             Self::start_threads(&inner, workers)?;
         }
         inner.resume();
+        inner.cron_due(now_ms());
         Ok(inner)
     }
 
@@ -1397,6 +1555,29 @@ impl Inner {
 
     // ------------------------------------------------------------ define
 
+    fn register_condition(&self, name: &str, f: CondFn) -> Result<(), DefineError> {
+        if !name_ok(name) {
+            return Err(DefineError::InvalidName {
+                name: name.to_owned(),
+            });
+        }
+        let parked = {
+            let mut h = lock(&self.handlers);
+            if h.conds.contains_key(name) {
+                return Err(DefineError::DuplicateCondition {
+                    name: name.to_owned(),
+                });
+            }
+            let key: Arc<str> = name.into();
+            h.conds.insert(Arc::clone(&key), f);
+            h.parked.remove(&key).unwrap_or_default()
+        };
+        for (run, step) in parked {
+            self.dispatch(run, &[step]);
+        }
+        Ok(())
+    }
+
     fn register(&self, name: &str, f: HandlerFn) -> Result<(), DefineError> {
         if !name_ok(name) {
             return Err(DefineError::InvalidName {
@@ -1420,13 +1601,30 @@ impl Inner {
         Ok(())
     }
 
+    /// Reads a pipeline file, checks every pipeline in it, then defines them
+    /// in order.
+    fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
+        let loaded = crate::pipeline::file::read(text)?;
+        {
+            let h = lock(&self.handlers);
+            for p in &loaded.pipelines {
+                p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                    h.conds.contains_key(name)
+                })?;
+            }
+        }
+        loaded.pipelines.iter().map(|p| self.define(p)).collect()
+    }
+
     fn define(&self, p: &Pipeline) -> Result<PipelineVersion, DefineError> {
         if !self.running() {
             return Err(DefineError::ShuttingDown);
         }
         let spec = {
             let h = lock(&self.handlers);
-            p.resolve(&self.policy, &|name| h.map.contains_key(name))?
+            p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                h.conds.contains_key(name)
+            })?
         };
         let encoded = spec.encode();
         let mut reg = self
@@ -1446,18 +1644,41 @@ impl Inner {
             });
         }
         let version = latest.map_or(1, |(v, _)| v.saturating_add(1));
-        let ticket = self
-            .ledger
-            .submit(&[Entry::PipelineDefined {
-                name: &spec.name,
-                version,
-                spec: &encoded,
-            }])
-            .map_err(DefineError::Ledger)?;
+        // A pipeline that gains a cron trigger starts counting ticks now:
+        // none before its definition starts a run (D-052).
+        let gains_cron =
+            spec.cron.is_some() && reg.latest(&spec.name).is_none_or(|v| v.spec.cron.is_none());
+        let now = now_ms();
+        let mut entries = vec![Entry::PipelineDefined {
+            name: &spec.name,
+            version,
+            spec: &encoded,
+        }];
+        if gains_cron {
+            entries.push(Entry::CronTick {
+                pipeline: &spec.name,
+                tick_ms: now,
+            });
+        }
+        let ticket = self.ledger.submit(&entries).map_err(DefineError::Ledger)?;
+        drop(entries);
         let name = spec.name.to_string();
+        let has_cron = spec.cron.is_some();
+        if gains_cron {
+            lock(&self.crons).insert(
+                Arc::clone(&spec.name),
+                CronSlot {
+                    cursor: now,
+                    floor: 0,
+                },
+            );
+        }
         reg.define(version, Arc::new(spec), encoded.into());
         drop(reg);
         self.ledger.wait(ticket).map_err(DefineError::Ledger)?;
+        if has_cron {
+            self.cron_due(now_ms());
+        }
         Ok(PipelineVersion {
             name,
             version,
@@ -1482,7 +1703,25 @@ impl Inner {
         // Lock order everywhere: registry, dedupe, shards in index order.
         let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
         let mut names: Vec<Arc<str>> = Vec::new();
-        reg.matching(a.topic, &mut names);
+        let mut crons = None;
+        match a.cron {
+            None => reg.matching(a.topic, &mut names),
+            Some((name, tick)) => {
+                let c = lock(&self.crons);
+                let fresh = c.get(name).is_none_or(|slot| slot.cursor < tick);
+                if !fresh || reg.latest(name).is_none_or(|v| v.spec.cron.is_none()) {
+                    // Already started (by another pass, or before a
+                    // restart), or no longer a cron pipeline.
+                    return Ok(Emitted {
+                        event: EventId::from_bytes([0; 16]),
+                        runs: Vec::new(),
+                        duplicate: true,
+                    });
+                }
+                names.push(Arc::clone(name));
+                crons = Some(c);
+            }
+        }
         if a.strict && names.is_empty() {
             return Err(EmitError::NoPipeline {
                 topic: a.topic.to_owned(),
@@ -1550,6 +1789,12 @@ impl Inner {
             headers: a.headers.clone(),
             payload: a.payload,
         });
+        if let Some((name, tick)) = a.cron {
+            entries.push(Entry::CronTick {
+                pipeline: name,
+                tick_ms: tick,
+            });
+        }
         for (run, (version, spec)) in runs.iter().zip(&specs) {
             entries.push(Entry::RunStarted {
                 run: *run,
@@ -1559,7 +1804,7 @@ impl Inner {
                 event: event_id,
             });
         }
-        let mut finished = false;
+        let mut finish: Option<(RunEnd, Box<str>)> = None;
         if let Some(src) = source {
             let g = guards
                 .iter_mut()
@@ -1585,15 +1830,15 @@ impl Inner {
                 step: src.step,
                 index: src.index,
             });
-            finished = g
+            finish = g
                 .and_then(|g| g.live.get(&src.run))
-                .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
-            if finished {
+                .and_then(core::Run::end_on_last_follow_up);
+            if let Some((end, reason)) = &finish {
                 entries.push(Entry::RunFinished {
                     run: src.run,
                     at_ms: now,
-                    end: RunEnd::Completed,
-                    reason: "",
+                    end: *end,
+                    reason,
                 });
             }
         }
@@ -1604,6 +1849,14 @@ impl Inner {
                 return Err(EmitError::Ledger(e));
             }
         };
+        if let (Some(c), Some((name, tick))) = (crons.as_mut(), a.cron) {
+            c.entry(Arc::clone(name))
+                .and_modify(|slot| slot.cursor = tick)
+                .or_insert(CronSlot {
+                    cursor: tick,
+                    floor: 0,
+                });
+        }
         // Apply: the event, its runs, the outbox acknowledgement.
         let event = Arc::new(Event {
             id: event_id,
@@ -1632,7 +1885,7 @@ impl Inner {
         if let Some(src) = source
             && let Some((_, g)) = guards.iter_mut().find(|(i, _)| *i == shard_of(&src.run))
         {
-            for e in &entries[entries.len() - 1 - usize::from(finished)..] {
+            for e in &entries[entries.len() - 1 - usize::from(finish.is_some())..] {
                 let d = g.apply(e);
                 self.count(d);
             }
@@ -1650,6 +1903,7 @@ impl Inner {
         }
         drop(guards);
         drop(dd);
+        drop(crons);
         drop(reg);
         self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
         if let Some(key) = a.key {
@@ -1661,13 +1915,13 @@ impl Inner {
                 pipeline: spec.1.name.to_string(),
             });
         }
-        if finished && let Some(src) = source {
-            self.publish_finished(src.run);
+        if let (Some((end, _)), Some(src)) = (&finish, source) {
+            self.publish_finished(src.run, RunStatus::of(*end));
         }
         for (run, steps) in ready {
             self.dispatch(run, &steps);
         }
-        if finished {
+        if finish.is_some() {
             self.maybe_compact();
         }
         Ok(Emitted {
@@ -1692,21 +1946,22 @@ impl Inner {
         if !pending {
             return Ok(out);
         }
+        // The last follow-up of a run with nothing else left ends it.
         let finished = sh
             .live
             .get(&src.run)
-            .is_some_and(|r| r.remaining == 0 && r.outbox_pending == 1);
+            .and_then(core::Run::end_on_last_follow_up);
         let mut entries = vec![Entry::OutboxDone {
             run: src.run,
             step: src.step,
             index: src.index,
         }];
-        if finished {
+        if let Some((end, reason)) = &finished {
             entries.push(Entry::RunFinished {
                 run: src.run,
                 at_ms: now_ms(),
-                end: RunEnd::Completed,
-                reason: "",
+                end: *end,
+                reason,
             });
         }
         let ticket = self.ledger.submit(&entries).map_err(EmitError::Ledger)?;
@@ -1716,14 +1971,14 @@ impl Inner {
         }
         drop(sh);
         self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
-        if finished {
-            self.publish_finished(src.run);
+        if let Some((end, _)) = finished {
+            self.publish_finished(src.run, RunStatus::of(end));
         }
         Ok(out)
     }
 
-    /// Tells the watchers a run completed (its last follow-up was sent).
-    fn publish_finished(&self, run: RunId) {
+    /// Tells the watchers a run finished (its last follow-up was sent).
+    fn publish_finished(&self, run: RunId, status: RunStatus) {
         self.publish(|| {
             let pipeline = self
                 .shard(&run)
@@ -1733,7 +1988,7 @@ impl Inner {
             MonitorEvent::RunFinished {
                 run,
                 pipeline,
-                status: RunStatus::Completed,
+                status,
             }
         });
     }
@@ -1771,6 +2026,7 @@ impl Inner {
                         headers: Vec::new(),
                         strict: false,
                         capacity: false,
+                        cron: None,
                     },
                     Some(src),
                 ),
@@ -1803,6 +2059,7 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
+        let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
         {
             let mut sh = self.shard(&run);
             for &step in steps {
@@ -1814,19 +2071,69 @@ impl Inner {
                     continue;
                 }
                 let spec = Arc::clone(&r.spec);
-                let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
-                let handler = {
-                    let mut h = lock(&self.handlers);
-                    match h.map.get(&handler_name) {
-                        Some(f) => Arc::clone(f),
-                        None => {
-                            h.parked
-                                .entry(handler_name)
-                                .or_default()
-                                .insert((run, step));
-                            continue;
-                        }
+                // A timer step: the wait's deadline is recorded as the
+                // step's checkpoint when it begins, and kept, so a restart
+                // arms the timer for the same time (D-051).
+                if let Some(wait) = &spec.steps[usize::from(step)].wait {
+                    let Ok(token) = self.ledger.next_token() else {
+                        return;
+                    };
+                    let now = now_ms();
+                    let recorded = r.deadline(usize::from(step));
+                    let deadline = recorded.unwrap_or_else(|| wait.deadline(now));
+                    let mark = deadline.to_be_bytes();
+                    let mut entries = vec![Entry::TaskStarted {
+                        run,
+                        step,
+                        attempt: st.attempt(),
+                        token,
+                        worker: 0,
+                        at_ms: now,
+                    }];
+                    if recorded.is_none() {
+                        entries.push(Entry::Checkpoint {
+                            run,
+                            step,
+                            token,
+                            seq: 1,
+                            state: &mark,
+                        });
                     }
+                    let Ok(ticket) = self.ledger.submit(&entries) else {
+                        return;
+                    };
+                    for e in &entries {
+                        sh.apply(e);
+                    }
+                    timers.push((ticket, deadline, step));
+                    continue;
+                }
+                let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
+                let (handler, check) = {
+                    let mut h = lock(&self.handlers);
+                    let Some(f) = h.map.get(&handler_name).map(Arc::clone) else {
+                        h.parked
+                            .entry(handler_name)
+                            .or_default()
+                            .insert((run, step));
+                        continue;
+                    };
+                    // A step whose predicate is not registered yet waits for
+                    // it, as for its handler.
+                    let check = match &spec.steps[usize::from(step)].when {
+                        Some(CondSpec::Named(name)) => match h.conds.get(name) {
+                            Some(c) => Some(Arc::clone(c)),
+                            None => {
+                                h.parked
+                                    .entry(Arc::clone(name))
+                                    .or_default()
+                                    .insert((run, step));
+                                continue;
+                            }
+                        },
+                        _ => None,
+                    };
+                    (f, check)
                 };
                 let Ok(token) = self.ledger.next_token() else {
                     return;
@@ -1863,6 +2170,9 @@ impl Inner {
                     })
                     .collect();
                 let st = &r.steps[usize::from(step)];
+                // A compensation carries the key of the step it undoes.
+                let key =
+                    IdempotencyKey::new(run, spec.steps[usize::from(step)].undoes.unwrap_or(step));
                 tasks.push(Task {
                     run,
                     step,
@@ -1872,8 +2182,9 @@ impl Inner {
                     spec,
                     input,
                     outputs,
-                    key: IdempotencyKey::new(run, step),
+                    key,
                     handler,
+                    check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
                 });
@@ -1881,6 +2192,17 @@ impl Inner {
         }
         for t in tasks {
             self.queue.push(t);
+        }
+        // Armed once the deadline is durable, as a retry is.
+        for (ticket, at, step) in timers {
+            self.after(Act {
+                ticket,
+                run,
+                ready: Vec::new(),
+                outbox: false,
+                retry: Some((at, step)),
+                compact: false,
+            });
         }
     }
 
@@ -1913,6 +2235,21 @@ impl Inner {
             }
             (false, _) => return,
         }
+        if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
+            let check = ctx::Check::new(task);
+            match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.skip(task);
+                    return;
+                }
+                Err(p) => {
+                    let reason = format!("the step's condition panicked: {}", panic_message(&*p));
+                    self.fail(task, slot, &StepError::retry(reason));
+                    return;
+                }
+            }
+        }
         let started = Instant::now();
         let mut ctx = Ctx::new(task, self, slot);
         let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
@@ -1924,6 +2261,9 @@ impl Inner {
         drop(ctx);
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match outcome {
+            Ok(_) if task.spec.steps[usize::from(task.step)].undoes.is_some() => {
+                self.compensated(task, slot, micros);
+            }
             Ok((output, emits)) => self.complete(task, slot, output.as_deref(), &emits, micros),
             Err(e) => self.fail(task, slot, &e),
         }
@@ -1958,7 +2298,11 @@ impl Inner {
                 .unwrap_or_default();
             let Some(r) = sh.run(&task.run) else { return };
             let live = sh.live.contains_key(&task.run);
-            let finished = live && r.remaining == 1 && r.outbox_pending == 0 && emits.is_empty();
+            let finished = live
+                && r.ending.is_none()
+                && r.remaining == 1
+                && r.outbox_pending == 0
+                && emits.is_empty();
             let mut entries = vec![Entry::StepCompleted {
                 run: task.run,
                 step: task.step,
@@ -2023,10 +2367,163 @@ impl Inner {
         });
     }
 
-    /// Records a failure: a retry at a later time, or a dead-lettered run.
-    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
+    /// Records a compensation's completion, if the task still holds its
+    /// step, with the run's end when nothing else is left to it. The next
+    /// compensation, if any, is dispatched once this is durable.
+    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) {
         let now = now_ms();
-        let (ticket, retry_at, dead_now, attempt) = {
+        let (ticket, ready, finished, failed_on) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.live.get(&task.run) else {
+                return;
+            };
+            let holds = r
+                .steps
+                .get(usize::from(task.step))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            let Some(ending) = r.ending.clone().filter(|_| holds) else {
+                return;
+            };
+            // Compensations run one at a time, with no step of the pipeline
+            // running: this one is the last thing the run waits for if it
+            // is the last compensation and no follow-up is pending.
+            let last = r.compensations_left() == 1 && r.outbox_pending == 0;
+            let failed_on = sh
+                .run_mut(&task.run)
+                .and_then(|r| r.step_mut(task.step))
+                .map(|s| std::mem::take(&mut s.failed_on))
+                .unwrap_or_default();
+            let mut entries = vec![Entry::CompensationDone {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+            }];
+            if last {
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: ending.end,
+                    reason: &ending.reason,
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, last.then_some(ending.end), failed_on)
+        };
+        self.mon
+            .record_latency(shard_of(&task.run), &task.spec, task.step, micros);
+        self.note_success(slot, &failed_on);
+        self.publish(|| MonitorEvent::StepCompensated {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+        });
+        if let Some(end) = finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::of(end),
+            });
+        }
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready,
+            outbox: false,
+            retry: None,
+            compact: finished.is_some(),
+        });
+    }
+
+    /// Records that a step's condition was false, if the task still holds
+    /// its step. A skipped step satisfies the steps after it.
+    fn skip(&self, task: &Task) {
+        let now = now_ms();
+        let (ticket, ready, finished) = {
+            let mut sh = self.shard(&task.run);
+            let Some(r) = sh.live.get(&task.run) else {
+                return;
+            };
+            let holds = r
+                .steps
+                .get(usize::from(task.step))
+                .is_some_and(|s| s.state == StepState::Running { token: task.token });
+            if !holds {
+                return;
+            }
+            let finished = r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
+            let mut entries = vec![Entry::StepSkipped {
+                run: task.run,
+                step: task.step,
+            }];
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished)
+        };
+        self.publish(|| MonitorEvent::StepSkipped {
+            run: task.run,
+            pipeline: task.spec.name.to_string(),
+            step: task.spec.steps[usize::from(task.step)].name.to_string(),
+        });
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::Completed,
+            });
+        }
+        self.after(Act {
+            ticket,
+            run: task.run,
+            ready,
+            outbox: false,
+            retry: None,
+            compact: finished,
+        });
+    }
+
+    /// Records a failure: a retry at a later time, or, for good, the run's
+    /// compensation (when a completed step has one), its dead letter, or,
+    /// in a run already ending, nothing more.
+    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
+        /// What a failure for good does to its run.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Then {
+            Nothing,
+            Compensate,
+            Dead(RunEnd),
+        }
+        let now = now_ms();
+        let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
             let Some(r) = sh.run(&task.run) else { return };
             let Some(st) = r.steps.get(usize::from(task.step)) else {
@@ -2036,10 +2533,16 @@ impl Inner {
                 return;
             }
             let live = sh.live.contains_key(&task.run);
+            let compensation = r.is_compensation(task.step);
+            // A step of an ending run is not tried again (its compensations
+            // are waiting for it); a compensation is, under its policy.
+            let ending = r.ending.is_some() && !compensation;
             let spec = &r.spec.steps[usize::from(task.step)];
             let attempt = st.attempt();
-            let permanent =
-                err.kind == ErrorKind::Permanent || attempt >= spec.retry.attempts || !live;
+            let permanent = err.kind == ErrorKind::Permanent
+                || attempt >= spec.retry.attempts
+                || !live
+                || ending;
             let retry_at = if permanent {
                 None
             } else {
@@ -2052,7 +2555,26 @@ impl Inner {
                 };
                 Some(now.saturating_add(wait))
             };
-            let why;
+            let then = if !permanent || !live || ending {
+                Then::Nothing
+            } else if compensation {
+                Then::Dead(RunEnd::CompensationFailed)
+            } else if r.has_compensations() {
+                Then::Compensate
+            } else {
+                Then::Dead(RunEnd::DeadLettered)
+            };
+            let why = format!(
+                "{} {:?} failed after {attempt} attempt{}: {}",
+                if compensation {
+                    "the compensation of step"
+                } else {
+                    "step"
+                },
+                &*spec.name,
+                if attempt == 1 { "" } else { "s" },
+                err.reason()
+            );
             let mut entries = vec![Entry::StepFailed {
                 run: task.run,
                 step: task.step,
@@ -2061,20 +2583,20 @@ impl Inner {
                 reason: err.reason(),
                 retry_at_ms: retry_at,
             }];
-            let dead_now = permanent && live;
-            if dead_now {
-                why = format!(
-                    "step {:?} failed after {attempt} attempt{}: {}",
-                    &*spec.name,
-                    if attempt == 1 { "" } else { "s" },
-                    err.reason()
-                );
-                entries.push(Entry::RunFinished {
+            match then {
+                Then::Nothing => {}
+                Then::Compensate => entries.push(Entry::Compensating {
                     run: task.run,
                     at_ms: now,
-                    end: RunEnd::DeadLettered,
+                    end: RunEnd::Compensated,
                     reason: &why,
-                });
+                }),
+                Then::Dead(end) => entries.push(Entry::RunFinished {
+                    run: task.run,
+                    at_ms: now,
+                    end,
+                    reason: &why,
+                }),
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
                 return;
@@ -2088,7 +2610,15 @@ impl Inner {
             {
                 s.failed_on.push(slot.id);
             }
-            (ticket, retry_at, dead_now, attempt)
+            // In an ending run, the failure may let the next compensation
+            // start.
+            let ready: Vec<u16> = sh
+                .live
+                .get(&task.run)
+                .filter(|r| r.ending.is_some())
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, retry_at, then, attempt, ready)
         };
         slot.failed.fetch_add(1, Ordering::Relaxed);
         self.publish(|| MonitorEvent::StepFailed {
@@ -2099,20 +2629,30 @@ impl Inner {
             reason: err.reason().to_owned(),
             retry_at_ms: retry_at,
         });
-        if dead_now {
-            self.publish(|| MonitorEvent::RunFinished {
+        match then {
+            Then::Nothing => {}
+            Then::Compensate => self.publish(|| MonitorEvent::Compensating {
                 run: task.run,
                 pipeline: task.spec.name.to_string(),
-                status: RunStatus::DeadLettered,
-            });
+                reason: format!(
+                    "step {:?} failed: {}",
+                    &*task.spec.steps[usize::from(task.step)].name,
+                    err.reason()
+                ),
+            }),
+            Then::Dead(end) => self.publish(|| MonitorEvent::RunFinished {
+                run: task.run,
+                pipeline: task.spec.name.to_string(),
+                status: RunStatus::of(end),
+            }),
         }
         self.after(Act {
             ticket,
             run: task.run,
-            ready: Vec::new(),
+            ready,
             outbox: false,
             retry: retry_at.map(|at| (at, task.step)),
-            compact: dead_now,
+            compact: matches!(then, Then::Dead(_)),
         });
     }
 
@@ -2147,25 +2687,185 @@ impl Inner {
         }
     }
 
-    /// A retry timer fired.
+    /// A timer fired: a retry is due, or a timer step's wait is over.
     fn wake(&self, run: RunId, step: u16, at: u64) {
-        let ready = {
+        enum Woke {
+            Retry,
+            Timer(Token),
+            Nothing,
+        }
+        let woke = {
             let mut sh = self.shard(&run);
-            match sh
-                .live
-                .get_mut(&run)
-                .and_then(|r| r.steps.get_mut(usize::from(step)))
-            {
-                Some(s) if s.state == (StepState::Retry { at_ms: at }) => {
-                    s.state = StepState::Ready;
-                    true
+            let live = sh.live.contains_key(&run);
+            // A dead-lettered run's wait still ends, as a handler in flight
+            // still completes: a replay then finds the step done.
+            match sh.run_mut(&run) {
+                None => Woke::Nothing,
+                Some(r) => {
+                    let i = usize::from(step);
+                    let timer = i < r.steps.len() && r.is_timer(i);
+                    let deadline = if timer { r.deadline(i) } else { None };
+                    match r.steps.get_mut(i).map(|s| (s.state, s)) {
+                        Some((StepState::Retry { at_ms }, s)) if live && at_ms == at => {
+                            s.state = StepState::Ready;
+                            Woke::Retry
+                        }
+                        Some((StepState::Running { token }, _)) if deadline == Some(at) => {
+                            Woke::Timer(token)
+                        }
+                        _ => Woke::Nothing,
+                    }
                 }
-                _ => false,
             }
         };
-        if ready {
-            self.dispatch(run, &[step]);
+        match woke {
+            Woke::Retry => self.dispatch(run, &[step]),
+            Woke::Timer(token) => self.timer_done(run, step, token),
+            Woke::Nothing => {}
         }
+    }
+
+    /// Completes a timer step whose wait is over, if it still waits under
+    /// `token`.
+    fn timer_done(&self, run: RunId, step: u16, token: Token) {
+        let now = now_ms();
+        let (ticket, ready, finished, spec) = {
+            let mut sh = self.shard(&run);
+            let live = sh.live.contains_key(&run);
+            let Some(r) = sh.run(&run) else {
+                return;
+            };
+            if r.steps
+                .get(usize::from(step))
+                .is_none_or(|s| s.state != StepState::Running { token })
+            {
+                return;
+            }
+            let finished = live && r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
+            let spec = Arc::clone(&r.spec);
+            let mut entries = vec![Entry::StepCompleted {
+                run,
+                step,
+                token,
+                at_ms: now,
+                output: &[],
+                outbox: Vec::new(),
+            }];
+            if finished {
+                entries.push(Entry::RunFinished {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Completed,
+                    reason: "",
+                });
+            }
+            let Ok(ticket) = self.ledger.submit(&entries) else {
+                return;
+            };
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
+            let ready: Vec<u16> = sh
+                .live
+                .get(&run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished, spec)
+        };
+        self.publish(|| MonitorEvent::StepCompleted {
+            run,
+            pipeline: spec.name.to_string(),
+            step: spec.steps[usize::from(step)].name.to_string(),
+            micros: 0,
+        });
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run,
+                pipeline: spec.name.to_string(),
+                status: RunStatus::Completed,
+            });
+        }
+        self.after(Act {
+            ticket,
+            run,
+            ready,
+            outbox: false,
+            retry: None,
+            compact: finished,
+        });
+    }
+
+    // ------------------------------------------------------------ cancel
+
+    fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+        if !self.running() {
+            return Err(CancelError::ShuttingDown);
+        }
+        let reason = "cancelled";
+        let (ticket, ready, finished, pipeline) = {
+            let mut sh = self.shard(&run);
+            let Some(r) = sh.live.get(&run) else {
+                return Err(if sh.find(&run).is_some() {
+                    CancelError::Finished { run }
+                } else {
+                    CancelError::UnknownRun { run }
+                });
+            };
+            if r.ending.is_some() {
+                return Ok(());
+            }
+            let pipeline = r.spec.name.to_string();
+            let now = now_ms();
+            // With nothing to compensate and no follow-up to send, the run
+            // ends now; otherwise it ends once they are done.
+            let compensate = r.spec.compensate_on_cancel && r.has_compensations();
+            let finished = !compensate && r.outbox_pending == 0;
+            let entry = if finished {
+                Entry::RunFinished {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Cancelled,
+                    reason,
+                }
+            } else {
+                Entry::Compensating {
+                    run,
+                    at_ms: now,
+                    end: RunEnd::Cancelled,
+                    reason,
+                }
+            };
+            let ticket = self
+                .ledger
+                .submit(std::slice::from_ref(&entry))
+                .map_err(CancelError::Ledger)?;
+            let d = sh.apply(&entry);
+            self.count(d);
+            let ready: Vec<u16> = sh
+                .live
+                .get(&run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default();
+            (ticket, ready, finished, pipeline)
+        };
+        self.ledger.wait(ticket).map_err(CancelError::Ledger)?;
+        if finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run,
+                pipeline: pipeline.clone(),
+                status: RunStatus::Cancelled,
+            });
+            self.maybe_compact();
+        } else {
+            self.publish(|| MonitorEvent::Compensating {
+                run,
+                pipeline: pipeline.clone(),
+                reason: reason.to_owned(),
+            });
+            self.dispatch(run, &ready);
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ dead letters
@@ -2175,11 +2875,24 @@ impl Inner {
         for sh in self.shards.iter() {
             let sh = lock(sh);
             for r in sh.dead.values() {
-                let failed = r
+                // The step whose failure put it here: a compensation's comes
+                // after the step failure that started the compensating.
+                let compensation = r
+                    .end
+                    .as_ref()
+                    .is_some_and(|e| e.kind == RunEnd::CompensationFailed);
+                let mut failed_steps = r
                     .steps
                     .iter()
-                    .position(|s| s.state == StepState::Failed)
-                    .unwrap_or(0);
+                    .enumerate()
+                    .filter(|(_, s)| s.state == StepState::Failed)
+                    .map(|(i, _)| i);
+                let failed = if compensation {
+                    failed_steps.next_back()
+                } else {
+                    failed_steps.next()
+                }
+                .unwrap_or(0);
                 let st = &r.steps[failed];
                 let end = r.end.as_ref();
                 out.push(DeadLetter {
@@ -2263,6 +2976,64 @@ impl Inner {
         Ok(())
     }
 
+    // ------------------------------------------------------------ cron
+
+    /// Starts a run of each cron-triggered pipeline with a tick due at
+    /// `now` (the latest one, however many passed: D-052), then sets when
+    /// the timer thread next looks. Returns the runs started.
+    pub(crate) fn cron_due(&self, now: u64) -> Vec<RunId> {
+        let _one = lock(&self.cron_pass);
+        let mut due: Vec<(Arc<str>, u64)> = Vec::new();
+        let mut next = u64::MAX;
+        {
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+            let crons = lock(&self.crons);
+            for (name, slot) in crons.iter() {
+                let Some(v) = reg.latest(name) else { continue };
+                let Some(cron) = &v.spec.cron else { continue };
+                let from = match v.spec.catch_up {
+                    CatchUp::None => slot.cursor.max(slot.floor),
+                    _ => slot.cursor,
+                };
+                if let Some(t) = cron.last_in(from, now) {
+                    due.push((Arc::clone(name), t));
+                }
+                if let Some(n) = cron.next_after(now.max(from)) {
+                    next = next.min(n);
+                }
+            }
+        }
+        let mut started = Vec::new();
+        for (name, tick) in &due {
+            let payload = tick.to_string();
+            // A failure here is the ledger's; the engine stops with it.
+            if let Ok(em) = self.accept(
+                &Accept {
+                    topic: "cron",
+                    payload: payload.as_bytes(),
+                    key: None,
+                    headers: Vec::new(),
+                    strict: false,
+                    capacity: false,
+                    cron: Some((name, *tick)),
+                },
+                None,
+            ) {
+                started.extend(em.runs);
+            }
+        }
+        self.timers.set_cron(next);
+        started
+    }
+
+    /// As if the engine had opened at `at`: what [`CatchUp::None`] skips.
+    #[cfg(test)]
+    pub(crate) fn cron_opened_at(&self, at: u64) {
+        for slot in lock(&self.crons).values_mut() {
+            slot.floor = at;
+        }
+    }
+
     // ------------------------------------------------------------ compaction
 
     /// Asks for a compaction when the ledger has grown past the threshold
@@ -2315,6 +3086,12 @@ impl Inner {
                     name: &v.spec.name,
                     version: v.version,
                     spec: &v.encoded,
+                }])?;
+            }
+            for (name, slot) in lock(&self.crons).iter() {
+                self.ledger.submit(&[Entry::CronTick {
+                    pipeline: name,
+                    tick_ms: slot.cursor,
                 }])?;
             }
             let mut dd = lock(&self.dedupe);
@@ -2374,6 +3151,9 @@ impl Inner {
         loop {
             match self.timers.next(now_ms) {
                 queue::Next::Due(at, run, step) => self.wake(run, step, at),
+                queue::Next::Cron => {
+                    self.cron_due(now_ms());
+                }
                 queue::Next::Poked => {
                     if self.compact_wanted.load(Ordering::Acquire) {
                         let _ = self.compact();
@@ -2393,6 +3173,9 @@ impl Inner {
             }
             for (at, run, step) in self.timers.take_due(now_ms()) {
                 self.wake(run, step, at);
+            }
+            if self.timers.take_cron_due(now_ms()) {
+                self.cron_due(now_ms());
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;

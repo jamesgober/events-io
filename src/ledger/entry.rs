@@ -101,10 +101,24 @@ pub(crate) enum Entry<'a> {
         end: RunEnd,
         reason: &'a str,
     },
-    /// A run started compensating its completed steps.
-    Compensating { run: RunId, at_ms: u64 },
-    /// A step's compensation completed.
-    CompensationDone { run: RunId, step: u16, token: Token },
+    /// A run is ending: no step of it runs forward any more. Its completed
+    /// steps' compensations run (in reverse order of completion), its
+    /// follow-ups are sent, and then it ends with `end` (`Compensated` or
+    /// `Cancelled`) and `reason`. Never written before 0.4.0.
+    Compensating {
+        run: RunId,
+        at_ms: u64,
+        end: RunEnd,
+        reason: &'a str,
+    },
+    /// A compensation completed. `step` is the compensation's own step
+    /// number (after the pipeline's steps). Never written before 0.4.0.
+    CompensationDone {
+        run: RunId,
+        step: u16,
+        token: Token,
+        at_ms: u64,
+    },
     /// A dead-lettered run was replayed as `new_run`.
     DeadLetterReplayed { run: RunId, new_run: RunId },
     /// A dead-lettered run was discarded by an operator.

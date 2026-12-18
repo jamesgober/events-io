@@ -142,6 +142,8 @@ impl Engine {
 
     pub fn on<F>(&self, topic_pattern: &str, handler: F) -> Result<(), DefineError>
     where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
+    pub fn condition<F>(&self, name: &str, predicate: F) -> Result<(), DefineError> // 0.4.0
+    where F: Fn(&Check<'_>) -> bool + Send + Sync + 'static;
     pub fn handler<F>(&self, name: &str, handler: F) -> Result<(), DefineError>
     where F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static;
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError>;
@@ -296,6 +298,8 @@ impl Step {
     pub fn retries(self, r: Retry) -> Step;
     pub fn compensate(self, handler: &str) -> Step;     // 0.4.0
     pub fn when(self, c: Condition) -> Step;            // 0.4.0
+    pub fn delay(name: &str, d: Duration) -> Step;      // 0.4.0, a timer step
+    pub fn wait_cron(name: &str, expr: &str) -> Step;   // 0.4.0, a timer step
     pub fn effect(self, e: Effect) -> Step;             // 0.5.0
 }
 ```
@@ -304,8 +308,12 @@ impl Step {
 - A step runs when every step it comes after has completed or been skipped.
 - `Retry::attempts(n)` (1 to 100), `Retry::backoff(min, max)` (each up to 365 days, `min` not above `max`; zero retries at once), `Retry::none()`. The default is 5 attempts, exponential backoff with full jitter from 1 s to 10 min. `StepError::retry_after(d, ..)` overrides the backoff for one attempt and still counts as one.
 - A step's `input` must be a step it comes after, directly or not. Names are 1 to 128 bytes of ASCII letters, digits and `_ . - : * #`. Up to 256 steps and 64 triggers.
-- `Condition::header(name).equals(value)`, `Condition::output(step).exists()`, `Condition::named("is_premium")` (a predicate registered in code). A false condition skips the step, and a skipped step satisfies the steps after it.
-- **Sagas** (0.4.0): when a step fails for good, every completed step with a `compensate` handler is compensated in reverse order of completion, with the original step's key and output. The run ends `Compensated`, or in the dead-letter queue as `CompensationFailed` if a compensation fails for good.
+- **Conditions** (0.4.0): `Condition::header(name)` and `Condition::output(step)`, each followed by `.equals(value)`, `.not_equals(value)` or `.exists()`; `Condition::named("is_premium")` for a predicate registered with `Engine::condition` before the pipeline is defined. A false condition skips the step: it records `StepSkipped`, has no output, and satisfies the steps after it, as a completed step does. An output condition reads a step that comes before; a step that was skipped has no output, so `exists` is false for it and `not_equals` true. Values are at most 4 KiB (`MAX_CONDITION_VALUE`).
+- The condition is checked on a worker just before the handler would run (PLAN D-048). A predicate sees a `Check`: the event's topic, payload and headers, and the outputs of completed steps. It should be quick and decide only from those. One that panics is a temporary failure of the step, retried as usual; one not registered after a restart parks the step until it is, as a missing handler does.
+- **Sagas** (0.4.0): when a step fails for good and a completed step of its run has a `compensate` handler, the run compensates instead of going to the dead-letter queue. No step of it runs forward any more; steps already running finish first, and what they complete is compensated too. Then each completed step's compensation runs, one at a time, the step completed last first. A compensation is a handler like any other: its input is the original step's output, its idempotency key is the original step's, and it runs under the original step's retry policy and timeouts (a fresh series of attempts), with leases, heartbeats, checkpoints and fences as for any step. It cannot send follow-up events (`CtxError::InCompensation`). The run ends `Compensated` once every compensation has run and its follow-ups are sent. A compensation that fails for good puts the run in the dead-letter queue as `CompensationFailed`; a replay runs the compensations that are left. A step that fails for good with nothing to compensate still dead-letters its run, as in 0.2.0 (PLAN D-049).
+- **Cancel** (0.4.0): `Engine::cancel(run)` stops a live run. No step of it starts any more, and the results of attempts in flight are refused (a checkpoint or sub-task in one returns `CtxError::Fenced`). With `compensate_on_cancel(true)` its completed steps are compensated first, as above. The run ends `Cancelled` once that is done and its follow-ups are sent. Cancelling a run that is already compensating changes nothing; a finished or dead-lettered run returns `CancelError::Finished` (discard a dead letter instead). PLAN D-050.
+- **Timers** (0.4.0): `Step::delay(name, d)` waits `d`, at most 365 days (`MAX_DELAY`); `Step::wait_cron(name, expr)` waits for the next tick of `expr`. The wait starts when the step becomes ready, and its deadline is recorded then, so a restart or a compaction keeps it: the step completes at the same time it would have without the restart. A timer step runs no handler, has no output, and takes no `run`, `when` or `compensate` (`DefineError::InvalidTimer`). The monitor does not watch it, and a run that is cancelled or compensating stops waiting. PLAN D-051.
+- **Cron triggers** (0.4.0): `Pipeline::cron(expr)` starts the pipeline at every tick of `expr`, in UTC: five fields (minute 0-59, hour 0-23, day of month 1-31, month 1-12 or `jan`..`dec`, day of week 0-7 or `sun`..`sat`, 0 and 7 both Sunday), each `*`, a number, a range `a-b`, either with a step `/n`, or a comma list of those. When both day fields are restricted (neither starts with `*`), a day matches if either does. An expression that never fires (`0 0 30 2 *`) is refused (`DefineError::InvalidCron`). Each tick is recorded with the run it starts, so a restart never runs one twice; ticks from before the pipeline was defined never run. When ticks were missed, one run starts, for the latest: at start with `CatchUp::One` (the default), never with `CatchUp::None`, and at once if the engine fell behind while running. The run's event has the topic `cron` and the tick's time, in milliseconds since the Unix epoch, as decimal digits; it starts only that pipeline, and `max_in_flight` does not apply. A pipeline may have both `cron` and `on`. PLAN D-052.
 
 ---
 
@@ -411,18 +419,24 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 
 ## Pipeline and deployment files
 
-Delivered in 0.4.0. A strict subset of TOML: comments, tables, arrays of tables, strings, integers, booleans and one-line arrays. Unknown and duplicate keys are errors with line and column.
+Delivered in 0.4.0; the full reference is [PIPELINE-FILES.md](PIPELINE-FILES.md). A strict subset of TOML: comments, tables, arrays of tables, strings, integers, booleans and one-line arrays. Unknown and duplicate keys are errors with line and column.
+
+```rust
+impl Engine {
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<Vec<PipelineVersion>, DefineError>;
+    pub fn load_str(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError>;
+}
+```
 
 ```toml
 [pipeline.listing_published]
 on = "listing.published"
-version = 3
 
 [[pipeline.listing_published.step]]
 name = "thumbnails"
 run = "media.thumbnails"
 timeout = "2m"
-retries = 5
+attempts = 5
 backoff = "1s..10m"
 compensate = "media.delete_thumbnails"
 
@@ -432,14 +446,17 @@ run = "search.index"
 after = ["thumbnails"]
 ```
 
-The deployment file says where handlers run. It holds no secrets; keys come from the application through the builder.
+- `attempts`, not `retries`: the file uses the builder's word for the builder's number (PLAN D-045). There is no `version` key; the engine numbers versions (D-046).
+- `load` checks every pipeline in the file before it defines any (D-047). Errors in the text are `DefineError::File(FileError)`, with line and column.
+
+The deployment tables say where handlers run, and may share a file with pipelines. They hold no secrets; keys come from the application through the builder. Until remote mode (0.6.0) the only mode is `single`.
 
 ```toml
 [node]
-mode = "remote"
+mode = "remote"                    # 0.6.0
 
 [service."media.thumbnails"]
-remote = "media-workers"
+remote = "media-workers"           # 0.6.0
 ```
 
 ---
@@ -490,7 +507,7 @@ impl Monitor {
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 
-`RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Completed`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. A completed run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts.
+`RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Compensating`, `Completed`, `Compensated`, `Cancelled`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. The steps are listed in definition order, then the compensation of each step that has one (`StepDetail::compensation`). A completed, compensated or cancelled run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts. A saga adds two events: `MonitorEvent::Compensating { run, pipeline, reason }` when a run starts to end, and `StepCompensated { run, pipeline, step }` for each compensation.
 
 **Watch.** A sink is any `FnMut(&MonitorEvent) + Send + 'static` or an `mpsc::Sender<MonitorEvent>`. Events reach every sink in the order they happened, from one delivery thread, so a slow sink never slows a worker. When watchers fall 65,536 events behind, the newest are dropped and each sink then gets `MonitorEvent::Dropped { events }`. A sink that panics is removed. With no watcher, publishing costs one atomic load.
 
@@ -521,7 +538,7 @@ pub struct DeadLetter {
 }
 ```
 
-A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict.
+A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict. For a run dead-lettered as `CompensationFailed`, `step` names the step whose compensation failed, and a replay runs the compensations that are left, from that one.
 
 ---
 
@@ -637,13 +654,20 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `RunError` | `NotInline` (`run_until_idle` on an engine with workers), `Ledger(LedgerError)` |
 | `ShutdownError` | `Ledger(LedgerError)` |
 
+### Shipped in 0.4.0
+
+| Type | Variants |
+|---|---|
+| `DefineError` | adds `File(FileError)`, `InvalidCondition { step, reason }`, `UnknownCondition { name }`, `DuplicateCondition { name }`, `InvalidCron { expr, reason }`, `InvalidTimer { step, reason }` |
+| `FileError` | `Read { path, source }`, `Syntax { line, column, reason }`, `UnknownKey { line, column, key }`, `Duplicate { line, column, key }`, `Invalid { line, column, key, reason }`, `Limit { what, limit }` |
+| `CancelError` | `UnknownRun { run }`, `Finished { run }`, `ShuttingDown`, `Ledger(LedgerError)` |
+| `CtxError` | adds `InCompensation` (a compensation asked to send a follow-up event) |
+
 ### Planned
 
 | Type | Variants | In |
 |---|---|---|
-| `DefineError` | `File(FileError)`, `SealedWithoutKey`, `UnknownRoute` | 0.4.0 to 0.6.0 |
-| `CancelError` | `UnknownRun`, `Finished`, `Ledger` | 0.4.0 |
-| `FileError` | `Syntax { line, column, reason }`, `UnknownKey`, `Duplicate`, `Limit` | 0.4.0 |
+| `DefineError` | `SealedWithoutKey`, `UnknownRoute` | 0.5.0 to 0.6.0 |
 
 ---
 

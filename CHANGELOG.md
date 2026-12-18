@@ -11,6 +11,48 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- Pipeline files: `Engine::load(path)` and `Engine::load_str(text)` read a
+  strict subset of TOML into the same pipelines the builder makes. Every
+  error names its line and column; a file with one mistake defines nothing.
+  Format reference in `docs/PIPELINE-FILES.md`. Fuzz target `pipeline_file`.
+- Conditions: `Step::when` with `Condition::header`, `Condition::output`
+  (`equals`, `not_equals`, `exists`) or `Condition::named`, a predicate
+  registered with `Engine::condition`. A false condition skips the step,
+  and a skipped step satisfies the steps after it.
+- Sagas: `Step::compensate(handler)`. When a step fails for good, the run's
+  completed steps are compensated one at a time, the last one first, each
+  with the step's output and idempotency key. The run ends `Compensated`, or
+  in the dead-letter queue as `CompensationFailed`, where a replay runs the
+  compensations that are left.
+- `Engine::cancel(run)`, and `Pipeline::compensate_on_cancel`. A cancelled
+  run starts no more steps and the results of steps in flight are refused.
+- `RunStatus::Compensating`, `Compensated` and `Cancelled`;
+  `MonitorEvent::Compensating` and `StepCompensated`;
+  `StepDetail::compensation`.
+- Timers: `Step::delay(name, d)` waits up to 365 days and
+  `Step::wait_cron(name, expr)` waits for the next tick of a cron
+  expression, each on a durable timer that keeps its deadline across
+  restarts and compactions.
+- Cron triggers: `Pipeline::cron(expr)` (five fields, UTC) and
+  `Pipeline::catch_up(CatchUp::One | CatchUp::None)`. Each tick is recorded
+  with the run it starts, so a restart never runs a tick twice. Fuzz target
+  `cron`.
+- Pipeline file keys `cron` and `catch_up` (pipelines), `delay` and
+  `wait_cron` (steps).
+
+### Fixed
+
+- A monitor snapshot taken while a task was being fenced could show its run
+  dead-lettered, or the fence recorded, without the stuck task in
+  `Snapshot::stuck`. The stuck task is now recorded under the same lock as
+  the fence.
+- A ledger crash test could fail when the number of syncs in its workload
+  varied by one with thread timing.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
@@ -154,6 +196,8 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jamesgober/events-io/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/jamesgober/events-io/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/events-io/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/events-io/releases/tag/v0.1.0

@@ -12,6 +12,7 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 - [The task monitor](#the-task-monitor)
 - [Checkpoints and sub-tasks](#checkpoints-and-sub-tasks)
 - [Recovery and compaction](#recovery-and-compaction)
+- [Sagas, timers and cron](#sagas-timers-and-cron)
 - [Monitoring](#monitoring)
 - [Threads](#threads)
 - [How it is tested](#how-it-is-tested)
@@ -40,11 +41,13 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 |---|---|
 | `ledger/` | the entry codec (bounded, fuzzed), the directory lock, epochs, the committer thread, recovery, compaction |
 | `core.rs` | run and step state, `apply` for every entry, DAG readiness, the shards, run history |
-| `pipeline.rs` | `Pipeline`, `Step`, `Policy`, validation, the resolved `Spec` and its codec |
+| `pipeline/mod.rs` | `Pipeline`, `Step`, `Policy`, conditions, validation, the resolved `Spec` and its codec |
+| `pipeline/file.rs` | the pipeline file parser (a strict TOML subset, bounded, fuzzed) |
+| `pipeline/cron.rs` | cron expressions: the parser and the bounded next-tick search (fuzzed) |
 | `topic.rs` | topic names and the trigger matcher (`*`, `#`) |
-| `engine/mod.rs` | `Engine`, `Builder`, emit, dispatch, completion, failure, retry timers, the outbox, dead letters, shutdown |
+| `engine/mod.rs` | `Engine`, `Builder`, emit, dispatch, completion, failure, compensation, cancel, timers, cron triggers, the outbox, dead letters, shutdown |
 | `engine/ctx.rs` | `Ctx` and `StepError` |
-| `engine/queue.rs` | the ready queue and the retry timers |
+| `engine/queue.rs` | the ready queue and the timer heap (retries, timer steps, the next cron tick) |
 | `engine/lease.rs` | the lease slot protocol and the monitor's wake-up |
 | `engine/monitor.rs` | the monitor thread, verdicts, fencing, worker replacement, the watchdog, `Monitor` and `watch` |
 
@@ -144,11 +147,19 @@ Both are kept only until the step completes, and are restated by compaction whil
 
 ## Recovery and compaction
 
-Opening the engine replays the ledger from the last complete snapshot into the shards, resets steps that were running to ready, and then acts: dispatches every ready step, arms retry timers, and sends every unsent follow-up.
+Opening the engine replays the ledger from the last complete snapshot into the shards, resets steps that were running to ready, and then acts: dispatches every ready step (a timer step re-arms its recorded deadline), arms retry timers, sends every unsent follow-up, and starts a run for each cron tick missed while the engine was down, as its `catch_up` says.
 
-Compaction, once the log passes `compact_after`, writes a snapshot into the log: `SnapshotBegin`, every pipeline version, dedupe key and live or dead run restated as ordinary entries (with each step's checkpoint, sub-tasks and verdicts), and `SnapshotEnd`; then the head of the log before it is cut (D-006, D-018, D-026).
+Compaction, once the log passes `compact_after`, writes a snapshot into the log: `SnapshotBegin`, every pipeline version, cron position, dedupe key and live or dead run restated as ordinary entries (with each step's checkpoint, sub-tasks and verdicts), and `SnapshotEnd`; then the head of the log before it is cut (D-006, D-018, D-026).
 
 **Run history.** A completed run moves from the live set into a per-shard history, stripped of its payload, outputs and outbox bodies. The history keeps the newest `history` runs (default 10,000) for at most `retention` (default 7 days); it is restated by compaction and rebuilt at open, so `Monitor::run` can show a finished run's attempts and verdicts after a restart (D-033).
+
+## Sagas, timers and cron
+
+**Compensation** steps are hidden steps appended after a pipeline's own, one per step with `compensate`, with no dependencies. When a step fails for good (or a run is cancelled with `compensate_on_cancel`), `Compensating` marks the run as ending: nothing runs forward any more, and once no step of it is running, its completed steps' compensations become ready one at a time, in reverse completion order. Each records `CompensationDone`; the last one records `RunFinished` (D-049, D-050).
+
+**Timer steps** (`delay`, `wait_cron`) run no handler. Dispatching one records `TaskStarted` and its deadline as the step's checkpoint in one unit; once that is durable the deadline goes on the timer heap. When it is due the timer thread records `StepCompleted` (D-051).
+
+**Cron triggers** keep one position per pipeline: the last tick recorded, or the definition time. The timer heap holds the earliest next tick of all of them. When it is due, the timer thread starts one run for the latest tick not yet recorded, with `CronTick` in the same unit as the run's `RunStarted`, so a tick is started once or not at all (D-052).
 
 ## Monitoring
 
@@ -167,7 +178,7 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 | committer | 1 | writes and syncs ledger records |
 | workers | `workers` (default: available parallelism, at least 2) | run handlers |
 | acknowledger | 1 | waits for durability and acts on completions and failures |
-| timer | 1 | moves retry timers that are due to the ready queue |
+| timer | 1 | moves retries that are due to the ready queue, completes timer steps whose wait is over, starts runs for cron ticks, and compacts |
 | monitor | 1 | scans leases, gives verdicts, fences, replaces, checks health |
 | watch delivery | 0 or 1 | started by the first `watch` |
 
@@ -177,10 +188,10 @@ An idle engine makes no wake-ups: the queue's workers park, the timer and the mo
 
 ## How it is tested
 
-- **Crash suite** (outage kit): a power cut at every crash point of an engine workload, a second cut inside recovery, the ordered-names disk model, and failed syncs spread over every sync. The workload covers every step boundary, now with sub-tasks and checkpoints: an acknowledged sub-task never runs again, and a step that runs again resumes from its last acknowledged checkpoint or a later one.
+- **Crash suite** (outage kit): a power cut at every crash point of an engine workload, a second cut inside recovery, the ordered-names disk model, and failed syncs spread over every sync. The workload covers every step boundary, with sub-tasks and checkpoints, a saga, a cancel, a cron tick and delays: an acknowledged sub-task never runs again, a step that runs again resumes from its last acknowledged checkpoint or a later one, a cancelled run never runs forward and its completed steps are undone, a tick never starts two runs, and a waiting step keeps its acknowledged deadline.
 - **Fault tests** (`engine/monitor_tests.rs`): every verdict produced for real (a frozen, a stalled, a timed-out, a crashed, a lost and a misbehaving worker), poison tasks, the zombie cap, the watchdog, watch order, the snapshot, history across a restart.
-- **Model test**: random operations against a reference model with ledger replay after every one, now with monitor fences; no step completes twice, no sub-task runs twice, and every attempt resumes from the last acknowledged checkpoint.
+- **Model test**: random operations against a reference model with ledger replay after every one, with monitor fences, cancels, cron ticks on the test's own clock and delay steps; no step completes twice, no sub-task runs twice, every attempt resumes from the last acknowledged checkpoint, compensations undo exactly the completed steps in reverse order, and each tick due starts one run.
 - **loom**: the lease slot (heartbeat, fence and completion), the monitor's wake-up, the ready queue's hand-off (including a retired worker passing its wake-up on) and the retry timers.
-- **Fuzzing**: the ledger and pipeline spec decoders.
+- **Fuzzing**: the ledger and pipeline spec decoders, the pipeline file parser and the cron parser.
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>. Licensed under Apache-2.0 OR MIT.</sub>

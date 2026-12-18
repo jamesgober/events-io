@@ -32,7 +32,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: task monitor (<code>0.3.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters) with the task monitor: heartbeats, progress, checkpoints and sub-tasks; health scans with verdicts; fencing, worker replacement and resume; step timeouts; the monitoring API with a push-based watch. Pipeline files, sagas and built-in steps come in <code>0.4.0</code> and <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: pipeline files and sagas (<code>0.4.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters) and the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), with pipeline files, conditions, sagas with compensation, cancel, durable delays and cron triggers. The built-in steps (email, notify, database write, HTTP) come in <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -99,7 +99,16 @@ Runnable versions are in [`examples/`](./examples/) (`cargo run --example pipeli
 
 <br>
 
-## What ships in 0.3.0
+## What ships in 0.4.0
+
+- **Pipeline files:** `Engine::load(path)` and `Engine::load_str(text)` read a strict subset of TOML into the same pipelines the builder makes. Every error names its line and column, and a file with one mistake defines nothing. The format is in [`docs/PIPELINE-FILES.md`](./docs/PIPELINE-FILES.md).
+- **Conditions:** `Step::when` with a test on an event header or an earlier step's output, or a named predicate. A false condition skips the step, and the steps after it run as if it had completed.
+- **Sagas:** `Step::compensate(handler)`. When a step fails for good, the run's completed steps are undone one at a time, the last one first, each with the step's output and idempotency key. A compensation that fails for good dead-letters the run, and a replay runs what is left.
+- **Cancel:** `Engine::cancel(run)` stops a run; with `compensate_on_cancel(true)` its completed steps are undone first.
+- **Timers:** `Step::delay` (up to 365 days) and `Step::wait_cron` keep their deadline across restarts and compactions.
+- **Cron triggers:** `Pipeline::cron("0 3 * * *")`, in UTC. Each tick is recorded with the run it starts, so a restart never runs a tick twice; `catch_up` says whether ticks missed while the engine was down run once or not at all.
+
+## What shipped in 0.3.0
 
 - **The task monitor:** every worker has a lease slot; a heartbeat is one atomic load and two stores. One monitor thread sleeps until the next deadline and judges each task in hand: timed out, frozen, stalled, crashed, lost, or held by a misbehaving worker. A verdict fences the task (its worker's result, heartbeats and checkpoints are refused from then on), replaces a worker still inside its handler, and dispatches the step again from its last checkpoint, with every finished sub-task kept.
 - **Resume:** `ctx.checkpoint(state)` is durable before it returns, and `ctx.resume()` hands it to the next worker; `ctx.subtask(name, f)` runs `f` once per run and gives later attempts its recorded result.

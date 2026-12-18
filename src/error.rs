@@ -180,7 +180,8 @@ pub enum DefineError {
         name: String,
     },
     /// The pipeline has no trigger, so nothing would ever start it. Add
-    /// [`Pipeline::on`](crate::Pipeline::on).
+    /// [`Pipeline::on`](crate::Pipeline::on) or
+    /// [`Pipeline::cron`](crate::Pipeline::cron).
     NoTrigger {
         /// The pipeline.
         pipeline: String,
@@ -241,6 +242,42 @@ pub enum DefineError {
         /// The handler name.
         name: String,
     },
+    /// A step's condition is not valid: a bad header name, or a value over
+    /// 4 KiB.
+    InvalidCondition {
+        /// The step.
+        step: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A cron expression (a pipeline's trigger, or a `wait_cron` step) is not
+    /// valid, or never fires.
+    InvalidCron {
+        /// The expression as given.
+        expr: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A `delay` or `wait_cron` step is not valid: a delay over 365 days, or
+    /// a handler, condition or compensation on a step that has none.
+    InvalidTimer {
+        /// The step.
+        step: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A step's condition names a predicate that is not registered. Register
+    /// it with [`Engine::condition`](crate::Engine::condition) before
+    /// defining the pipeline.
+    UnknownCondition {
+        /// The predicate's name.
+        name: String,
+    },
+    /// A predicate of this name is already registered.
+    DuplicateCondition {
+        /// The predicate's name.
+        name: String,
+    },
     /// A step's policy is out of range.
     InvalidPolicy {
         /// The step.
@@ -252,6 +289,9 @@ pub enum DefineError {
     ShuttingDown,
     /// The definition could not be recorded.
     Ledger(LedgerError),
+    /// A pipeline file could not be read or is not valid
+    /// ([`Engine::load`](crate::Engine::load)).
+    File(FileError),
 }
 
 impl fmt::Display for DefineError {
@@ -262,7 +302,10 @@ impl fmt::Display for DefineError {
                 "the name {name:?} is not valid: use 1 to 128 bytes of ASCII letters, digits and _ . - : * #"
             ),
             Self::NoTrigger { pipeline } => {
-                write!(f, "pipeline {pipeline:?} has no trigger; add one with `on`")
+                write!(
+                    f,
+                    "pipeline {pipeline:?} has no trigger; add one with `on` or `cron`"
+                )
             }
             Self::TooManyTriggers { limit } => {
                 write!(f, "a pipeline may have at most {limit} triggers")
@@ -292,11 +335,28 @@ impl fmt::Display for DefineError {
             Self::DuplicateHandler { name } => {
                 write!(f, "a handler named {name:?} is already registered")
             }
+            Self::InvalidCondition { step, reason } => {
+                write!(f, "the condition of step {step:?} is not valid: {reason}")
+            }
+            Self::InvalidCron { expr, reason } => {
+                write!(f, "the cron expression {expr:?} is not valid: {reason}")
+            }
+            Self::InvalidTimer { step, reason } => {
+                write!(f, "step {step:?} is not valid: {reason}")
+            }
+            Self::UnknownCondition { name } => write!(
+                f,
+                "no condition named {name:?}; register it with `condition` before defining the pipeline"
+            ),
+            Self::DuplicateCondition { name } => {
+                write!(f, "a condition named {name:?} is already registered")
+            }
             Self::InvalidPolicy { step, reason } => {
                 write!(f, "the policy of step {step:?} is out of range: {reason}")
             }
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
+            Self::File(e) => write!(f, "{e}"),
         }
     }
 }
@@ -305,6 +365,116 @@ impl std::error::Error for DefineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),
+            Self::File(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<FileError> for DefineError {
+    fn from(e: FileError) -> Self {
+        Self::File(e)
+    }
+}
+
+/// A pipeline file could not be read, or is not valid. Every error found in
+/// the text names its line and column, counted from 1 (columns in
+/// characters).
+///
+/// # Examples
+///
+/// ```
+/// use events_io::FileError;
+/// let e = FileError::UnknownKey { line: 3, column: 1, key: "tmeout".into() };
+/// assert_eq!(e.to_string(), "line 3, column 1: unknown key \"tmeout\"");
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FileError {
+    /// The file could not be read.
+    Read {
+        /// The path as given.
+        path: PathBuf,
+        /// What the operating system reported.
+        source: io::Error,
+    },
+    /// The text is not in the pipeline file format.
+    Syntax {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// A key the format does not have here (often a typo).
+    UnknownKey {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+    },
+    /// A key or table given twice.
+    Duplicate {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+    },
+    /// A value of the wrong type or out of range, or a required key missing.
+    Invalid {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1.
+        column: u32,
+        /// The key.
+        key: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The file is over one of the format's limits.
+    Limit {
+        /// What is over its limit.
+        what: &'static str,
+        /// The limit.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::Syntax {
+                line,
+                column,
+                reason,
+            } => write!(f, "line {line}, column {column}: {reason}"),
+            Self::UnknownKey { line, column, key } => {
+                write!(f, "line {line}, column {column}: unknown key {key:?}")
+            }
+            Self::Duplicate { line, column, key } => {
+                write!(f, "line {line}, column {column}: {key:?} is given twice")
+            }
+            Self::Invalid {
+                line,
+                column,
+                key,
+                reason,
+            } => write!(f, "line {line}, column {column}: {key:?} {reason}"),
+            Self::Limit { what, limit } => write!(f, "{what} is over its limit of {limit}"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -443,6 +613,8 @@ pub enum CtxError {
         /// What went wrong.
         reason: String,
     },
+    /// A compensation cannot send follow-up events: its run is ending.
+    InCompensation,
 }
 
 impl fmt::Display for CtxError {
@@ -461,6 +633,9 @@ impl fmt::Display for CtxError {
                 "the task monitor took this task away; another worker runs the step now",
             ),
             Self::Ledger { reason } => write!(f, "the ledger could not record it: {reason}"),
+            Self::InCompensation => {
+                f.write_str("a compensation cannot send follow-up events: its run is ending")
+            }
         }
     }
 }
@@ -512,6 +687,58 @@ impl fmt::Display for DeadLetterError {
 }
 
 impl std::error::Error for DeadLetterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// A cancel was refused.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{CancelError, RunId};
+/// let e = CancelError::Finished { run: RunId::from_bytes([0; 16]) };
+/// assert!(e.to_string().contains("finished"));
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CancelError {
+    /// The engine does not know this run.
+    UnknownRun {
+        /// The run.
+        run: crate::RunId,
+    },
+    /// The run has finished, or is in the dead-letter queue (discard it
+    /// there instead).
+    Finished {
+        /// The run.
+        run: crate::RunId,
+    },
+    /// The engine is shutting down.
+    ShuttingDown,
+    /// The cancel could not be recorded.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownRun { run } => write!(f, "run {run} is not known to this engine"),
+            Self::Finished { run } => write!(
+                f,
+                "run {run} has finished or is in the dead-letter queue; it cannot be cancelled"
+            ),
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Ledger(e) => write!(f, "the cancel could not be recorded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CancelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),

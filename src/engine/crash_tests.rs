@@ -1,8 +1,10 @@
 //! The engine's crash suite: a power cut at every operation of a workload
 //! that crosses every step boundary the engine has (emit, dispatch,
 //! completion, retry, dead letter, replay, discard, follow-up through the
-//! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, compaction,
-//! shutdown), with the outage kit's in-process
+//! outbox, dedupe, sub-tasks, checkpoints, a monitor fence, a condition that
+//! skips a step, a failure that compensates, a cancel that compensates,
+//! compaction with a run compensating, shutdown), with the outage kit's
+//! in-process
 //! disk, and a second cut during the recovery the check does. Run with
 //! `RUSTFLAGS="--cfg outage" cargo test --lib crash`.
 //!
@@ -18,6 +20,12 @@
 //!   still answers with its first runs;
 //! - an acknowledged sub-task never runs again, and a step that runs again
 //!   resumes from its last acknowledged checkpoint or a later one;
+//! - a step with a condition runs exactly when its condition holds, and a
+//!   skipped one never runs;
+//! - a run that fails for good has every completed step compensated, and
+//!   an acknowledged compensation never runs again;
+//! - after an acknowledged cancel no step of the run runs forward, and its
+//!   completed steps are compensated;
 //! - recovery leaves no run stuck.
 
 use std::{
@@ -37,7 +45,7 @@ use super::{Engine, Policy, StepError};
 use crate::{
     RunId,
     ledger::crash_tests::{model, serial, sync_points},
-    pipeline::{Pipeline, Retry, Step},
+    pipeline::{Condition, Pipeline, Retry, Step},
 };
 
 const SEGMENT: u64 = 4096;
@@ -61,11 +69,27 @@ enum Ack {
     Subtask(&'static str, RunId),
     /// The migrate step of this run checkpointed this far, durably.
     Checkpoint(RunId, u8),
+    /// This order run was accepted; its gift step must run exactly when
+    /// this says (its condition holds), and never otherwise.
+    Gift(RunId, bool),
+    /// This pay run was cancelled after its hold step.
+    Cancelled(RunId),
+    /// The cron tick at `TICK` started this run, durably.
+    Ticked(RunId),
+    /// This run's delay step recorded this deadline, durably.
+    Deadline(RunId, u64),
 }
 
 const ORDER: &[&str] = &["reserve", "charge"];
 const FLAKY: &[&str] = &["run"];
 const MIGRATE: &[&str] = &["copya", "copyb", "migrate"];
+/// A pay run: its last step always fails, so both completed steps are
+/// compensated.
+const PAY: &[&str] = &["hold", "debit", "release", "refund"];
+const TALLY: &[&str] = &["tally"];
+const AFTER: &[&str] = &["after"];
+/// The tick the workload starts "nightly" for: 2100-01-01T00:00:00Z.
+const TICK: u64 = 4_102_444_800_000;
 
 /// What a handler acknowledged itself: its sub-tasks and checkpoints, each
 /// returned only once durable.
@@ -132,7 +156,7 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
             if name == "flaky" && ctx.attempt() == 1 {
                 return Err(StepError::retry("first attempt fails"));
             }
-            if name == "bad" {
+            if name == "bad" || name == "decline" {
                 return Err(StepError::permanent("always fails"));
             }
             let step = match name {
@@ -147,15 +171,57 @@ fn open(dir: &Path, log: &Arc<Mutex<Vec<Exec>>>, hacks: &HandlerAcks) -> Result<
         }
     };
     let err = |e: crate::DefineError| e.to_string();
-    for name in ["reserve", "charge", "ship"] {
+    for name in [
+        "reserve", "charge", "ship", "gift", "hold", "debit", "release", "refund", "decline",
+        "tally", "after",
+    ] {
         engine.handler(name, record(name, log)).map_err(err)?;
     }
+    engine
+        .pipeline(
+            Pipeline::new("pay")
+                .on("pay.placed")
+                .compensate_on_cancel(true)
+                .step(Step::new("hold").run("hold").compensate("release"))
+                .step(Step::new("debit").run("debit").compensate("refund"))
+                .step(Step::new("confirm").run("decline")),
+        )
+        .map_err(err)?;
+    engine
+        .pipeline(
+            Pipeline::new("nightly")
+                .cron("0 0 1 1 *")
+                .step(Step::new("tally").run("tally")),
+        )
+        .map_err(err)?;
+    for (name, topic, wait) in [
+        ("later", "job.later", Duration::ZERO),
+        ("wait", "job.wait", Duration::from_secs(3600)),
+    ] {
+        engine
+            .pipeline(
+                Pipeline::new(name)
+                    .on(topic)
+                    .step(Step::delay("wait", wait))
+                    .step(Step::new("after").run("after").after(["wait"])),
+            )
+            .map_err(err)?;
+    }
+    engine
+        .condition("first_order", |c| c.payload() == [1])
+        .map_err(err)?;
     engine
         .pipeline(
             Pipeline::new("order")
                 .on("order.placed")
                 .step(Step::new("reserve").run("reserve"))
-                .step(Step::new("charge").run("charge").after(["reserve"])),
+                .step(Step::new("charge").run("charge").after(["reserve"]))
+                .step(
+                    Step::new("gift")
+                        .run("gift")
+                        .after(["reserve"])
+                        .when(Condition::named("first_order")),
+                ),
         )
         .map_err(err)?;
     engine
@@ -252,6 +318,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     for i in 0..3u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
+        acks.push(Ack::Gift(em.runs[0], i == 1));
     }
     let keyed = engine
         .emit_with("order.placed", b"k")
@@ -259,6 +326,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .send()
         .map_err(e)?;
     acks.push(Ack::Run(keyed.runs[0], ORDER));
+    acks.push(Ack::Gift(keyed.runs[0], false));
     acks.push(Ack::Key(b"key-1", keyed.runs.clone()));
     for _ in 0..2 {
         let em = engine.emit("job.flaky", b"").map_err(e)?;
@@ -268,11 +336,52 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         .map(|_| engine.emit("job.bad", b"").map(|em| em.runs[0]))
         .collect::<Result<_, _>>()
         .map_err(e)?;
+    let em = engine.emit("pay.placed", &[1]).map_err(e)?;
+    acks.push(Ack::Run(em.runs[0], PAY));
     engine.run_until_idle().map_err(|x| x.to_string())?;
     ack_done(&log, &hacks, &mut seen, acks);
 
-    // Compaction with live, dead and keyed state.
+    // A cancel after the first step: its compensation is pending through a
+    // compaction.
+    let pay = engine.emit("pay.placed", &[2]).map_err(e)?.runs[0];
+    if let Some(task) = engine.inner().queue.try_pop() {
+        engine.inner().run_inline(&task);
+    }
+    if engine.inner().ledger.failure().is_some() {
+        return Err("the ledger failed".into());
+    }
+    ack_done(&log, &hacks, &mut seen, acks);
+    engine.cancel(pay).map_err(|x| x.to_string())?;
+    acks.push(Ack::Cancelled(pay));
     engine.inner().compact().map_err(|x| x.to_string())?;
+    engine.run_until_idle().map_err(|x| x.to_string())?;
+    ack_done(&log, &hacks, &mut seen, acks);
+
+    // A cron tick, as the timer thread would start it, then a zero delay
+    // and an hour's delay, which the compaction must keep.
+    let ticked = engine.inner().cron_due(TICK + 1);
+    match ticked.as_slice() {
+        [run] => {
+            acks.push(Ack::Run(*run, TALLY));
+            acks.push(Ack::Ticked(*run));
+        }
+        _ if engine.inner().ledger.failure().is_some() => {
+            return Err("the ledger failed".into());
+        }
+        other => return Err(format!("the tick started {other:?}")),
+    }
+    let em = engine.emit("job.later", b"").map_err(e)?;
+    acks.push(Ack::Run(em.runs[0], AFTER));
+    let waiting = engine.emit("job.wait", b"").map_err(e)?.runs[0];
+    acks.push(Ack::Run(waiting, AFTER));
+    engine.run_until_idle().map_err(|x| x.to_string())?;
+    ack_done(&log, &hacks, &mut seen, acks);
+
+    // Compaction with live, dead, keyed and waiting state.
+    engine.inner().compact().map_err(|x| x.to_string())?;
+    if let Some(at) = deadline(&engine, waiting) {
+        acks.push(Ack::Deadline(waiting, at));
+    }
 
     // A replayed run fails again; a discarded one is gone for good.
     engine
@@ -291,6 +400,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     // without waiting for the fence to be durable (PLAN D-044).
     let em = engine.emit("order.placed", &[9]).map_err(e)?;
     acks.push(Ack::Run(em.runs[0], ORDER));
+    acks.push(Ack::Gift(em.runs[0], false));
     if let Some(stale) = engine.inner().queue.try_pop() {
         let lease = engine.inner().lease_of(&stale);
         let _ = engine
@@ -305,6 +415,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     for i in 3..5u8 {
         let em = engine.emit("order.placed", &[i]).map_err(e)?;
         acks.push(Ack::Run(em.runs[0], ORDER));
+        acks.push(Ack::Gift(em.runs[0], false));
     }
     if let Some(task) = engine.inner().queue.try_pop() {
         engine.inner().run_inline(&task);
@@ -323,9 +434,64 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     Ok(())
 }
 
+/// The deadline the delay step of `run` recorded, if it is waiting.
+fn deadline(engine: &Engine, run: RunId) -> Option<u64> {
+    let sh = engine.inner().shard(&run);
+    sh.live.get(&run).and_then(|r| r.deadline(0))
+}
+
+/// Whether the delay step of `run` has not completed yet.
+fn still_waiting(engine: &Engine, run: RunId) -> bool {
+    let sh = engine.inner().shard(&run);
+    sh.live
+        .get(&run)
+        .and_then(|r| r.steps.first())
+        .is_some_and(|s| !s.state.settled())
+}
+
 fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let log: Arc<Mutex<Vec<Exec>>> = Arc::default();
     let engine = open(dir, &log, &Arc::default())?;
+    // The tick again: started already if it was acknowledged.
+    let again = engine.inner().cron_due(TICK + 1);
+    if let Some(run) = acked.iter().find_map(|a| match a {
+        Ack::Ticked(run) => Some(run),
+        _ => None,
+    }) && !again.is_empty()
+    {
+        return Err(format!(
+            "the tick that started run {run} started {again:?} too"
+        ));
+    }
+    // Every acknowledged deadline was kept by a step still waiting (an
+    // earlier recovery, cut short by a crash, may have ended the wait);
+    // then the waits end, as at their deadlines.
+    for a in acked {
+        if let Ack::Deadline(run, at) = a
+            && still_waiting(&engine, *run)
+            && deadline(&engine, *run) != Some(*at)
+        {
+            return Err(format!(
+                "run {run} waits until {:?}, not its acknowledged {at}",
+                deadline(&engine, *run)
+            ));
+        }
+    }
+    let waiting: Vec<(RunId, u64)> = engine
+        .inner()
+        .shards
+        .iter()
+        .flat_map(|sh| {
+            let sh = sh.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sh.live
+                .values()
+                .filter_map(|r| r.deadline(0).map(|at| (r.id, at)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (run, at) in waiting {
+        engine.inner().wake(run, 0, at);
+    }
     let mut rounds = 0;
     while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {
         rounds += 1;
@@ -360,6 +526,18 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             *ships.entry(payload.clone()).or_default() += 1;
         }
     }
+    let mut tallies: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for ((step, _), payload) in &made {
+        if step == "tally" {
+            *tallies.entry(payload.clone()).or_default() += 1;
+        }
+    }
+    if let Some((tick, n)) = tallies.iter().find(|(_, n)| **n > 1) {
+        return Err(format!(
+            "tick {} started {n} runs",
+            String::from_utf8_lossy(tick)
+        ));
+    }
     if let Some((order, n)) = ships.iter().find(|(_, n)| **n > 1) {
         return Err(format!(
             "order {order:?} has {n} ship runs: a follow-up was sent twice"
@@ -387,6 +565,20 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             Ack::Subtask(name, run) if count.contains_key(&(*name, *run)) => {
                 return Err(format!(
                     "sub-task {name} of run {run} ran again after it was acknowledged"
+                ));
+            }
+            Ack::Cancelled(run) if has("debit", *run) || has("confirm", *run) => {
+                return Err(format!("pay run {run} ran a step forward after its cancel"));
+            }
+            Ack::Cancelled(run) if has("hold", *run) && !has("release", *run) => {
+                return Err(format!(
+                    "pay run {run} was cancelled after its hold, which was never released"
+                ));
+            }
+            Ack::Gift(run, want) if has("gift", *run) != *want => {
+                return Err(format!(
+                    "the gift step of order run {run} ran: {}, but its condition says {want}",
+                    !want
                 ));
             }
             Ack::Checkpoint(run, n) => {

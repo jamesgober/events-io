@@ -453,6 +453,47 @@ fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
 }
 
 #[test]
+fn test_a_snapshot_never_shows_a_dead_letter_without_its_stuck_task() -> R {
+    // Holds the monitor inside the fence that dead-letters the run, just
+    // after the shard is unlocked: whatever the run's status says by then,
+    // the snapshot must say too.
+    let engine = fast(1).build()?;
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *lock(&engine.inner().mon.faults.fence_hold) = Some((reached_tx, release_rx));
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .heartbeat_timeout(Duration::from_millis(50))
+            .max_replacements(0),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    reached.recv_timeout(Duration::from_secs(20))?;
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    let snap = engine.monitor().snapshot();
+    let _ = release.send(());
+    assert_eq!(snap.dead_letters, 1);
+    assert_eq!(
+        snap.stuck().len(),
+        1,
+        "the dead letter's stuck task is missing"
+    );
+    assert!(snap.stuck()[0].dead_lettered);
+    gate.store(true, Ordering::Release);
+    wait_for("the abandoned worker to end", || {
+        engine.monitor().snapshot().zombies == 0
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
 fn test_past_the_zombie_cap_a_fenced_step_is_dead_lettered_not_replaced() -> R {
     let engine = fast(3).zombie_cap(1).build()?;
     let gate = Arc::new(AtomicBool::new(false));

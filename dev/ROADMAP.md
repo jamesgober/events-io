@@ -48,13 +48,13 @@ Moved to 0.6.0 (PLAN D-037): the `Runner` seam, whose `probe` and `retire` exist
 
 ## v0.4.0 - Pipeline files and sagas
 Exit: the file parser and cron fuzzed clean; saga and cancel suites pass the crash suite.
-- [ ] Pipeline and deployment file parser (strict TOML subset), fuzz target `pipeline_file`; `Engine::load`, `load_str`.
-- [ ] Conditions (named predicates, header and output tests).
-- [ ] Compensation in reverse completion order; `CompensationFailed` dead letters.
-- [ ] `Engine::cancel`; `compensate_on_cancel`.
-- [ ] Delay step; cron parser (fuzz target `cron`); cron triggers with catch-up policy; wait-for-cron step.
-- [ ] Pipeline versions; in-flight runs pinned.
-- [ ] `docs/PIPELINE-FILES.md`.
+- [x] Pipeline and deployment file parser (strict TOML subset), fuzz target `pipeline_file`; `Engine::load`, `load_str`.
+- [x] Conditions (named predicates, header and output tests).
+- [x] Compensation in reverse completion order; `CompensationFailed` dead letters.
+- [x] `Engine::cancel`; `compensate_on_cancel`.
+- [x] Delay step; cron parser (fuzz target `cron`); cron triggers with catch-up policy; wait-for-cron step.
+- [x] Pipeline versions; in-flight runs pinned.
+- [x] `docs/PIPELINE-FILES.md`.
 
 ## v0.5.0 - Built-in steps and effects (feature complete, single node)
 Exit: each built-in step passes its integration suite and the crash suite; C-2 holds for DB write and HTTP with key-honouring targets; email behaviour per policy proven by crash tests.

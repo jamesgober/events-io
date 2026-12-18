@@ -9,9 +9,9 @@ use std::{
 
 use super::*;
 use crate::{
-    error::CtxError,
+    error::{CtxError, FileError},
     ledger::tests::TempDir,
-    pipeline::{Retry, Step},
+    pipeline::{CatchUp, Retry, Step, cron::Cron},
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -665,5 +665,831 @@ fn test_workers_on_disk_run_pipelines_and_follow_ups_once_and_shut_down_clean() 
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(follow.load(Ordering::SeqCst), 200);
     engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_loaded_file_runs_and_a_file_with_one_mistake_defines_nothing() -> R {
+    let dir = TempDir::new("load-file");
+    let engine = at_dir(&dir)?;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for name in ["a", "b"] {
+        let o = Arc::clone(&order);
+        engine.handler(name, move |ctx| {
+            o.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(ctx.step().to_owned());
+            Ok(())
+        })?;
+    }
+    let text = "[pipeline.p]\non = \"x.y\"\n[[pipeline.p.step]]\nname = \"a\"\n[[pipeline.p.step]]\nname = \"b\"\nafter = [\"a\"]\n";
+    let path = dir.path().join("p.toml");
+    std::fs::write(&path, text)?;
+    let v = engine.load(&path)?;
+    assert_eq!((v.len(), v[0].version, v[0].new), (1, 1, true));
+    let again = engine.load_str(text)?;
+    assert!(!again[0].new, "an identical file records nothing new");
+    engine.emit("x.y", b"")?;
+    engine.run_until_idle()?;
+    assert_eq!(*order.lock().map_err(|_| "poisoned")?, ["a", "b"]);
+
+    // The second pipeline names a handler that does not exist, so neither
+    // pipeline is defined, not even the first one.
+    let bad = "[pipeline.q]\non = \"q.q\"\n[[pipeline.q.step]]\nname = \"a\"\n[pipeline.r]\non = \"r.r\"\n[[pipeline.r.step]]\nname = \"nope\"\n";
+    assert!(matches!(
+        engine.load_str(bad),
+        Err(DefineError::UnknownHandler { name }) if name == "nope"
+    ));
+    assert!(engine.emit("q.q", b"")?.runs.is_empty());
+    let e = engine.load_str("[pipeline.q]\non = 1\n");
+    assert!(matches!(
+        e,
+        Err(DefineError::File(FileError::Invalid { line: 2, .. }))
+    ));
+    Ok(())
+}
+
+/// The steps that ran, with the input each saw.
+type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// Records the steps that ran, and the input each saw.
+fn recorder(engine: &Engine, names: &[&str]) -> Result<Seen, DefineError> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    for name in names {
+        let s = Arc::clone(&seen);
+        engine.handler(name, move |ctx| {
+            s.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push((ctx.step().to_owned(), ctx.input().to_vec()));
+            let out = format!("out-{}", ctx.step());
+            ctx.set_output(out.as_bytes())?;
+            Ok(())
+        })?;
+    }
+    Ok(seen)
+}
+
+fn ran(seen: &Mutex<Vec<(String, Vec<u8>)>>) -> Vec<String> {
+    let mut v: Vec<String> = seen
+        .lock()
+        .map(|s| s.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn test_header_and_output_conditions_skip_steps_and_a_skip_satisfies_what_comes_after() -> R {
+    use crate::pipeline::Condition;
+    let engine = inline()?;
+    let seen = recorder(
+        &engine,
+        &[
+            "a",
+            "gold",
+            "not_free",
+            "has_a",
+            "a_is_x",
+            "after_skip",
+            "reads_gold",
+        ],
+    )?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("u.*")
+            .step(Step::new("a"))
+            .step(
+                Step::new("gold")
+                    .after(["a"])
+                    .when(Condition::header("tier").equals("gold")),
+            )
+            .step(
+                Step::new("not_free")
+                    .after(["a"])
+                    .when(Condition::header("tier").not_equals("free")),
+            )
+            .step(
+                Step::new("has_a")
+                    .after(["a"])
+                    .when(Condition::output("a").exists()),
+            )
+            .step(
+                Step::new("a_is_x")
+                    .after(["a"])
+                    .when(Condition::output("a").equals("x")),
+            )
+            .step(Step::new("after_skip").after(["a_is_x"]))
+            .step(Step::new("reads_gold").after(["gold"]).input("gold")),
+    )?;
+    engine
+        .emit_with("u.free", b"")
+        .header("tier", b"free")
+        .send()?;
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a", "after_skip", "has_a", "reads_gold"]);
+    // A skipped step has no output, so a step reading it gets empty input.
+    let input = seen
+        .lock()
+        .map_err(|_| "poisoned")?
+        .iter()
+        .find(|(n, _)| n == "reads_gold")
+        .map(|(_, i)| i.clone());
+    assert_eq!(input, Some(Vec::new()));
+    let snap = engine.monitor().snapshot();
+    assert_eq!(
+        snap.live_runs, 0,
+        "a run whose last steps were skipped completes"
+    );
+
+    seen.lock().map_err(|_| "poisoned")?.clear();
+    engine
+        .emit_with("u.gold", b"")
+        .header("tier", b"gold")
+        .send()?;
+    engine.run_until_idle()?;
+    assert_eq!(
+        ran(&seen),
+        ["a", "after_skip", "gold", "has_a", "not_free", "reads_gold"]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_named_condition_waits_for_its_predicate_and_a_panicking_one_retries() -> R {
+    use crate::pipeline::Condition;
+    let dir = TempDir::new("cond-named");
+    {
+        let engine = at_dir(&dir)?;
+        engine.condition("big", |c| c.payload().len() > 3)?;
+        let _ = recorder(&engine, &["a", "b"])?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .step(
+                    Step::new("a")
+                        .when(Condition::named("big"))
+                        .retries(now_retry()),
+                )
+                .step(Step::new("b")),
+        )?;
+        assert!(matches!(
+            engine.pipeline(Pipeline::new("q").on("x.y").step(Step::new("a").when(Condition::named("nope")))),
+            Err(DefineError::UnknownCondition { name }) if name == "nope"
+        ));
+        assert!(matches!(
+            engine.condition("big", |_| true),
+            Err(DefineError::DuplicateCondition { .. })
+        ));
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    // After a restart the pipeline is back, but the predicate is not: the
+    // step waits for it, then runs once it is registered.
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["a", "b"])?;
+    let e = engine.emit("x.y", b"long payload")?;
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty(), "no predicate yet, so nothing ran");
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.condition("big", move |check| {
+        // The first call panics: a temporary failure, retried at once.
+        assert!(c.fetch_add(1, Ordering::SeqCst) > 0, "first call");
+        check.payload().len() > 3
+    })?;
+    engine.run_until_idle()?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ran(&seen), ["a", "b"]);
+    let detail = engine.monitor().run(e.runs[0]).ok_or("no run")?;
+    assert_eq!(detail.steps[0].attempts, 2);
+    Ok(())
+}
+
+#[test]
+fn test_a_skip_survives_a_restart_a_compaction_and_a_dead_letter_replay() -> R {
+    use crate::pipeline::Condition;
+    let dir = TempDir::new("cond-restart");
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let open = |fail: &Arc<std::sync::atomic::AtomicBool>| -> Result<(Engine, Seen), Box<dyn std::error::Error>> {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["a", "skipped"])?;
+        let f = Arc::clone(fail);
+        engine.handler("last", move |_ctx| {
+            if f.load(Ordering::SeqCst) {
+                Err(StepError::permanent("not yet"))
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok((engine, seen))
+    };
+    let run = {
+        let (engine, _) = open(&fail)?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .step(Step::new("a"))
+                .step(Step::new("skipped").when(Condition::header("h").exists()))
+                .step(Step::new("last")),
+        )?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        run
+    };
+    let states = |engine: &Engine| -> Vec<StepStatus> {
+        engine
+            .monitor()
+            .run(run)
+            .map(|d| d.steps.iter().map(|s| s.state).collect())
+            .unwrap_or_default()
+    };
+    let want = [StepStatus::Done, StepStatus::Skipped, StepStatus::Failed];
+    {
+        let (engine, _) = open(&fail)?;
+        assert_eq!(states(&engine), want, "replayed from the log");
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    fail.store(false, Ordering::SeqCst);
+    let (engine, seen) = open(&fail)?;
+    assert_eq!(states(&engine), want, "restated by the snapshot");
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert!(
+        ran(&seen).is_empty(),
+        "the replay runs only the failed step"
+    );
+    assert_eq!(
+        engine.monitor().run(run).map(|d| d.steps[1].state),
+        Some(StepStatus::Skipped)
+    );
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+/// The compensation handlers named, recording (step, input, key step) and
+/// whether a follow-up was refused; each fails while its flag in `fail` is
+/// set.
+type Undone = Arc<Mutex<Vec<(String, Vec<u8>, u16, bool)>>>;
+
+fn undoers(
+    engine: &Engine,
+    names: &[&str],
+    fail: &Arc<Mutex<Vec<String>>>,
+) -> Result<Undone, DefineError> {
+    let undone: Undone = Arc::new(Mutex::new(Vec::new()));
+    for name in names {
+        let u = Arc::clone(&undone);
+        let f = Arc::clone(fail);
+        let me = (*name).to_owned();
+        engine.handler(name, move |ctx| {
+            if f.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .contains(&me)
+            {
+                return Err(StepError::permanent("cannot undo now"));
+            }
+            let refused = matches!(ctx.emit("x.undone", b""), Err(CtxError::InCompensation));
+            u.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push((
+                    ctx.step().to_owned(),
+                    ctx.input().to_vec(),
+                    ctx.idempotency_key().step(),
+                    refused,
+                ));
+            Ok(())
+        })?;
+    }
+    Ok(undone)
+}
+
+fn undone_steps(u: &Undone) -> Vec<String> {
+    u.lock()
+        .map(|v| v.iter().map(|x| x.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn status(engine: &Engine, run: RunId) -> Option<RunStatus> {
+    engine.monitor().run(run).map(|d| d.status)
+}
+
+#[test]
+fn test_a_failed_run_compensates_its_completed_steps_in_reverse_order() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["a", "b", "c"])?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_a", "undo_c"], &fail)?;
+    engine.handler("d", |_| Err(StepError::permanent("card declined")))?;
+    engine.pipeline(
+        Pipeline::new("order")
+            .on("order.placed")
+            .step(Step::new("a").compensate("undo_a"))
+            .step(Step::new("b"))
+            .step(Step::new("c").compensate("undo_c"))
+            .step(Step::new("d")),
+    )?;
+    let run = engine.emit("order.placed", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a", "b", "c"]);
+    let u = undone.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        u,
+        [
+            ("c".to_owned(), b"out-c".to_vec(), 2, true),
+            ("a".to_owned(), b"out-a".to_vec(), 0, true),
+        ],
+        "the step completed last is undone first, with its output and key"
+    );
+    let d = engine.monitor().run(run).ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Compensated);
+    let reason = d.reason.clone().unwrap_or_default();
+    assert!(reason.contains("card declined"), "{reason}");
+    let comps: Vec<(&str, StepStatus)> = d
+        .steps
+        .iter()
+        .filter(|s| s.compensation)
+        .map(|s| (s.name.as_str(), s.state))
+        .collect();
+    assert_eq!(comps, [("a", StepStatus::Done), ("c", StepStatus::Done)]);
+    assert!(engine.dead_letters().list().is_empty());
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_failure_with_nothing_to_compensate_still_dead_letters() -> R {
+    let engine = inline()?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_b"], &fail)?;
+    engine.handler("a", |_| Err(StepError::permanent("no")))?;
+    engine.handler("b", |_| Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("a"))
+            .step(Step::new("b").compensate("undo_b")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert!(undone_steps(&undone).is_empty());
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    Ok(())
+}
+
+#[test]
+fn test_a_failed_compensation_dead_letters_and_a_replay_after_a_restart_finishes_it() -> R {
+    let dir = TempDir::new("compensation-restart");
+    let fail = Arc::new(Mutex::new(vec!["undo_a".to_owned()]));
+    let open = || -> Result<(Engine, Undone), Box<dyn std::error::Error>> {
+        let engine = at_dir(&dir)?;
+        recorder(&engine, &["a", "b"])?;
+        engine.handler("c", |_| Err(StepError::permanent("no stock")))?;
+        let undone = undoers(&engine, &["undo_a", "undo_b"], &fail)?;
+        Ok((engine, undone))
+    };
+    let p = Pipeline::new("p")
+        .on("x.y")
+        .step(Step::new("a").compensate("undo_a").retries(Retry::none()))
+        .step(Step::new("b").compensate("undo_b"))
+        .step(Step::new("c"));
+    let run = {
+        let (engine, undone) = open()?;
+        engine.pipeline(p)?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(undone_steps(&undone), ["b"]);
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].step, "a", "the compensation that failed");
+        assert!(
+            dead[0].reason.contains("compensation of step \"a\""),
+            "{}",
+            dead[0].reason
+        );
+        engine.shutdown(Duration::from_secs(1))?;
+        run
+    };
+    let comps = |engine: &Engine| -> Vec<StepStatus> {
+        engine
+            .monitor()
+            .run(run)
+            .map(|d| {
+                d.steps
+                    .iter()
+                    .filter(|s| s.compensation)
+                    .map(|s| s.state)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let want = [StepStatus::Failed, StepStatus::Done];
+    {
+        let (engine, _) = open()?;
+        assert_eq!(comps(&engine), want, "replayed from the log");
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    fail.lock().map_err(|_| "poisoned")?.clear();
+    let (engine, undone) = open()?;
+    assert_eq!(comps(&engine), want, "restated by the snapshot");
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert_eq!(undone_steps(&undone), ["a"], "only what was left");
+    assert_eq!(status(&engine, run), Some(RunStatus::Compensated));
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_cancel_ends_a_run_and_compensates_only_when_its_pipeline_asks() -> R {
+    for on_cancel in [false, true] {
+        let engine = inline()?;
+        recorder(&engine, &["a"])?;
+        let fail = Arc::new(Mutex::new(Vec::new()));
+        let undone = undoers(&engine, &["undo_a"], &fail)?;
+        let tries = Arc::new(AtomicU32::new(0));
+        let t = Arc::clone(&tries);
+        engine.handler("b", move |_| {
+            t.fetch_add(1, Ordering::SeqCst);
+            Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+        })?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x.y")
+                .compensate_on_cancel(on_cancel)
+                .step(Step::new("a").compensate("undo_a"))
+                .step(Step::new("b")),
+        )?;
+        let run = engine.emit("x.y", b"")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Running));
+        engine.cancel(run)?;
+        engine.run_until_idle()?;
+        let want: &[&str] = if on_cancel { &["a"] } else { &[] };
+        assert_eq!(
+            undone_steps(&undone),
+            want,
+            "compensate_on_cancel: {on_cancel}"
+        );
+        assert_eq!(status(&engine, run), Some(RunStatus::Cancelled));
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "b is not tried again");
+        assert!(matches!(
+            engine.cancel(run),
+            Err(CancelError::Finished { run: r }) if r == run
+        ));
+        assert_eq!(engine.inner().counts(), (0, 0));
+    }
+    let engine = inline()?;
+    let nobody = RunId::from_bytes([7; 16]);
+    assert!(matches!(
+        engine.cancel(nobody),
+        Err(CancelError::UnknownRun { .. })
+    ));
+    Ok(())
+}
+
+/// Waits up to five seconds for `f` to hold.
+fn eventually(f: impl Fn() -> bool) -> bool {
+    for _ in 0..500 {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}
+
+#[test]
+fn test_cancel_refuses_the_result_of_a_step_in_flight() -> R {
+    let engine = Engine::builder().memory().workers(2).build()?;
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let started_tx = Mutex::new(started_tx);
+    let checkpoint = Arc::new(Mutex::new(None));
+    let cp = Arc::clone(&checkpoint);
+    engine.handler("slow", move |ctx| {
+        let _ = started_tx.lock().map(|t| t.send(()));
+        let _ = go_rx.lock().map(|r| r.recv_timeout(Duration::from_secs(5)));
+        let r = ctx.checkpoint(b"half");
+        *cp.lock().map_err(|_| StepError::permanent("poisoned"))? = Some(r.is_err());
+        Ok(())
+    })?;
+    let after = Arc::new(AtomicU32::new(0));
+    let a = Arc::clone(&after);
+    engine.handler("after", move |_| {
+        a.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("slow"))
+            .step(Step::new("after")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    started_rx.recv_timeout(Duration::from_secs(5))?;
+    engine.cancel(run)?;
+    go_tx.send(())?;
+    assert!(eventually(|| checkpoint.lock().is_ok_and(|c| c.is_some())));
+    assert_eq!(*checkpoint.lock().map_err(|_| "poisoned")?, Some(true));
+    std::thread::sleep(Duration::from_millis(50));
+    let d = engine.monitor().run(run).ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Cancelled);
+    assert_ne!(d.steps[0].state, StepStatus::Done, "its result was refused");
+    assert_eq!(after.load(Ordering::SeqCst), 0);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_failure_waits_for_a_step_in_flight_and_compensates_it_first() -> R {
+    let engine = Engine::builder().memory().workers(3).build()?;
+    let fail = Arc::new(Mutex::new(Vec::new()));
+    let undone = undoers(&engine, &["undo_b", "undo_c"], &fail)?;
+    recorder(&engine, &["c"])?;
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    engine.handler("b", move |ctx| {
+        let _ = go_rx.lock().map(|r| r.recv_timeout(Duration::from_secs(5)));
+        ctx.set_output(b"out-b")?;
+        Ok(())
+    })?;
+    engine.handler("a", |_| Err(StepError::permanent("refused")))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x.y")
+            .step(Step::new("c").compensate("undo_c"))
+            .step(Step::new("a").after(["c"]))
+            .step(Step::new("b").after(["c"]).compensate("undo_b")),
+    )?;
+    let run = engine.emit("x.y", b"")?.runs[0];
+    assert!(eventually(
+        || status(&engine, run) == Some(RunStatus::Compensating)
+    ));
+    assert!(undone_steps(&undone).is_empty(), "b is still running");
+    go_tx.send(())?;
+    assert!(eventually(
+        || status(&engine, run) == Some(RunStatus::Compensated)
+    ));
+    assert_eq!(undone_steps(&undone), ["b", "c"]);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ timers and cron
+
+fn inputs(seen: &Mutex<Vec<(String, Vec<u8>)>>) -> Vec<String> {
+    seen.lock()
+        .map(|s| {
+            s.iter()
+                .map(|(_, i)| String::from_utf8_lossy(i).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn test_a_delay_step_keeps_its_deadline_across_a_compaction_and_a_restart() -> R {
+    let dir = TempDir::new("delay");
+    let hour = 3_600_000;
+    let (run, deadline) = {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["send"])?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("x")
+                .step(Step::delay("cool", Duration::from_secs(3600)))
+                .step(Step::new("send").after(["cool"])),
+        )?;
+        let before = now_ms();
+        let run = engine.emit("x", b"")?.runs[0];
+        engine.run_until_idle()?;
+        let after = now_ms();
+        assert!(ran(&seen).is_empty());
+        let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+        assert!((before + hour..=after + hour).contains(&deadline));
+        let d = engine.monitor().run(run).ok_or("no run")?;
+        assert_eq!(d.steps[0].state, StepStatus::Running);
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        (run, deadline)
+    };
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["send"])?;
+    // Re-armed for the recorded time, not an hour from the restart.
+    assert_eq!(engine.inner().timers.earliest(), Some(deadline));
+    // A stale wake does nothing; the deadline completes the step.
+    engine.inner().wake(run, 0, deadline - 1);
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty());
+    engine.inner().wake(run, 0, deadline);
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["send"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_zero_delay_and_a_wait_for_cron_and_a_cancel_while_waiting() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["a", "b"])?;
+    engine.pipeline(
+        Pipeline::new("now")
+            .on("now")
+            .step(Step::delay("d", Duration::ZERO))
+            .step(Step::new("a").after(["d"])),
+    )?;
+    let run = engine.emit("now", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+
+    engine.pipeline(
+        Pipeline::new("yearly")
+            .on("later")
+            .step(Step::wait_cron("w", "0 0 1 1 *"))
+            .step(Step::new("b").after(["w"])),
+    )?;
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let before = now_ms();
+    let run = engine.emit("later", b"")?.runs[0];
+    engine.run_until_idle()?;
+    let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+    assert_eq!(Some(deadline), yearly.next_after(before));
+    // Cancelling a run that only waits ends it at once.
+    engine.cancel(run)?;
+    assert_eq!(status(&engine, run), Some(RunStatus::Cancelled));
+    engine.inner().wake(run, 0, deadline);
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["a"]);
+    assert_eq!(engine.inner().counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn test_a_cron_trigger_starts_one_run_per_tick_and_never_twice_across_a_restart() -> R {
+    let dir = TempDir::new("cron");
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let next = |t: u64| yearly.next_after(t).ok_or("no tick");
+    let first = next(now_ms())?;
+    let second = next(first)?;
+    let third = next(second)?;
+    {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["tick"])?;
+        engine.pipeline(
+            Pipeline::new("yearly")
+                .cron("0 0 1 1 *")
+                .step(Step::new("tick")),
+        )?;
+        // Defining it armed the timer for the first tick.
+        assert!(!engine.inner().timers.take_cron_due(first - 1));
+        assert!(engine.inner().timers.take_cron_due(first));
+        engine.run_until_idle()?;
+        assert!(ran(&seen).is_empty(), "no tick before the definition");
+        // As the timer thread would at the tick, then once more.
+        engine.inner().cron_due(first + 5);
+        engine.inner().cron_due(first + 10);
+        engine.run_until_idle()?;
+        assert_eq!(inputs(&seen), [first.to_string()]);
+        // An emit on the topic `cron` starts nothing: the trigger is not a
+        // subscription.
+        assert!(engine.emit("cron", b"1")?.runs.is_empty());
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["tick"])?;
+        engine.inner().cron_due(first + 20);
+        engine.run_until_idle()?;
+        assert!(
+            ran(&seen).is_empty(),
+            "the tick was recorded before the restart"
+        );
+        // Down across two ticks: one run, for the latest (CatchUp::One).
+        engine.inner().cron_opened_at(third + 1);
+        engine.inner().cron_due(third + 1);
+        engine.run_until_idle()?;
+        assert_eq!(inputs(&seen), [third.to_string()]);
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_catch_up_none_skips_the_ticks_missed_while_down() -> R {
+    let dir = TempDir::new("cron-none");
+    let yearly = Cron::parse("0 0 1 1 *")?;
+    let next = |t: u64| yearly.next_after(t).ok_or("no tick");
+    let first = next(now_ms())?;
+    let second = next(first)?;
+    {
+        let engine = at_dir(&dir)?;
+        engine.handler("tick", |_| Ok(()))?;
+        engine.pipeline(
+            Pipeline::new("yearly")
+                .cron("0 0 1 1 *")
+                .catch_up(CatchUp::None)
+                .step(Step::new("tick")),
+        )?;
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["tick"])?;
+    engine.inner().cron_opened_at(first + 1);
+    engine.inner().cron_due(first + 1);
+    engine.run_until_idle()?;
+    assert!(ran(&seen).is_empty(), "the first tick passed while down");
+    engine.inner().cron_due(second);
+    engine.run_until_idle()?;
+    assert_eq!(inputs(&seen), [second.to_string()]);
+    Ok(())
+}
+
+#[test]
+fn test_runs_in_flight_finish_on_their_version_across_a_restart_and_a_compaction() -> R {
+    let dir = TempDir::new("versions");
+    let define = |engine: &Engine, steps: &[&str]| -> Result<u32, DefineError> {
+        let mut p = Pipeline::new("p").on("x");
+        for s in steps {
+            p = p.step(Step::new(s));
+        }
+        Ok(engine.pipeline(p)?.version)
+    };
+    let (old, new) = {
+        let engine = at_dir(&dir)?;
+        let seen = recorder(&engine, &["a", "b", "c"])?;
+        assert_eq!(define(&engine, &["a", "b"])?, 1);
+        let old = engine.emit("x", b"one")?.runs[0];
+        // Step a of the first run completes; b is left in flight.
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        engine.inner().run_inline(&task);
+        assert_eq!(ran(&seen), ["a"]);
+        // Version 2 drops b and adds c.
+        assert_eq!(define(&engine, &["a", "c"])?, 2);
+        let new = engine.emit("x", b"two")?.runs[0];
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        (old, new)
+    };
+    let engine = at_dir(&dir)?;
+    let seen = recorder(&engine, &["a", "b", "c"])?;
+    // Redefining version 2 after the restart is not a new version.
+    assert_eq!(define(&engine, &["a", "c"])?, 2);
+    engine.run_until_idle()?;
+    let by_run = |run: RunId| -> Result<(u32, Vec<String>), Box<dyn std::error::Error>> {
+        let d = engine.monitor().run(run).ok_or("no run")?;
+        assert_eq!(d.status, RunStatus::Completed);
+        Ok((d.version, d.steps.iter().map(|s| s.name.clone()).collect()))
+    };
+    assert_eq!(by_run(old)?, (1, vec!["a".to_owned(), "b".to_owned()]));
+    assert_eq!(by_run(new)?, (2, vec!["a".to_owned(), "c".to_owned()]));
+    let mut after: Vec<(String, Vec<u8>)> = seen.lock().map_err(|_| "poisoned")?.clone();
+    after.sort();
+    assert_eq!(
+        after,
+        [
+            ("a".to_owned(), b"two".to_vec()),
+            ("b".to_owned(), b"one".to_vec()),
+            ("c".to_owned(), b"two".to_vec()),
+        ],
+        "the first run finishes on version 1, the second runs version 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_wait_that_ends_while_its_run_is_dead_lettered_is_done_on_replay() -> R {
+    let engine = inline()?;
+    let seen = recorder(&engine, &["after"])?;
+    let fail = Arc::new(AtomicU32::new(1));
+    let f = Arc::clone(&fail);
+    engine.handler("bad", move |_| {
+        if f.fetch_sub(1, Ordering::SeqCst) == 1 {
+            return Err(StepError::permanent("not yet"));
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("x")
+            .step(Step::delay("wait", Duration::from_secs(3600)))
+            .step(Step::new("bad"))
+            .step(Step::new("after").after(["wait", "bad"])),
+    )?;
+    let run = engine.emit("x", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
+    let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
+    engine.inner().wake(run, 0, deadline);
+    engine.dead_letters().replay(run)?;
+    engine.run_until_idle()?;
+    assert_eq!(ran(&seen), ["after"]);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }

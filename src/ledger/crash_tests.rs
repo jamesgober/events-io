@@ -260,6 +260,7 @@ fn test_crash_ledger_failed_sync_is_never_acknowledged() {
     assert!(total > 0, "the workload made no sync");
     let mut checked = 0u64;
     let mut tried = 0u64;
+    let mut unreached = 0u64;
     for nth in sync_points(total, u64::MAX) {
         tried += 1;
         let fired = std::cell::Cell::new(false);
@@ -281,7 +282,13 @@ fn test_crash_ledger_failed_sync_is_never_acknowledged() {
             },
             check,
         );
-        assert!(fired.get(), "sync {nth} of {total} was never reached");
+        // The count is not fixed: the batch submitted without a wait is
+        // synced on its own or with the commit after it, as the committer's
+        // timing falls. A run with one sync fewer never reaches the last.
+        if !fired.get() {
+            unreached += 1;
+            continue;
+        }
         match report {
             Ok(_) => checked += 1,
             // A sync of the open failed: the open fails and nothing was
@@ -291,6 +298,10 @@ fn test_crash_ledger_failed_sync_is_never_acknowledged() {
             Err(e) => panic!("sync {nth} of {total} failing: {e}"),
         }
     }
+    assert!(
+        unreached <= 1,
+        "{unreached} of {tried} syncs were never reached; at most one may be"
+    );
     assert!(
         checked * 2 >= tried,
         "only {checked} of {tried} failed syncs had anything to check"

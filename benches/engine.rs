@@ -147,6 +147,55 @@ fn b4() -> R {
     Ok(())
 }
 
+/// B-9: a delay step of zero, then a one-step handler, memory, inline: the
+/// timer step's cost (its deadline recorded, armed, fired, completed).
+fn b9() -> R {
+    let engine = Engine::builder().inline().build()?;
+    engine.handler("after", |_ctx| Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("bench")
+            .on("bench.delay")
+            .step(Step::delay("wait", Duration::ZERO))
+            .step(Step::new("after").run("after")),
+    )?;
+    let n = 100_000;
+    let t = Instant::now();
+    for i in 0..n as u64 {
+        engine.emit("bench.delay", &i.to_le_bytes())?;
+    }
+    let ran = engine.run_until_idle()?;
+    let took = t.elapsed();
+    assert_eq!(ran, n);
+    println!(
+        "B-9 delay(0) then one step, memory, inline: {:?}/run, {:.0} runs/s",
+        took / n as u32,
+        rate(n, took)
+    );
+    Ok(())
+}
+
+/// C-1: defining a cron pipeline, again and again: one whose expression
+/// fires (12 March on a Sunday, ticks years apart), and the worst case, one
+/// that never fires and is refused after a search of the whole 400-year
+/// cycle.
+fn c1() -> R {
+    let engine = Engine::builder().inline().build()?;
+    engine.handler("h", |_ctx| Ok(()))?;
+    let n = 10_000u32;
+    for (what, expr) in [("fires", "33 2 12 3 */7"), ("never fires", "0 0 30 2 *")] {
+        let p = Pipeline::new("c").cron(expr).step(Step::new("h"));
+        let t = Instant::now();
+        for _ in 0..n {
+            let _ = engine.pipeline(p.clone());
+        }
+        println!(
+            "C-1 define a cron pipeline, {what} ({expr}): {:?}/define",
+            t.elapsed() / n
+        );
+    }
+    Ok(())
+}
+
 /// B-8: a three-step ordered pipeline, durable, end to end with workers.
 fn b8() -> R {
     let dir = bench_dir("pipeline");
@@ -404,7 +453,7 @@ fn main() -> R {
     // `EVENTS_IO_BENCH_ONLY=r1,b4` runs only those cases.
     let only = std::env::var("EVENTS_IO_BENCH_ONLY").unwrap_or_default();
     type Case = (&'static str, fn() -> R);
-    let cases: [Case; 8] = [
+    let cases: [Case; 10] = [
         ("b0", b0),
         ("b3", b3),
         ("b4", b4),
@@ -413,6 +462,8 @@ fn main() -> R {
         ("r1", r1),
         ("b6", b6_b7),
         ("r2", r2_r3),
+        ("b9", b9),
+        ("c1", c1),
     ];
     for (name, case) in cases {
         if only.is_empty() || only.split(',').any(|o| o == name) {

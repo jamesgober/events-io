@@ -3,6 +3,11 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+pub(crate) mod cron;
+pub(crate) mod file;
+
+use cron::Cron;
+
 use crate::{
     error::DefineError,
     ledger::codec::{DecodeError, Reader, put_bytes, put_varint},
@@ -24,6 +29,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 pub const MAX_REPLACEMENTS: u32 = 100;
 /// The longest step timeout, heartbeat timeout or stall timeout: 365 days.
 const WATCH_MAX: Duration = BACKOFF_MAX;
+/// The longest delay a `delay` step waits.
+pub const MAX_DELAY: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// The default step timeout: 5 minutes.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -33,6 +40,18 @@ const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
 const DEFAULT_STALL: Duration = Duration::from_secs(60);
 /// The default number of worker replacements before a poison task.
 const DEFAULT_REPLACEMENTS: u32 = 3;
+
+/// Checks a header name: 1 to 128 bytes of ASCII letters, digits and `_ . -`.
+pub(crate) fn header_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// The longest value a condition may compare with: 4 KiB.
+pub const MAX_CONDITION_VALUE: usize = 4 * 1024;
 
 /// Checks a pipeline, step or handler name: 1 to 128 bytes of ASCII letters,
 /// digits and `_ . - : * #`.
@@ -405,6 +424,181 @@ impl Policy {
     }
 }
 
+/// A test that decides whether a step runs (FR-9): on a header of the
+/// event, on the output of an earlier step, or a predicate registered in code
+/// with [`Engine::condition`](crate::Engine::condition).
+///
+/// # Examples
+///
+/// ```
+/// use events_io::Condition;
+/// let gold = Condition::header("tier").equals("gold");
+/// let scored = Condition::output("score").exists();
+/// let premium = Condition::named("is_premium");
+/// # let _ = (gold, scored, premium);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    kind: CondKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CondKind {
+    Header { name: String, test: Test },
+    Output { step: String, test: Test },
+    Named(String),
+}
+
+/// What a header or output condition checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Test {
+    Exists,
+    Equals(Arc<[u8]>),
+    NotEquals(Arc<[u8]>),
+}
+
+impl Test {
+    /// Whether `value` (absent when the header is missing or the step did
+    /// not complete) passes.
+    pub(crate) fn passes(&self, value: Option<&[u8]>) -> bool {
+        match self {
+            Self::Exists => value.is_some(),
+            Self::Equals(v) => value == Some(&**v),
+            Self::NotEquals(v) => value != Some(&**v),
+        }
+    }
+}
+
+/// The first half of a header or output condition, from
+/// [`Condition::header`] or [`Condition::output`]: what to test it with.
+///
+/// # Examples
+///
+/// ```
+/// let c = events_io::Condition::header("tier").not_equals("free");
+/// # let _ = c;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "say what to test with `equals`, `not_equals` or `exists`"]
+pub struct ConditionSubject {
+    header: bool,
+    name: String,
+}
+
+impl Condition {
+    /// A test on the event header `name`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::header("tier").exists();
+    /// # let _ = c;
+    /// ```
+    pub fn header(name: &str) -> ConditionSubject {
+        ConditionSubject {
+            header: true,
+            name: name.to_owned(),
+        }
+    }
+
+    /// A test on the output of step `step`, which must come before the
+    /// step the condition is on. A step that was skipped has no output.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::output("fraud_check").equals("ok");
+    /// # let _ = c;
+    /// ```
+    pub fn output(step: &str) -> ConditionSubject {
+        ConditionSubject {
+            header: false,
+            name: step.to_owned(),
+        }
+    }
+
+    /// The predicate registered under `name` with
+    /// [`Engine::condition`](crate::Engine::condition).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::named("is_premium");
+    /// # let _ = c;
+    /// ```
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        Self {
+            kind: CondKind::Named(name.to_owned()),
+        }
+    }
+}
+
+impl ConditionSubject {
+    fn with(self, test: Test) -> Condition {
+        Condition {
+            kind: if self.header {
+                CondKind::Header {
+                    name: self.name,
+                    test,
+                }
+            } else {
+                CondKind::Output {
+                    step: self.name,
+                    test,
+                }
+            },
+        }
+    }
+
+    /// Holds when the header is present, or the step completed, with exactly
+    /// these bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::header("tier").equals("gold");
+    /// # let _ = c;
+    /// ```
+    pub fn equals(self, value: impl AsRef<[u8]>) -> Condition {
+        self.with(Test::Equals(value.as_ref().into()))
+    }
+
+    /// Holds unless the header is present, or the step completed, with
+    /// exactly these bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::header("tier").not_equals("free");
+    /// # let _ = c;
+    /// ```
+    pub fn not_equals(self, value: impl AsRef<[u8]>) -> Condition {
+        self.with(Test::NotEquals(value.as_ref().into()))
+    }
+
+    /// Holds when the header is present, or the step completed (with any
+    /// output, empty included).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let c = events_io::Condition::output("score").exists();
+    /// # let _ = c;
+    /// ```
+    pub fn exists(self) -> Condition {
+        self.with(Test::Exists)
+    }
+}
+
+/// A resolved condition, as the engine records and checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CondSpec {
+    Header { name: Box<str>, test: Test },
+    Output { step: u16, test: Test },
+    Named(Arc<str>),
+}
+
 /// One step of a pipeline: what runs it, and what it comes after.
 ///
 /// # Examples
@@ -421,7 +615,37 @@ pub struct Step {
     handler: Option<String>,
     after: Vec<String>,
     input: Option<String>,
+    when: Option<Condition>,
+    compensate: Option<String>,
+    wait: Option<StepWait>,
     policy: Policy,
+}
+
+/// What a timer step waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepWait {
+    Delay(Duration),
+    Cron(String),
+}
+
+/// What a cron-triggered pipeline does about ticks it missed while the
+/// engine was down.
+///
+/// # Examples
+///
+/// ```
+/// use events_io::{CatchUp, Pipeline};
+/// let p = Pipeline::new("nightly").cron("0 3 * * *").catch_up(CatchUp::None);
+/// # let _ = p;
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatchUp {
+    /// Run once at start for the latest tick missed, however many were.
+    #[default]
+    One,
+    /// Run for no missed tick; wait for the next one.
+    None,
 }
 
 impl Step {
@@ -440,8 +664,49 @@ impl Step {
             handler: None,
             after: Vec::new(),
             input: None,
+            when: None,
+            compensate: None,
+            wait: None,
             policy: Policy::new(),
         }
+    }
+
+    /// A step that waits `d` (up to 365 days) on a durable timer, then
+    /// completes: it survives restarts, and the wait is measured from when
+    /// the step became ready, not from the restart. It runs no handler and
+    /// has no output. A run that is cancelled or compensating stops
+    /// waiting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let s = events_io::Step::delay("cool_off", Duration::from_secs(3600)).after(["signup"]);
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn delay(name: &str, d: Duration) -> Self {
+        let mut s = Self::new(name);
+        s.wait = Some(StepWait::Delay(d));
+        s
+    }
+
+    /// A step that waits for the next tick of a cron expression (five
+    /// fields, UTC; see `docs/API.md`), counted from when the step became
+    /// ready, on a durable timer, then completes. Like
+    /// [`delay`](Self::delay), it runs no handler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let s = events_io::Step::wait_cron("monday_morning", "0 9 * * mon");
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn wait_cron(name: &str, expr: &str) -> Self {
+        let mut s = Self::new(name);
+        s.wait = Some(StepWait::Cron(expr.to_owned()));
+        s
     }
 
     /// The step's name.
@@ -498,6 +763,42 @@ impl Step {
     #[must_use]
     pub fn input(mut self, step: &str) -> Self {
         self.input = Some(step.to_owned());
+        self
+    }
+
+    /// Runs the step only if `condition` holds when the step is ready;
+    /// otherwise the step is skipped, and a skipped step satisfies the steps
+    /// that come after it, as a completed one does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Condition, Step};
+    /// let s = Step::new("gift").when(Condition::header("tier").equals("gold"));
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn when(mut self, condition: Condition) -> Self {
+        self.when = Some(condition);
+        self
+    }
+
+    /// Undoes this step, once it has completed, if its run fails for good
+    /// (or is cancelled, with [`Pipeline::compensate_on_cancel`]): the
+    /// handler registered under `handler` runs with this step's output as
+    /// its input and this step's idempotency key. A run's compensations run
+    /// one at a time, the step completed last first, each under this step's
+    /// retry policy and timeouts. See `docs/API.md`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let s = events_io::Step::new("reserve").run("stock.reserve").compensate("stock.release");
+    /// # let _ = s;
+    /// ```
+    #[must_use]
+    pub fn compensate(mut self, handler: &str) -> Self {
+        self.compensate = Some(handler.to_owned());
         self
     }
 
@@ -600,6 +901,9 @@ pub struct Pipeline {
     triggers: Vec<String>,
     policy: Policy,
     steps: Vec<Step>,
+    compensate_on_cancel: bool,
+    cron: Option<String>,
+    catch_up: CatchUp,
 }
 
 impl Pipeline {
@@ -617,6 +921,9 @@ impl Pipeline {
             triggers: Vec::new(),
             policy: Policy::new(),
             steps: Vec::new(),
+            compensate_on_cancel: false,
+            cron: None,
+            catch_up: CatchUp::One,
         }
     }
 
@@ -663,6 +970,61 @@ impl Pipeline {
         self
     }
 
+    /// Starts this pipeline at every tick of a cron expression: five fields
+    /// (minute, hour, day of month, month, day of week), in UTC. Each tick
+    /// is recorded with the run it starts, so a restart never runs a tick
+    /// twice; see [`catch_up`](Self::catch_up) for ticks missed while the
+    /// engine was down. The run's event has the topic `cron` and the tick's
+    /// time, in milliseconds since the Unix epoch, as decimal digits for its
+    /// payload. One expression per pipeline; it may also have `on`
+    /// triggers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Pipeline::new("nightly").cron("0 3 * * *");
+    /// # let _ = p;
+    /// ```
+    #[must_use]
+    pub fn cron(mut self, expr: &str) -> Self {
+        self.cron = Some(expr.to_owned());
+        self
+    }
+
+    /// What to do about cron ticks missed while the engine was down:
+    /// [`CatchUp::One`] (the default) runs once at start, for the latest
+    /// one; [`CatchUp::None`] waits for the next tick.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Pipeline::new("nightly")
+    ///     .cron("0 3 * * *")
+    ///     .catch_up(events_io::CatchUp::None);
+    /// # let _ = p;
+    /// ```
+    #[must_use]
+    pub fn catch_up(mut self, policy: CatchUp) -> Self {
+        self.catch_up = policy;
+        self
+    }
+
+    /// Whether a cancelled run's completed steps are compensated
+    /// ([`Step::compensate`]) before it ends. Off by default: a cancelled
+    /// run then ends at once, and its completed steps stay as they are.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Pipeline::new("order").compensate_on_cancel(true);
+    /// # let _ = p;
+    /// ```
+    #[must_use]
+    pub fn compensate_on_cancel(mut self, yes: bool) -> Self {
+        self.compensate_on_cancel = yes;
+        self
+    }
+
     /// Adds a step.
     ///
     /// # Examples
@@ -683,17 +1045,27 @@ impl Pipeline {
         &self,
         engine: &Policy,
         has_handler: &dyn Fn(&str) -> bool,
+        has_condition: &dyn Fn(&str) -> bool,
     ) -> Result<Spec, DefineError> {
         if !name_ok(&self.name) {
             return Err(DefineError::InvalidName {
                 name: self.name.clone(),
             });
         }
-        if self.triggers.is_empty() {
+        if self.triggers.is_empty() && self.cron.is_none() {
             return Err(DefineError::NoTrigger {
                 pipeline: self.name.clone(),
             });
         }
+        let cron = match &self.cron {
+            None => None,
+            Some(expr) => Some(Arc::new(Cron::parse(expr).map_err(|reason| {
+                DefineError::InvalidCron {
+                    expr: expr.clone(),
+                    reason,
+                }
+            })?)),
+        };
         if self.triggers.len() > MAX_TRIGGERS {
             return Err(DefineError::TooManyTriggers {
                 limit: MAX_TRIGGERS,
@@ -741,7 +1113,39 @@ impl Pipeline {
                     name: handler.to_owned(),
                 });
             }
-            if !has_handler(handler) {
+            let wait = match &s.wait {
+                None => None,
+                Some(w) => {
+                    let bad = |reason| DefineError::InvalidTimer {
+                        step: s.name.clone(),
+                        reason,
+                    };
+                    if s.handler.is_some() {
+                        return Err(bad("a delay or wait_cron step runs no handler"));
+                    }
+                    if s.when.is_some() {
+                        return Err(bad("a delay or wait_cron step has no condition"));
+                    }
+                    if s.compensate.is_some() {
+                        return Err(bad("a delay or wait_cron step has nothing to compensate"));
+                    }
+                    Some(match w {
+                        StepWait::Delay(d) if *d > MAX_DELAY => {
+                            return Err(bad("a delay is at most 365 days"));
+                        }
+                        StepWait::Delay(d) => Wait::Delay(ms(*d)),
+                        StepWait::Cron(expr) => {
+                            Wait::Cron(Arc::new(Cron::parse(expr).map_err(|reason| {
+                                DefineError::InvalidCron {
+                                    expr: expr.clone(),
+                                    reason,
+                                }
+                            })?))
+                        }
+                    })
+                }
+            };
+            if wait.is_none() && !has_handler(handler) {
                 return Err(DefineError::UnknownHandler {
                     name: handler.to_owned(),
                 });
@@ -768,6 +1172,50 @@ impl Pipeline {
                     None => return Err(DefineError::UnknownStep { name: n.clone() }),
                 },
             };
+            let bad_condition = |reason| DefineError::InvalidCondition {
+                step: s.name.clone(),
+                reason,
+            };
+            let value_ok = |t: &Test| match t {
+                Test::Equals(v) | Test::NotEquals(v) if v.len() > MAX_CONDITION_VALUE => {
+                    Err(bad_condition("the value is over 4 KiB"))
+                }
+                _ => Ok(()),
+            };
+            let when = match s.when.as_ref().map(|c| &c.kind) {
+                None => None,
+                Some(CondKind::Header { name, test }) => {
+                    if !header_name_ok(name) {
+                        return Err(bad_condition(
+                            "a header name is 1 to 128 bytes of ASCII letters, digits and _ . -",
+                        ));
+                    }
+                    value_ok(test)?;
+                    Some(CondSpec::Header {
+                        name: name.as_str().into(),
+                        test: test.clone(),
+                    })
+                }
+                Some(CondKind::Output { step, test }) => {
+                    let Some(d) = index.get(step.as_str()) else {
+                        return Err(DefineError::UnknownStep { name: step.clone() });
+                    };
+                    value_ok(test)?;
+                    Some(CondSpec::Output {
+                        step: *d,
+                        test: test.clone(),
+                    })
+                }
+                Some(CondKind::Named(name)) => {
+                    if !name_ok(name) {
+                        return Err(DefineError::InvalidName { name: name.clone() });
+                    }
+                    if !has_condition(name) {
+                        return Err(DefineError::UnknownCondition { name: name.clone() });
+                    }
+                    Some(CondSpec::Named(name.as_str().into()))
+                }
+            };
             let policy = s.policy.over(&self.policy).over(engine);
             let invalid = |reason| DefineError::InvalidPolicy {
                 step: s.name.clone(),
@@ -779,6 +1227,18 @@ impl Pipeline {
                 .check()
                 .map_err(invalid)?;
             let watch = policy.watch().map_err(invalid)?;
+            let compensate = match &s.compensate {
+                None => None,
+                Some(h) => {
+                    if !name_ok(h) {
+                        return Err(DefineError::InvalidName { name: h.clone() });
+                    }
+                    if !has_handler(h) {
+                        return Err(DefineError::UnknownHandler { name: h.clone() });
+                    }
+                    Some(Arc::from(h.as_str()))
+                }
+            };
             steps.push(StepSpec {
                 name: s.name.as_str().into(),
                 handler: handler.into(),
@@ -787,19 +1247,35 @@ impl Pipeline {
                 input,
                 retry,
                 watch,
+                when,
+                compensate,
+                undo: None,
+                undoes: None,
+                wait,
             });
         }
-        let spec = Spec::assemble(self.name.as_str().into(), triggers, steps)
-            .map_err(|steps| DefineError::Cycle { steps })?;
-        // The input step must come before: be an ancestor of the step.
-        for (i, st) in spec.steps.iter().enumerate() {
-            if let Some(src) = st.input
-                && !spec.is_ancestor(src, u16::try_from(i).unwrap_or(u16::MAX))
-            {
-                return Err(DefineError::InputNotBefore {
-                    step: st.name.to_string(),
-                    input: spec.steps[usize::from(src)].name.to_string(),
-                });
+        let spec = Spec::assemble(
+            self.name.as_str().into(),
+            triggers,
+            steps,
+            Extra {
+                compensate_on_cancel: self.compensate_on_cancel,
+                cron,
+                catch_up: self.catch_up,
+            },
+        )
+        .map_err(|steps| DefineError::Cycle { steps })?;
+        // The input step, and the step an output condition reads, must come
+        // before: be an ancestor of the step.
+        for (i, st) in spec.steps[..spec.forward].iter().enumerate() {
+            let i = u16::try_from(i).unwrap_or(u16::MAX);
+            for src in st.reads() {
+                if !spec.is_ancestor(src, i) {
+                    return Err(DefineError::InputNotBefore {
+                        step: st.name.to_string(),
+                        input: spec.steps[usize::from(src)].name.to_string(),
+                    });
+                }
             }
         }
         Ok(spec)
@@ -859,6 +1335,61 @@ pub(crate) struct StepSpec {
     pub(crate) input: Option<u16>,
     pub(crate) retry: RetrySpec,
     pub(crate) watch: WatchSpec,
+    /// The condition the step runs on, if any.
+    pub(crate) when: Option<CondSpec>,
+    /// The handler that undoes this step, if any.
+    pub(crate) compensate: Option<Arc<str>>,
+    /// The number of this step's compensation step (derived).
+    pub(crate) undo: Option<u16>,
+    /// For a compensation step: the step it undoes (derived).
+    pub(crate) undoes: Option<u16>,
+    /// For a timer step: what it waits for. It runs no handler.
+    pub(crate) wait: Option<Wait>,
+}
+
+/// What a timer step waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// A delay, in milliseconds.
+    Delay(u64),
+    /// The next tick of a cron expression.
+    Cron(Arc<Cron>),
+}
+
+impl Wait {
+    /// When a wait that starts at `now_ms` ends.
+    pub(crate) fn deadline(&self, now_ms: u64) -> u64 {
+        match self {
+            Self::Delay(d) => now_ms.saturating_add(*d),
+            // Parsing refused expressions that never fire; the search is
+            // bounded, so a tick is always found.
+            Self::Cron(c) => c.next_after(now_ms).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A spec's settings beyond its triggers and steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Extra {
+    pub(crate) compensate_on_cancel: bool,
+    pub(crate) cron: Option<Arc<Cron>>,
+    pub(crate) catch_up: CatchUp,
+}
+
+impl StepSpec {
+    /// The steps whose outputs this step reads: its input, and the step its
+    /// condition tests.
+    fn reads(&self) -> impl Iterator<Item = u16> + '_ {
+        let cond = match &self.when {
+            Some(CondSpec::Output { step, .. }) => Some(*step),
+            _ => None,
+        };
+        self.input.into_iter().chain(cond)
+    }
 }
 
 /// A validated pipeline version, as the engine records and runs it.
@@ -866,12 +1397,22 @@ pub(crate) struct StepSpec {
 pub(crate) struct Spec {
     pub(crate) name: Arc<str>,
     pub(crate) triggers: Vec<Pattern>,
+    /// The pipeline's steps (`..forward`), then one compensation step for
+    /// each step with a compensation, in step order. A compensation step
+    /// has no dependencies: it runs only when its run is ending (D-049).
     pub(crate) steps: Box<[StepSpec]>,
+    /// The number of the pipeline's own steps.
+    pub(crate) forward: usize,
+    pub(crate) compensate_on_cancel: bool,
+    /// The cron trigger, if any.
+    pub(crate) cron: Option<Arc<Cron>>,
+    pub(crate) catch_up: CatchUp,
 }
 
 /// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
-/// settings; it still decodes, with the defaults.
-const SPEC_FORMAT: u8 = 2;
+/// settings and format 2 (0.3.0) no conditions or compensations; both still
+/// decode, with the defaults.
+const SPEC_FORMAT: u8 = 3;
 
 impl Spec {
     /// Fills in the dependents and checks the graph is acyclic. On a cycle,
@@ -880,6 +1421,7 @@ impl Spec {
         name: Arc<str>,
         triggers: Vec<Pattern>,
         mut steps: Vec<StepSpec>,
+        extra: Extra,
     ) -> Result<Self, Vec<String>> {
         let n = steps.len();
         let mut dependents: Vec<Vec<u16>> = vec![Vec::new(); n];
@@ -911,10 +1453,39 @@ impl Spec {
         for (s, d) in steps.iter_mut().zip(dependents) {
             s.dependents = d.into();
         }
+        // The compensation steps, after the pipeline's own (at most 512
+        // steps in all, so the numbers fit in a u16).
+        for i in 0..n {
+            let Some(handler) = steps[i].compensate.clone() else {
+                continue;
+            };
+            let at = u16::try_from(steps.len()).unwrap_or(u16::MAX);
+            let i16 = u16::try_from(i).unwrap_or(u16::MAX);
+            steps[i].undo = Some(at);
+            let s = &steps[i];
+            steps.push(StepSpec {
+                name: s.name.clone(),
+                handler,
+                deps: Box::new([]),
+                dependents: Box::new([]),
+                input: Some(i16),
+                retry: s.retry,
+                watch: s.watch,
+                when: None,
+                compensate: None,
+                undo: None,
+                undoes: Some(i16),
+                wait: None,
+            });
+        }
         Ok(Self {
             name,
             triggers,
             steps: steps.into(),
+            forward: n,
+            compensate_on_cancel: extra.compensate_on_cancel,
+            cron: extra.cron,
+            catch_up: extra.catch_up,
         })
     }
 
@@ -944,8 +1515,8 @@ impl Spec {
         for t in &self.triggers {
             let _ = put_bytes(&mut out, t.as_str().as_bytes(), TOPIC_MAX, "");
         }
-        put_varint(&mut out, self.steps.len() as u64);
-        for s in self.steps.iter() {
+        put_varint(&mut out, self.forward as u64);
+        for s in &self.steps[..self.forward] {
             let _ = put_bytes(&mut out, s.name.as_bytes(), NAME_MAX, "");
             let _ = put_bytes(&mut out, s.handler.as_bytes(), NAME_MAX, "");
             put_varint(&mut out, s.deps.len() as u64);
@@ -960,6 +1531,56 @@ impl Spec {
             put_varint(&mut out, s.watch.heartbeat_ms);
             put_varint(&mut out, s.watch.stall_ms);
             put_varint(&mut out, u64::from(s.watch.replacements));
+            let test = |out: &mut Vec<u8>, t: &Test| match t {
+                Test::Exists => out.push(0),
+                Test::Equals(v) | Test::NotEquals(v) => {
+                    out.push(if matches!(t, Test::Equals(_)) { 1 } else { 2 });
+                    let _ = put_bytes(out, v, MAX_CONDITION_VALUE, "");
+                }
+            };
+            match &s.when {
+                None => out.push(0),
+                Some(CondSpec::Header { name, test: t }) => {
+                    out.push(1);
+                    let _ = put_bytes(&mut out, name.as_bytes(), NAME_MAX, "");
+                    test(&mut out, t);
+                }
+                Some(CondSpec::Output { step, test: t }) => {
+                    out.push(2);
+                    put_varint(&mut out, u64::from(*step));
+                    test(&mut out, t);
+                }
+                Some(CondSpec::Named(name)) => {
+                    out.push(3);
+                    let _ = put_bytes(&mut out, name.as_bytes(), NAME_MAX, "");
+                }
+            }
+            match &s.compensate {
+                None => out.push(0),
+                Some(h) => {
+                    out.push(1);
+                    let _ = put_bytes(&mut out, h.as_bytes(), NAME_MAX, "");
+                }
+            }
+            match &s.wait {
+                None => out.push(0),
+                Some(Wait::Delay(d)) => {
+                    out.push(1);
+                    put_varint(&mut out, *d);
+                }
+                Some(Wait::Cron(c)) => {
+                    out.push(2);
+                    let _ = put_bytes(&mut out, c.as_str().as_bytes(), cron::CRON_MAX, "");
+                }
+            }
+        }
+        // Flags: compensate on cancel, a cron trigger, catch-up none.
+        let flags = u8::from(self.compensate_on_cancel)
+            | u8::from(self.cron.is_some()) << 1
+            | u8::from(self.catch_up == CatchUp::None) << 2;
+        out.push(flags);
+        if let Some(c) = &self.cron {
+            let _ = put_bytes(&mut out, c.as_str().as_bytes(), cron::CRON_MAX, "");
         }
         out
     }
@@ -974,7 +1595,7 @@ impl Spec {
         }
         let mut r = Reader::new(bytes);
         let format = r.u8()?;
-        if format != SPEC_FORMAT && format != 1 {
+        if !(1..=SPEC_FORMAT).contains(&format) {
             return Err(DecodeError::Unsupported { version: format });
         }
         let n = r.count(MAX_TRIGGERS, 2, "too many triggers")?;
@@ -1037,6 +1658,96 @@ impl Spec {
                 }
                 w
             };
+            let when = if format < 3 {
+                None
+            } else {
+                let test = |r: &mut Reader<'_>| -> Result<Test, DecodeError> {
+                    Ok(match r.u8()? {
+                        0 => Test::Exists,
+                        k @ (1 | 2) => {
+                            let v: Arc<[u8]> = r
+                                .bytes(MAX_CONDITION_VALUE, "condition value over its limit")?
+                                .into();
+                            if k == 1 {
+                                Test::Equals(v)
+                            } else {
+                                Test::NotEquals(v)
+                            }
+                        }
+                        _ => return Err(bad("unknown condition test")),
+                    })
+                };
+                match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let name = r.str(NAME_MAX, "header name over its limit")?;
+                        if !header_name_ok(name) {
+                            return Err(bad("condition header name is not valid"));
+                        }
+                        Some(CondSpec::Header {
+                            name: name.into(),
+                            test: test(&mut r)?,
+                        })
+                    }
+                    2 => {
+                        let step = r.u16()?;
+                        if usize::from(step) >= n {
+                            return Err(bad("condition step is not a step of the pipeline"));
+                        }
+                        Some(CondSpec::Output {
+                            step,
+                            test: test(&mut r)?,
+                        })
+                    }
+                    3 => {
+                        let name = r.str(NAME_MAX, "condition name over its limit")?;
+                        if !name_ok(name) {
+                            return Err(bad("condition name is not valid"));
+                        }
+                        Some(CondSpec::Named(name.into()))
+                    }
+                    _ => return Err(bad("unknown condition kind")),
+                }
+            };
+            let compensate = if format < 3 {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let h = r.str(NAME_MAX, "compensation name over its limit")?;
+                        if !name_ok(h) {
+                            return Err(bad("compensation name is not valid"));
+                        }
+                        Some(Arc::from(h))
+                    }
+                    _ => return Err(bad("unknown compensation kind")),
+                }
+            };
+            let wait = if format < 3 {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let d = r.varint()?;
+                        if d > ms(MAX_DELAY) {
+                            return Err(bad("delay over its limit"));
+                        }
+                        Some(Wait::Delay(d))
+                    }
+                    2 => {
+                        let text = r.str(cron::CRON_MAX, "cron expression over its limit")?;
+                        let c =
+                            Cron::parse(text).map_err(|_| bad("cron expression is not valid"))?;
+                        Some(Wait::Cron(Arc::new(c)))
+                    }
+                    _ => return Err(bad("unknown wait kind")),
+                }
+            };
+            if wait.is_some() && (when.is_some() || compensate.is_some()) {
+                return Err(bad("a timer step has a condition or a compensation"));
+            }
             steps.push(StepSpec {
                 name: sname.into(),
                 handler: handler.into(),
@@ -1049,18 +1760,54 @@ impl Spec {
                     max_ms,
                 },
                 watch,
+                when,
+                compensate,
+                undo: None,
+                undoes: None,
+                wait,
             });
         }
+        let extra = if format < 3 {
+            Extra {
+                compensate_on_cancel: false,
+                cron: None,
+                catch_up: CatchUp::One,
+            }
+        } else {
+            let flags = r.u8()?;
+            if flags & !0b111 != 0 {
+                return Err(bad("unknown pipeline flags"));
+            }
+            let cron = if flags & 0b10 == 0 {
+                None
+            } else {
+                let text = r.str(cron::CRON_MAX, "cron expression over its limit")?;
+                Some(Arc::new(
+                    Cron::parse(text).map_err(|_| bad("cron expression is not valid"))?,
+                ))
+            };
+            if flags & 0b100 != 0 && cron.is_none() {
+                return Err(bad("a catch-up policy without a cron trigger"));
+            }
+            Extra {
+                compensate_on_cancel: flags & 1 != 0,
+                cron,
+                catch_up: if flags & 0b100 != 0 {
+                    CatchUp::None
+                } else {
+                    CatchUp::One
+                },
+            }
+        };
         if !r.is_empty() {
             return Err(bad("bytes after the spec"));
         }
-        let spec = Self::assemble(name.into(), triggers, steps)
+        let spec = Self::assemble(name.into(), triggers, steps, extra)
             .map_err(|_| bad("pipeline steps form a cycle"))?;
-        for (i, st) in spec.steps.iter().enumerate() {
-            if let Some(src) = st.input
-                && !spec.is_ancestor(src, u16::try_from(i).unwrap_or(u16::MAX))
-            {
-                return Err(bad("input step does not come before"));
+        for (i, st) in spec.steps[..spec.forward].iter().enumerate() {
+            let i = u16::try_from(i).unwrap_or(u16::MAX);
+            if st.reads().any(|src| !spec.is_ancestor(src, i)) {
+                return Err(bad("input or condition step does not come before"));
             }
         }
         Ok(spec)
@@ -1072,8 +1819,8 @@ impl Spec {
     pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
         if let Ok(spec) = Self::decode("p", data) {
             let again = spec.encode();
-            // A format 1 spec encodes as the current format, with the
-            // defaults; it must decode back to the same spec.
+            // An older format encodes as the current one, with the defaults;
+            // it must decode back to the same spec.
             if data.first() == Some(&SPEC_FORMAT) && again != data {
                 return Err("a decoded spec does not encode back to the same bytes".into());
             }
@@ -1094,7 +1841,7 @@ mod tests {
     }
 
     fn resolve(p: &Pipeline) -> Result<Spec, DefineError> {
-        p.resolve(&Policy::new(), &all)
+        p.resolve(&Policy::new(), &all, &all)
     }
 
     #[test]
@@ -1145,13 +1892,13 @@ mod tests {
             .policy(Policy::new().retries(Retry::attempts(3)))
             .step(Step::new("a"))
             .step(Step::new("b").retries(Retry::attempts(4)));
-        let spec = p.resolve(&engine, &all)?;
+        let spec = p.resolve(&engine, &all, &all)?;
         assert_eq!(spec.steps[0].retry.attempts, 3);
         assert_eq!(spec.steps[1].retry.attempts, 4);
         let spec = Pipeline::new("q")
             .on("x")
             .step(Step::new("a"))
-            .resolve(&engine, &all)?;
+            .resolve(&engine, &all, &all)?;
         assert_eq!(spec.steps[0].retry.attempts, 2);
         Ok(())
     }
@@ -1167,7 +1914,7 @@ mod tests {
             .policy(Policy::new().timeout(secs(30)).heartbeat_timeout(secs(25)))
             .step(Step::new("a"))
             .step(Step::new("b").stall_timeout(secs(5)).max_replacements(1))
-            .resolve(&engine, &all)?;
+            .resolve(&engine, &all, &all)?;
         let a = spec.steps[0].watch;
         assert_eq!(
             (a.timeout_ms, a.heartbeat_ms, a.stall_ms, a.replacements),
@@ -1229,6 +1976,244 @@ mod tests {
         assert_eq!(back.encode()[0], SPEC_FORMAT);
         assert_eq!(Spec::fuzz_check(&old), Ok(()));
         Ok(())
+    }
+
+    /// A format 2 (0.3.0) encoding: format 3 without the condition byte.
+    fn encode_format_2(spec: &Spec) -> Vec<u8> {
+        let mut out = vec![2];
+        put_varint(&mut out, spec.triggers.len() as u64);
+        for t in &spec.triggers {
+            let _ = put_bytes(&mut out, t.as_str().as_bytes(), TOPIC_MAX, "");
+        }
+        put_varint(&mut out, spec.steps.len() as u64);
+        for s in spec.steps.iter() {
+            let _ = put_bytes(&mut out, s.name.as_bytes(), NAME_MAX, "");
+            let _ = put_bytes(&mut out, s.handler.as_bytes(), NAME_MAX, "");
+            put_varint(&mut out, s.deps.len() as u64);
+            for d in &s.deps {
+                put_varint(&mut out, u64::from(*d));
+            }
+            put_varint(&mut out, s.input.map_or(0, |i| u64::from(i) + 1));
+            put_varint(&mut out, u64::from(s.retry.attempts));
+            put_varint(&mut out, s.retry.min_ms);
+            put_varint(&mut out, s.retry.max_ms);
+            put_varint(&mut out, s.watch.timeout_ms);
+            put_varint(&mut out, s.watch.heartbeat_ms);
+            put_varint(&mut out, s.watch.stall_ms);
+            put_varint(&mut out, u64::from(s.watch.replacements));
+        }
+        out
+    }
+
+    #[test]
+    fn test_conditions_round_trip_and_a_0_3_spec_decodes_without_them() -> Result<(), DefineError> {
+        let spec = resolve(
+            &Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a"))
+                .step(Step::new("b").when(Condition::header("tier").equals("gold")))
+                .step(Step::new("c").when(Condition::header("tier").not_equals(b"\x00\xff")))
+                .step(Step::new("d").when(Condition::header("h").exists()))
+                .step(Step::new("e").when(Condition::output("a").equals("")))
+                .step(Step::new("f").when(Condition::output("b").exists()))
+                .step(Step::new("g").when(Condition::named("is_premium"))),
+        )?;
+        let bytes = spec.encode();
+        assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        assert_eq!(
+            spec.steps[4].when,
+            Some(CondSpec::Output {
+                step: 0,
+                test: Test::Equals(Arc::from(&b""[..]))
+            })
+        );
+
+        let plain = resolve(
+            &Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a").timeout(Duration::from_secs(9))),
+        )?;
+        let old = encode_format_2(&plain);
+        let back = Spec::decode("p", &old).map_err(|_| DefineError::NoSteps {
+            pipeline: String::new(),
+        })?;
+        assert_eq!(back, plain);
+        assert_eq!(Spec::fuzz_check(&old), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_compensations_become_hidden_steps_and_round_trip() -> Result<(), DefineError> {
+        let spec = resolve(
+            &Pipeline::new("p")
+                .on("x")
+                .compensate_on_cancel(true)
+                .step(Step::new("a").compensate("undo_a"))
+                .step(Step::new("b"))
+                .step(
+                    Step::new("c")
+                        .compensate("undo_c")
+                        .retries(Retry::attempts(7)),
+                ),
+        )?;
+        assert_eq!(spec.forward, 3);
+        assert_eq!(spec.steps.len(), 5);
+        assert_eq!(spec.steps[0].undo, Some(3));
+        assert_eq!(spec.steps[1].undo, None);
+        assert_eq!(spec.steps[2].undo, Some(4));
+        let c = &spec.steps[4];
+        assert_eq!(
+            (&*c.name, &*c.handler, c.undoes, c.input),
+            ("c", "undo_c", Some(2), Some(2))
+        );
+        assert!(c.deps.is_empty() && c.dependents.is_empty());
+        assert_eq!(c.retry.attempts, 7);
+        // Only the pipeline's own steps are encoded.
+        let bytes = spec.encode();
+        assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        assert!(spec.compensate_on_cancel);
+
+        let unknown = Pipeline::new("p")
+            .on("x")
+            .step(Step::new("a").compensate("nobody"));
+        assert!(matches!(
+            unknown.resolve(&Policy::new(), &|n| n != "nobody", &all),
+            Err(DefineError::UnknownHandler { name }) if name == "nobody"
+        ));
+        let bad = Pipeline::new("p")
+            .on("x")
+            .step(Step::new("a").compensate("no good"));
+        assert!(matches!(
+            resolve(&bad),
+            Err(DefineError::InvalidName { name }) if name == "no good"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_timer_steps_and_a_cron_trigger_resolve_and_round_trip() -> Result<(), DefineError> {
+        let spec = Pipeline::new("p")
+            .cron("0 3 * * *")
+            .catch_up(CatchUp::None)
+            .step(Step::delay("cool", Duration::from_secs(90)))
+            .step(Step::wait_cron("monday", "0 9 * * mon"))
+            .step(Step::new("send"))
+            .resolve(&Policy::new(), &|n| n == "send", &all)?;
+        // A cron trigger alone is enough; timer steps need no handler.
+        assert!(spec.triggers.is_empty());
+        assert_eq!(spec.cron.as_ref().map(|c| c.as_str()), Some("0 3 * * *"));
+        assert_eq!(spec.catch_up, CatchUp::None);
+        assert_eq!(spec.steps[0].wait, Some(Wait::Delay(90_000)));
+        assert_eq!(
+            spec.steps[0].wait.as_ref().map(|w| w.deadline(10)),
+            Some(90_010)
+        );
+        assert!(matches!(&spec.steps[1].wait, Some(Wait::Cron(c)) if c.as_str() == "0 9 * * mon"));
+        assert_eq!(spec.steps[2].wait, None);
+        let bytes = spec.encode();
+        assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        // The default catch-up, and a pipeline with both kinds of trigger.
+        let both = resolve(
+            &Pipeline::new("q")
+                .on("x")
+                .cron("* * * * *")
+                .step(Step::new("a")),
+        )?;
+        assert_eq!(both.catch_up, CatchUp::One);
+        assert_eq!(Spec::decode("q", &both.encode()).ok().as_ref(), Some(&both));
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_refuses_bad_timers_and_cron_expressions() {
+        let r = |p: Pipeline| p.resolve(&Policy::new(), &all, &all);
+        let one = |s: Step| Pipeline::new("p").on("x").step(s);
+        assert!(matches!(
+            r(Pipeline::new("p").cron("61 * * * *").step(Step::new("a"))),
+            Err(DefineError::InvalidCron { expr, reason }) if expr == "61 * * * *" && reason.contains("out of range")
+        ));
+        assert!(matches!(
+            r(one(Step::wait_cron("w", "0 0 30 2 *"))),
+            Err(DefineError::InvalidCron { reason, .. }) if reason.contains("never fires")
+        ));
+        assert!(matches!(
+            r(one(Step::delay("d", MAX_DELAY + Duration::from_millis(1)))),
+            Err(DefineError::InvalidTimer { reason, .. }) if reason.contains("365 days")
+        ));
+        assert!(r(one(Step::delay("d", MAX_DELAY))).is_ok());
+        for bad in [
+            Step::delay("d", Duration::ZERO).run("h"),
+            Step::delay("d", Duration::ZERO).when(Condition::named("c")),
+            Step::wait_cron("d", "* * * * *").compensate("u"),
+        ] {
+            assert!(matches!(
+                r(one(bad)),
+                Err(DefineError::InvalidTimer { step, .. }) if step == "d"
+            ));
+        }
+        // A timer step needs no handler registered under its name.
+        let none = |_: &str| false;
+        assert!(
+            one(Step::delay("d", Duration::ZERO))
+                .resolve(&Policy::new(), &none, &all)
+                .is_ok()
+        );
+        assert!(matches!(
+            r(Pipeline::new("p").step(Step::new("a"))),
+            Err(DefineError::NoTrigger { .. })
+        ));
+    }
+
+    #[test]
+    fn test_resolve_refuses_each_invalid_condition() {
+        let p = |c: Condition| {
+            Pipeline::new("p")
+                .on("x")
+                .step(Step::new("a"))
+                .step(Step::new("b").when(c))
+        };
+        let r = |pl: Pipeline| pl.resolve(&Policy::new(), &all, &|n| n == "known");
+        assert!(matches!(
+            r(p(Condition::header("bad name").exists())),
+            Err(DefineError::InvalidCondition { .. })
+        ));
+        assert!(matches!(
+            r(p(Condition::header("h").equals(vec![0u8; MAX_CONDITION_VALUE + 1]))),
+            Err(DefineError::InvalidCondition { reason, .. }) if reason.contains("4 KiB")
+        ));
+        assert!(
+            r(p(
+                Condition::header("h").equals(vec![0u8; MAX_CONDITION_VALUE])
+            ))
+            .is_ok()
+        );
+        assert!(matches!(
+            r(p(Condition::output("nope").exists())),
+            Err(DefineError::UnknownStep { .. })
+        ));
+        assert!(matches!(
+            r(p(Condition::named("unknown"))),
+            Err(DefineError::UnknownCondition { .. })
+        ));
+        assert!(matches!(
+            r(p(Condition::named("bad name"))),
+            Err(DefineError::InvalidName { .. })
+        ));
+        assert!(r(p(Condition::named("known"))).is_ok());
+        // An output condition must read a step that comes before.
+        let dag = Pipeline::new("p")
+            .on("x")
+            .step(
+                Step::new("a")
+                    .after(["c"])
+                    .when(Condition::output("b").exists()),
+            )
+            .step(Step::new("b").after(["c"]))
+            .step(Step::new("c"));
+        assert!(matches!(r(dag), Err(DefineError::InputNotBefore { .. })));
     }
 
     #[test]
@@ -1333,7 +2318,9 @@ mod tests {
         ));
         let none = |_: &str| false;
         assert!(matches!(
-            base().step(Step::new("a")).resolve(&Policy::new(), &none),
+            base()
+                .step(Step::new("a"))
+                .resolve(&Policy::new(), &none, &all),
             Err(DefineError::UnknownHandler { .. })
         ));
     }

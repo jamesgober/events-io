@@ -7,7 +7,7 @@ use crate::{
     core::Event,
     error::CtxError,
     id::{EventId, IdempotencyKey, RunId, Token},
-    pipeline::{Spec, name_ok},
+    pipeline::{CondSpec, Spec, name_ok},
     topic::check_topic,
 };
 
@@ -42,10 +42,108 @@ pub(crate) struct Task {
     pub(crate) outputs: Vec<(u16, Arc<[u8]>)>,
     pub(crate) key: IdempotencyKey,
     pub(crate) handler: HandlerFn,
+    /// The registered predicate of the step's named condition.
+    pub(crate) check: Option<CondFn>,
     /// The step's last checkpoint when the task was dispatched.
     pub(crate) resume: Option<(u64, Arc<[u8]>)>,
     /// The step's finished sub-tasks when the task was dispatched.
     pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
+}
+
+/// A condition predicate: decides from what the run knows whether a step
+/// runs.
+pub(crate) type CondFn = Arc<dyn Fn(&Check<'_>) -> bool + Send + Sync>;
+
+/// What a condition predicate sees: the event that started the run and the
+/// outputs of its completed steps. It records nothing and cannot fail; a
+/// predicate that panics counts as a temporary failure of its step.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = events_io::Engine::builder().inline().build()?;
+/// engine.condition("is_premium", |c| c.header("tier") == Some(&b"gold"[..]))?;
+/// # Ok(()) }
+/// ```
+pub struct Check<'a> {
+    task: &'a Task,
+}
+
+impl fmt::Debug for Check<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Check")
+            .field("run", &self.task.run)
+            .field("step", &self.step())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Check<'a> {
+    pub(crate) fn new(task: &'a Task) -> Self {
+        Self { task }
+    }
+
+    /// The event's topic.
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        &self.task.event.topic
+    }
+
+    /// The event's payload.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.task.event.payload
+    }
+
+    /// The event header `name`, if the event has it.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.task.event.header(name)
+    }
+
+    /// The output of a completed step of this run, by name; `None` if it
+    /// did not complete (or was skipped).
+    #[must_use]
+    pub fn output_of(&self, step: &str) -> Option<&[u8]> {
+        output_of(self.task, step)
+    }
+
+    /// The step the condition is on.
+    #[must_use]
+    pub fn step(&self) -> &str {
+        &self.task.spec.steps[usize::from(self.task.step)].name
+    }
+
+    /// The run.
+    #[must_use]
+    pub fn run_id(&self) -> RunId {
+        self.task.run
+    }
+
+    /// Whether the condition holds, `predicate` being the registered one for
+    /// a named condition.
+    pub(crate) fn passes(&self, c: &CondSpec, predicate: Option<&CondFn>) -> bool {
+        match c {
+            CondSpec::Header { name, test } => test.passes(self.header(name)),
+            CondSpec::Output { step, test } => test.passes(
+                self.task
+                    .outputs
+                    .iter()
+                    .find(|(i, _)| i == step)
+                    .map(|(_, o)| &**o),
+            ),
+            CondSpec::Named(_) => predicate.is_some_and(|p| p(self)),
+        }
+    }
+}
+
+fn output_of<'t>(task: &'t Task, step: &str) -> Option<&'t [u8]> {
+    let index = task.spec.steps.iter().position(|s| &*s.name == step)?;
+    task.outputs
+        .iter()
+        .find(|(i, _)| usize::from(*i) == index)
+        .map(|(_, o)| &**o)
 }
 
 /// A follow-up event a handler asked for.
@@ -185,12 +283,7 @@ impl<'a> Ctx<'a> {
     /// The output of a completed step of this run, by name.
     #[must_use]
     pub fn output_of(&self, step: &str) -> Option<&[u8]> {
-        let index = self.task.spec.steps.iter().position(|s| &*s.name == step)?;
-        self.task
-            .outputs
-            .iter()
-            .find(|(i, _)| usize::from(*i) == index)
-            .map(|(_, o)| &**o)
+        output_of(self.task, step)
     }
 
     /// Sends a follow-up event once this step completes. It is recorded in
@@ -201,8 +294,15 @@ impl<'a> Ctx<'a> {
     /// # Errors
     ///
     /// [`CtxError::InvalidTopic`], [`CtxError::TooLarge`] (over 4 MiB of
-    /// follow-ups per step) or [`CtxError::TooManyEmits`] (over 256).
+    /// follow-ups per step), [`CtxError::TooManyEmits`] (over 256), or
+    /// [`CtxError::InCompensation`] in a compensation.
     pub fn emit(&mut self, topic: &str, payload: &[u8]) -> Result<(), CtxError> {
+        if self.task.spec.steps[usize::from(self.task.step)]
+            .undoes
+            .is_some()
+        {
+            return Err(CtxError::InCompensation);
+        }
         check_topic(topic).map_err(|f| CtxError::InvalidTopic {
             topic: topic.to_owned(),
             reason: f.describe(),
