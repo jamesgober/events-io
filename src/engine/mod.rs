@@ -3171,11 +3171,13 @@ impl Inner {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
             }
-            for (at, run, step) in self.timers.take_due(now_ms()) {
+            let now = now_ms();
+            let (due, cron) = self.timers.take_all_due(now);
+            for (at, run, step) in due {
                 self.wake(run, step, at);
             }
-            if self.timers.take_cron_due(now_ms()) {
-                self.cron_due(now_ms());
+            if cron {
+                self.cron_due(now);
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;

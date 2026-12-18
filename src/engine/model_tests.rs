@@ -370,7 +370,7 @@ fn summary(engine: &Engine) -> Summary {
                     r.ending
                         .as_ref()
                         .map(|e| (e.at_ms, e.end, e.reason.to_string())),
-                    r.done_order,
+                    r.done_order(),
                     steps
                 ),
             );
