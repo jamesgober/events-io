@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 ### Added
 
 - Effect policies (FR-27). `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before its handler runs; if its result is never recorded (a restart, a replaced worker), or the handler panics or returns the new `StepError::unknown`, the step is not run again and the run goes to the dead-letter queue as `EffectUnknown` for an operator to settle. `Effect::AtLeastOnce` stays the default. Pipeline files take `effect = "at_most_once"`.
@@ -234,7 +236,8 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jamesgober/events-io/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jamesgober/events-io/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jamesgober/events-io/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/events-io/compare/v0.2.0...v0.3.0
