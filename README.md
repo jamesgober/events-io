@@ -112,6 +112,7 @@ events-io = { version = "0.5", features = ["email", "http", "prebuilt-nasm"] }
 |---|---|---|
 | `email` | no | `Step::email`, `Builder::smtp`, `Builder::wire_key` (smtp-net, crypt-io) |
 | `http` | no | sending `Step::http` requests: `Builder::http`, `Builder::security_sink`, `Builder::wire_key` (http-net, tls-net, crypt-io) |
+| `seal` | no | sealing a pipeline's data in the ledger: `Builder::seal_key`, `Engine::unseal` (crypt-io, AES-256-GCM-SIV; pure Rust) |
 | `prebuilt-nasm` | no | aws-lc's prebuilt NASM objects on Windows x86-64; turns on nothing else |
 
 CMake is needed only for a FIPS build of aws-lc, which events-io does not use. CI builds and tests `email` and `http` on a Windows runner with CMake and NASM removed.

@@ -116,6 +116,7 @@ impl From<crate::ledger::codec::DecodeError> for ValueError {
             crate::ledger::codec::DecodeError::Unsupported { .. } => {
                 Self::new(0, "written in a newer format")
             }
+            crate::ledger::codec::DecodeError::Sealed(_) => Self::new(0, "a sealed field"),
         }
     }
 }

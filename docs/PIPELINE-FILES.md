@@ -56,6 +56,7 @@ Pipeline::new("listing_published")
 | `cron` | string | a cron expression (five fields, UTC) whose every tick starts a run; see `docs/API.md`, Cron triggers. A pipeline needs `on`, `cron` or both |
 | `catch_up` | `"one"` or `"none"` | for ticks missed while the engine was down: one run at start, for the latest (default), or none |
 | `compensate_on_cancel` | `true` or `false` | whether a cancelled run's completed steps are compensated before it ends (default `false`) |
+| `sealed` | `true` or `false` | whether the run's data (event payload, headers, dedupe key, step outputs, checkpoints, outbox items) is encrypted in the ledger (default `false`). Needs feature `seal` and a key from `Builder::seal_key`; the key never goes in the file. See `docs/API.md`, Sealing |
 | `attempts`, `backoff`, `timeout`, `heartbeat_timeout`, `stall_timeout`, `max_replacements` | see [Policy keys](#policy-keys) | defaults for every step of this pipeline |
 
 ## Steps

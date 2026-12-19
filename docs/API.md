@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `http`; sealing | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`) | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -570,7 +570,7 @@ engine.pipeline(
 - Outcomes (D-059): a 2xx completes the step with the response body as its output, up to `max_response`; a larger body fails the step for good (the request was applied, and its answer cannot be kept). 408, 425, 429 and 503 retry, after `Retry-After` when it gives seconds (at most an hour). Any other 5xx, or a connection lost after the request went out, is an unknown outcome: at least once sends it again with the same key, and at most once dead-letters as `EffectUnknown`. A failure to resolve, connect or complete the TLS handshake retries: nothing was sent. Redirects are not followed, and every other status fails for good.
 - The total timeout bounds resolving, connecting, the handshake, sending and the whole response. The system resolver has no timeout of its own, so it runs on a helper thread that is left to finish if the deadline passes first. Keep the total under the step's timeout.
 - Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the like) are never read; a test runs a child process with all of them set to a listener that must see nothing.
-- When the pipeline is sealed (0.5.0 item 6), a response body kept as output is sealed like any other output (PLAN-0.5 D-e).
+- When the pipeline is sealed, a response body kept as output is sealed in the ledger like any other output (see [Sealing at rest](#sealing-at-rest)).
 - B-13 (pinned to two cores, five runs, feature `http`): one HTTP step against a server on loopback that answers 200 at once costs 170 us per run over plain HTTP (160 to 218) and 1.17 ms over TLS (1.13 to 1.33), against 1.3 us for a handler that does nothing. The server runs in the same process on the same two cores. Each request opens a connection (D-059), so the 1 ms between the two figures is a full TLS handshake plus the record layer per request; it was not split further.
 
 #### The destination check and security events
@@ -604,6 +604,34 @@ let pipeline = Pipeline::new("payout")
 - **`AtMostOnce`** records `EffectStarted` and waits for it to be durable before the handler runs (one more flush per attempt). If the result is not recorded (the engine stopped, the monitor replaced the worker) or the handler panics or returns `StepError::unknown`, the step is not run again: the run goes to the dead-letter queue at once as `DeadLetterKind::EffectUnknown`, with no compensation. An operator finds out whether the effect happened, then replays (the step runs again) or discards. A failure the handler reports (`retry`, `permanent`) is a result, and is retried or not as usual.
 - Compensations always run at least once. A timer step takes no effect policy (`DefineError::InvalidTimer`).
 - B-10 (pinned to two cores, five runs): one step in memory, inline, 1.7 us at least once and 2.7 us at most once; on disk, inline, 2.3 ms and 4.5 ms, the one flush more. With workers the flush is shared by the steps in flight.
+
+---
+
+## Sealing at rest
+
+Delivered in 0.5.0 (6.14, T-9), with feature `seal`. A sealed pipeline's data is encrypted in the ledger with AES-256-GCM-SIV from crypt-io, as nex-db seals its audit records; memory holds plaintext, and the monitor shows what it always shows.
+
+```rust
+impl Builder { pub fn seal_key(self, id: u32, key: &[u8; SEAL_KEY_LEN]) -> Builder; }
+impl Pipeline { pub fn sealed(self, yes: bool) -> Pipeline; }
+impl Engine { pub fn unseal(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError>; }
+```
+
+```rust
+let engine = Engine::builder()
+    .dir("/var/lib/events")
+    .seal_key(2, &key_from_the_secret_store)
+    .build()?;
+engine.pipeline(Pipeline::new("payroll").on("salary.paid").sealed(true).step(Step::new("pay")))?;
+```
+
+- **What is sealed:** the event payload, its header values and its dedupe key; step outputs (an HTTP response body kept as output too); checkpoints; sub-task outputs; and outbox keys and bodies, so a follow-up event of a sealed run is sealed too, whatever it starts. Names stay plain (topic, pipeline, step, header and sub-task names, outbox targets), and so do times, counts and failure reasons: they are definitions and the monitor's view. An event is sealed when any pipeline it starts is; a dedupe key is restated sealed while any pipeline is sealed (D-062).
+- **Envelope:** version byte, key id (u32), 12-byte nonce, ciphertext, 16-byte tag: 33 bytes more than the field. The associated data binds each field to where it sits: a domain string, the envelope version, the entry kind, the run or event id, the step, the field, its index in a list and the sub-task name, so a sealed field moved anywhere else does not open. Nonces are random, from the operating system (mod-rand's OS source, which crypt-io uses too); GCM-SIV keeps an accidental repeat from showing more than that two values are equal (PLAN-0.5 D-g). `tests/fixtures/sealed-v1.bin` fails the build if the format drifts.
+- **Keys:** 32 bytes each, from the application's secret store, never from a pipeline file, held in crypt-io's wiping types. Several may be given; the highest id seals and every one opens. An entry under a key that is not given stops the open with `OpenError::UnknownSealKey { id }`; a field that does not open under its key is `OpenError::Corrupt`. Nothing sealed is ever read as plaintext.
+- **Rotation:** add the new key with a higher id, and the next compaction (which runs on its own once the ledger has grown by `compact_after` bytes) restates everything under it. Once that compaction has finished, the old key can go.
+- **Sealing an existing pipeline:** redefine it with `sealed(true)`. New entries are sealed at once; its runs are restated sealed at the next compaction. Until the ledger drops its old segments, entries written in plaintext before the snapshot stay in them: wal-db drops whole segments, and the one holding the snapshot's start is kept.
+- **Unsealing:** `Engine::pipeline` refuses to redefine a sealed pipeline as unsealed (`DefineError::Sealing`), and so does a pipeline file. `Engine::unseal` does it on purpose: it redefines the pipeline and compacts, so its runs are restated in plaintext. A sealed pipeline defined on an engine with no key is refused too (fail closed).
+- **Cost:** B-14 (pinned to four cores, five runs, medians with ranges): one step in memory, inline, with a payload and an output of 1 KiB each costs 3.9 us per run plain (3.9 to 4.1) and 6.1 us sealed (6.0 to 6.3); with 16 KiB each, 23.1 us (21.5 to 23.6) and 58.3 us (54.4 to 58.5). Each run seals its payload and its output, so the 16 KiB case seals 32 KiB, about 1.1 us per KiB on this machine (derived from those two figures, not measured alone). Opening and replaying 20,000 live runs on disk with 1 KiB payloads took 215 ms plain (183 to 232) and 231 ms sealed (226 to 258); the ranges overlap, so the opening cost there is within the disk's variation. Recovery opens each sealed entry once while it replays, and an unsealed record is decoded once, as before.
 
 ---
 
@@ -823,6 +851,8 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `Io { context, source }` | an operating-system call failed while opening; `context` names what it was doing |
 | `Corrupt { offset, reason }` | a damaged record in the middle of the log, with intact records after it; the ledger is not opened and nothing is cut. A write torn by a crash at the very end never causes this |
 | `Unsupported { version }` | written by a newer events-io; upgrade |
+| `UnknownSealKey { id }` | from 0.5.0: the ledger holds entries sealed under key `id`, which is not configured (or the build has no feature `seal`); give the engine that key. Never read as plaintext |
+| `InvalidConfig { what, reason }` | from 0.5.0: a builder setting is not valid (a seal key id given twice, a sealed pipeline in the ledger and no key) |
 | `Ledger(LedgerError)` | the ledger failed while opening (writing the new epoch) |
 
 ### `LedgerError`
@@ -857,11 +887,18 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `CancelError` | `UnknownRun { run }`, `Finished { run }`, `ShuttingDown`, `Ledger(LedgerError)` |
 | `CtxError` | adds `InCompensation` (a compensation asked to send a follow-up event) |
 
+### Shipped in 0.5.0
+
+| Type | Variants |
+|---|---|
+| `DefineError` | adds `NotConfigured { step, needs }` (a built-in step whose seam the engine was built without), `InvalidHttp { step, reason }`, `Sealing { pipeline, reason }` (a sealed pipeline with no seal key, or a sealed pipeline redefined unsealed without `Engine::unseal`) |
+| `OpenError` | adds `InvalidConfig { what, reason }`, `UnknownSealKey { id }` |
+
 ### Planned
 
 | Type | Variants | In |
 |---|---|---|
-| `DefineError` | `SealedWithoutKey`, `UnknownRoute` | 0.5.0 to 0.6.0 |
+| `DefineError` | `UnknownRoute` | 0.6.0 |
 
 ---
 

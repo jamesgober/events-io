@@ -42,6 +42,10 @@
 //! finish delivered at least one request, and every request of a run
 //! carries the one `Idempotency-Key` derived from its key.
 //!
+//! With feature `seal`, the "dag" and "saga" pipelines are sealed (their
+//! checkpoints, sub-task outputs, step outputs and follow-ups), so every
+//! recovery at every prefix also opens what was sealed, and must match.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -379,8 +383,15 @@ const VERDICTS: [Verdict; 6] = [
     Verdict::TimedOut,
 ];
 
+#[cfg(feature = "seal")]
+const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
+
 fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     let mut builder = Engine::builder();
+    #[cfg(feature = "seal")]
+    {
+        builder = builder.seal_key(1, &SEAL);
+    }
     if let Some(d) = done {
         let seen = d.lock().unwrap_or_else(PoisonError::into_inner);
         builder = builder.database(Arc::clone(&seen.db));
@@ -494,6 +505,7 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         .pipeline(
             Pipeline::new("dag")
                 .on("t.dag")
+                .sealed(cfg!(feature = "seal"))
                 .step(Step::new("a").run("h"))
                 .step(Step::new("b").run("h").after(["a"]).input("a"))
                 .step(
@@ -524,6 +536,7 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         .pipeline(
             Pipeline::new("saga")
                 .on("t.saga")
+                .sealed(cfg!(feature = "seal"))
                 .compensate_on_cancel(true)
                 .step(Step::new("a").run("h").compensate("u"))
                 .step(Step::new("b").run("h").compensate("u"))

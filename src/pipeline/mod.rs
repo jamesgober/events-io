@@ -1080,6 +1080,7 @@ pub struct Pipeline {
     compensate_on_cancel: bool,
     cron: Option<String>,
     catch_up: CatchUp,
+    sealed: bool,
 }
 
 impl Pipeline {
@@ -1100,6 +1101,7 @@ impl Pipeline {
             compensate_on_cancel: false,
             cron: None,
             catch_up: CatchUp::One,
+            sealed: false,
         }
     }
 
@@ -1199,6 +1201,40 @@ impl Pipeline {
     pub fn compensate_on_cancel(mut self, yes: bool) -> Self {
         self.compensate_on_cancel = yes;
         self
+    }
+
+    /// Whether this pipeline's data is sealed in the ledger (feature
+    /// `seal`): the payloads of the events that start it, its steps'
+    /// outputs, checkpoints and sub-task outputs, its follow-up bodies,
+    /// header values and dedupe keys, under the engine's newest seal key
+    /// (`Builder::seal_key`). Names stay plain.
+    /// Defining a sealed pipeline without a seal key is refused, and so is
+    /// redefining a sealed pipeline as unsealed, except through
+    /// `Engine::unseal`. Sealing a pipeline that
+    /// was not sealed covers its runs' old entries at the next compaction.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let p = events_io::Pipeline::new("payroll").on("salary.paid").sealed(true);
+    /// assert!(p.is_sealed());
+    /// ```
+    #[must_use]
+    pub fn sealed(mut self, yes: bool) -> Self {
+        self.sealed = yes;
+        self
+    }
+
+    /// Whether [`sealed`](Self::sealed) is set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(!events_io::Pipeline::new("p").is_sealed());
+    /// ```
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
     }
 
     /// Adds a step.
@@ -1464,6 +1500,7 @@ impl Pipeline {
                 compensate_on_cancel: self.compensate_on_cancel,
                 cron,
                 catch_up: self.catch_up,
+                sealed: self.sealed,
             },
         )
         .map_err(|steps| DefineError::Cycle { steps })?;
@@ -1585,6 +1622,7 @@ pub(crate) struct Extra {
     pub(crate) compensate_on_cancel: bool,
     pub(crate) cron: Option<Arc<Cron>>,
     pub(crate) catch_up: CatchUp,
+    pub(crate) sealed: bool,
 }
 
 impl StepSpec {
@@ -1614,6 +1652,8 @@ pub(crate) struct Spec {
     /// The cron trigger, if any.
     pub(crate) cron: Option<Arc<Cron>>,
     pub(crate) catch_up: CatchUp,
+    /// Whether its data is sealed in the ledger (D-062).
+    pub(crate) sealed: bool,
 }
 
 /// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
@@ -1697,6 +1737,7 @@ impl Spec {
             compensate_on_cancel: extra.compensate_on_cancel,
             cron: extra.cron,
             catch_up: extra.catch_up,
+            sealed: extra.sealed,
         })
     }
 
@@ -1801,10 +1842,12 @@ impl Spec {
                 }
             }
         }
-        // Flags: compensate on cancel, a cron trigger, catch-up none.
+        // Flags: compensate on cancel, a cron trigger, catch-up none, and
+        // (format 4) sealed.
         let flags = u8::from(self.compensate_on_cancel)
             | u8::from(self.cron.is_some()) << 1
-            | u8::from(self.catch_up == CatchUp::None) << 2;
+            | u8::from(self.catch_up == CatchUp::None) << 2
+            | u8::from(self.sealed && format >= 4) << 3;
         out.push(flags);
         if let Some(c) = &self.cron {
             let _ = put_bytes(&mut out, c.as_str().as_bytes(), cron::CRON_MAX, "");
@@ -2019,10 +2062,12 @@ impl Spec {
                 compensate_on_cancel: false,
                 cron: None,
                 catch_up: CatchUp::One,
+                sealed: false,
             }
         } else {
             let flags = r.u8()?;
-            if flags & !0b111 != 0 {
+            let known = if format >= 4 { 0b1111 } else { 0b111 };
+            if flags & !known != 0 {
                 return Err(bad("unknown pipeline flags"));
             }
             let cron = if flags & 0b10 == 0 {
@@ -2038,6 +2083,7 @@ impl Spec {
             }
             Extra {
                 compensate_on_cancel: flags & 1 != 0,
+                sealed: flags & 0b1000 != 0,
                 cron,
                 catch_up: if flags & 0b100 != 0 {
                     CatchUp::None
@@ -2415,6 +2461,52 @@ mod tests {
         Ok(())
     }
 
+    fn sealed_spec() -> Result<Spec, DefineError> {
+        resolve(
+            &Pipeline::new("p")
+                .on("salary.paid")
+                .sealed(true)
+                .step(Step::new("pay")),
+        )
+    }
+
+    #[test]
+    fn test_the_sealed_flag_round_trips_in_format_4_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let spec = sealed_spec()?;
+        assert!(spec.sealed);
+        let bytes = spec.encode();
+        let back = Spec::decode("p", &bytes).ok().ok_or("does not decode")?;
+        assert!(back.sealed);
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        // Format 3 has no sealed flag: written there it is left out, and a
+        // format 3 spec that claims it is refused.
+        let old = spec.encode_in(3);
+        assert!(!Spec::decode("p", &old).ok().ok_or("format 3")?.sealed);
+        let unsealed = resolve(&Pipeline::new("p").on("salary.paid").step(Step::new("pay")))?;
+        let plain = unsealed.encode_in(3);
+        let at = plain.iter().zip(&old).position(|(a, b)| a != b);
+        assert_eq!(at, None, "format 3 wrote the flag");
+        // The flags byte in format 3: where compensate_on_cancel (bit 0)
+        // shows.
+        let other = resolve(
+            &Pipeline::new("p")
+                .on("salary.paid")
+                .compensate_on_cancel(true)
+                .step(Step::new("pay")),
+        )?
+        .encode_in(3);
+        let flags_at = other
+            .iter()
+            .zip(&plain)
+            .position(|(a, b)| a != b)
+            .ok_or("no flags byte")?;
+        let mut claims = old.clone();
+        claims[flags_at] |= 0b1000;
+        assert!(Spec::decode("p", &claims).is_err());
+        Ok(())
+    }
+
     /// Writes the fuzz target's seed corpus, `fuzz/seeds/spec_decode/`,
     /// when `EVENTS_IO_WRITE_SEEDS` is set; otherwise checks that every
     /// committed seed still decodes.
@@ -2428,6 +2520,7 @@ mod tests {
                 std::fs::write(dir.join(format!("format3-{i}")), spec.encode_in(3))?;
             }
             std::fs::write(dir.join("format4-http"), http_spec()?.encode())?;
+            std::fs::write(dir.join("format4-sealed"), sealed_spec()?.encode())?;
         }
         let mut seen = 0;
         for entry in std::fs::read_dir(&dir)? {

@@ -29,6 +29,10 @@
 - Security events: a refused destination goes to the application's `SecuritySink` as a `SecuritySignal` and to the monitor as `MonitorEvent::SecurityRefusal`. `SecurityLog` is a bounded sink. An HTTP step needs a sink to be defined.
 - `DefineError::InvalidHttp` for a request that is not valid.
 - `http_url` and `http_response` fuzz targets, and a `spec_decode` seed with an HTTP step.
+- Sealing at rest (6.14), feature `seal`. `Pipeline::sealed(true)` (or `sealed = true` in a file) encrypts the pipeline's data in the ledger with AES-256-GCM-SIV from crypt-io: event payloads, header values and dedupe keys, step outputs, checkpoints, sub-task outputs and outbox items, and the follow-ups of a sealed run (D-062). Keys come from `Builder::seal_key(id, key)`: the highest id seals, every one opens, and a compaction restates everything under the newest, so an old key can then go. A versioned envelope binds each field to where it sits (D-063); `tests/fixtures/sealed-v1.bin` pins the format.
+- `Engine::unseal` redefines a sealed pipeline unsealed and compacts; `Engine::pipeline` and pipeline files refuse to (D-064). A sealed pipeline with no key is refused at definition.
+- `DefineError::Sealing`, `OpenError::UnknownSealKey`, and `SEAL_KEY_LEN`.
+- A `sealed_envelope` fuzz target, sealing in the crash suite and the model test, and benchmark B-14.
 
 ## [0.4.1] - 2026-12-18
 

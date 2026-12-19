@@ -259,6 +259,7 @@ pub struct ShutdownReport {
 type OpenFn = Box<
     dyn FnOnce(
             LedgerConfig,
+            Option<Arc<crate::seal::Sealer>>,
             &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
         ) -> Result<(Ledger, Recovered), OpenError>
         + Send,
@@ -307,6 +308,9 @@ pub struct Builder {
     /// The SMTP server of email steps, and the `Message-ID` domain.
     #[cfg(feature = "email")]
     smtp: Option<(smtp_net::Server, Box<str>)>,
+    /// The seal keys, by id (D-062).
+    #[cfg(feature = "seal")]
+    seal_keys: Vec<(u32, crypt_io::Zeroizing<[u8; crate::seal::SEAL_KEY_LEN]>)>,
     /// The key of the ids sent to third parties (D-058).
     #[cfg(any(feature = "email", feature = "http"))]
     wire_key: Option<crate::steps::wire::WireKey>,
@@ -357,6 +361,8 @@ impl Default for Builder {
             smtp: None,
             #[cfg(any(feature = "email", feature = "http"))]
             wire_key: None,
+            #[cfg(feature = "seal")]
+            seal_keys: Vec::new(),
             #[cfg(feature = "http")]
             http: None,
             #[cfg(feature = "http")]
@@ -407,8 +413,8 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn ledger_store<S: WalStore + Send + 'static>(mut self, store: S) -> Self {
-        self.backend = Backend::Store(Box::new(move |cfg, apply| {
-            Ledger::open_store(store, cfg, apply)
+        self.backend = Backend::Store(Box::new(move |cfg, sealer, apply| {
+            Ledger::open_store_sealed(store, cfg, sealer, apply)
         }));
         self
     }
@@ -766,6 +772,37 @@ impl Builder {
         self
     }
 
+    /// Adds a seal key (feature `seal`): 32 bytes from the application's
+    /// secret store, under a numeric id of the application's choice. The
+    /// key with the highest id seals; every key given opens, so a ledger
+    /// sealed under an older key still opens after a new one is added. A
+    /// compaction restates everything under the newest key, after which an
+    /// older key can be dropped. Keys are held in crypt-io's wiping types
+    /// and never read from a pipeline file (D-062).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails with [`OpenError::InvalidConfig`] when
+    /// one id is given twice, and with [`OpenError::UnknownSealKey`] when
+    /// the ledger holds an entry sealed under a key not given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Engine, Pipeline, Step};
+    /// let key = [7u8; events_io::SEAL_KEY_LEN]; // from the secret store
+    /// let engine = Engine::builder().inline().seal_key(1, &key).build()?;
+    /// engine.handler("pay", |_ctx| Ok(()))?;
+    /// engine.pipeline(Pipeline::new("payroll").on("salary.paid").sealed(true).step(Step::new("pay")))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "seal")]
+    #[must_use]
+    pub fn seal_key(mut self, id: u32, key: &[u8; crate::seal::SEAL_KEY_LEN]) -> Self {
+        self.seal_keys.push((id, crypt_io::Zeroizing::new(*key)));
+        self
+    }
+
     /// Sets how [`Step::http`](crate::Step::http) steps send (feature
     /// `http`): the destination check, the total timeout, the response cap,
     /// trust anchors and credentials. HTTP steps also need
@@ -921,6 +958,14 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor uses.
     epoch: Instant,
+    /// The seal keys, when any are configured (D-062).
+    sealer: Option<Arc<crate::seal::Sealer>>,
+    /// The pipelines whose latest version is sealed. A leaf lock: nothing
+    /// else is locked while it is held.
+    sealed: Mutex<std::collections::HashSet<Arc<str>>>,
+    /// Whether `sealed` holds any name: the fast path for engines that seal
+    /// nothing.
+    any_sealed: AtomicBool,
     mon: Monitoring,
 }
 
@@ -1053,7 +1098,7 @@ impl Engine {
         let p = Pipeline::new(&name)
             .on(pattern)
             .step(Step::new("run").run(&name));
-        self.inner.define(&p).map(|_| ())
+        self.inner.define(&p, false).map(|_| ())
     }
 
     /// Registers a handler under `name`, for pipeline steps to run. Register
@@ -1149,7 +1194,44 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError> {
-        self.inner.define(&pipeline)
+        self.inner.define(&pipeline, false)
+    }
+
+    /// Redefines a sealed pipeline as unsealed, which
+    /// [`pipeline`](Self::pipeline) refuses, then compacts the ledger, so
+    /// its runs are restated in plaintext and nothing of it stays sealed
+    /// (a dedupe key stays sealed while any pipeline is). `pipeline` must
+    /// not be sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`DefineError`] as for [`pipeline`](Self::pipeline), and
+    /// [`DefineError::Sealing`] when `pipeline` is sealed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Engine, Pipeline, Step};
+    /// let key = [7u8; events_io::SEAL_KEY_LEN];
+    /// let engine = Engine::builder().inline().seal_key(1, &key).build()?;
+    /// engine.handler("pay", |_ctx| Ok(()))?;
+    /// let payroll = |sealed| Pipeline::new("payroll").on("salary.paid").sealed(sealed).step(Step::new("pay"));
+    /// engine.pipeline(payroll(true))?;
+    /// assert!(engine.pipeline(payroll(false)).is_err());
+    /// engine.unseal(payroll(false))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "seal")]
+    pub fn unseal(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError> {
+        if pipeline.is_sealed() {
+            return Err(DefineError::Sealing {
+                pipeline: pipeline.name().to_owned(),
+                reason: "unseal takes the pipeline as it is to be defined: unsealed",
+            });
+        }
+        let v = self.inner.define(&pipeline, true)?;
+        self.inner.compact().map_err(DefineError::Ledger)?;
+        Ok(v)
     }
 
     /// Defines every pipeline in the pipeline file at `path`
@@ -1642,6 +1724,9 @@ struct Source {
     run: RunId,
     step: u16,
     index: u16,
+    /// Whether the source run's pipeline is sealed: a follow-up of a sealed
+    /// run is sealed too, whatever it starts (D-062).
+    sealed: bool,
 }
 
 impl Inner {
@@ -1674,12 +1759,37 @@ impl Inner {
             replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
         };
         let cfg = b.ledger;
+        #[cfg(feature = "seal")]
+        let sealer = {
+            let mut ids: Vec<u32> = b.seal_keys.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
+                return Err(OpenError::InvalidConfig {
+                    what: "seal keys",
+                    reason: format!("seal key id {} is given twice", w[0]),
+                });
+            }
+            crate::seal::Sealer::new(&b.seal_keys).map(Arc::new)
+        };
+        #[cfg(not(feature = "seal"))]
+        let sealer: Option<Arc<crate::seal::Sealer>> = None;
         let (ledger, _recovered) = match b.backend {
-            Backend::Memory => Ledger::open_store(wal_db::MemStore::new(), cfg, &mut apply)?,
-            Backend::Dir(dir) => Ledger::open_dir(&dir, cfg, &mut apply)?,
-            Backend::Store(open) => open(cfg, &mut apply)?,
+            Backend::Memory => {
+                Ledger::open_store_sealed(wal_db::MemStore::new(), cfg, sealer.clone(), &mut apply)?
+            }
+            Backend::Dir(dir) => Ledger::open_dir_sealed(&dir, cfg, sealer.clone(), &mut apply)?,
+            Backend::Store(open) => open(cfg, sealer.clone(), &mut apply)?,
         };
         drop(last);
+        let sealed = registry.sealed_names();
+        if sealer.is_none()
+            && let Some(name) = sealed.iter().next()
+        {
+            return Err(OpenError::InvalidConfig {
+                what: "seal keys",
+                reason: format!("pipeline {name:?} is sealed and no seal key is set"),
+            });
+        }
         let opened = now_ms();
         let crons = cursors
             .into_iter()
@@ -1732,6 +1842,9 @@ impl Inner {
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
+            any_sealed: AtomicBool::new(!sealed.is_empty()),
+            sealed: Mutex::new(sealed),
+            sealer,
             mon: Monitoring::new(
                 b.zombie_cap,
                 u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
@@ -1899,15 +2012,56 @@ impl Inner {
         {
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
-                p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                let spec = p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
                     h.conds.contains_key(name)
                 })?;
+                let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+                self.check_sealing(&spec, &reg, false)?;
             }
         }
-        loaded.pipelines.iter().map(|p| self.define(p)).collect()
+        loaded
+            .pipelines
+            .iter()
+            .map(|p| self.define(p, false))
+            .collect()
     }
 
-    fn define(&self, p: &Pipeline) -> Result<PipelineVersion, DefineError> {
+    /// A sealed pipeline needs a seal key, and a sealed pipeline becomes
+    /// unsealed only through `unseal` (D-062).
+    fn check_sealing(&self, spec: &Spec, reg: &Registry, unseal: bool) -> Result<(), DefineError> {
+        let refuse = |reason| {
+            Err(DefineError::Sealing {
+                pipeline: spec.name.to_string(),
+                reason,
+            })
+        };
+        if spec.sealed && self.sealer.is_none() {
+            return refuse(if cfg!(feature = "seal") {
+                "a sealed pipeline needs Builder::seal_key"
+            } else {
+                "a sealed pipeline needs feature `seal`, then Builder::seal_key"
+            });
+        }
+        let was = reg.latest(&spec.name).is_some_and(|v| v.spec.sealed);
+        if was && !spec.sealed && !unseal {
+            return refuse("the pipeline is sealed: Engine::unseal redefines it unsealed");
+        }
+        Ok(())
+    }
+
+    /// Whether `pipeline`'s data is sealed in the ledger now.
+    ///
+    /// `define` updates the set, and `any_sealed`, before the new version
+    /// enters the registry, under the registry's write lock; a run of that
+    /// version exists only after it does, so every entry of a sealed
+    /// version's runs sees it sealed. An entry of an older version's run
+    /// written while the pipeline is being redefined may miss the change,
+    /// and is restated as the pipeline is at the next compaction (D-062).
+    pub(crate) fn sealed_now(&self, pipeline: &str) -> bool {
+        self.any_sealed.load(Ordering::Acquire) && lock(&self.sealed).contains(pipeline)
+    }
+
+    fn define(&self, p: &Pipeline, unseal: bool) -> Result<PipelineVersion, DefineError> {
         if !self.running() {
             return Err(DefineError::ShuttingDown);
         }
@@ -1922,6 +2076,7 @@ impl Inner {
             .registry
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        self.check_sealing(&spec, &reg, unseal)?;
         let latest = reg
             .latest(&spec.name)
             .map(|v| (v.version, Arc::clone(&v.encoded)));
@@ -1963,6 +2118,15 @@ impl Inner {
                     floor: 0,
                 },
             );
+        }
+        {
+            let mut sealed = lock(&self.sealed);
+            if spec.sealed {
+                sealed.insert(Arc::clone(&spec.name));
+            } else {
+                sealed.remove(&spec.name);
+            }
+            self.any_sealed.store(!sealed.is_empty(), Ordering::Release);
         }
         reg.define(version, Arc::new(spec), encoded.into());
         drop(reg);
@@ -2079,6 +2243,8 @@ impl Inner {
             key: a.key,
             headers: a.headers.clone(),
             payload: a.payload,
+            sealed: specs.iter().any(|(_, s)| s.sealed)
+                || source.as_ref().is_some_and(|s| s.sealed),
         });
         if let Some((name, tick)) = a.cron {
             entries.push(Entry::CronTick {
@@ -2290,6 +2456,7 @@ impl Inner {
             let next = {
                 let sh = self.shard(&run);
                 let Some(r) = sh.run(&run) else { return };
+                let sealed = self.sealed_now(&r.spec.name);
                 r.steps.iter().enumerate().find_map(|(i, s)| {
                     s.outbox
                         .iter()
@@ -2300,14 +2467,20 @@ impl Inner {
                                 u16::try_from(i).unwrap_or(u16::MAX),
                                 u16::try_from(k).unwrap_or(u16::MAX),
                                 o.clone(),
+                                sealed,
                             )
                         })
                 })
             };
-            let Some((step, index, item)) = next else {
+            let Some((step, index, item, sealed)) = next else {
                 return;
             };
-            let src = Source { run, step, index };
+            let src = Source {
+                run,
+                step,
+                index,
+                sealed,
+            };
             let result = match item.kind {
                 OutboxKind::Emit => self.accept(
                     &Accept {
@@ -2447,6 +2620,7 @@ impl Inner {
                             token,
                             seq: 1,
                             state: &mark,
+                            sealed: self.sealed_now(&spec.name),
                         });
                     }
                     let Ok(ticket) = self.ledger.submit(&entries) else {
@@ -2691,6 +2865,7 @@ impl Inner {
                 && r.remaining == 1
                 && r.outbox_pending == 0
                 && emits.is_empty();
+            let sealed = self.sealed_now(&r.spec.name);
             let mut entries = vec![Entry::StepCompleted {
                 run: task.run,
                 step: task.step,
@@ -2706,6 +2881,7 @@ impl Inner {
                         body: &f.payload,
                     })
                     .collect(),
+                sealed,
             }];
             if finished {
                 entries.push(Entry::RunFinished {
@@ -3152,6 +3328,7 @@ impl Inner {
                 at_ms: now,
                 output: &[],
                 outbox: Vec::new(),
+                sealed: self.sealed_now(&spec.name),
             }];
             if finished {
                 entries.push(Entry::RunFinished {
@@ -3501,6 +3678,9 @@ impl Inner {
                     tick_ms: slot.cursor,
                 }])?;
             }
+            // A dedupe key is the application's data too: kept sealed while
+            // any pipeline is sealed (D-062).
+            let seal_keys = self.any_sealed.load(Ordering::Acquire);
             let mut dd = lock(&self.dedupe);
             dd.prune(now_ms());
             for (key, k) in dd.keys() {
@@ -3509,6 +3689,7 @@ impl Inner {
                     event: k.event,
                     at_ms: k.at_ms,
                     runs: k.runs.clone(),
+                    sealed: seal_keys,
                 }])?;
             }
         }
@@ -3527,7 +3708,13 @@ impl Inner {
                 // run had done; as one unit it is all there or not at all. A
                 // run too large for one record stops the compaction, which
                 // leaves the incomplete snapshot harmless.
-                if let Err(e) = self.ledger.submit(&r.restate()) {
+                // Sealed as the pipeline is now: a pipeline sealed since the
+                // run started has it sealed from this snapshot on, and one
+                // unsealed has it in plaintext (D-062).
+                if let Err(e) = self
+                    .ledger
+                    .submit(&r.restate(self.sealed_now(&r.spec.name)))
+                {
                     let stats = self.ledger.stats();
                     self.compacted_size
                         .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
@@ -3728,6 +3915,7 @@ fn replay_entry(
             event,
             at_ms,
             runs,
+            ..
         } => dedupe.insert(
             key,
             Kept {

@@ -55,6 +55,7 @@ use wal_db::{Lsn, OpenPolicy, Wal, WalConfig, WalError, WalStore};
 use crate::{
     error::{LedgerError, OpenError},
     id::Token,
+    seal::Sealer,
 };
 
 /// Ledger settings.
@@ -142,6 +143,8 @@ struct Shared {
     done: Condvar,
     max_record: usize,
     pending_limit: usize,
+    /// Seals the payload fields of entries marked sealed (D-062).
+    sealer: Option<Arc<Sealer>>,
 }
 
 impl Shared {
@@ -246,9 +249,21 @@ impl Ledger {
     /// Opens (or creates) the ledger in directory `dir`: takes the directory
     /// lock, replays the log into `apply`, writes the new epoch, and starts
     /// the committer.
+    #[cfg(test)]
     pub(crate) fn open_dir(
         dir: &Path,
         cfg: LedgerConfig,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        Self::open_dir_sealed(dir, cfg, None, apply)
+    }
+
+    /// [`open_dir`](Self::open_dir) with the seal keys, which open sealed
+    /// entries on replay and seal the entries marked sealed from then on.
+    pub(crate) fn open_dir_sealed(
+        dir: &Path,
+        cfg: LedgerConfig,
+        sealer: Option<Arc<Sealer>>,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
         // The crash suite runs this path on outage's simulated disk, which
@@ -269,25 +284,37 @@ impl Ledger {
         let wal =
             Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg).with_lock(true))
                 .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, lock, apply)
+        Self::open_wal(wal, cfg, lock, sealer, apply)
     }
 
     /// Opens a ledger on any wal-db store (memory, a custom backend, the crash
     /// suite's simulated disk). No directory lock is taken.
+    #[cfg(test)]
     pub(crate) fn open_store<S: WalStore + 'static>(
         store: S,
         cfg: LedgerConfig,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
+        Self::open_store_sealed(store, cfg, None, apply)
+    }
+
+    /// [`open_store`](Self::open_store) with the seal keys.
+    pub(crate) fn open_store_sealed<S: WalStore + 'static>(
+        store: S,
+        cfg: LedgerConfig,
+        sealer: Option<Arc<Sealer>>,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
         let wal = Wal::with_store_and_config(store, wal_config(&cfg))
             .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, None, apply)
+        Self::open_wal(wal, cfg, None, sealer, apply)
     }
 
     fn open_wal<S: WalStore + 'static>(
         wal: Wal<S>,
         cfg: LedgerConfig,
         lock: Option<DirLock>,
+        sealer: Option<Arc<Sealer>>,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
         let mut recovered = Recovered {
@@ -329,6 +356,8 @@ impl Ledger {
             None => Lsn::new(0),
         };
         recovered.snapshot = last_complete;
+        // The plaintext of one sealed entry at a time.
+        let mut opened = Vec::new();
         for record in wal
             .iter_from(from)
             .map_err(|e| open_error(e, "read the log"))?
@@ -338,7 +367,27 @@ impl Ledger {
             let lsn = record.lsn().get();
             for item in decoder(&record, lsn)? {
                 let entry = item?;
-                apply(&entry)?;
+                if codec::is_sealed(&entry) {
+                    // Opened into plaintext and decoded again; one that
+                    // does not open stops the open, never passed on sealed.
+                    opened.clear();
+                    opened.push(codec::FORMAT);
+                    codec::open_entry(&entry, sealer.as_deref(), &mut opened)
+                        .map_err(|e| map_decode(e, lsn))?;
+                    let mut d = codec::Decoder::new(&opened).map_err(|e| map_decode(e, lsn))?;
+                    let Some(plain) = d.next() else {
+                        return Err(map_decode(
+                            codec::DecodeError::Malformed {
+                                at: 0,
+                                reason: "an opened entry is empty",
+                            },
+                            lsn,
+                        ));
+                    };
+                    apply(&plain.map_err(|e| map_decode(e, lsn))?)?;
+                } else {
+                    apply(&entry)?;
+                }
                 recovered.entries += 1;
             }
         }
@@ -372,6 +421,7 @@ impl Ledger {
             done: Condvar::new(),
             max_record: cfg.max_record.max(64),
             pending_limit: cfg.pending_limit.max(cfg.max_record),
+            sealer,
         });
         let worker = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
@@ -416,8 +466,24 @@ impl Ledger {
         let mark = st.pending.len();
         for e in entries {
             let st_ref = &mut *st;
-            let result = codec::encode(e, &mut st_ref.pending);
+            let sealing = match &shared.sealer {
+                Some(s) => codec::Sealing::With(s),
+                None => codec::Sealing::Off,
+            };
+            let result = codec::encode(e, &mut st_ref.pending, sealing);
             let size = st.pending.len() - mark;
+            if let Err(codec::EncodeError {
+                reason,
+                sealing: true,
+            }) = result
+            {
+                // Nothing is written in plaintext in its place.
+                st.pending.truncate(mark);
+                return Err(LedgerError::Io {
+                    context: "seal an entry",
+                    source: std::io::Error::other(reason),
+                });
+            }
             if result.is_err() || size + 1 > shared.max_record {
                 st.pending.truncate(mark);
                 return Err(LedgerError::TooLarge {
@@ -629,6 +695,9 @@ fn decoder(
 fn map_decode(e: codec::DecodeError, lsn: u64) -> OpenError {
     match e {
         codec::DecodeError::Unsupported { version } => OpenError::Unsupported { version },
+        codec::DecodeError::Sealed(crate::seal::OpenFailure::UnknownKey(id)) => {
+            OpenError::UnknownSealKey { id }
+        }
         other => OpenError::Corrupt {
             offset: lsn,
             reason: other.describe(),
@@ -720,7 +789,7 @@ fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Res
             record.clear();
             record.push(codec::FORMAT);
             // A two-field entry cannot exceed any limit.
-            let _ = codec::encode(&Entry::SnapshotBegin { epoch }, record);
+            let _ = codec::encode(&Entry::SnapshotBegin { epoch }, record, codec::Sealing::Off);
             wal.append_and_sync(record).map(Lsn::get)
         }
         Command::Truncate { at } => wal.truncate_before(Lsn::new(at)).map(Lsn::get),

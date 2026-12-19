@@ -122,6 +122,15 @@ pub enum OpenError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The ledger holds an entry sealed under seal key `id`, which is not
+    /// configured (`Builder::seal_key`), or the
+    /// build has no feature `seal`. The entry is never read as plaintext:
+    /// give the engine that key. A key can be dropped once a compaction has
+    /// finished after a newer key was added (D-062).
+    UnknownSealKey {
+        /// The key id the entry names.
+        id: u32,
+    },
     /// The ledger failed while it was being opened (writing the new epoch).
     Ledger(LedgerError),
 }
@@ -141,6 +150,10 @@ impl fmt::Display for OpenError {
             Self::Corrupt { offset, reason } => write!(
                 f,
                 "the ledger has a damaged record at byte {offset} with intact records after it ({reason}); it was not opened and nothing was cut"
+            ),
+            Self::UnknownSealKey { id } => write!(
+                f,
+                "the ledger holds entries sealed under seal key {id}, which is not configured"
             ),
             Self::Unsupported { version } => {
                 write!(
@@ -257,6 +270,15 @@ pub enum DefineError {
         /// What to configure.
         needs: &'static str,
     },
+    /// A sealed pipeline was defined on an engine with no seal key, or a
+    /// sealed pipeline was redefined unsealed other than through
+    /// `Engine::unseal` (D-062).
+    Sealing {
+        /// The pipeline.
+        pipeline: String,
+        /// What was refused and what to do.
+        reason: &'static str,
+    },
     /// A handler of this name is already registered.
     DuplicateHandler {
         /// The handler name.
@@ -362,6 +384,7 @@ impl fmt::Display for DefineError {
                 f,
                 "no handler named {name:?}; register it with `handler` before defining the pipeline"
             ),
+            Self::Sealing { pipeline, reason } => write!(f, "pipeline {pipeline:?}: {reason}"),
             Self::NotConfigured { step, needs } => write!(
                 f,
                 "step {step:?} is a built-in step that needs {needs}, which this engine was built without"

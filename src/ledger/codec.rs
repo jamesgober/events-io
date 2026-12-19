@@ -9,8 +9,12 @@
 //! panic (fuzz target `ledger_decode`). The encoder refuses what the decoder
 //! would refuse, so nothing written can fail to read back.
 
+#[cfg(any(test, fuzzing))]
+use std::borrow::Cow;
+
 use super::entry::{Entry, Header, Outbox, OutboxKind, RunEnd, Verdict};
 use crate::id::{EventId, RunId, Token};
+use crate::seal::{OVERHEAD, OpenFailure, Place, Sealer};
 
 /// The record format this version writes and reads.
 pub(crate) const FORMAT: u8 = 1;
@@ -54,6 +58,22 @@ const TAG_DEAD_LETTER_DISCARDED: u8 = 19;
 const TAG_SNAPSHOT_BEGIN: u8 = 20;
 const TAG_SNAPSHOT_END: u8 = 21;
 const TAG_DEDUPE_KEPT: u8 = 22;
+/// Set on the tag of an entry whose payload fields are sealed envelopes
+/// (D-062). Only the five entries with payload fields take it.
+const SEALED: u8 = 0x80;
+
+/// How `encode` treats an entry marked sealed.
+#[derive(Clone, Copy)]
+pub(crate) enum Sealing<'s> {
+    /// No seal key: a sealed entry is an error.
+    Off,
+    /// Seal its payload fields under the newest key.
+    With(&'s Sealer),
+    /// Its payload fields are envelopes already (a decoded entry): write
+    /// them as they are.
+    #[cfg(any(test, fuzzing))]
+    Verbatim,
+}
 
 /// Why a record could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +82,8 @@ pub(crate) enum DecodeError {
     Malformed { at: usize, reason: &'static str },
     /// The record was written in a newer format.
     Unsupported { version: u8 },
+    /// A sealed field would not open.
+    Sealed(OpenFailure),
 }
 
 impl DecodeError {
@@ -71,14 +93,25 @@ impl DecodeError {
             Self::Unsupported { version } => {
                 format!("record format {version} is newer than this version reads")
             }
+            Self::Sealed(OpenFailure::UnknownKey(id)) => {
+                format!("a sealed entry needs seal key {id}, which is not configured")
+            }
+            Self::Sealed(OpenFailure::NotAnEnvelope) => {
+                "a sealed field is not an envelope this version reads".to_owned()
+            }
+            Self::Sealed(OpenFailure::Tampered(id)) => format!(
+                "a sealed field does not open under seal key {id}: the ledger was altered, or the key is not the one it was sealed with"
+            ),
         }
     }
 }
 
-/// Why an entry could not be encoded: a field is over its limit.
+/// Why an entry could not be encoded: a field is over its limit, or (with
+/// `sealing`) a field to seal could not be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncodeError {
     pub(crate) reason: &'static str,
+    pub(crate) sealing: bool,
 }
 
 // ---------------------------------------------------------------- encoding
@@ -98,29 +131,14 @@ pub(crate) fn put_bytes(
     what: &'static str,
 ) -> Result<(), EncodeError> {
     if bytes.len() > limit {
-        return Err(EncodeError { reason: what });
+        return Err(EncodeError {
+            reason: what,
+            sealing: false,
+        });
     }
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
     Ok(())
-}
-
-fn put_opt_bytes(
-    out: &mut Vec<u8>,
-    bytes: Option<&[u8]>,
-    limit: usize,
-    what: &'static str,
-) -> Result<(), EncodeError> {
-    match bytes {
-        None => {
-            out.push(0);
-            Ok(())
-        }
-        Some(b) => {
-            out.push(1);
-            put_bytes(out, b, limit, what)
-        }
-    }
 }
 
 fn put_run(out: &mut Vec<u8>, run: RunId) {
@@ -132,9 +150,83 @@ fn put_step(out: &mut Vec<u8>, run: RunId, step: u16) {
     put_varint(out, u64::from(step));
 }
 
+/// Writes a payload field: as it is, or sealed for `place`.
+fn put_field(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    limit: usize,
+    what: &'static str,
+    sealed: bool,
+    sealing: Sealing<'_>,
+    place: Place<'_>,
+) -> Result<(), EncodeError> {
+    if !sealed {
+        return put_bytes(out, bytes, limit, what);
+    }
+    match sealing {
+        Sealing::Off => Err(EncodeError {
+            reason: "a sealed entry with no seal key",
+            sealing: true,
+        }),
+        #[cfg(any(test, fuzzing))]
+        Sealing::Verbatim => put_bytes(out, bytes, limit + OVERHEAD, what),
+        Sealing::With(s) => {
+            if bytes.len() > limit {
+                return Err(EncodeError {
+                    reason: what,
+                    sealing: false,
+                });
+            }
+            let env = s.seal(&place, bytes).map_err(|reason| EncodeError {
+                reason,
+                sealing: true,
+            })?;
+            put_bytes(out, &env, limit + OVERHEAD, what)
+        }
+    }
+}
+
+/// [`put_field`] for an optional field.
+fn put_opt_field(
+    out: &mut Vec<u8>,
+    bytes: Option<&[u8]>,
+    limit: usize,
+    what: &'static str,
+    sealed: bool,
+    sealing: Sealing<'_>,
+    place: Place<'_>,
+) -> Result<(), EncodeError> {
+    match bytes {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(b) => {
+            out.push(1);
+            put_field(out, b, limit, what, sealed, sealing, place)
+        }
+    }
+}
+
+fn place<'a>(entry: u8, id: &'a [u8], step: u16, field: u8) -> Place<'a> {
+    Place {
+        entry,
+        id,
+        step,
+        field,
+        index: 0,
+        name: b"",
+    }
+}
+
 /// Appends `entry`'s encoding to `out`. On error `out` may hold a partial
 /// entry; callers truncate it back.
-pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+pub(crate) fn encode(
+    entry: &Entry<'_>,
+    out: &mut Vec<u8>,
+    sealing: Sealing<'_>,
+) -> Result<(), EncodeError> {
+    let tag = |t: u8, sealed: bool| if sealed { t | SEALED } else { t };
     match entry {
         Entry::Epoch { epoch } => {
             out.push(TAG_EPOCH);
@@ -157,23 +249,55 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             key,
             headers,
             payload,
+            sealed,
         } => {
-            out.push(TAG_EVENT_ACCEPTED);
-            out.extend_from_slice(&id.to_bytes());
+            let at = id.to_bytes();
+            let t = TAG_EVENT_ACCEPTED;
+            out.push(tag(t, *sealed));
+            out.extend_from_slice(&at);
             put_varint(out, *at_ms);
             put_bytes(out, topic.as_bytes(), NAME_MAX, "topic too long")?;
-            put_opt_bytes(out, *key, KEY_MAX, "dedupe key too long")?;
+            put_opt_field(
+                out,
+                *key,
+                KEY_MAX,
+                "dedupe key too long",
+                *sealed,
+                sealing,
+                place(t, &at, 0, 1),
+            )?;
             if headers.len() > HEADERS_MAX {
                 return Err(EncodeError {
                     reason: "too many headers",
+                    sealing: false,
                 });
             }
             put_varint(out, headers.len() as u64);
-            for h in headers {
+            for (i, h) in headers.iter().enumerate() {
                 put_bytes(out, h.name.as_bytes(), NAME_MAX, "header name too long")?;
-                put_bytes(out, h.value, KEY_MAX, "header value too long")?;
+                let p = Place {
+                    index: i as u16,
+                    ..place(t, &at, 0, 2)
+                };
+                put_field(
+                    out,
+                    h.value,
+                    KEY_MAX,
+                    "header value too long",
+                    *sealed,
+                    sealing,
+                    p,
+                )?;
             }
-            put_bytes(out, payload, BYTES_MAX, "payload too large")?;
+            put_field(
+                out,
+                payload,
+                BYTES_MAX,
+                "payload too large",
+                *sealed,
+                sealing,
+                place(t, &at, 0, 3),
+            )?;
         }
         Entry::RunStarted {
             run,
@@ -220,12 +344,22 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             token,
             seq,
             state,
+            sealed,
         } => {
-            out.push(TAG_CHECKPOINT);
+            let at = run.to_bytes();
+            out.push(tag(TAG_CHECKPOINT, *sealed));
             put_step(out, *run, *step);
             put_varint(out, token.get());
             put_varint(out, *seq);
-            put_bytes(out, state, BYTES_MAX, "checkpoint too large")?;
+            put_field(
+                out,
+                state,
+                BYTES_MAX,
+                "checkpoint too large",
+                *sealed,
+                sealing,
+                place(TAG_CHECKPOINT, &at, *step, 1),
+            )?;
         }
         Entry::SubtaskDone {
             run,
@@ -233,12 +367,26 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             token,
             name,
             output,
+            sealed,
         } => {
-            out.push(TAG_SUBTASK_DONE);
+            let at = run.to_bytes();
+            out.push(tag(TAG_SUBTASK_DONE, *sealed));
             put_step(out, *run, *step);
             put_varint(out, token.get());
             put_bytes(out, name.as_bytes(), NAME_MAX, "sub-task name too long")?;
-            put_bytes(out, output, BYTES_MAX, "sub-task output too large")?;
+            let p = Place {
+                name: name.as_bytes(),
+                ..place(TAG_SUBTASK_DONE, &at, *step, 1)
+            };
+            put_field(
+                out,
+                output,
+                BYTES_MAX,
+                "sub-task output too large",
+                *sealed,
+                sealing,
+                p,
+            )?;
         }
         Entry::StepCompleted {
             run,
@@ -247,19 +395,31 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             at_ms,
             output,
             outbox,
+            sealed,
         } => {
-            out.push(TAG_STEP_COMPLETED);
+            let at = run.to_bytes();
+            let t = TAG_STEP_COMPLETED;
+            out.push(tag(t, *sealed));
             put_step(out, *run, *step);
             put_varint(out, token.get());
             put_varint(out, *at_ms);
-            put_bytes(out, output, BYTES_MAX, "step output too large")?;
+            put_field(
+                out,
+                output,
+                BYTES_MAX,
+                "step output too large",
+                *sealed,
+                sealing,
+                place(t, &at, *step, 1),
+            )?;
             if outbox.len() > OUTBOX_MAX {
                 return Err(EncodeError {
                     reason: "too many outbox entries",
+                    sealing: false,
                 });
             }
             put_varint(out, outbox.len() as u64);
-            for o in outbox {
+            for (i, o) in outbox.iter().enumerate() {
                 out.push(o.kind.code());
                 put_bytes(
                     out,
@@ -267,8 +427,28 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
                     TARGET_MAX,
                     "outbox target too long",
                 )?;
-                put_opt_bytes(out, o.key, KEY_MAX, "outbox key too long")?;
-                put_bytes(out, o.body, BYTES_MAX, "outbox body too large")?;
+                let at_i = |field| Place {
+                    index: i as u16,
+                    ..place(t, &at, *step, field)
+                };
+                put_opt_field(
+                    out,
+                    o.key,
+                    KEY_MAX,
+                    "outbox key too long",
+                    *sealed,
+                    sealing,
+                    at_i(2),
+                )?;
+                put_field(
+                    out,
+                    o.body,
+                    BYTES_MAX,
+                    "outbox body too large",
+                    *sealed,
+                    sealing,
+                    at_i(3),
+                )?;
             }
         }
         Entry::StepFailed {
@@ -375,14 +555,25 @@ pub(crate) fn encode(entry: &Entry<'_>, out: &mut Vec<u8>) -> Result<(), EncodeE
             event,
             at_ms,
             runs,
+            sealed,
         } => {
-            out.push(TAG_DEDUPE_KEPT);
-            put_bytes(out, key, KEY_MAX, "dedupe key over its limit")?;
+            let at = event.to_bytes();
+            out.push(tag(TAG_DEDUPE_KEPT, *sealed));
+            put_field(
+                out,
+                key,
+                KEY_MAX,
+                "dedupe key over its limit",
+                *sealed,
+                sealing,
+                place(TAG_DEDUPE_KEPT, &at, 0, 1),
+            )?;
             out.extend_from_slice(&event.to_bytes());
             put_varint(out, *at_ms);
             if runs.len() > RUNS_MAX {
                 return Err(EncodeError {
                     reason: "too many runs for one dedupe key",
+                    sealing: false,
                 });
             }
             put_varint(out, runs.len() as u64);
@@ -561,7 +752,23 @@ impl<'a> Decoder<'a> {
 
     fn entry(&mut self) -> Result<Entry<'a>, DecodeError> {
         let r = &mut self.r;
-        let tag = r.u8()?;
+        let raw = r.u8()?;
+        let sealed = raw & SEALED != 0;
+        let tag = raw & !SEALED;
+        // A sealed field is its envelope: the limit grows by its overhead.
+        let grow = if sealed { OVERHEAD } else { 0 };
+        if sealed
+            && !matches!(
+                tag,
+                TAG_EVENT_ACCEPTED
+                    | TAG_CHECKPOINT
+                    | TAG_SUBTASK_DONE
+                    | TAG_STEP_COMPLETED
+                    | TAG_DEDUPE_KEPT
+            )
+        {
+            return r.err("a sealed tag on an entry that seals nothing");
+        }
         Ok(match tag {
             TAG_EPOCH => Entry::Epoch { epoch: r.u32()? },
             TAG_PIPELINE_DEFINED => Entry::PipelineDefined {
@@ -573,16 +780,16 @@ impl<'a> Decoder<'a> {
                 let id = EventId::from_bytes(r.fixed16()?);
                 let at_ms = r.varint()?;
                 let topic = r.str(NAME_MAX, "topic too long")?;
-                let key = r.opt_bytes(KEY_MAX, "dedupe key too long")?;
+                let key = r.opt_bytes(KEY_MAX + grow, "dedupe key too long")?;
                 let n = r.count(HEADERS_MAX, 2, "too many headers")?;
                 let mut headers = Vec::with_capacity(n);
                 for _ in 0..n {
                     headers.push(Header {
                         name: r.str(NAME_MAX, "header name too long")?,
-                        value: r.bytes(KEY_MAX, "header value too long")?,
+                        value: r.bytes(KEY_MAX + grow, "header value too long")?,
                     });
                 }
-                let payload = r.bytes(BYTES_MAX, "payload too large")?;
+                let payload = r.bytes(BYTES_MAX + grow, "payload too large")?;
                 Entry::EventAccepted {
                     id,
                     at_ms,
@@ -590,6 +797,7 @@ impl<'a> Decoder<'a> {
                     key,
                     headers,
                     payload,
+                    sealed,
                 }
             }
             TAG_RUN_STARTED => Entry::RunStarted {
@@ -621,21 +829,23 @@ impl<'a> Decoder<'a> {
                 step: r.u16()?,
                 token: r.token()?,
                 seq: r.varint()?,
-                state: r.bytes(BYTES_MAX, "checkpoint too large")?,
+                state: r.bytes(BYTES_MAX + grow, "checkpoint too large")?,
+                sealed,
             },
             TAG_SUBTASK_DONE => Entry::SubtaskDone {
                 run: r.run()?,
                 step: r.u16()?,
                 token: r.token()?,
                 name: r.str(NAME_MAX, "sub-task name too long")?,
-                output: r.bytes(BYTES_MAX, "sub-task output too large")?,
+                output: r.bytes(BYTES_MAX + grow, "sub-task output too large")?,
+                sealed,
             },
             TAG_STEP_COMPLETED => {
                 let run = r.run()?;
                 let step = r.u16()?;
                 let token = r.token()?;
                 let at_ms = r.varint()?;
-                let output = r.bytes(BYTES_MAX, "step output too large")?;
+                let output = r.bytes(BYTES_MAX + grow, "step output too large")?;
                 let n = r.count(OUTBOX_MAX, 4, "too many outbox entries")?;
                 let mut outbox = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -646,8 +856,8 @@ impl<'a> Decoder<'a> {
                     outbox.push(Outbox {
                         kind,
                         target: r.str(TARGET_MAX, "outbox target too long")?,
-                        key: r.opt_bytes(KEY_MAX, "outbox key too long")?,
-                        body: r.bytes(BYTES_MAX, "outbox body too large")?,
+                        key: r.opt_bytes(KEY_MAX + grow, "outbox key too long")?,
+                        body: r.bytes(BYTES_MAX + grow, "outbox body too large")?,
                     });
                 }
                 Entry::StepCompleted {
@@ -657,6 +867,7 @@ impl<'a> Decoder<'a> {
                     at_ms,
                     output,
                     outbox,
+                    sealed,
                 }
             }
             TAG_STEP_FAILED => {
@@ -747,7 +958,7 @@ impl<'a> Decoder<'a> {
             TAG_SNAPSHOT_BEGIN => Entry::SnapshotBegin { epoch: r.u32()? },
             TAG_SNAPSHOT_END => Entry::SnapshotEnd { begin: r.varint()? },
             TAG_DEDUPE_KEPT => {
-                let key = r.bytes(KEY_MAX, "dedupe key over its limit")?;
+                let key = r.bytes(KEY_MAX + grow, "dedupe key over its limit")?;
                 let event = EventId::from_bytes(r.fixed16()?);
                 let at_ms = r.varint()?;
                 let n = r.count(RUNS_MAX, 16, "too many runs for one dedupe key")?;
@@ -760,6 +971,7 @@ impl<'a> Decoder<'a> {
                     event,
                     at_ms,
                     runs,
+                    sealed,
                 }
             }
             _ => return r.err("unknown entry tag"),
@@ -793,9 +1005,210 @@ pub(crate) fn decode_all(record: &[u8]) -> Result<Vec<Entry<'_>>, DecodeError> {
 pub(crate) fn encode_record(entries: &[Entry<'_>]) -> Result<Vec<u8>, EncodeError> {
     let mut out = vec![FORMAT];
     for e in entries {
-        encode(e, &mut out)?;
+        encode(e, &mut out, Sealing::Verbatim)?;
     }
     Ok(out)
+}
+
+pub(crate) fn is_sealed(e: &Entry<'_>) -> bool {
+    matches!(
+        e,
+        Entry::EventAccepted { sealed: true, .. }
+            | Entry::Checkpoint { sealed: true, .. }
+            | Entry::SubtaskDone { sealed: true, .. }
+            | Entry::StepCompleted { sealed: true, .. }
+            | Entry::DedupeKept { sealed: true, .. }
+    )
+}
+
+/// `record` with every sealed entry opened: itself when nothing in it is
+/// sealed, otherwise the same entries in plaintext. A field that does not
+/// open is an error, never passed on as it is: with no seal key, or one
+/// the envelope does not name, `Sealed(UnknownKey)`. Replay opens entry by
+/// entry ([`open_entry`]); this is for the tests and the fuzz target.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn open_record<'r>(
+    record: &'r [u8],
+    sealer: Option<&Sealer>,
+) -> Result<Cow<'r, [u8]>, DecodeError> {
+    let entries: Vec<Entry<'_>> = Decoder::new(record)?.collect::<Result<_, _>>()?;
+    if !entries.iter().any(is_sealed) {
+        return Ok(Cow::Borrowed(record));
+    }
+    let mut out = vec![FORMAT];
+    for e in &entries {
+        open_entry(e, sealer, &mut out)?;
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// Appends `e` to `out` in plaintext, opening its sealed fields.
+pub(crate) fn open_entry(
+    e: &Entry<'_>,
+    sealer: Option<&Sealer>,
+    out: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    let plain = |p: Place<'_>, bytes: &[u8]| -> Result<crate::seal::Plain, DecodeError> {
+        match sealer {
+            Some(s) => s.open(&p, bytes).map_err(DecodeError::Sealed),
+            None => Err(DecodeError::Sealed(match crate::seal::key_id(bytes) {
+                Some(id) => OpenFailure::UnknownKey(id),
+                None => OpenFailure::NotAnEnvelope,
+            })),
+        }
+    };
+    let bad = |_| DecodeError::Malformed {
+        at: 0,
+        reason: "an opened entry does not encode",
+    };
+    match e {
+        Entry::EventAccepted {
+            id,
+            at_ms,
+            topic,
+            key,
+            headers,
+            payload,
+            sealed: true,
+        } => {
+            let at = id.to_bytes();
+            let t = TAG_EVENT_ACCEPTED;
+            let key = key.map(|k| plain(place(t, &at, 0, 1), k)).transpose()?;
+            let values = headers
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let p = Place {
+                        index: i as u16,
+                        ..place(t, &at, 0, 2)
+                    };
+                    plain(p, h.value)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let payload = plain(place(t, &at, 0, 3), payload)?;
+            let entry = Entry::EventAccepted {
+                id: *id,
+                at_ms: *at_ms,
+                topic,
+                key: key.as_ref().map(|k| &k[..]),
+                headers: headers
+                    .iter()
+                    .zip(&values)
+                    .map(|(h, v)| Header {
+                        name: h.name,
+                        value: v,
+                    })
+                    .collect(),
+                payload: &payload,
+                sealed: false,
+            };
+            encode(&entry, out, Sealing::Off).map_err(bad)
+        }
+        Entry::Checkpoint {
+            run,
+            step,
+            token,
+            seq,
+            state,
+            sealed: true,
+        } => {
+            let at = run.to_bytes();
+            let state = plain(place(TAG_CHECKPOINT, &at, *step, 1), state)?;
+            let entry = Entry::Checkpoint {
+                run: *run,
+                step: *step,
+                token: *token,
+                seq: *seq,
+                state: &state,
+                sealed: false,
+            };
+            encode(&entry, out, Sealing::Off).map_err(bad)
+        }
+        Entry::SubtaskDone {
+            run,
+            step,
+            token,
+            name,
+            output,
+            sealed: true,
+        } => {
+            let at = run.to_bytes();
+            let p = Place {
+                name: name.as_bytes(),
+                ..place(TAG_SUBTASK_DONE, &at, *step, 1)
+            };
+            let output = plain(p, output)?;
+            let entry = Entry::SubtaskDone {
+                run: *run,
+                step: *step,
+                token: *token,
+                name,
+                output: &output,
+                sealed: false,
+            };
+            encode(&entry, out, Sealing::Off).map_err(bad)
+        }
+        Entry::StepCompleted {
+            run,
+            step,
+            token,
+            at_ms,
+            output,
+            outbox,
+            sealed: true,
+        } => {
+            let at = run.to_bytes();
+            let t = TAG_STEP_COMPLETED;
+            let output = plain(place(t, &at, *step, 1), output)?;
+            let mut opened = Vec::with_capacity(outbox.len());
+            for (i, o) in outbox.iter().enumerate() {
+                let at_i = |field| Place {
+                    index: i as u16,
+                    ..place(t, &at, *step, field)
+                };
+                let key = o.key.map(|k| plain(at_i(2), k)).transpose()?;
+                opened.push((key, plain(at_i(3), o.body)?));
+            }
+            let entry = Entry::StepCompleted {
+                run: *run,
+                step: *step,
+                token: *token,
+                at_ms: *at_ms,
+                output: &output,
+                outbox: outbox
+                    .iter()
+                    .zip(&opened)
+                    .map(|(o, (key, body))| Outbox {
+                        kind: o.kind,
+                        target: o.target,
+                        key: key.as_ref().map(|k| &k[..]),
+                        body,
+                    })
+                    .collect(),
+                sealed: false,
+            };
+            encode(&entry, out, Sealing::Off).map_err(bad)
+        }
+        Entry::DedupeKept {
+            key,
+            event,
+            at_ms,
+            runs,
+            sealed: true,
+        } => {
+            let at = event.to_bytes();
+            let key = plain(place(TAG_DEDUPE_KEPT, &at, 0, 1), key)?;
+            let entry = Entry::DedupeKept {
+                key: &key,
+                event: *event,
+                at_ms: *at_ms,
+                runs: runs.clone(),
+                sealed: false,
+            };
+            encode(&entry, out, Sealing::Off).map_err(bad)
+        }
+        other => encode(other, out, Sealing::Off).map_err(bad),
+    }
 }
 
 /// The fuzz target's body: decoding never panics, and whatever decodes
@@ -882,7 +1295,8 @@ pub(crate) mod tests {
                         .into_iter()
                         .map(|(name, value)| Header { name, value })
                         .collect(),
-                    payload
+                    payload,
+                    sealed: false,
                 }),
             (run(), any::<u64>(), name(), any::<u32>(), any::<[u8; 16]>()).prop_map(
                 |(run, at_ms, pipeline, version, e)| Entry::RunStarted {
@@ -924,7 +1338,8 @@ pub(crate) mod tests {
                     step,
                     token,
                     seq,
-                    state
+                    state,
+                    sealed: false,
                 }
             ),
             (run(), any::<u16>(), token(), name(), bytes(64)).prop_map(
@@ -933,7 +1348,8 @@ pub(crate) mod tests {
                     step,
                     token,
                     name,
-                    output
+                    output,
+                    sealed: false,
                 }
             ),
             (
@@ -952,6 +1368,7 @@ pub(crate) mod tests {
                         at_ms,
                         output,
                         outbox,
+                        sealed: false,
                     }
                 }),
             (
@@ -1025,6 +1442,7 @@ pub(crate) mod tests {
                     event: EventId::from_bytes(e),
                     at_ms,
                     runs,
+                    sealed: false,
                 }),
         ]
     }
@@ -1229,7 +1647,8 @@ pub(crate) mod tests {
         assert_eq!(
             encode_record(&[e]).err(),
             Some(EncodeError {
-                reason: "pipeline name too long"
+                reason: "pipeline name too long",
+                sealing: false,
             })
         );
         let headers = vec![
@@ -1246,11 +1665,13 @@ pub(crate) mod tests {
             key: None,
             headers,
             payload: b"",
+            sealed: false,
         };
         assert_eq!(
             encode_record(&[e]).err(),
             Some(EncodeError {
-                reason: "too many headers"
+                reason: "too many headers",
+                sealing: false,
             })
         );
         let reason = "r".repeat(REASON_MAX + 1);
@@ -1296,5 +1717,196 @@ pub(crate) mod tests {
                 .describe()
                 .contains('4')
         );
+    }
+
+    fn sealable(sealed: bool) -> Vec<Entry<'static>> {
+        let run = RunId::from_bytes([4; 16]);
+        vec![
+            Entry::EventAccepted {
+                id: EventId::from_bytes([5; 16]),
+                at_ms: 1,
+                topic: "t",
+                key: Some(b"secret-key"),
+                headers: vec![
+                    Header {
+                        name: "a",
+                        value: b"secret-h0",
+                    },
+                    Header {
+                        name: "b",
+                        value: b"secret-h1",
+                    },
+                ],
+                payload: b"secret-payload",
+                sealed,
+            },
+            Entry::SnapshotBegin { epoch: 3 },
+            Entry::Checkpoint {
+                run,
+                step: 1,
+                token: Token::from_u64(2),
+                seq: 1,
+                state: b"secret-state",
+                sealed,
+            },
+            Entry::SubtaskDone {
+                run,
+                step: 1,
+                token: Token::from_u64(2),
+                name: "s",
+                output: b"secret-sub",
+                sealed,
+            },
+            Entry::StepCompleted {
+                run,
+                step: 1,
+                token: Token::from_u64(2),
+                at_ms: 3,
+                output: b"secret-out",
+                outbox: vec![Outbox {
+                    kind: OutboxKind::Emit,
+                    target: "x",
+                    key: Some(b"secret-okey"),
+                    body: b"secret-body",
+                }],
+                sealed,
+            },
+            Entry::DedupeKept {
+                key: b"secret-dkey",
+                event: EventId::from_bytes([5; 16]),
+                at_ms: 4,
+                runs: vec![run],
+                sealed,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_a_sealed_tag_on_an_entry_that_seals_nothing_is_refused() {
+        let mut record = vec![FORMAT];
+        encode(
+            &Entry::SnapshotBegin { epoch: 1 },
+            &mut record,
+            Sealing::Off,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.reason));
+        record[1] |= SEALED;
+        assert!(decode_all(&record).is_err());
+    }
+
+    #[test]
+    fn test_a_sealed_entry_with_no_key_does_not_encode_or_open() {
+        let mut out = vec![FORMAT];
+        let e = &sealable(true)[0];
+        assert_eq!(
+            encode(e, &mut out, Sealing::Off).err().map(|e| e.reason),
+            Some("a sealed entry with no seal key")
+        );
+        // Envelope-shaped bytes under a sealed tag: never passed on as they are.
+        let mut fake = vec![crate::seal::ENVELOPE_V1, 0, 0, 0, 9];
+        fake.resize(OVERHEAD + 4, 0);
+        let record = encode_record(&[Entry::Checkpoint {
+            run: RunId::from_bytes([1; 16]),
+            step: 0,
+            token: Token::from_u64(1),
+            seq: 1,
+            state: leak_bytes(fake),
+            sealed: true,
+        }])
+        .unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(
+            open_record(&record, None).err(),
+            Some(DecodeError::Sealed(OpenFailure::UnknownKey(9)))
+        );
+    }
+
+    #[test]
+    fn test_a_plaintext_record_opens_as_itself() {
+        let record = encode_record(&sealable(false)).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(matches!(open_record(&record, None), Ok(Cow::Borrowed(_))));
+    }
+
+    #[cfg(feature = "seal")]
+    #[test]
+    fn test_sealed_entries_hide_every_payload_field_and_open_to_the_plaintext() {
+        use crypt_io::Zeroizing;
+        let sealer =
+            Sealer::new(&[(7, Zeroizing::new([9u8; 32]))]).unwrap_or_else(|| unreachable!());
+        let mut record = vec![FORMAT];
+        for e in &sealable(true) {
+            encode(e, &mut record, Sealing::With(&sealer))
+                .unwrap_or_else(|e| panic!("{}", e.reason));
+        }
+        assert!(
+            !record.windows(7).any(|w| w == b"secret-"),
+            "a payload field is in plaintext"
+        );
+        let opened = open_record(&record, Some(&sealer)).unwrap_or_else(|e| panic!("{e:?}"));
+        let plain = encode_record(&sealable(false)).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(&*opened, &plain[..]);
+        // One altered byte in an envelope (the event's dedupe key: format,
+        // tag, id, time, topic, the key's presence and length come first):
+        // it does not open.
+        let at = 1 + 1 + 16 + 1 + 2 + 1 + 1 + 20;
+        record[at] ^= 1;
+        assert!(matches!(
+            open_record(&record, Some(&sealer)),
+            Err(DecodeError::Sealed(OpenFailure::Tampered(7)))
+        ));
+    }
+
+    #[cfg(feature = "seal")]
+    #[test]
+    fn test_a_sealed_field_does_not_open_in_another_place() {
+        use crypt_io::Zeroizing;
+        let sealer =
+            Sealer::new(&[(7, Zeroizing::new([9u8; 32]))]).unwrap_or_else(|| unreachable!());
+        let seal_one = |e: &Entry<'_>| {
+            let mut r = vec![FORMAT];
+            encode(e, &mut r, Sealing::With(&sealer)).unwrap_or_else(|e| panic!("{}", e.reason));
+            r
+        };
+        let entries = sealable(true);
+        // Two headers of one event: swap their sealed values.
+        let r = seal_one(&entries[0]);
+        let Ok(Entry::EventAccepted {
+            id,
+            at_ms,
+            topic,
+            key,
+            headers,
+            payload,
+            ..
+        }) = Decoder::new(&r)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .next()
+            .unwrap_or_else(|| unreachable!())
+        else {
+            unreachable!()
+        };
+        let swapped = vec![
+            Header {
+                name: headers[0].name,
+                value: headers[1].value,
+            },
+            Header {
+                name: headers[1].name,
+                value: headers[0].value,
+            },
+        ];
+        let moved = encode_record(&[Entry::EventAccepted {
+            id,
+            at_ms,
+            topic,
+            key,
+            headers: swapped,
+            payload,
+            sealed: true,
+        }])
+        .unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(matches!(
+            open_record(&moved, Some(&sealer)),
+            Err(DecodeError::Sealed(OpenFailure::Tampered(7)))
+        ));
     }
 }

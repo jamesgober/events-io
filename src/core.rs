@@ -54,6 +54,7 @@ impl Event {
             key,
             headers,
             payload,
+            ..
         } = e
         else {
             return None;
@@ -71,8 +72,8 @@ impl Event {
         })
     }
 
-    /// The entry that records this event.
-    pub(crate) fn entry(&self) -> Entry<'_> {
+    /// The entry that records this event, sealed in the ledger or not.
+    pub(crate) fn entry(&self, sealed: bool) -> Entry<'_> {
         Entry::EventAccepted {
             id: self.id,
             at_ms: self.at_ms,
@@ -80,6 +81,7 @@ impl Event {
             key: self.key.as_deref(),
             headers: self.headers(),
             payload: &self.payload,
+            sealed,
         }
     }
 
@@ -497,9 +499,11 @@ impl Run {
     /// The entries that restate this run, for a snapshot: replaying them on
     /// an empty state rebuilds the run as it is now (except a running step,
     /// which recovery makes ready again in any case).
-    pub(crate) fn restate(&self) -> Vec<Entry<'_>> {
+    /// `sealed` is whether the run's pipeline is sealed now, so a pipeline
+    /// sealed since its runs started has them sealed by the next snapshot.
+    pub(crate) fn restate(&self, sealed: bool) -> Vec<Entry<'_>> {
         let mut out = vec![
-            self.event.entry_without_key(),
+            self.event.entry_without_key(sealed),
             Entry::RunStarted {
                 run: self.id,
                 at_ms: self.started_ms,
@@ -588,6 +592,7 @@ impl Run {
                     token: Token::from_u64(0),
                     seq: *seq,
                     state,
+                    sealed,
                 });
             }
             for (name, output) in &s.subtasks {
@@ -597,6 +602,7 @@ impl Run {
                     token: Token::from_u64(0),
                     name,
                     output,
+                    sealed,
                 });
             }
             if s.state == StepState::Skipped {
@@ -623,6 +629,7 @@ impl Run {
                         body: if o.done { &[] } else { &o.body },
                     })
                     .collect(),
+                sealed,
             });
             for (k, o) in s.outbox.iter().enumerate() {
                 if o.done {
@@ -668,8 +675,8 @@ impl Run {
 impl Event {
     /// The event's entry without its dedupe key: a restated run must not
     /// re-register a key (keys are restated on their own, with their runs).
-    fn entry_without_key(&self) -> Entry<'_> {
-        let mut e = self.entry();
+    fn entry_without_key(&self, sealed: bool) -> Entry<'_> {
+        let mut e = self.entry(sealed);
         if let Entry::EventAccepted { key, .. } = &mut e {
             *key = None;
         }
@@ -1171,6 +1178,15 @@ impl Registry {
         self.pipelines.get(name).and_then(|v| v.last())
     }
 
+    /// The pipelines whose latest version is sealed (D-062).
+    pub(crate) fn sealed_names(&self) -> std::collections::HashSet<Arc<str>> {
+        self.pipelines
+            .iter()
+            .filter(|(_, v)| v.last().is_some_and(|v| v.spec.sealed))
+            .map(|(n, _)| Arc::clone(n))
+            .collect()
+    }
+
     pub(crate) fn get(&self, name: &str, version: u32) -> Option<Arc<Spec>> {
         self.pipelines
             .get(name)?
@@ -1318,6 +1334,7 @@ mod tests {
             at_ms: 9,
             output: b"out",
             outbox,
+            sealed: false,
         }
     }
 
@@ -1516,7 +1533,7 @@ mod tests {
 
     fn replay_restatement(run: &Run, sp: &Arc<Spec>) -> Shard {
         let mut back = Shard::default();
-        let entries = run.restate();
+        let entries = run.restate(false);
         let mut last: Option<Arc<Event>> = None;
         for e in &entries {
             match e {
@@ -1680,7 +1697,7 @@ mod tests {
     #[test]
     fn test_event_round_trips_through_its_entry() {
         let e = event();
-        let back = Event::from_entry(&e.entry()).unwrap_or_else(|| unreachable!());
+        let back = Event::from_entry(&e.entry(false)).unwrap_or_else(|| unreachable!());
         assert_eq!(back.id, e.id);
         assert_eq!(&*back.payload, &*e.payload);
         assert_eq!(back.header("h"), Some(&b"v"[..]));

@@ -706,6 +706,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
                     match p.key.as_str() {
                         "on" => t.triggers = strings(p)?,
                         "compensate_on_cancel" => t.on_cancel = boolean(p)?,
+                        "sealed" => t.sealed = boolean(p)?,
                         "cron" => t.cron = Some(cron(p)?),
                         "catch_up" => {
                             t.catch_up = match string(p)? {
@@ -752,6 +753,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
         p.compensate_on_cancel = t.on_cancel;
         p.cron = t.cron;
         p.catch_up = t.catch_up;
+        p.sealed = t.sealed;
     }
     for (at, step) in steps {
         pipelines[at].steps.push(step);
@@ -767,6 +769,7 @@ struct Table {
     on_cancel: bool,
     cron: Option<String>,
     catch_up: CatchUp,
+    sealed: bool,
 }
 
 /// One `[[pipeline.NAME.step]]`.
@@ -1121,6 +1124,7 @@ mod tests {
 on = "listing.published"
 timeout = "10m"
 compensate_on_cancel = true
+sealed = true
 
 [[pipeline.listing_published.step]]
 name = "thumbnails"
@@ -1145,6 +1149,7 @@ max_replacements = 2
             .on("listing.published")
             .policy(Policy::new().timeout(Duration::from_secs(600)))
             .compensate_on_cancel(true)
+            .sealed(true)
             .step(
                 Step::new("thumbnails")
                     .run("media.thumbnails")
