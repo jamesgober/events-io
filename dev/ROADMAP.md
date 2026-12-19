@@ -58,13 +58,13 @@ Exit: the file parser and cron fuzzed clean; saga and cancel suites pass the cra
 
 ## v0.5.0 - Built-in steps and effects (feature complete, single node)
 Exit: each built-in step passes its integration suite and the crash suite; C-2 holds for DB write and HTTP with key-honouring targets; email behaviour per policy proven by crash tests.
-- [ ] Email step on smtp-net, `Email` value codec (fuzzed), `possibly_delivered` handling, `Message-ID` derived from the idempotency key (PLAN D-011).
-- [ ] Notify step, `Notifier` trait, in-process notify to a topic.
-- [ ] DB write step, `Database` trait, reference in-memory database.
-- [ ] HTTP step on http-net and tls-net; status classification; SSRF deny list.
-- [ ] Effect policies `at_least_once` and `at_most_once`; `EffectUnknown` dead letters.
-- [ ] Sealing at rest with crypt-io; key ids and rotation.
-- [ ] Per-tenant in-flight quotas.
+- [x] Email step on smtp-net, `Email` value codec (fuzzed), `possibly_delivered` handling, `Message-ID` derived from the idempotency key (PLAN D-011; keyed under the wire key, D-058).
+- [x] Notify step, `Notifier` trait, in-process notify to a topic.
+- [x] DB write step, `Database` trait, reference in-memory database.
+- [x] HTTP step on http-net and tls-net; status classification; SSRF deny list (the destination check and security events, D-059 to D-061).
+- [x] Effect policies `at_least_once` and `at_most_once`; `EffectUnknown` dead letters.
+- [x] Sealing at rest with crypt-io; key ids and rotation.
+- [x] Per-tenant in-flight quotas (D-065).
 
 ## v0.6.0 - Remote mode
 Exit: remote suites pass with worker processes killed, frozen and partitioned; attack tests pass; wire decoder fuzzed clean.

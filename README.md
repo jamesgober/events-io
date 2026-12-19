@@ -32,7 +32,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: pipeline files and sagas (<code>0.4.1</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters) and the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), with pipeline files, conditions, sagas with compensation, cancel, durable delays and cron triggers. The built-in steps (email, notify, database write, HTTP) come in <code>0.5.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: built-in steps (<code>0.5.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays and cron triggers, with effect policies, the built-in steps (database write, notify, email, HTTP with a destination check), sealing at rest and per-tenant quotas. Remote workers and services come in <code>0.6.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -119,7 +119,15 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 <br>
 
-## What ships in 0.4.0
+## What ships in 0.5.0
+
+- **Effect policies:** `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before it runs. A step whose result was never recorded is not run again: its run goes to the dead-letter queue as `EffectUnknown` for an operator to settle.
+- **Built-in steps:** `Step::db_write` (through the application's `Database`), `Step::notify` (to a `Notifier`, or as an event on a topic, exactly once), `Step::email` (feature `email`, on smtp-net) and `Step::http` (feature `http`, on http-net). Each sends the step's idempotency key, or a keyed hash of it for outside systems, so a retry is safe on a target that honours it.
+- **The destination check:** an HTTP step's host is resolved once and checked before anything is sent: ports 80 and 443, no loopback, private, link-local or other special ranges, including IPv6 forms that carry such an address. A refusal is a security event on the application's sink and the monitor.
+- **Sealing at rest** (feature `seal`): `Pipeline::sealed(true)` encrypts the pipeline's data in the ledger with AES-256-GCM-SIV from crypt-io; keys rotate through a compaction.
+- **Per-tenant quotas:** `Builder::tenant_quota(n)` caps the runs each tenant (the `tenant` header) has in flight.
+
+## What shipped in 0.4.0
 
 - **Pipeline files:** `Engine::load(path)` and `Engine::load_str(text)` read a strict subset of TOML into the same pipelines the builder makes. Every error names its line and column, and a file with one mistake defines nothing. The format is in [`docs/PIPELINE-FILES.md`](./docs/PIPELINE-FILES.md).
 - **Conditions:** `Step::when` with a test on an event header or an earlier step's output, or a named predicate. A false condition skips the step, and the steps after it run as if it had completed.
@@ -152,7 +160,7 @@ The foundation from 0.1.0 is unchanged: the ids (`RunId`, `EventId`, `Token`, `I
 
 - **A pub/sub bus:** in-process callbacks are `mod-events`; a topic bus is `event-distro`. events-io routes events to pipelines, durably.
 - **A worker pool library:** generic job dispatch with a self-sizing controller is `task-io`. events-io ships a small fixed local runner and will run on task-io once it is published.
-- **Exactly-once effects on targets that cannot honour a key:** every step completion is recorded once, and every step gets an idempotency key that stays the same across retries and restarts. A step that crashes after its effect and before its completion is recorded runs again; the target must use the key to apply it once.
+- **Exactly-once effects on targets that cannot honour a key:** every step completion is recorded once, and every step gets an idempotency key that stays the same across retries and restarts. A step that crashes after its effect and before its completion is recorded runs again, and the target must use the key to apply it once; or, with `Effect::AtMostOnce`, it is never run again and an operator settles it.
 - **A storage engine:** the ledger is `wal-db`.
 - **A scripting engine:** step logic is Rust code or another service. Pipeline files describe structure and policy, never code.
 
@@ -161,7 +169,7 @@ The foundation from 0.1.0 is unchanged: the ids (`RunId`, `EventId`, `Token`, `I
 
 ## Contributing
 
-See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for engineering standards and the definition of done. Before a PR: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`, and the crash suite (`RUSTFLAGS="--cfg outage" cargo test --features email,http --lib crash`) must be clean.
+See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for engineering standards and the definition of done. Before a PR: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`, and the crash suite (`RUSTFLAGS="--cfg outage" cargo test --features email,http,seal --lib crash`) must be clean.
 
 <br>
 
