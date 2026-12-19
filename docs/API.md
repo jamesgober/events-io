@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`) | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -331,6 +331,24 @@ let emitted = engine
 
 A repeat with the same key inside the dedupe window (default 24 h) returns the first emit's runs with `duplicate: true` and starts nothing.
 
+### Per-tenant quotas
+
+Delivered in 0.5.0 (T-13). `max_in_flight` bounds the runs of the whole engine; a tenant quota bounds each tenant's, so one tenant cannot take every place.
+
+```rust
+let engine = Engine::builder()
+    .tenant_quota(1_000)                     // every tenant
+    .tenant_quota_for("acme", 10_000)        // one tenant
+    .tenant_quota_for(NO_TENANT, 100)        // events without a tenant header
+    .build()?;
+```
+
+- The tenant is the event's `tenant` header (the name is case-sensitive, as every header is). An event without one, or with an empty one, counts against the bucket `NO_TENANT` names, whose limit is the default unless it has its own (D-065).
+- The check runs with `max_in_flight`, before anything is written: an emit that would start more runs than its tenant has left fails with `EmitError::TenantBusy { tenant, limit }` and records nothing. A run's place is given back when it completes, is compensated, is cancelled or goes to the dead-letter queue.
+- Runs no emit asked for are counted under their own event's tenant but never refused: follow-ups (whose events carry no headers, so they count as `NO_TENANT`), cron ticks and dead-letter replays.
+- With quotas on, a `tenant` header over 128 bytes is refused (`EmitError::InvalidHeader`). The counts are kept in a map with one entry per tenant with runs in flight, rebuilt from the live runs when the engine opens.
+- B-15 (pinned to four cores, five runs, medians with ranges): an emit of a one-step run with a `tenant` header, in memory, inline, costs 1.72 us without a quota (1.66 to 1.74) and 1.76 us with one (1.70 to 1.80); running it costs 1.20 us (1.18 to 1.24) and 1.23 us (1.21 to 1.25). The ranges overlap; the median difference is about 40 ns an emit.
+
 ---
 
 ## `Builder`
@@ -352,6 +370,7 @@ let engine = Engine::builder()
 | `inline()` | off: run steps on the caller's thread in `run_until_idle` | 0.2.0 |
 | `policy(Policy)` | the defaults below | 0.2.0 |
 | `max_in_flight(n)` | 100,000 runs | 0.2.0 |
+| `tenant_quota(n)`, `tenant_quota_for(name, n)` | no limit per tenant | 0.5.0 |
 | `dedupe_window(d)` | 24 h | 0.2.0 |
 | `retention(d)` | 7 days: how long a completed run stays in the history | 0.3.0 |
 | `history(n)` | 10,000 completed runs kept for `Monitor::run` | 0.3.0 |
@@ -893,6 +912,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 |---|---|
 | `DefineError` | adds `NotConfigured { step, needs }` (a built-in step whose seam the engine was built without), `InvalidHttp { step, reason }`, `Sealing { pipeline, reason }` (a sealed pipeline with no seal key, or a sealed pipeline redefined unsealed without `Engine::unseal`) |
 | `OpenError` | adds `InvalidConfig { what, reason }`, `UnknownSealKey { id }` |
+| `EmitError` | adds `TenantBusy { tenant, limit }` (the tenant's quota is reached; retry later or raise it) |
 
 ### Planned
 

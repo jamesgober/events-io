@@ -42,6 +42,10 @@
 //! finish delivered at least one request, and every request of a run
 //! carries the one `Idempotency-Key` derived from its key.
 //!
+//! Every emit names one of three tenants (or none) by its payload, under a
+//! tenant quota too large to refuse anything: the tenant counts must equal
+//! a replay's, and the live runs' tenants.
+//!
 //! With feature `seal`, the "dag" and "saga" pipelines are sealed (their
 //! checkpoints, sub-task outputs, step outputs and follow-ups), so every
 //! recovery at every prefix also opens what was sealed, and must match.
@@ -414,6 +418,8 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         .inline()
         .ledger_store(store.clone())
         .history(64)
+        // Large enough never to refuse: the reference does not model it.
+        .tenant_quota(1_000_000)
         .policy(
             Policy::new()
                 .retries(Retry::attempts(2).backoff(Duration::ZERO, Duration::ZERO))
@@ -657,6 +663,8 @@ struct Summary {
     runs: BTreeMap<RunId, String>,
     keys: BTreeMap<Vec<u8>, String>,
     crons: Vec<(String, u64)>,
+    /// In-flight runs per tenant, as the engine counts them.
+    tenants: Vec<(Vec<u8>, usize)>,
 }
 
 fn summary(engine: &Engine) -> Summary {
@@ -723,7 +731,34 @@ fn summary(engine: &Engine) -> Summary {
         .iter()
         .map(|(n, slot)| (n.to_string(), slot.cursor))
         .collect();
-    Summary { runs, keys, crons }
+    let tenants = inner
+        .quotas
+        .as_ref()
+        .map(|q| {
+            q.counts()
+                .into_iter()
+                .map(|(k, v)| (k.to_vec(), v))
+                .collect()
+        })
+        .unwrap_or_default();
+    Summary {
+        runs,
+        keys,
+        crons,
+        tenants,
+    }
+}
+
+/// In-flight runs per tenant, counted from the live runs themselves.
+fn tenants_of_live_runs(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
+    let mut by: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for sh in engine.inner().shards.iter() {
+        let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
+        for r in sh.live.values() {
+            *by.entry(r.event.tenant().to_vec()).or_default() += 1;
+        }
+    }
+    by.into_iter().collect()
 }
 
 fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseError> {
@@ -732,6 +767,11 @@ fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseErr
     let back = summary(&copy);
     drop(copy);
     prop_assert_eq!(&live, &back, "recovered state differs from the live state");
+    prop_assert_eq!(
+        &live.tenants,
+        &tenants_of_live_runs(engine),
+        "tenant counts drifted from the live runs"
+    );
     let (l, d) = engine.inner().counts();
     let count = |what: &str| live.runs.values().filter(|s| s.contains(what)).count();
     prop_assert_eq!(
@@ -869,6 +909,12 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 let mut b = engine.emit_with(topic, payload);
                 if let Some(k) = &k {
                     b = b.key(k);
+                }
+                // A tenant, or none, chosen by the payload.
+                let tenant = payload.first().map_or(3, |p| p % 4);
+                let name = [b'a' + tenant];
+                if tenant < 3 {
+                    b = b.header("tenant", &name);
                 }
                 let em = b.send().map_err(|e| fail(e.to_string()))?;
                 match key.and_then(|k| keys.get(&k)) {

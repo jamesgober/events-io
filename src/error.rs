@@ -590,6 +590,16 @@ pub enum EmitError {
         /// The limit.
         limit: usize,
     },
+    /// The event's tenant has as many runs in flight as its quota allows
+    /// (`Builder::tenant_quota`). Retry later, or raise the quota. Nothing
+    /// was recorded.
+    TenantBusy {
+        /// The tenant: the `tenant` header, or empty for events without
+        /// one.
+        tenant: String,
+        /// Its limit.
+        limit: usize,
+    },
     /// The engine is shutting down.
     ShuttingDown,
     /// The event could not be recorded.
@@ -615,6 +625,14 @@ impl fmt::Display for EmitError {
             Self::Busy { limit } => write!(
                 f,
                 "{limit} runs are in flight; retry later or raise `max_in_flight`"
+            ),
+            Self::TenantBusy { tenant, limit } if tenant.is_empty() => write!(
+                f,
+                "events without a tenant header have {limit} runs in flight; retry later or raise their quota"
+            ),
+            Self::TenantBusy { tenant, limit } => write!(
+                f,
+                "tenant {tenant:?} has {limit} runs in flight; retry later or raise its quota"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the event could not be recorded: {e}"),

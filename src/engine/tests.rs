@@ -3367,3 +3367,233 @@ mod seal {
         Ok(())
     }
 }
+
+/// Per-tenant quotas (D-065).
+mod quota {
+    use super::*;
+
+    fn counts(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
+        engine
+            .inner()
+            .quotas
+            .as_ref()
+            .map(|q| {
+                q.counts()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_vec(), v))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn send(engine: &Engine, tenant: Option<&[u8]>) -> Result<Emitted, EmitError> {
+        let e = engine.emit_with("job.queued", b"");
+        match tenant {
+            Some(t) => e.header("tenant", t).send(),
+            None => e.send(),
+        }
+    }
+
+    #[test]
+    fn test_each_tenant_has_its_own_limit_and_a_finished_run_frees_its_place() -> R {
+        let engine = Engine::builder()
+            .inline()
+            .tenant_quota(2)
+            .tenant_quota_for("big", 3)
+            .build()?;
+        engine.on("job.queued", |_ctx| Ok(()))?;
+        send(&engine, Some(b"acme"))?;
+        send(&engine, Some(b"acme"))?;
+        match send(&engine, Some(b"acme")) {
+            Err(EmitError::TenantBusy { tenant, limit }) => {
+                assert_eq!((tenant.as_str(), limit), ("acme", 2));
+            }
+            other => panic!("expected TenantBusy, got {:?}", other.map(|e| e.runs)),
+        }
+        // Other tenants are not held back by acme.
+        for _ in 0..3 {
+            send(&engine, Some(b"big"))?;
+        }
+        assert!(send(&engine, Some(b"big")).is_err());
+        send(&engine, Some(b"small"))?;
+        assert_eq!(
+            counts(&engine),
+            vec![
+                (b"acme".to_vec(), 2),
+                (b"big".to_vec(), 3),
+                (b"small".to_vec(), 1)
+            ]
+        );
+        engine.run_until_idle()?;
+        // Every run finished: the map is empty again.
+        assert!(counts(&engine).is_empty());
+        send(&engine, Some(b"acme"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_events_without_a_tenant_share_the_default_bucket() -> R {
+        let engine = Engine::builder()
+            .inline()
+            .tenant_quota(5)
+            .tenant_quota_for(NO_TENANT, 2)
+            .build()?;
+        engine.on("job.queued", |_ctx| Ok(()))?;
+        send(&engine, None)?;
+        // An empty tenant header is the same bucket.
+        send(&engine, Some(b""))?;
+        match send(&engine, None) {
+            Err(EmitError::TenantBusy { tenant, limit }) => {
+                assert_eq!((tenant.as_str(), limit), ("", 2));
+            }
+            other => panic!("expected TenantBusy, got {:?}", other.map(|e| e.runs)),
+        }
+        let err = send(&engine, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("without a tenant header"), "{err}");
+        send(&engine, Some(b"acme"))?;
+        assert_eq!(
+            counts(&engine),
+            vec![(Vec::new(), 2), (b"acme".to_vec(), 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_refused_emit_records_nothing_and_holds_no_place() -> R {
+        let engine = Engine::builder().inline().tenant_quota(1).build()?;
+        engine.on("job.queued", |_ctx| Ok(()))?;
+        send(&engine, Some(b"a"))?;
+        let keyed = || {
+            engine
+                .emit_with("job.queued", b"")
+                .header("tenant", b"a")
+                .key(b"k")
+                .send()
+        };
+        assert!(matches!(keyed(), Err(EmitError::TenantBusy { .. })));
+        assert_eq!(engine.inner().counts().0, 1);
+        engine.run_until_idle()?;
+        // Had the refused emit been recorded, its key would answer now.
+        let again = keyed()?;
+        assert!(!again.duplicate);
+        assert_eq!(again.runs.len(), 1);
+        // The in-flight limit is checked first and gives its place back
+        // when the tenant's check fails.
+        let tight = Engine::builder()
+            .inline()
+            .max_in_flight(1)
+            .tenant_quota(5)
+            .build()?;
+        tight.on("job.queued", |_ctx| Ok(()))?;
+        send(&tight, Some(b"a"))?;
+        assert!(matches!(
+            send(&tight, Some(b"b")),
+            Err(EmitError::Busy { .. })
+        ));
+        assert_eq!(counts(&tight), vec![(b"a".to_vec(), 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_tenant_over_128_bytes_is_refused_when_quotas_are_on() -> R {
+        let long = [b'x'; 129];
+        let engine = Engine::builder().inline().tenant_quota(1).build()?;
+        engine.on("job.queued", |_ctx| Ok(()))?;
+        assert!(matches!(
+            send(&engine, Some(&long)),
+            Err(EmitError::InvalidHeader { .. })
+        ));
+        let free = inline()?;
+        free.on("job.queued", |_ctx| Ok(()))?;
+        send(&free, Some(&long))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_bad_quota_settings_are_refused() {
+        let long = "x".repeat(129);
+        for b in [
+            Engine::builder().tenant_quota_for(&long, 1),
+            Engine::builder()
+                .tenant_quota_for("a", 1)
+                .tenant_quota_for("a", 2),
+        ] {
+            assert!(matches!(
+                b.inline().build(),
+                Err(OpenError::InvalidConfig { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn test_follow_ups_and_replays_are_counted_but_never_refused() -> R {
+        let engine = Engine::builder().inline().tenant_quota(1).build()?;
+        engine.handler("fan", |ctx| {
+            ctx.emit("job.next", b"")?;
+            ctx.emit("job.next", b"")?;
+            Ok(())
+        })?;
+        engine.pipeline(Pipeline::new("fan").on("job.queued").step(Step::new("fan")))?;
+        engine.handler("wait", |_ctx| {
+            Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+        })?;
+        engine.pipeline(Pipeline::new("next").on("job.next").step(Step::new("wait")))?;
+        engine.on("job.bad", |_ctx| Err(StepError::permanent("no")))?;
+        send(&engine, None)?;
+        engine.run_until_idle()?;
+        // Two follow-up runs in the no-tenant bucket, over its limit of 1.
+        assert_eq!(counts(&engine), vec![(Vec::new(), 2)]);
+        assert!(send(&engine, None).is_err());
+        // A dead-lettered run holds no place; replaying it takes one back.
+        let bad = engine
+            .emit_with("job.bad", b"")
+            .header("tenant", b"t")
+            .send()?
+            .runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(counts(&engine), vec![(Vec::new(), 2)]);
+        send(&engine, Some(b"t"))?;
+        engine.dead_letters().replay(bad)?;
+        assert_eq!(counts(&engine), vec![(Vec::new(), 2), (b"t".to_vec(), 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_counts_are_rebuilt_on_replay_and_after_compaction() -> R {
+        let dir = TempDir::new("quota-replay");
+        let open = || {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .tenant_quota(2)
+                .build()
+        };
+        {
+            let engine = open()?;
+            engine.handler("wait", |_ctx| {
+                Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+            })?;
+            engine.pipeline(Pipeline::new("q").on("job.queued").step(Step::new("wait")))?;
+            send(&engine, Some(b"a"))?;
+            send(&engine, Some(b"a"))?;
+            send(&engine, None)?;
+            engine.run_until_idle()?;
+            engine.inner().compact()?;
+            send(&engine, Some(b"b"))?;
+            engine.shutdown(Duration::from_secs(1))?;
+        }
+        let engine = open()?;
+        assert_eq!(
+            counts(&engine),
+            vec![(Vec::new(), 1), (b"a".to_vec(), 2), (b"b".to_vec(), 1)]
+        );
+        assert!(matches!(
+            send(&engine, Some(b"a")),
+            Err(EmitError::TenantBusy { .. })
+        ));
+        Ok(())
+    }
+}

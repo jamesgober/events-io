@@ -13,6 +13,7 @@ mod ctx;
 mod lease;
 mod monitor;
 mod queue;
+mod quota;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -40,6 +41,9 @@ pub use monitor::{
 };
 use monitor::{Monitoring, WorkerSlot};
 use queue::{Queue, Timers};
+pub use quota::NO_TENANT;
+pub(crate) use quota::TENANT_HEADER;
+use quota::{Quotas, TENANT_MAX};
 use wal_db::WalStore;
 
 use crate::{
@@ -295,6 +299,10 @@ pub struct Builder {
     workers: Option<usize>,
     inline: bool,
     max_in_flight: usize,
+    /// The default per-tenant limit, and the tenants with limits of their
+    /// own (D-065).
+    tenant_quota: Option<usize>,
+    tenant_quotas: Vec<(String, usize)>,
     dedupe_window: Duration,
     compact_after: u64,
     policy: Policy,
@@ -347,6 +355,8 @@ impl Default for Builder {
             workers: None,
             inline: false,
             max_in_flight: 100_000,
+            tenant_quota: None,
+            tenant_quotas: Vec::new(),
             dedupe_window: Duration::from_secs(24 * 3600),
             compact_after: 256 * 1024 * 1024,
             ledger: LedgerConfig::default(),
@@ -462,6 +472,61 @@ impl Builder {
     #[must_use]
     pub fn max_in_flight(mut self, n: usize) -> Self {
         self.max_in_flight = n.max(1);
+        self
+    }
+
+    /// The most runs one tenant may have in flight (no limit by default).
+    /// The tenant is the event's `tenant` header; events without one share
+    /// the bucket [`NO_TENANT`](crate::NO_TENANT). An emit that would pass
+    /// its tenant's limit fails with
+    /// [`EmitError::TenantBusy`](crate::EmitError::TenantBusy), checked with
+    /// `max_in_flight` before anything is written. Runs no emit asked for
+    /// (follow-ups, cron ticks, dead-letter replays) count under their own
+    /// event's tenant but are never refused. A limit below 1 is 1.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let engine = events_io::Engine::builder().inline().tenant_quota(2).build()?;
+    /// engine.on("job.queued", |_ctx| Ok(()))?;
+    /// for _ in 0..2 {
+    ///     engine.emit_with("job.queued", b"").header("tenant", b"acme").send()?;
+    /// }
+    /// let third = engine.emit_with("job.queued", b"").header("tenant", b"acme").send();
+    /// assert!(matches!(third, Err(events_io::EmitError::TenantBusy { .. })));
+    /// engine.run_until_idle()?;
+    /// engine.emit_with("job.queued", b"").header("tenant", b"acme").send()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn tenant_quota(mut self, n: usize) -> Self {
+        self.tenant_quota = Some(n.max(1));
+        self
+    }
+
+    /// A limit of its own for one tenant, over
+    /// [`tenant_quota`](Self::tenant_quota) (which need not be set: other
+    /// tenants then have no limit). `name` is the `tenant` header's value,
+    /// at most 128 bytes, or [`NO_TENANT`](crate::NO_TENANT) for events
+    /// without one. A limit below 1 is 1.
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails with [`OpenError::InvalidConfig`] for a
+    /// name over 128 bytes or one given twice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder()
+    ///     .tenant_quota(1_000)
+    ///     .tenant_quota_for("acme", 10_000)
+    ///     .tenant_quota_for(events_io::NO_TENANT, 100);
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn tenant_quota_for(mut self, name: &str, n: usize) -> Self {
+        self.tenant_quotas.push((name.to_owned(), n.max(1)));
         self
     }
 
@@ -960,6 +1025,8 @@ pub(crate) struct Inner {
     epoch: Instant,
     /// The seal keys, when any are configured (D-062).
     sealer: Option<Arc<crate::seal::Sealer>>,
+    /// Per-tenant limits and counts, when any limit is set (D-065).
+    quotas: Option<Quotas>,
     /// The pipelines whose latest version is sealed. A leaf lock: nothing
     /// else is locked while it is held.
     sealed: Mutex<std::collections::HashSet<Arc<str>>>,
@@ -1758,6 +1825,21 @@ impl Inner {
             }
             replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
         };
+        let mut names: Vec<&str> = b.tenant_quotas.iter().map(|(n, _)| n.as_str()).collect();
+        if let Some(long) = names.iter().find(|n| n.len() > TENANT_MAX) {
+            return Err(OpenError::InvalidConfig {
+                what: "tenant quota",
+                reason: format!("tenant name {long:?} is over {TENANT_MAX} bytes"),
+            });
+        }
+        names.sort_unstable();
+        if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+            return Err(OpenError::InvalidConfig {
+                what: "tenant quota",
+                reason: format!("tenant {:?} is given two limits", w[0]),
+            });
+        }
+        let quotas = Quotas::new(b.tenant_quota, &b.tenant_quotas);
         let cfg = b.ledger;
         #[cfg(feature = "seal")]
         let sealer = {
@@ -1807,6 +1889,12 @@ impl Inner {
             s.after_recovery();
             s.trim_history(now_ms());
         }
+        // Tenant counts are rebuilt from the live runs.
+        if let Some(q) = &quotas {
+            for r in shards.iter().flat_map(|s| s.live.values()) {
+                q.add(r.event.tenant(), 1);
+            }
+        }
         dedupe.prune(now_ms());
         let live = shards.iter().map(|s| s.live.len()).sum();
         let dead = shards.iter().map(|s| s.dead.len()).sum();
@@ -1842,6 +1930,7 @@ impl Inner {
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
+            quotas,
             any_sealed: AtomicBool::new(!sealed.is_empty()),
             sealed: Mutex::new(sealed),
             sealer,
@@ -1943,6 +2032,11 @@ impl Inner {
         }
         add(&self.live, d.live);
         add(&self.dead, d.dead);
+        if d.live != 0
+            && let (Some(q), Some(e)) = (&self.quotas, &d.event)
+        {
+            q.add(e.tenant(), d.live);
+        }
     }
 
     /// Reserves room for `n` new runs under the in-flight limit.
@@ -2217,12 +2311,43 @@ impl Inner {
             .iter()
             .filter_map(|n| reg.latest(n).map(|v| (v.version, Arc::clone(&v.spec))))
             .collect();
+        // The tenant's place, checked with the in-flight limit (D-065).
+        let tenant: &[u8] = a
+            .headers
+            .iter()
+            .find(|h| h.name == TENANT_HEADER)
+            .map_or(&[][..], |h| h.value);
+        let quota = self
+            .quotas
+            .as_ref()
+            .filter(|_| a.capacity && !specs.is_empty());
+        if quota.is_some() && tenant.len() > TENANT_MAX {
+            return Err(EmitError::InvalidHeader {
+                reason: "the tenant header is over 128 bytes",
+            });
+        }
         if a.capacity && !specs.is_empty() && !self.reserve(specs.len()) {
             return Err(EmitError::Busy {
                 limit: self.max_in_flight,
             });
         }
+        if let Some(q) = quota
+            && let Err(limit) = q.reserve(tenant, specs.len())
+        {
+            self.unreserve(specs.len());
+            return Err(EmitError::TenantBusy {
+                tenant: String::from_utf8_lossy(tenant).into_owned(),
+                limit,
+            });
+        }
         let reserved = if a.capacity { specs.len() } else { 0 };
+        // Gives back both places when nothing is recorded.
+        let release = || {
+            self.unreserve(reserved);
+            if let Some(q) = quota {
+                q.add(tenant, -i64::try_from(specs.len()).unwrap_or(i64::MAX));
+            }
+        };
         let event_id = self.ids.event();
         let runs: Vec<RunId> = specs.iter().map(|_| self.ids.run()).collect();
 
@@ -2275,7 +2400,7 @@ impl Inner {
                 .is_some_and(|o| !o.done);
             if !pending {
                 // Already sent (by another thread, or before a restart).
-                self.unreserve(reserved);
+                release();
                 return Ok(Emitted {
                     event: event_id,
                     runs: Vec::new(),
@@ -2302,7 +2427,7 @@ impl Inner {
         let ticket = match self.ledger.submit(&entries) {
             Ok(t) => t,
             Err(e) => {
-                self.unreserve(reserved);
+                release();
                 return Err(EmitError::Ledger(e));
             }
         };
@@ -3518,10 +3643,15 @@ impl Inner {
                 }
             };
             let d = sh.apply(&entry);
-            // The live slot was reserved above.
+            // The live slot was reserved above; the tenant's place was not
+            // (a replay is counted, never refused).
+            if let (Some(q), Some(e)) = (&self.quotas, &d.event) {
+                q.add(e.tenant(), d.live);
+            }
             self.count(Delta {
                 live: 0,
                 dead: d.dead,
+                event: None,
             });
             let ready: Vec<u16> = sh
                 .live
