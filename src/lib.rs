@@ -38,6 +38,7 @@ mod error;
 mod id;
 mod ledger;
 mod pipeline;
+mod seal;
 mod steps;
 mod topic;
 
@@ -58,6 +59,8 @@ pub use pipeline::{
     CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
+#[cfg(feature = "seal")]
+pub use seal::SEAL_KEY_LEN;
 #[cfg(any(feature = "email", feature = "http"))]
 pub use steps::wire::WIRE_KEY_LEN;
 pub use steps::{
@@ -128,6 +131,14 @@ pub mod fuzzing {
     #[cfg(feature = "http")]
     pub fn http_response(data: &[u8]) -> Result<(), String> {
         crate::steps::http_send::fuzz_response(data)
+    }
+
+    /// Opens `data` as sealed bytes and as a ledger record with seal keys:
+    /// never panics, an opened record holds nothing sealed, and sealed bytes
+    /// open only in their own place.
+    #[cfg(feature = "seal")]
+    pub fn sealed_envelope(data: &[u8]) -> Result<(), String> {
+        crate::seal::fuzz_check(data)
     }
 
     /// Parses `data` as a cron expression: never panics, and each tick a

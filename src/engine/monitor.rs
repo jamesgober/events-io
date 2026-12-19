@@ -850,6 +850,7 @@ impl Inner {
                 token: task.token,
                 seq,
                 state,
+                sealed: self.sealed_now(&task.spec.name),
             };
             let ticket =
                 self.ledger
@@ -934,6 +935,7 @@ impl Inner {
                 token: task.token,
                 name,
                 output: &output,
+                sealed: self.sealed_now(&task.spec.name),
             };
             let ticket =
                 self.ledger

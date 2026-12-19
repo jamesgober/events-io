@@ -26,6 +26,8 @@ pub(crate) enum Entry<'a> {
         key: Option<&'a [u8]>,
         headers: Vec<Header<'a>>,
         payload: &'a [u8],
+        /// Whether its payload bytes are sealed in the ledger (D-062).
+        sealed: bool,
     },
     /// A run started.
     RunStarted {
@@ -55,6 +57,8 @@ pub(crate) enum Entry<'a> {
         token: Token,
         seq: u64,
         state: &'a [u8],
+        /// Whether its payload bytes are sealed in the ledger (D-062).
+        sealed: bool,
     },
     /// A named sub-task finished; its output is kept for later attempts.
     SubtaskDone {
@@ -63,6 +67,8 @@ pub(crate) enum Entry<'a> {
         token: Token,
         name: &'a str,
         output: &'a [u8],
+        /// Whether its payload bytes are sealed in the ledger (D-062).
+        sealed: bool,
     },
     /// A step completed, with its output and the follow-ups it asked for.
     StepCompleted {
@@ -72,6 +78,8 @@ pub(crate) enum Entry<'a> {
         at_ms: u64,
         output: &'a [u8],
         outbox: Vec<Outbox<'a>>,
+        /// Whether its payload bytes are sealed in the ledger (D-062).
+        sealed: bool,
     },
     /// A step failed: `retry_at_ms` is when it runs again, `None` for a
     /// permanent failure.
@@ -134,6 +142,8 @@ pub(crate) enum Entry<'a> {
         event: EventId,
         at_ms: u64,
         runs: Vec<RunId>,
+        /// Whether its payload bytes are sealed in the ledger (D-062).
+        sealed: bool,
     },
 }
 

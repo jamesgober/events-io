@@ -1540,3 +1540,220 @@ mod http {
         }
     }
 }
+
+/// Sealed pipelines through power cuts (D-062): on every crash state no
+/// sealed byte is in plaintext in any file of the ledger, and recovery with
+/// the key opens everything and finishes every acknowledged run, its data
+/// intact.
+#[cfg(feature = "seal")]
+mod seal {
+    use std::{path::Path, time::Duration};
+
+    use outage::{Acks, Budget, Outage, fs};
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        Engine, OpenError, Policy, RunId, RunStatus,
+        pipeline::{Pipeline, Retry, Step},
+    };
+
+    const KEY: [u8; crate::SEAL_KEY_LEN] = [8; crate::SEAL_KEY_LEN];
+    const PAYLOAD: &[u8] = b"MARK-PAYLOAD-c41e";
+    const KEYED: &[u8] = b"MARK-KEY-c41e";
+    const HEADER: &[u8] = b"MARK-HEADER-c41e";
+    const OUTPUT: &[u8] = b"MARK-OUTPUT-c41e";
+    const EMITTED: &[u8] = b"MARK-EMIT-c41e";
+    const CHECKPOINT: &[u8] = b"MARK-CHECKPOINT-c41e";
+    const SUBTASK: &[u8] = b"MARK-SUBTASK-c41e";
+    const MARKS: [&[u8]; 7] = [PAYLOAD, KEYED, HEADER, OUTPUT, EMITTED, CHECKPOINT, SUBTASK];
+
+    fn open(dir: &Path, key: bool) -> Result<Engine, OpenError> {
+        let mut b = Engine::builder()
+            .inline()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .policy(
+                Policy::new().retries(Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO)),
+            );
+        if key {
+            b = b.seal_key(1, &KEY);
+        }
+        b.build()
+    }
+
+    fn define(engine: &Engine) -> Result<(), String> {
+        let err = |e: crate::DefineError| e.to_string();
+        engine
+            .handler("a", |ctx| {
+                ctx.checkpoint(CHECKPOINT)?;
+                ctx.subtask("s", |_| Ok(SUBTASK.to_vec()))?;
+                ctx.set_output(OUTPUT)?;
+                ctx.emit("vault.next", EMITTED)?;
+                Ok(())
+            })
+            .map_err(err)?;
+        engine
+            .handler("b", |ctx| {
+                let input = ctx.input().to_vec();
+                ctx.set_output(&input)?;
+                Ok(())
+            })
+            .map_err(err)?;
+        engine
+            .pipeline(
+                Pipeline::new("vault")
+                    .on("vault.in")
+                    .sealed(true)
+                    .step(Step::new("a").run("a")),
+            )
+            .map_err(err)?;
+        // The follow-up starts a pipeline that is not sealed: it is sealed
+        // anyway, as a follow-up of a sealed run.
+        engine
+            .pipeline(
+                Pipeline::new("next")
+                    .on("vault.next")
+                    .step(Step::new("b").run("b")),
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    fn idle(engine: &Engine) -> Result<(), String> {
+        while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
+        Ok(())
+    }
+
+    /// The marks found in plaintext in the ledger's files.
+    fn plaintext(dir: &Path) -> Result<Vec<String>, String> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
+            for m in MARKS {
+                if bytes.windows(m.len()).any(|w| w == m) {
+                    found.push(format!(
+                        "{} in {}",
+                        String::from_utf8_lossy(m),
+                        entry.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<RunId>) -> Result<(), String> {
+        let engine = open(dir, true).map_err(|e| e.to_string())?;
+        define(&engine)?;
+        for i in 0..3u8 {
+            let mut key = KEYED.to_vec();
+            key.push(b'0' + i);
+            let em = engine
+                .emit_with("vault.in", PAYLOAD)
+                .key(&key)
+                .header("tenant", HEADER)
+                .send()
+                .map_err(|x| x.to_string())?;
+            acks.push(em.runs[0]);
+            idle(&engine)?;
+            if i == 1 {
+                engine.inner().compact().map_err(|x| x.to_string())?;
+            }
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    fn check(dir: &Path, acked: &[RunId]) -> Result<(), String> {
+        let found = plaintext(dir)?;
+        if !found.is_empty() {
+            return Err(format!("sealed bytes in plaintext: {found:?}"));
+        }
+        if !acked.is_empty() {
+            match open(dir, false) {
+                Err(OpenError::UnknownSealKey { id: 1 }) => {}
+                Err(e) => return Err(format!("open without the key: {e}")),
+                Ok(_) => return Err("an acknowledged sealed run opened without the key".into()),
+            }
+        }
+        let engine = open(dir, true).map_err(|e| e.to_string())?;
+        define(&engine)?;
+        idle(&engine)?;
+        for (i, run) in acked.iter().enumerate() {
+            let Some(detail) = engine.monitor().run(*run) else {
+                return Err(format!("acknowledged run {run} is gone"));
+            };
+            if detail.status != RunStatus::Completed {
+                return Err(format!("run {run} is {:?}", detail.status));
+            }
+            {
+                let sh = engine.inner().shard(run);
+                if let Some(r) = sh.run(run)
+                    && (&*r.event.payload != PAYLOAD
+                        || r.event.header("tenant") != Some(HEADER)
+                        || r.steps[0].output.as_deref() != Some(OUTPUT))
+                {
+                    return Err(format!("run {run} did not open to what it held"));
+                }
+            }
+            let mut key = KEYED.to_vec();
+            key.push(b'0' + u8::try_from(i).unwrap_or(0));
+            let again = engine
+                .emit_with("vault.in", b"")
+                .key(&key)
+                .send()
+                .map_err(|x| x.to_string())?;
+            if !again.duplicate || again.runs != [*run] {
+                return Err(format!("dedupe key {i} no longer answers with run {run}"));
+            }
+        }
+        let (live, _) = engine.inner().counts();
+        if live != 0 {
+            return Err(format!("{live} runs are stuck after recovery"));
+        }
+        engine.inner().compact().map_err(|x| x.to_string())?;
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        let found = plaintext(dir)?;
+        if !found.is_empty() {
+            return Err(format!(
+                "sealed bytes in plaintext after recovery: {found:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_seal_never_writes_plaintext_and_recovery_opens_everything() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_crash_seal_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(23)
+            .budget(Budget::new(4, 200))
+            .recovery(Budget::new(4, 1_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}

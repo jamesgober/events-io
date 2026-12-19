@@ -424,6 +424,89 @@ fn b13() -> R {
     Ok(())
 }
 
+/// B-14: what sealing costs (D-062). One-step runs, memory ledger, inline,
+/// with a 1 KiB payload and a 1 KiB output, then 16 KiB of each: plain and
+/// sealed. Then the open and replay of 20,000 live runs on disk with 1 KiB
+/// payloads, plain and sealed (the fastest of five opens, as R-1).
+#[cfg(feature = "seal")]
+fn b14() -> R {
+    const KEY: [u8; events_io::SEAL_KEY_LEN] = [9; events_io::SEAL_KEY_LEN];
+    let mut runs = Vec::new();
+    for size in [1024usize, 16 * 1024] {
+        for sealed in [false, true] {
+            let engine = Engine::builder().inline().seal_key(1, &KEY).build()?;
+            let out = vec![7u8; size];
+            engine.handler("h", move |ctx| {
+                ctx.set_output(&out)?;
+                Ok(())
+            })?;
+            engine.pipeline(
+                Pipeline::new("bench")
+                    .on("bench.seal")
+                    .sealed(sealed)
+                    .step(Step::new("h").run("h")),
+            )?;
+            let payload = vec![3u8; size];
+            let n: u32 = 5_000;
+            let t = Instant::now();
+            for _ in 0..n {
+                engine.emit("bench.seal", &payload)?;
+            }
+            assert_eq!(engine.run_until_idle()?, n as usize);
+            let what = if sealed { "sealed" } else { "plain" };
+            runs.push(format!(
+                "{} KiB {what} {:?}/run",
+                size / 1024,
+                t.elapsed() / n
+            ));
+        }
+    }
+    println!(
+        "B-14 one step, payload and output each: {}",
+        runs.join(", ")
+    );
+    let mut opens = Vec::new();
+    for sealed in [false, true] {
+        let dir = bench_dir("seal");
+        let n = 20_000u32;
+        let open = || {
+            Engine::builder()
+                .dir(&dir)
+                .inline()
+                .seal_key(1, &KEY)
+                .build()
+        };
+        {
+            let engine = open()?;
+            engine.handler("h", |_ctx| Ok(()))?;
+            engine.pipeline(
+                Pipeline::new("bench")
+                    .on("bench.seal")
+                    .sealed(sealed)
+                    .step(Step::new("h").run("h")),
+            )?;
+            let payload = vec![3u8; 1024];
+            for _ in 0..n {
+                engine.emit("bench.seal", &payload)?;
+            }
+        }
+        let mut opened = Duration::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            drop(open()?);
+            opened = opened.min(t.elapsed());
+        }
+        let what = if sealed { "sealed" } else { "plain" };
+        opens.push(format!("{what} {opened:?}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!(
+        "B-14 open and replay 20000 live runs, 1 KiB payloads: {}",
+        opens.join(", ")
+    );
+    Ok(())
+}
+
 /// C-1: defining a cron pipeline, again and again: one whose expression
 /// fires (12 March on a Sunday, ticks years apart), and the worst case, one
 /// that never fires and is refused after a search of the whole 400-year
@@ -717,13 +800,14 @@ fn main() -> R {
         ("b10", b10),
         ("b11", b11),
     ];
-    // Cases that need a feature.
     // The cases behind a feature.
     let featured: &[Case] = &[
         #[cfg(feature = "email")]
         ("b12", b12),
         #[cfg(feature = "http")]
         ("b13", b13),
+        #[cfg(feature = "seal")]
+        ("b14", b14),
     ];
     cases.extend_from_slice(featured);
     for (name, case) in cases {

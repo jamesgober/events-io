@@ -3087,3 +3087,283 @@ mod http {
         Ok(())
     }
 }
+
+/// Sealed pipelines (D-062): what the ledger files hold, and what opens.
+#[cfg(feature = "seal")]
+mod seal {
+    use super::*;
+
+    const K1: [u8; crate::seal::SEAL_KEY_LEN] = [0x11; 32];
+    const K2: [u8; crate::seal::SEAL_KEY_LEN] = [0x22; 32];
+    const PAYLOAD: &[u8] = b"MARK-PAYLOAD-7f3a";
+    const KEY: &[u8] = b"MARK-KEY-7f3a";
+    const HEADER: &[u8] = b"MARK-HEADER-7f3a";
+    const OUTPUT: &[u8] = b"MARK-OUTPUT-7f3a";
+    const EMITTED: &[u8] = b"MARK-EMIT-7f3a";
+    const CHECKPOINT: &[u8] = b"MARK-CHECKPOINT-7f3a";
+    const SUBTASK: &[u8] = b"MARK-SUBTASK-7f3a";
+    const MARKS: [&[u8]; 7] = [PAYLOAD, KEY, HEADER, OUTPUT, EMITTED, CHECKPOINT, SUBTASK];
+
+    /// Every byte of every file under `dir` but the lock file.
+    fn files(dir: &std::path::Path, out: &mut Vec<u8>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            if p.is_dir() {
+                files(&p, out)?;
+            } else if p.file_name().is_some_and(|n| n != "LOCK") {
+                // The lock file holds nothing, and Windows refuses reads of
+                // it while the engine holds the lock.
+                out.extend(std::fs::read(&p)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The marks found in the ledger files.
+    fn marks_in(dir: &TempDir) -> Result<Vec<String>, std::io::Error> {
+        let mut all = Vec::new();
+        files(dir.path(), &mut all)?;
+        Ok(MARKS
+            .iter()
+            .filter(|m| all.windows(m.len()).any(|w| w == **m))
+            .map(|m| String::from_utf8_lossy(m).into_owned())
+            .collect())
+    }
+
+    fn open(dir: &TempDir, keys: &[(u32, &[u8; 32])]) -> Result<Engine, OpenError> {
+        let mut b = Engine::builder().inline().dir(dir.path());
+        for (id, k) in keys {
+            b = b.seal_key(*id, k);
+        }
+        b.build()
+    }
+
+    fn pay(sealed: bool) -> Pipeline {
+        Pipeline::new("pay")
+            .on("pay.made")
+            .sealed(sealed)
+            .step(Step::new("a").run("a"))
+            .step(Step::new("b").run("b").after(["a"]))
+    }
+
+    /// Step `a` keeps an output and emits a follow-up; step `b` keeps a
+    /// checkpoint and a sub-task output, then waits an hour.
+    fn define(engine: &Engine, sealed: bool) -> R {
+        engine.handler("a", |ctx| {
+            ctx.set_output(OUTPUT)?;
+            ctx.emit("pay.next", EMITTED)?;
+            Ok(())
+        })?;
+        engine.handler("b", |ctx| {
+            ctx.checkpoint(CHECKPOINT)?;
+            ctx.subtask("s", |_| Ok(SUBTASK.to_vec()))?;
+            Err(StepError::retry_after(Duration::from_secs(3600), "later"))
+        })?;
+        engine.pipeline(pay(sealed))?;
+        Ok(())
+    }
+
+    fn start(engine: &Engine) -> Result<RunId, Box<dyn std::error::Error>> {
+        let e = engine
+            .emit_with("pay.made", PAYLOAD)
+            .key(KEY)
+            .header("tenant", HEADER)
+            .send()?;
+        engine.run_until_idle()?;
+        Ok(e.runs[0])
+    }
+
+    /// The run's data as the engine holds it in memory.
+    fn data(engine: &Engine, run: RunId) -> Vec<Vec<u8>> {
+        let sh = engine.inner().shard(&run);
+        let Some(r) = sh.run(&run) else {
+            return Vec::new();
+        };
+        let mut out = vec![
+            r.event.payload.to_vec(),
+            r.event.header("tenant").unwrap_or_default().to_vec(),
+        ];
+        for s in r.steps.iter() {
+            out.push(s.output.as_deref().unwrap_or_default().to_vec());
+            out.push(
+                s.checkpoint
+                    .as_ref()
+                    .map(|(_, c)| c.to_vec())
+                    .unwrap_or_default(),
+            );
+            for (_, o) in &s.subtasks {
+                out.push(o.to_vec());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_a_sealed_pipeline_keeps_its_data_out_of_the_ledger_across_compaction_and_restart() -> R
+    {
+        let dir = TempDir::new("seal-roundtrip");
+        let (run, before) = {
+            let engine = open(&dir, &[(1, &K1)])?;
+            define(&engine, true)?;
+            let run = start(&engine)?;
+            let before = data(&engine, run);
+            for m in [PAYLOAD, HEADER, OUTPUT, CHECKPOINT, SUBTASK] {
+                assert!(before.iter().any(|d| d == m), "{m:?} is not held");
+            }
+            assert_eq!(marks_in(&dir)?, Vec::<String>::new());
+            engine.inner().compact()?;
+            assert_eq!(marks_in(&dir)?, Vec::<String>::new());
+            engine.shutdown(Duration::from_secs(1))?;
+            (run, before)
+        };
+        let engine = open(&dir, &[(1, &K1)])?;
+        assert_eq!(data(&engine, run), before);
+        let again = engine.emit_with("pay.made", b"").key(KEY).send()?;
+        assert!(again.duplicate);
+        assert_eq!(again.runs, vec![run]);
+        // Compacting again restates what was opened, sealed again.
+        engine.inner().compact()?;
+        engine.shutdown(Duration::from_secs(1))?;
+        assert_eq!(marks_in(&dir)?, Vec::<String>::new());
+        let engine = open(&dir, &[(1, &K1)])?;
+        assert_eq!(data(&engine, run), before);
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_entry_under_a_key_not_given_stops_the_open() -> R {
+        let dir = TempDir::new("seal-unknown");
+        {
+            let engine = open(&dir, &[(1, &K1)])?;
+            define(&engine, true)?;
+            start(&engine)?;
+            engine.shutdown(Duration::from_secs(1))?;
+        }
+        for keys in [&[][..], &[(2, &K2)][..]] {
+            match open(&dir, keys) {
+                Err(OpenError::UnknownSealKey { id: 1 }) => {}
+                other => panic!("expected UnknownSealKey 1, got {:?}", other.map(|_| ())),
+            }
+        }
+        // The right id with other key bytes: the envelopes do not open.
+        match open(&dir, &[(1, &K2)]) {
+            Err(OpenError::Corrupt { reason, .. }) => assert!(reason.contains("seal key 1")),
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        }
+        assert!(open(&dir, &[(1, &K1)]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_new_key_seals_and_the_old_one_can_go_after_a_compaction() -> R {
+        let dir = TempDir::new("seal-rotate");
+        let (run, before) = {
+            let engine = open(&dir, &[(1, &K1)])?;
+            define(&engine, true)?;
+            let run = start(&engine)?;
+            let before = data(&engine, run);
+            engine.shutdown(Duration::from_secs(1))?;
+            (run, before)
+        };
+        {
+            let engine = open(&dir, &[(1, &K1), (2, &K2)])?;
+            assert_eq!(data(&engine, run), before);
+            engine.shutdown(Duration::from_secs(1))?;
+        }
+        // Not yet compacted: the old key is still needed.
+        assert!(matches!(
+            open(&dir, &[(2, &K2)]),
+            Err(OpenError::UnknownSealKey { id: 1 })
+        ));
+        {
+            let engine = open(&dir, &[(1, &K1), (2, &K2)])?;
+            engine.inner().compact()?;
+            engine.shutdown(Duration::from_secs(1))?;
+        }
+        let engine = open(&dir, &[(2, &K2)])?;
+        assert_eq!(data(&engine, run), before);
+        assert_eq!(marks_in(&dir)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn test_one_key_id_given_twice_is_refused() {
+        let dir = TempDir::new("seal-twice");
+        assert!(matches!(
+            open(&dir, &[(1, &K1), (1, &K2)]),
+            Err(OpenError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn test_a_sealed_pipeline_needs_a_key() -> R {
+        let engine = inline()?;
+        engine.handler("a", |_| Ok(()))?;
+        engine.handler("b", |_| Ok(()))?;
+        let err = engine.pipeline(pay(true)).err();
+        assert!(matches!(err, Some(DefineError::Sealing { .. })), "{err:?}");
+        let file = "[pipeline.p]\non = \"x\"\nsealed = true\n\n[[pipeline.p.step]]\nname = \"a\"\nrun = \"a\"\n";
+        assert!(matches!(
+            engine.load_str(file),
+            Err(DefineError::Sealing { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsealing_takes_unseal_and_leaves_the_ledger_readable_without_a_key() -> R {
+        let dir = TempDir::new("seal-unseal");
+        let run = {
+            let engine = open(&dir, &[(1, &K1)])?;
+            define(&engine, true)?;
+            let run = start(&engine)?;
+            let refused = engine.pipeline(pay(false)).err();
+            assert!(
+                matches!(refused, Some(DefineError::Sealing { .. })),
+                "{refused:?}"
+            );
+            let file = "[pipeline.pay]\non = \"pay.made\"\n\n[[pipeline.pay.step]]\nname = \"a\"\nrun = \"a\"\n\n[[pipeline.pay.step]]\nname = \"b\"\nrun = \"b\"\nafter = [\"a\"]\n";
+            assert!(matches!(
+                engine.load_str(file),
+                Err(DefineError::Sealing { .. })
+            ));
+            assert!(matches!(
+                engine.unseal(pay(true)),
+                Err(DefineError::Sealing { .. })
+            ));
+            let v = engine.unseal(pay(false))?;
+            assert!(v.new);
+            engine.shutdown(Duration::from_secs(1))?;
+            run
+        };
+        // unseal compacted: the run is restated in plaintext.
+        assert!(marks_in(&dir)?.contains(&"MARK-OUTPUT-7f3a".to_owned()));
+        let engine = at_dir(&dir)?;
+        assert!(data(&engine, run).iter().any(|d| d == OUTPUT));
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_pipeline_sealed_later_has_its_runs_sealed_by_the_next_compaction() -> R {
+        let dir = TempDir::new("seal-later");
+        let (run, before) = {
+            let engine = open(&dir, &[(1, &K1)])?;
+            define(&engine, false)?;
+            let run = start(&engine)?;
+            let before = data(&engine, run);
+            assert!(!marks_in(&dir)?.is_empty());
+            engine.pipeline(pay(true))?;
+            engine.inner().compact()?;
+            engine.shutdown(Duration::from_secs(1))?;
+            (run, before)
+        };
+        // Everything from the snapshot on is sealed: no key, no open.
+        assert!(matches!(
+            at_dir(&dir),
+            Err(OpenError::UnknownSealKey { id: 1 })
+        ));
+        let engine = open(&dir, &[(1, &K1)])?;
+        assert_eq!(data(&engine, run), before);
+        Ok(())
+    }
+}
