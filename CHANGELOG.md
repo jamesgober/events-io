@@ -23,6 +23,12 @@
 - `OpenError::InvalidConfig` for a builder setting that is not valid.
 - Email (FR-28), feature `email`. `Step::email(name)` sends the `Email` its input holds through the engine's SMTP server (`Builder::smtp`, on smtp-net 0.9 and tls-net 0.13 with aws-lc). Its `Message-ID` is keyed BLAKE3 under the application's wire key (`Builder::wire_key`) over the idempotency key and the domain, so retries carry the same one and the raw key never goes out (D-058). A lost reply after the data is an unknown outcome: at least once resends, at most once dead-letters. Pipeline files take `kind = "email"`. An `email_value` fuzz target covers the decoder.
 - Feature `prebuilt-nasm`: aws-lc's prebuilt objects, so a Windows build needs no NASM.
+- HTTP (FR-31), feature `http` for sending. `Step::http(name, Http::post(url).header(..))` sends the request its definition holds, with the input as its body, over http-net 0.10 and tls-net 0.13. Every request carries an `Idempotency-Key` derived under the wire key from the idempotency key and the host (D-058). A 2xx completes the step with the body as output (capped); 408, 425, 429 and 503 retry, honouring `Retry-After`; another 5xx or a lost reply is an unknown outcome; redirects are not followed (D-059). Pipeline files take `kind = "http"` with `method`, `url` and `headers`. Spec format 4 stores the request.
+- `HttpConfig`: the destination check, a total timeout per request (30 s by default), the response cap, private trust anchors and per-host credentials, which never go in a definition and only over `https` (D-061). Proxy variables are never read.
+- The destination check (D-060): `EgressPolicy` and its default `StandardEgress`, which allows ports 80 and 443 and refuses loopback, private, link-local, CGNAT, documentation, benchmarking, multicast and reserved ranges, and the IPv6 forms that embed an IPv4 address in them (mapped, compatible, NAT64, 6to4, Teredo). The host is resolved once and the connection goes to the address the policy chose.
+- Security events: a refused destination goes to the application's `SecuritySink` as a `SecuritySignal` and to the monitor as `MonitorEvent::SecurityRefusal`. `SecurityLog` is a bounded sink. An HTTP step needs a sink to be defined.
+- `DefineError::InvalidHttp` for a request that is not valid.
+- `http_url` and `http_response` fuzz targets, and a `spec_decode` seed with an HTTP step.
 
 ## [0.4.1] - 2026-12-18
 

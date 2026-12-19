@@ -2290,3 +2290,800 @@ mod email {
         Ok(())
     }
 }
+
+#[cfg(feature = "http")]
+mod http {
+    use std::{
+        collections::VecDeque,
+        io::{Read, Write},
+        net::{IpAddr, Ipv4Addr, TcpListener},
+        sync::mpsc,
+        time::Instant,
+    };
+
+    use http_net::{Response, ServerConn, ServerEvent};
+
+    use super::*;
+    use crate::{Http, HttpConfig, SecurityLog, StandardEgress};
+
+    const KEY: [u8; crate::WIRE_KEY_LEN] = [9; crate::WIRE_KEY_LEN];
+
+    fn data(name: &str) -> Result<Vec<u8>, std::io::Error> {
+        std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
+    }
+
+    /// What the test server does with one request.
+    #[derive(Clone)]
+    enum Act {
+        Reply(u16, Vec<(&'static str, &'static str)>, Vec<u8>),
+        /// Reads the request, then closes without a reply.
+        Drop,
+        /// Waits, then replies 200.
+        Slow(Duration),
+        /// Applies the idempotency key once: 200 "new", or 200 "already".
+        Honour,
+        /// Applies the idempotency key, then closes without a reply.
+        HonourThenDrop,
+    }
+
+    fn reply(status: u16) -> Act {
+        Act::Reply(status, Vec::new(), Vec::new())
+    }
+
+    /// One request as the server read it.
+    #[derive(Debug, Clone)]
+    struct Got {
+        method: String,
+        path: String,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+        /// Every byte that arrived, for checks on what went on the wire.
+        raw: Vec<u8>,
+    }
+
+    impl Got {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_slice())
+        }
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        got: Mutex<Vec<Got>>,
+        script: Mutex<VecDeque<Act>>,
+        applied: Mutex<Vec<Vec<u8>>>,
+        connections: AtomicUsize,
+    }
+
+    /// An HTTP server on 127.0.0.1 that follows a script, one connection
+    /// per request; with `tls`, it serves the test certificate for
+    /// `localhost`.
+    struct Server {
+        port: u16,
+        tls: bool,
+        shared: Arc<Shared>,
+    }
+
+    impl Server {
+        fn start(tls: bool, script: Vec<Act>) -> Result<Self, Box<dyn std::error::Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let shared = Arc::new(Shared {
+                script: Mutex::new(script.into()),
+                ..Shared::default()
+            });
+            let acceptor = if tls {
+                Some(tls_net::server_from_pem(
+                    &data("http-site.pem")?,
+                    &data("http-site.key")?,
+                )?)
+            } else {
+                None
+            };
+            let s = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    s.connections.fetch_add(1, Ordering::SeqCst);
+                    let s = Arc::clone(&s);
+                    let acceptor = acceptor.clone();
+                    std::thread::spawn(move || {
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                        match acceptor {
+                            Some(a) => {
+                                if let Ok(mut t) = a.accept_stream(conn)
+                                    && serve(&mut t, &s)
+                                {
+                                    let _ = t.close();
+                                }
+                            }
+                            None => {
+                                let mut c = conn;
+                                let _ = serve(&mut c, &s);
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(Self { port, tls, shared })
+        }
+
+        fn url(&self, path: &str) -> String {
+            if self.tls {
+                format!("https://localhost:{}{path}", self.port)
+            } else {
+                format!("http://127.0.0.1:{}{path}", self.port)
+            }
+        }
+
+        fn got(&self) -> Vec<Got> {
+            self.shared
+                .got
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
+
+        fn connections(&self) -> usize {
+            self.shared.connections.load(Ordering::SeqCst)
+        }
+
+        fn applied(&self) -> usize {
+            self.shared.applied.lock().map(|a| a.len()).unwrap_or(0)
+        }
+
+        /// Loopback and this server's port only.
+        fn egress(&self) -> StandardEgress {
+            StandardEgress::new()
+                .allow(IpAddr::V4(Ipv4Addr::LOCALHOST), 32)
+                .with_ports(&[self.port])
+        }
+    }
+
+    /// Serves one request; whether a reply was written.
+    fn serve<S: Read + Write>(io: &mut S, s: &Shared) -> bool {
+        let mut conn = ServerConn::new();
+        let mut got = Got {
+            method: String::new(),
+            path: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            raw: Vec::new(),
+        };
+        loop {
+            let event = match conn.poll() {
+                Ok(e) => e,
+                Err(_) => return false,
+            };
+            match event {
+                ServerEvent::Request(req) => {
+                    got.method = req.method_str().to_owned();
+                    got.path = req.path().to_owned();
+                    got.headers = req
+                        .headers()
+                        .map(|(n, v)| (n.to_owned(), v.to_vec()))
+                        .collect();
+                }
+                ServerEvent::Body(b) => got.body.extend_from_slice(b),
+                ServerEvent::RequestEnd => break,
+                ServerEvent::NeedInput => {
+                    let buf = conn.read_buf();
+                    match io.read(buf) {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => {
+                            got.raw.extend_from_slice(&buf[..n]);
+                            conn.commit(n);
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let key = got.header("idempotency-key").unwrap_or_default().to_vec();
+        if let Ok(mut g) = s.got.lock() {
+            g.push(got);
+        }
+        let act = s
+            .script
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or(Act::Reply(200, Vec::new(), b"ok".to_vec()));
+        let apply = || {
+            let mut a = s
+                .applied
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if a.contains(&key) {
+                false
+            } else {
+                a.push(key.clone());
+                true
+            }
+        };
+        let response = match act {
+            Act::Reply(status, headers, body) => {
+                let mut r = Response::new(status);
+                for (n, v) in headers {
+                    r = r.header(n, v);
+                }
+                r.body(body)
+            }
+            Act::Drop => return false,
+            Act::Slow(d) => {
+                std::thread::sleep(d);
+                Response::text(200, "slow")
+            }
+            Act::Honour => {
+                let fresh = apply();
+                Response::text(200, if fresh { "new" } else { "already" })
+            }
+            Act::HonourThenDrop => {
+                apply();
+                return false;
+            }
+        };
+        let mut out = Vec::new();
+        if conn.respond(&response, &mut out).is_err() {
+            return false;
+        }
+        io.write_all(&out).and_then(|()| io.flush()).is_ok()
+    }
+
+    type Kept = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn open(cfg: HttpConfig) -> Result<(Engine, Arc<SecurityLog>), OpenError> {
+        let log = Arc::new(SecurityLog::new());
+        let engine = Engine::builder()
+            .inline()
+            .http(cfg)
+            .security_sink(log.clone())
+            .wire_key(&KEY)
+            .build()?;
+        Ok((engine, log))
+    }
+
+    fn open_for(server: &Server) -> Result<(Engine, Arc<SecurityLog>), Box<dyn std::error::Error>> {
+        let cfg = HttpConfig::new()
+            .egress(server.egress())
+            .trust_pem(&data("http-ca.pem")?);
+        Ok(open(cfg)?)
+    }
+
+    /// "build" passes the payload on; "send" sends it with `effect`; "keep"
+    /// records the response body it got.
+    fn define(engine: &Engine, request: Http, effect: Effect) -> Result<Kept, DefineError> {
+        engine.handler("build", |ctx| {
+            let p = ctx.input().to_vec();
+            ctx.set_output(&p)?;
+            Ok(())
+        })?;
+        let kept: Kept = Arc::default();
+        let k = Arc::clone(&kept);
+        engine.handler("keep", move |ctx| {
+            let out = ctx.output_of("send").unwrap_or_default().to_vec();
+            k.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(out);
+            Ok(())
+        })?;
+        engine.pipeline(
+            Pipeline::new("orders")
+                .on("order.placed")
+                .policy(Policy::new().retries(now_retry()))
+                .step(Step::new("build"))
+                .step(
+                    Step::http("send", request)
+                        .input("build")
+                        .after(["build"])
+                        .effect(effect),
+                )
+                .step(Step::new("keep").after(["send"])),
+        )?;
+        Ok(kept)
+    }
+
+    fn wire_id(run: RunId, host: &str) -> String {
+        crate::steps::wire::WireKey::new(&KEY).id(&IdempotencyKey::new(run, 1), host)
+    }
+
+    #[test]
+    fn test_an_http_step_posts_its_input_with_a_derived_idempotency_key() -> R {
+        let server = Server::start(false, Vec::new())?;
+        let (engine, log) = open_for(&server)?;
+        let request = Http::post(&server.url("/v1/orders?src=test"))
+            .header("Content-Type", "application/json")
+            .header("x-trace", "t1");
+        let kept = define(&engine, request, Effect::AtLeastOnce)?;
+        let run = engine.emit("order.placed", br#"{"id":7}"#)?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.got();
+        assert_eq!(got.len(), 1);
+        let g = &got[0];
+        assert_eq!((g.method.as_str(), g.path.as_str()), ("POST", "/v1/orders"));
+        assert_eq!(g.body, br#"{"id":7}"#);
+        assert_eq!(g.header("content-type"), Some(&b"application/json"[..]));
+        assert_eq!(g.header("x-trace"), Some(&b"t1"[..]));
+        let host = format!("127.0.0.1:{}", server.port);
+        assert_eq!(g.header("host"), Some(host.as_bytes()));
+        let key = wire_id(run, "127.0.0.1");
+        assert_eq!(key.len(), 64);
+        assert_eq!(g.header("idempotency-key"), Some(key.as_bytes()));
+        // The step's output is the response body.
+        assert_eq!(
+            kept.lock().map_err(|_| "poisoned")?.as_slice(),
+            [b"ok".to_vec()]
+        );
+        // The raw key, and the run id in any form, never go on the wire.
+        let wire = String::from_utf8_lossy(&g.raw).to_ascii_lowercase();
+        let run_hex = run.to_string().to_ascii_lowercase();
+        let raw_key = IdempotencyKey::new(run, 1).to_string().to_ascii_lowercase();
+        assert!(!wire.contains(&raw_key), "the raw key went out");
+        assert!(!wire.contains(&run_hex), "the run id went out");
+        assert!(!wire.contains(&run_hex[..16]), "half the run id went out");
+        assert!(log.signals().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_statuses_retry_fail_or_are_unknown() -> R {
+        // Retried statuses, then a success: two requests, one key.
+        for s in [408, 425, 429, 503] {
+            let server = Server::start(
+                false,
+                vec![Act::Reply(s, vec![("retry-after", "0")], Vec::new())],
+            )?;
+            let (engine, _) = open_for(&server)?;
+            define(&engine, Http::post(&server.url("/")), Effect::AtMostOnce)?;
+            let run = engine.emit("order.placed", b"x")?.runs[0];
+            engine.run_until_idle()?;
+            assert_eq!(status(&engine, run), Some(RunStatus::Completed), "{s}");
+            let got = server.got();
+            assert_eq!(got.len(), 2, "{s}");
+            assert_eq!(
+                got[0].header("idempotency-key"),
+                got[1].header("idempotency-key")
+            );
+        }
+        // Permanent: one request, then the dead-letter queue.
+        for (s, says) in [
+            (404, "404"),
+            (400, "400"),
+            (301, "redirects are not followed"),
+        ] {
+            let server = Server::start(false, vec![reply(s)])?;
+            let (engine, _) = open_for(&server)?;
+            define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+            engine.emit("order.placed", b"x")?;
+            engine.run_until_idle()?;
+            let dead = engine.dead_letters().list();
+            assert_eq!(dead.len(), 1, "{s}");
+            assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
+            assert!(dead[0].reason.contains(says), "{}", dead[0].reason);
+            assert_eq!(server.got().len(), 1, "{s}");
+        }
+        // Another 5xx may have applied the request: at least once sends it
+        // again with the same key; at most once ends the run as unknown.
+        let server = Server::start(false, vec![reply(500), reply(502)])?;
+        let (engine, _) = open_for(&server)?;
+        define(&engine, Http::put(&server.url("/o/7")), Effect::AtLeastOnce)?;
+        let run = engine.emit("order.placed", b"x")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.got();
+        assert_eq!(got.len(), 3);
+        assert!(
+            got.iter()
+                .all(|g| g.header("idempotency-key") == got[0].header("idempotency-key"))
+        );
+
+        let server = Server::start(false, vec![reply(504)])?;
+        let (engine, _) = open_for(&server)?;
+        define(&engine, Http::put(&server.url("/o/7")), Effect::AtMostOnce)?;
+        engine.emit("order.placed", b"x")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
+        assert_eq!(server.got().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_reply_lost_after_the_request_is_resent_with_the_same_key_or_dead_lettered() -> R {
+        let server = Server::start(false, vec![Act::Drop, Act::Drop])?;
+        let (engine, _) = open_for(&server)?;
+        define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+        let run = engine.emit("order.placed", b"x")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.got();
+        assert_eq!(got.len(), 3);
+        let key = wire_id(run, "127.0.0.1");
+        assert!(
+            got.iter()
+                .all(|g| g.header("idempotency-key") == Some(key.as_bytes()))
+        );
+
+        let server = Server::start(false, vec![Act::Drop])?;
+        let (engine, _) = open_for(&server)?;
+        define(&engine, Http::post(&server.url("/")), Effect::AtMostOnce)?;
+        engine.emit("order.placed", b"x")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
+        assert_eq!(server.got().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_key_honouring_target_applies_a_retried_request_once() -> R {
+        // C-2: the first try is applied and its reply lost; the retry
+        // carries the same key, and the target applies nothing twice.
+        let server = Server::start(false, vec![Act::HonourThenDrop, Act::Honour])?;
+        let (engine, _) = open_for(&server)?;
+        let kept = define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+        let run = engine.emit("order.placed", b"x")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        assert_eq!(server.got().len(), 2);
+        assert_eq!(server.applied(), 1);
+        assert_eq!(
+            kept.lock().map_err(|_| "poisoned")?.as_slice(),
+            [b"already".to_vec()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_total_timeout_bounds_a_slow_server() -> R {
+        let server = Server::start(false, vec![Act::Slow(Duration::from_secs(3))])?;
+        let cfg = HttpConfig::new()
+            .egress(server.egress())
+            .timeout(Duration::from_millis(300));
+        let (engine, _) = open(cfg)?;
+        define(&engine, Http::post(&server.url("/")), Effect::AtMostOnce)?;
+        engine.emit("order.placed", b"x")?;
+        let t = Instant::now();
+        engine.run_until_idle()?;
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_success_with_a_body_over_the_cap_fails_for_good() -> R {
+        let server = Server::start(false, vec![Act::Reply(200, Vec::new(), vec![b'x'; 100])])?;
+        let cfg = HttpConfig::new().egress(server.egress()).max_response(16);
+        let (engine, _) = open(cfg)?;
+        define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+        engine.emit("order.placed", b"x")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
+        assert!(dead[0].reason.contains("16-byte cap"), "{}", dead[0].reason);
+        assert_eq!(server.got().len(), 1);
+
+        // An error status with a large body is still decided by its status.
+        let server = Server::start(false, vec![Act::Reply(503, Vec::new(), vec![b'x'; 100])])?;
+        let cfg = HttpConfig::new().egress(server.egress()).max_response(16);
+        let (engine, _) = open(cfg)?;
+        define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+        let run = engine.emit("order.placed", b"x")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        Ok(())
+    }
+
+    /// The security event for the one refused run, from the sink and the
+    /// monitor.
+    fn refused_once(
+        engine: &Engine,
+        log: &SecurityLog,
+        rx: &mpsc::Receiver<MonitorEvent>,
+        run: RunId,
+    ) -> Result<crate::SecuritySignal, Box<dyn std::error::Error>> {
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
+        assert_eq!(dead[0].attempts, 1, "a refusal is not retried");
+        assert!(dead[0].reason.contains("is refused"), "{}", dead[0].reason);
+        let signals = log.signals();
+        assert_eq!(signals.len(), 1);
+        let s = signals[0].clone();
+        assert_eq!(
+            (s.generator, s.id, s.category, s.path),
+            (
+                "events-io",
+                crate::SIGNAL_EGRESS_REFUSED,
+                "policy",
+                "egress.destination.refused"
+            )
+        );
+        assert_eq!(
+            (s.run, s.pipeline.as_str(), s.step.as_str()),
+            (run, "orders", "send")
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left)? {
+                MonitorEvent::SecurityRefusal {
+                    run: r,
+                    host,
+                    port,
+                    addr,
+                    reason,
+                    ..
+                } => {
+                    assert_eq!(
+                        (r, host.as_str(), port, addr),
+                        (run, s.host.as_str(), s.port, s.addr)
+                    );
+                    assert_eq!(reason, s.reason);
+                    return Ok(s);
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    #[test]
+    fn test_refused_destinations_are_reported_and_never_contacted() -> R {
+        let server = Server::start(false, Vec::new())?;
+        let port = server.port;
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (url, policy, host, addr, why) in [
+            // A loopback literal, with the port allowed.
+            (
+                server.url("/"),
+                StandardEgress::new().with_ports(&[port]),
+                "127.0.0.1",
+                Some(loopback),
+                "loopback address",
+            ),
+            // A name that resolves only to loopback addresses.
+            (
+                format!("http://localhost:{port}/"),
+                StandardEgress::new().with_ports(&[port]),
+                "localhost",
+                None,
+                "loopback address",
+            ),
+            // The default ports.
+            (
+                server.url("/"),
+                StandardEgress::new(),
+                "127.0.0.1",
+                None,
+                "is not allowed",
+            ),
+        ] {
+            let (engine, log) = open(HttpConfig::new().egress(policy))?;
+            let (tx, rx) = mpsc::channel();
+            let _watch = engine.monitor().watch(tx);
+            define(&engine, Http::post(&url), Effect::AtLeastOnce)?;
+            let run = engine.emit("order.placed", b"x")?.runs[0];
+            engine.run_until_idle()?;
+            let s = refused_once(&engine, &log, &rx, run)?;
+            assert_eq!((s.host.as_str(), s.port), (host, port));
+            if let Some(a) = addr {
+                assert_eq!(s.addr, Some(a));
+            }
+            if host == "localhost" {
+                assert!(s.addr.is_some_and(|a| a.is_loopback()), "{:?}", s.addr);
+            }
+            assert!(s.reason.contains(why), "{}", s.reason);
+        }
+        assert_eq!(server.connections(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_https_verifies_the_server_and_carries_credentials_only_there() -> R {
+        let server = Server::start(true, Vec::new())?;
+        let cfg = HttpConfig::new()
+            .egress(server.egress())
+            .trust_pem(&data("http-ca.pem")?)
+            .credential("localhost", "authorization", b"Bearer t0ken");
+        let (engine, _) = open(cfg)?;
+        define(
+            &engine,
+            Http::get(&server.url("/v1/me")),
+            Effect::AtLeastOnce,
+        )?;
+        let run = engine.emit("order.placed", b"ignored by a GET")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.got();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].method, "GET");
+        assert!(got[0].body.is_empty(), "a GET sends no body");
+        assert_eq!(got[0].header("authorization"), Some(&b"Bearer t0ken"[..]));
+        let key = wire_id(run, "localhost");
+        assert_eq!(got[0].header("idempotency-key"), Some(key.as_bytes()));
+
+        // Without the private CA the handshake fails: nothing is sent, and
+        // the retries run out.
+        let cfg = HttpConfig::new().egress(server.egress());
+        let (engine, _) = open(cfg)?;
+        define(
+            &engine,
+            Http::get(&server.url("/v1/me")),
+            Effect::AtLeastOnce,
+        )?;
+        engine.emit("order.placed", b"x")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert!(
+            dead[0].reason.contains("TLS handshake"),
+            "{}",
+            dead[0].reason
+        );
+        assert_eq!(server.got().len(), 1);
+
+        // A credential is never sent over plain http.
+        let plain = Server::start(false, Vec::new())?;
+        let cfg = HttpConfig::new().egress(plain.egress()).credential(
+            "127.0.0.1",
+            "authorization",
+            b"Bearer t0ken",
+        );
+        let (engine, _) = open(cfg)?;
+        define(&engine, Http::get(&plain.url("/")), Effect::AtLeastOnce)?;
+        engine.emit("order.placed", b"x")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert!(
+            dead[0].reason.contains("only over https"),
+            "{}",
+            dead[0].reason
+        );
+        assert_eq!(dead[0].attempts, 1);
+        assert_eq!(plain.connections(), 0);
+        Ok(())
+    }
+
+    /// Proxy variables are never read: run as a child process with every
+    /// one of them pointing at a listener that must see nothing.
+    #[test]
+    fn test_http_ignores_proxy_variables() -> R {
+        if let Ok(port) = std::env::var("EVENTS_IO_PROXY_TARGET") {
+            // The child: send one request and check it completed.
+            let port: u16 = port.parse()?;
+            let egress = StandardEgress::new()
+                .allow(IpAddr::V4(Ipv4Addr::LOCALHOST), 32)
+                .with_ports(&[port]);
+            let (engine, _) = open(HttpConfig::new().egress(egress))?;
+            define(
+                &engine,
+                Http::post(&format!("http://127.0.0.1:{port}/")),
+                Effect::AtMostOnce,
+            )?;
+            let run = engine.emit("order.placed", b"x")?.runs[0];
+            engine.run_until_idle()?;
+            assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+            return Ok(());
+        }
+        let target = Server::start(false, Vec::new())?;
+        let proxy = Server::start(false, Vec::new())?;
+        let p = format!("http://127.0.0.1:{}", proxy.port);
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "engine::tests::http::test_http_ignores_proxy_variables",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env("EVENTS_IO_PROXY_TARGET", target.port.to_string())
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for v in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            child.env(v, &p);
+        }
+        let out = child.output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert_eq!(target.got().len(), 1);
+        assert_eq!(proxy.connections(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_steps_need_their_seams_and_a_valid_request() -> R {
+        let step = || Step::http("send", Http::post("https://api.example.com/v1"));
+        let needs = |e: DefineError| match e {
+            DefineError::NotConfigured { needs, .. } => needs,
+            other => panic!("{other}"),
+        };
+        // No HTTP configuration, or no security sink: refused, naming both.
+        let engine = inline()?;
+        let e = engine
+            .pipeline(Pipeline::new("p").on("a").step(step()))
+            .unwrap_err();
+        assert!(needs(e).contains("security_sink"));
+        let engine = Engine::builder()
+            .inline()
+            .http(HttpConfig::new())
+            .wire_key(&KEY)
+            .build()?;
+        let e = engine
+            .pipeline(Pipeline::new("p").on("a").step(step()))
+            .unwrap_err();
+        assert!(needs(e).contains("security_sink"));
+
+        let (engine, _) = open(HttpConfig::new())?;
+        engine.pipeline(Pipeline::new("ok").on("a").step(step()))?;
+        let invalid = |s: Step| match engine.pipeline(Pipeline::new("p").on("a").step(s)) {
+            Err(DefineError::InvalidHttp { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(invalid(Step::http("s", Http::post("ftp://a.example/"))).contains("http or https"));
+        assert!(
+            invalid(Step::http(
+                "s",
+                Http::post("https://a.example/").header("authorization", "x")
+            ))
+            .contains("credentials")
+        );
+        assert!(invalid(Step::new("s").run(crate::steps::HTTP)).contains("Step::http"));
+        assert!(invalid(step().run("h")).contains("drop run"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_http_step_survives_a_restart_with_its_request() -> R {
+        let dir = TempDir::new("http-restart");
+        let server = Server::start(false, Vec::new())?;
+        let build = |dir: &TempDir| -> Result<Engine, Box<dyn std::error::Error>> {
+            Ok(Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .http(HttpConfig::new().egress(server.egress()))
+                .security_sink(Arc::new(SecurityLog::new()))
+                .wire_key(&KEY)
+                .build()?)
+        };
+        let engine = build(&dir)?;
+        define(
+            &engine,
+            Http::patch(&server.url("/o?x=1")).header("x-v", "2"),
+            Effect::AtLeastOnce,
+        )?;
+        let run = engine.emit("order.placed", b"body")?.runs[0];
+        engine.shutdown(Duration::from_secs(1))?;
+        // The run resumes after the restart, from the stored definition.
+        let engine = build(&dir)?;
+        engine.handler("build", |ctx| {
+            let p = ctx.input().to_vec();
+            ctx.set_output(&p)?;
+            Ok(())
+        })?;
+        engine.handler("keep", |_| Ok(()))?;
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.got();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].method.as_str(), got[0].path.as_str()),
+            ("PATCH", "/o")
+        );
+        assert_eq!(got[0].header("x-v"), Some(&b"2"[..]));
+        assert_eq!(got[0].body, b"body");
+        Ok(())
+    }
+}

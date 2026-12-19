@@ -298,6 +298,16 @@ pub enum DefineError {
         /// The predicate's name.
         name: String,
     },
+    /// An HTTP step's request is not valid: a URL that is not `http` or
+    /// `https`, has user info or a fragment, or is over 2 KiB; a header
+    /// the client sets itself or one that carries credentials; too many
+    /// headers, or a value over 1 KiB.
+    InvalidHttp {
+        /// The step.
+        step: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// A step's policy is out of range.
     InvalidPolicy {
         /// The step.
@@ -364,6 +374,9 @@ impl fmt::Display for DefineError {
             }
             Self::InvalidCron { expr, reason } => {
                 write!(f, "the cron expression {expr:?} is not valid: {reason}")
+            }
+            Self::InvalidHttp { step, reason } => {
+                write!(f, "HTTP step {step:?} is not valid: {reason}")
             }
             Self::InvalidTimer { step, reason } => {
                 write!(f, "step {step:?} is not valid: {reason}")

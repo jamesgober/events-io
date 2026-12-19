@@ -247,6 +247,28 @@ impl<'a> Ctx<'a> {
             .map_or("", |s| &s.name)
     }
 
+    /// The pipeline's name.
+    #[cfg(feature = "http")]
+    pub(crate) fn pipeline(&self) -> &str {
+        &self.task.spec.name
+    }
+
+    /// The request of the HTTP step this context runs.
+    #[cfg(feature = "http")]
+    pub(crate) fn http_spec(&self) -> Option<Arc<crate::steps::http::HttpSpec>> {
+        self.task
+            .spec
+            .steps
+            .get(usize::from(self.task.step))
+            .and_then(|s| s.http.clone())
+    }
+
+    /// Queues a monitor event for the watchers.
+    #[cfg(feature = "http")]
+    pub(crate) fn publish(&self, make: impl FnOnce() -> crate::engine::MonitorEvent) {
+        self.inner.publish(make);
+    }
+
     /// The attempt number, 1 for the first. A worker replaced after a crash
     /// runs the same attempt number again.
     #[must_use]

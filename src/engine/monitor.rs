@@ -1734,6 +1734,24 @@ pub enum MonitorEvent {
         /// How many.
         events: u64,
     },
+    /// An HTTP step's destination was refused (PLAN-0.5 D-h). The same
+    /// event goes to the engine's security sink as a security signal.
+    SecurityRefusal {
+        /// The run.
+        run: RunId,
+        /// Its pipeline.
+        pipeline: String,
+        /// The step.
+        step: String,
+        /// The host as the step's URL names it.
+        host: String,
+        /// The port.
+        port: u16,
+        /// The refused address, when one address was the reason.
+        addr: Option<std::net::IpAddr>,
+        /// Why, in words.
+        reason: String,
+    },
 }
 
 /// How a run stands.

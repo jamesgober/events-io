@@ -308,8 +308,14 @@ pub struct Builder {
     #[cfg(feature = "email")]
     smtp: Option<(smtp_net::Server, Box<str>)>,
     /// The key of the ids sent to third parties (D-058).
-    #[cfg(feature = "email")]
+    #[cfg(any(feature = "email", feature = "http"))]
     wire_key: Option<crate::steps::wire::WireKey>,
+    /// How HTTP steps send.
+    #[cfg(feature = "http")]
+    http: Option<crate::steps::http_send::HttpConfig>,
+    /// Where security events go.
+    #[cfg(feature = "http")]
+    security: Option<Arc<dyn crate::steps::security::SecuritySink>>,
 }
 
 impl fmt::Debug for Builder {
@@ -349,8 +355,12 @@ impl Default for Builder {
             notify: None,
             #[cfg(feature = "email")]
             smtp: None,
-            #[cfg(feature = "email")]
+            #[cfg(any(feature = "email", feature = "http"))]
             wire_key: None,
+            #[cfg(feature = "http")]
+            http: None,
+            #[cfg(feature = "http")]
+            security: None,
         }
     }
 }
@@ -727,10 +737,10 @@ impl Builder {
         self
     }
 
-    /// Sets the wire key (feature `email`): the secret the ids sent to third
-    /// parties are derived under, such as an email's `Message-ID`, so the
-    /// raw idempotency key, which holds the run id, never leaves the
-    /// process. Each id is keyed BLAKE3 over the key and the destination:
+    /// Sets the wire key (feature `email` or `http`): the secret the ids
+    /// sent to third parties are derived under, such as an email's
+    /// `Message-ID` or an HTTP request's `Idempotency-Key`, so the raw
+    /// idempotency key, which holds the run id, never leaves the process. Each id is keyed BLAKE3 over the key and the destination:
     /// the same on every retry, and different at each destination.
     ///
     /// The engine keeps a copy that is wiped when the engine is dropped;
@@ -749,10 +759,62 @@ impl Builder {
     /// let key = [7u8; events_io::WIRE_KEY_LEN]; // from the secret store
     /// let builder = events_io::Engine::builder().wire_key(&key);
     /// ```
-    #[cfg(feature = "email")]
+    #[cfg(any(feature = "email", feature = "http"))]
     #[must_use]
     pub fn wire_key(mut self, key: &[u8; crate::steps::wire::WIRE_KEY_LEN]) -> Self {
         self.wire_key = Some(crate::steps::wire::WireKey::new(key));
+        self
+    }
+
+    /// Sets how [`Step::http`](crate::Step::http) steps send (feature
+    /// `http`): the destination check, the total timeout, the response cap,
+    /// trust anchors and credentials. HTTP steps also need
+    /// [`security_sink`](Self::security_sink) and
+    /// [`wire_key`](Self::wire_key).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails with [`OpenError::InvalidConfig`] when a
+    /// setting is out of range (see [`HttpConfig`](crate::HttpConfig)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use events_io::{HttpConfig, SecurityLog};
+    /// let engine = events_io::Engine::builder()
+    ///     .inline()
+    ///     .http(HttpConfig::new())
+    ///     .security_sink(Arc::new(SecurityLog::new()))
+    ///     .wire_key(&[7; events_io::WIRE_KEY_LEN])
+    ///     .build()?;
+    /// # Ok::<(), events_io::OpenError>(())
+    /// ```
+    #[cfg(feature = "http")]
+    #[must_use]
+    pub fn http(mut self, config: crate::steps::http_send::HttpConfig) -> Self {
+        self.http = Some(config);
+        self
+    }
+
+    /// Sets where security events go (feature `http`): each destination an
+    /// HTTP step refuses is reported here as a
+    /// [`SecuritySignal`](crate::SecuritySignal), as well as to the
+    /// monitor. HTTP steps cannot be defined without one, so a refusal is
+    /// never only a local record (PLAN-0.5 D-h).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// let log = Arc::new(events_io::SecurityLog::new());
+    /// let builder = events_io::Engine::builder().security_sink(log.clone());
+    /// # let _ = builder;
+    /// ```
+    #[cfg(feature = "http")]
+    #[must_use]
+    pub fn security_sink(mut self, sink: Arc<dyn crate::steps::security::SecuritySink>) -> Self {
+        self.security = Some(sink);
         self
     }
 
@@ -794,8 +856,18 @@ impl Handlers {
     fn builtin(b: &mut Builder) -> Result<Self, OpenError> {
         let (database, notify) = (b.database.take(), b.notify.take());
         let mut h = Self::default();
+        #[cfg(feature = "http")]
+        if let (Some(config), Some(sink), Some(wire)) =
+            (b.http.take(), b.security.take(), b.wire_key.clone())
+        {
+            let client = crate::steps::http_send::open(config, sink)?;
+            h.map.insert(
+                Arc::from(crate::steps::HTTP),
+                Arc::new(crate::steps::http_send::handler(Arc::new(client), wire)),
+            );
+        }
         #[cfg(feature = "email")]
-        if let (Some((server, domain)), Some(wire)) = (b.smtp.take(), b.wire_key.take()) {
+        if let (Some((server, domain)), Some(wire)) = (b.smtp.take(), b.wire_key.clone()) {
             let workers = b.workers.unwrap_or(8);
             let smtp = crate::steps::email::open(server, domain, workers)?;
             h.map.insert(

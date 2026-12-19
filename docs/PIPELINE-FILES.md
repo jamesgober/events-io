@@ -72,7 +72,10 @@ Pipeline::new("listing_published")
 | `compensate` | string | the handler that undoes this step if its run fails for good, or is cancelled with `compensate_on_cancel` |
 | `delay` | a duration, at most `"365d"` | makes this a timer step that waits this long, then completes |
 | `wait_cron` | string | makes this a timer step that waits for the next tick of a cron expression, then completes |
-| `kind` | `"db_write"`, `"notify"` or `"email"` | makes this a built-in step, in place of `run`; it needs its seam configured in code (`Builder::database`; `Builder::notifier` or `notify_topic`; `Builder::smtp` and `wire_key`) |
+| `kind` | `"db_write"`, `"notify"`, `"email"` or `"http"` | makes this a built-in step, in place of `run`; it needs its seam configured in code (`Builder::database`; `Builder::notifier` or `notify_topic`; `Builder::smtp` and `wire_key`; `Builder::http`, `security_sink` and `wire_key`) |
+| `method` | `"GET"`, `"POST"`, `"PUT"`, `"PATCH"` or `"DELETE"` | an HTTP step's method; required with `kind = "http"`, and only there |
+| `url` | string, `http` or `https`, at most 2 KiB | an HTTP step's URL; required with `kind = "http"`, and only there |
+| `headers` | an array of `"name: value"` strings | an HTTP step's fixed headers, at most 32; only with `kind = "http"` |
 | `effect` | `"at_least_once"` (default) or `"at_most_once"` | what happens when the engine cannot tell whether the step's effect happened (below) |
 | policy keys | see below | this step's own settings |
 
@@ -122,6 +125,18 @@ A built-in step names its kind and the step whose output it takes, and no handle
 [[pipeline.signup.step]]
 name = "save"
 kind = "db_write"
+input = "build"
+```
+
+An HTTP step's request is part of the definition, stored with the pipeline. Its body is the input step's output (none for `GET` and `DELETE`). Credentials never go in a file: headers such as `authorization` and `cookie` are refused here, and come from code through `HttpConfig::credential` (`docs/API.md`, HTTP).
+
+```toml
+[[pipeline.order.step]]
+name = "submit"
+kind = "http"
+method = "POST"
+url = "https://api.example.com/v1/orders"
+headers = ["content-type: application/json"]
 input = "build"
 ```
 

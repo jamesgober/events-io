@@ -37,6 +37,11 @@
 //! finish delivered at least one copy, and every copy of a run carries the
 //! one `Message-ID` derived from its key.
 //!
+//! With feature `http`, the "post" pipeline sends a request to a small HTTP
+//! server the whole test shares: every run the reference expects to
+//! finish delivered at least one request, and every request of a run
+//! carries the one `Idempotency-Key` derived from its key.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -133,7 +138,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..10, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..11, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -148,8 +153,9 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const TOPICS: [&str; 10] = [
+const TOPICS: [&str; 11] = [
     "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell", "t.mail",
+    "t.http",
 ];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
@@ -178,6 +184,90 @@ struct Seen {
     /// The mail server of the "mail" pipeline, across restarts.
     #[cfg(feature = "email")]
     smtp: Option<&'static MailSink>,
+    /// The HTTP server of the "post" pipeline, across restarts.
+    #[cfg(feature = "http")]
+    http: Option<&'static HttpSink>,
+}
+
+/// The one HTTP server of the whole test, for the reason [`MailSink`]
+/// gives: it keeps the `Idempotency-Key` of each request until a case
+/// drains them, and answers 200.
+#[cfg(feature = "http")]
+struct HttpSink {
+    port: u16,
+    keys: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(feature = "http")]
+impl HttpSink {
+    fn get() -> Result<&'static Self, String> {
+        static SINK: std::sync::OnceLock<Result<HttpSink, String>> = std::sync::OnceLock::new();
+        SINK.get_or_init(|| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let keys = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&keys);
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let kept = Arc::clone(&kept);
+                    std::thread::spawn(move || {
+                        let _ = serve_http(conn, &kept);
+                    });
+                }
+            });
+            Ok(HttpSink { port, keys })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    fn config(&self) -> crate::HttpConfig {
+        let egress = crate::StandardEgress::new()
+            .allow(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 32)
+            .with_ports(&[self.port]);
+        crate::HttpConfig::new().egress(egress)
+    }
+
+    /// The Idempotency-Keys received since the last drain.
+    fn drain(&self) -> Vec<String> {
+        std::mem::take(&mut *self.keys.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// One HTTP connection: the request's key is kept, and it is answered 200.
+#[cfg(feature = "http")]
+fn serve_http(mut conn: std::net::TcpStream, keys: &Mutex<Vec<String>>) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    conn.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut http = http_net::ServerConn::new();
+    let mut key = String::new();
+    loop {
+        match http.poll().map_err(std::io::Error::other)? {
+            http_net::ServerEvent::Request(req) => {
+                key = req
+                    .header_str("idempotency-key")
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            http_net::ServerEvent::RequestEnd => break,
+            http_net::ServerEvent::NeedInput => {
+                let buf = http.read_buf();
+                let n = conn.read(buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                http.commit(n);
+            }
+            _ => {}
+        }
+    }
+    keys.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(key);
+    let mut out = Vec::new();
+    http.respond(&http_net::Response::text(200, "ok"), &mut out)
+        .map_err(std::io::Error::other)?;
+    conn.write_all(&out)
 }
 
 /// The one mail server of the whole test: a listener that is never
@@ -274,8 +364,8 @@ fn serve_mail(conn: std::net::TcpStream, ids: &Mutex<Vec<String>>) -> std::io::R
     }
 }
 
-/// The wire key of the "mail" pipeline.
-#[cfg(feature = "email")]
+/// The wire key of the "mail" and "post" pipelines.
+#[cfg(any(feature = "email", feature = "http"))]
 const WIRE: [u8; crate::WIRE_KEY_LEN] = [3; crate::WIRE_KEY_LEN];
 
 type Done = Arc<Mutex<Seen>>;
@@ -298,6 +388,13 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
         if let Some(server) = seen.smtp {
             builder = builder
                 .smtp(server.server()?, "example.com")
+                .wire_key(&WIRE);
+        }
+        #[cfg(feature = "http")]
+        if let Some(server) = seen.http {
+            builder = builder
+                .http(server.config())
+                .security_sink(Arc::new(crate::SecurityLog::new()))
                 .wire_key(&WIRE);
         }
     }
@@ -497,6 +594,18 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
             )
             .map_err(err)?;
     }
+    #[cfg(feature = "http")]
+    if let Some(server) = done.lock().unwrap_or_else(PoisonError::into_inner).http {
+        let url = format!("http://127.0.0.1:{}/v1/posts", server.port);
+        engine
+            .pipeline(
+                Pipeline::new("post")
+                    .on("t.http")
+                    .step(Step::new("compose"))
+                    .step(Step::http("h", crate::Http::post(&url)).input("compose")),
+            )
+            .map_err(err)?;
+    }
     let d = Arc::clone(done);
     engine
         .on("n.out", move |ctx| {
@@ -652,7 +761,7 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
             Some(_) => undo_plan(payload) == UNDO_NEVER,
         };
     }
-    if pipeline == "store" || pipeline == "tell" || pipeline == "mail" {
+    if matches!(pipeline, "store" | "tell" | "mail" | "post") {
         return false;
     }
     if pipeline == "once" {
@@ -683,6 +792,8 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.tell" => &["one", "tell"],
         "t.mail" if cfg!(feature = "email") => &["one", "mail"],
         "t.mail" => &["one"],
+        "t.http" if cfg!(feature = "http") => &["one", "post"],
+        "t.http" => &["one"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -699,6 +810,12 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         let _ = server.drain();
         done.lock().unwrap_or_else(PoisonError::into_inner).smtp = Some(server);
     }
+    #[cfg(feature = "http")]
+    {
+        let server = HttpSink::get().map_err(fail)?;
+        let _ = server.drain();
+        done.lock().unwrap_or_else(PoisonError::into_inner).http = Some(server);
+    }
     let mut engine = open(&store, Some(&done)).map_err(fail)?;
     // Reference state: each run started directly, with whether it must end
     // dead; the first answer of each key; discarded runs.
@@ -713,6 +830,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut told: Vec<RunId> = Vec::new();
     #[cfg(feature = "email")]
     let mut mailed: Vec<RunId> = Vec::new();
+    #[cfg(feature = "http")]
+    let mut posted: Vec<RunId> = Vec::new();
     // The test's clock, and the reference cron cursor: the definition time
     // the engine recorded, then each tick started.
     let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
@@ -765,6 +884,10 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                             #[cfg(feature = "email")]
                             if *name == "mail" {
                                 mailed.push(*run);
+                            }
+                            #[cfg(feature = "http")]
+                            if *name == "post" {
+                                posted.push(*run);
                             }
                         }
                         if let Some(k) = key {
@@ -957,6 +1080,25 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             );
         }
         prop_assert_eq!(owned, ids.len(), "a message carries an id no run owns");
+    }
+    // Every post run the reference expects to finish delivered a request,
+    // and every request of a run carries the key derived from its own.
+    #[cfg(feature = "http")]
+    if let Some(server) = seen.http {
+        let wire = crate::steps::wire::WireKey::new(&WIRE);
+        let keys = server.drain();
+        let mut owned = 0;
+        for run in &posted {
+            let want = wire.id(&crate::IdempotencyKey::new(*run, 1), "127.0.0.1");
+            let copies = keys.iter().filter(|k| **k == want).count();
+            owned += copies;
+            prop_assert!(
+                copies > 0 || !expect.contains_key(run),
+                "post run {} delivered nothing",
+                run
+            );
+        }
+        prop_assert_eq!(owned, keys.len(), "a request carries a key no run owns");
     }
     for run in &sagas {
         let undone = seen.undone.get(run).cloned().unwrap_or_default();

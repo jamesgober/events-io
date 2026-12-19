@@ -61,10 +61,12 @@ path = "src/lib.rs"
 default = []
 # The email step: Step::email, Builder::smtp, Builder::wire_key.
 email = ["dep:smtp-net", "dep:crypt-io"]
+# The HTTP step: Step::http's sending side, Builder::http,
+# Builder::security_sink, Builder::wire_key.
+http = ["dep:http-net", "dep:tls-net", "dep:crypt-io"]
 # aws-lc's prebuilt NASM objects, so a Windows x86-64 build needs no NASM.
-# Passed to smtp-net and crypt-io (and tls-net through them); turns on
-# nothing else.
-prebuilt-nasm = ["smtp-net?/prebuilt-nasm", "crypt-io?/prebuilt-nasm"]
+# Passed to smtp-net, tls-net and crypt-io; turns on nothing else.
+prebuilt-nasm = ["smtp-net?/prebuilt-nasm", "tls-net?/prebuilt-nasm", "crypt-io?/prebuilt-nasm"]
 
 
 # DEPENDENCIES
@@ -81,6 +83,10 @@ smtp-net = { version = "0.9", optional = true }
 # Keyed BLAKE3 for the ids sent to third parties (D-058), and the wiping
 # type the wire key lives in. Only with a step that sends.
 crypt-io = { version = "1.12", optional = true, default-features = false, features = ["std", "zeroize", "mac-blake3"] }
+# The HTTP step (feature `http`): http-net's sans-IO HTTP/1.1 client over
+# std TCP, with TLS through the same tls-net 0.13 and aws-lc as smtp-net.
+http-net = { version = "0.10", optional = true }
+tls-net = { version = "0.13", optional = true, default-features = false, features = ["aws-lc", "webpki-roots"] }
 
 
 # DEV DEPENDENCIES
