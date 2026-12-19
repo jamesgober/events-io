@@ -185,13 +185,13 @@ jobs:
         run: cargo deny check
       # No third-party crate in events-io's own dependencies (dev/PLAN.md
       # 5.8). The default build's whole tree is first party. The optional
-      # steps add first-party crates (smtp-net, crypt-io) that carry
+      # steps add first-party crates (smtp-net, crypt-io, http-net, tls-net) that carry
       # third-party crates of their own (rustls, aws-lc), so with all
       # features only the direct dependencies are checked.
       - name: First-party dependencies only
         shell: bash
         run: |
-          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive|smtp-net|crypt-io) v'
+          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive|smtp-net|crypt-io|http-net|tls-net) v'
           for flags in "" "--all-features --depth 1" "--no-default-features"; do
             tree=$(cargo tree -e normal --prefix none $flags)
             other=$(printf '%s\n' "$tree" | awk -v re="$allowed" '$0 !~ re' | sort -u)
