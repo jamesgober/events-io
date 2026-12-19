@@ -304,6 +304,12 @@ pub struct Builder {
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
     notify: Option<crate::steps::notify::Target>,
+    /// The SMTP server of email steps, and the `Message-ID` domain.
+    #[cfg(feature = "email")]
+    smtp: Option<(smtp_net::Server, Box<str>)>,
+    /// The key of the ids sent to third parties (D-058).
+    #[cfg(feature = "email")]
+    wire_key: Option<crate::steps::wire::WireKey>,
 }
 
 impl fmt::Debug for Builder {
@@ -341,6 +347,10 @@ impl Default for Builder {
             history: 10_000,
             database: None,
             notify: None,
+            #[cfg(feature = "email")]
+            smtp: None,
+            #[cfg(feature = "email")]
+            wire_key: None,
         }
     }
 }
@@ -682,6 +692,70 @@ impl Builder {
         self
     }
 
+    /// Sets the SMTP server [`Step::email`](crate::Step::email) steps send
+    /// through (feature `email`), and the domain on the right of every
+    /// `Message-ID` they send. The server comes from code, never from a
+    /// pipeline file, so its credentials stay with the application.
+    ///
+    /// The engine keeps one connection pool for the server, with up to one
+    /// connection per worker (at most 64). A server whose timeouts set no
+    /// total gets a total of 60 seconds per send; keep the total under the
+    /// step's timeout (five minutes by default), so a slow server fails the
+    /// send before the step is fenced. Email steps also need
+    /// [`wire_key`](Self::wire_key).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails with [`OpenError::InvalidConfig`] if the
+    /// domain is not a domain name, or the server's settings are not valid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let relay = smtp_net::Server::starttls("smtp.example.com").login("no-reply@example.com", "app-password");
+    /// let engine = events_io::Engine::builder()
+    ///     .inline()
+    ///     .smtp(relay, "example.com")
+    ///     .wire_key(&[7; events_io::WIRE_KEY_LEN])
+    ///     .build()?;
+    /// # Ok::<(), events_io::OpenError>(())
+    /// ```
+    #[cfg(feature = "email")]
+    #[must_use]
+    pub fn smtp(mut self, server: smtp_net::Server, message_id_domain: &str) -> Self {
+        self.smtp = Some((server, message_id_domain.into()));
+        self
+    }
+
+    /// Sets the wire key (feature `email`): the secret the ids sent to third
+    /// parties are derived under, such as an email's `Message-ID`, so the
+    /// raw idempotency key, which holds the run id, never leaves the
+    /// process. Each id is keyed BLAKE3 over the key and the destination:
+    /// the same on every retry, and different at each destination.
+    ///
+    /// The engine keeps a copy that is wiped when the engine is dropped;
+    /// wipe the caller's copy once it is set. Load it from the
+    /// application's secret store; events-io never reads it from a file and
+    /// never makes one up. Steps that send ids are refused at definition
+    /// without it.
+    ///
+    /// Changing the wire key changes the ids of runs still in flight, so
+    /// their retries may arrive as new messages at a target that honours
+    /// the id. Change it only with no runs in flight.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let key = [7u8; events_io::WIRE_KEY_LEN]; // from the secret store
+    /// let builder = events_io::Engine::builder().wire_key(&key);
+    /// ```
+    #[cfg(feature = "email")]
+    #[must_use]
+    pub fn wire_key(mut self, key: &[u8; crate::steps::wire::WIRE_KEY_LEN]) -> Self {
+        self.wire_key = Some(crate::steps::wire::WireKey::new(key));
+        self
+    }
+
     /// Opens the ledger, recovers every run that was in flight, and starts
     /// the engine.
     ///
@@ -717,11 +791,18 @@ struct Handlers {
 
 impl Handlers {
     /// The handlers of the built-in steps whose seams are configured.
-    fn builtin(
-        database: Option<Arc<dyn crate::Database>>,
-        notify: Option<crate::steps::notify::Target>,
-    ) -> Self {
+    fn builtin(b: &mut Builder) -> Result<Self, OpenError> {
+        let (database, notify) = (b.database.take(), b.notify.take());
         let mut h = Self::default();
+        #[cfg(feature = "email")]
+        if let (Some((server, domain)), Some(wire)) = (b.smtp.take(), b.wire_key.take()) {
+            let workers = b.workers.unwrap_or(8);
+            let smtp = crate::steps::email::open(server, domain, workers)?;
+            h.map.insert(
+                Arc::from(crate::steps::EMAIL),
+                Arc::new(crate::steps::email::handler(Arc::new(smtp), wire)),
+            );
+        }
         if let Some(db) = database {
             h.map.insert(
                 Arc::from(crate::steps::DB_WRITE),
@@ -734,7 +815,7 @@ impl Handlers {
                 Arc::new(crate::steps::notify::handler(target)),
             );
         }
-        h
+        Ok(h)
     }
 }
 
@@ -1501,7 +1582,7 @@ impl Inner {
                 reason: fault.describe().to_owned(),
             });
         }
-        let builtins = Handlers::builtin(b.database.take(), b.notify.take());
+        let builtins = Handlers::builtin(&mut b)?;
         let keep = Keep {
             runs: b.history.div_ceil(SHARDS),
             retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),

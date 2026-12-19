@@ -99,6 +99,24 @@ Runnable versions are in [`examples/`](./examples/) (`cargo run --example pipeli
 
 <br>
 
+## Building
+
+The default build is pure Rust. The `email` feature brings in TLS (tls-net over aws-lc, with post-quantum key exchange), and aws-lc is C and assembly, so it needs a C compiler. On Windows x86-64 it also needs NASM, unless you turn on `prebuilt-nasm`, which uses aws-lc's prebuilt objects instead:
+
+```toml
+[dependencies]
+events-io = { version = "0.5", features = ["email", "prebuilt-nasm"] }
+```
+
+| Feature | Default | Adds |
+|---|---|---|
+| `email` | no | `Step::email`, `Builder::smtp`, `Builder::wire_key` (smtp-net, crypt-io) |
+| `prebuilt-nasm` | no | aws-lc's prebuilt NASM objects on Windows x86-64; turns on nothing else |
+
+CMake is needed only for a FIPS build of aws-lc, which events-io does not use. CI builds and tests `email` on a Windows runner with CMake and NASM removed.
+
+<br>
+
 ## What ships in 0.4.0
 
 - **Pipeline files:** `Engine::load(path)` and `Engine::load_str(text)` read a strict subset of TOML into the same pipelines the builder makes. Every error names its line and column, and a file with one mistake defines nothing. The format is in [`docs/PIPELINE-FILES.md`](./docs/PIPELINE-FILES.md).
@@ -141,7 +159,7 @@ The foundation from 0.1.0 is unchanged: the ids (`RunId`, `EventId`, `Token`, `I
 
 ## Contributing
 
-See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for engineering standards and the definition of done. Before a PR: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`, and the crash suite (`RUSTFLAGS="--cfg outage" cargo test --lib crash`) must be clean.
+See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for engineering standards and the definition of done. Before a PR: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`, and the crash suite (`RUSTFLAGS="--cfg outage" cargo test --features email --lib crash`) must be clean.
 
 <br>
 

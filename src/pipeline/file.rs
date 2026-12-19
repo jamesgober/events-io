@@ -833,7 +833,10 @@ fn step(s: &Section) -> Result<Step, FileError> {
                 let builtin = match string(p)? {
                     "db_write" => crate::steps::DB_WRITE,
                     "notify" => crate::steps::NOTIFY,
-                    _ => return Err(invalid(p, "must be \"db_write\" or \"notify\"")),
+                    "email" => crate::steps::EMAIL,
+                    _ => {
+                        return Err(invalid(p, "must be \"db_write\", \"notify\" or \"email\""));
+                    }
                 };
                 kind = Some((p, builtin));
             }
@@ -1212,8 +1215,8 @@ on = "a\u0062\U00000063\t\"\\"
                 "both as a table and as an array",
             ),
             (
-                "[[pipeline.p.step]]\nname = \"a\"\nkind = \"email\"\n",
-                "must be \"db_write\" or \"notify\"",
+                "[[pipeline.p.step]]\nname = \"a\"\nkind = \"http\"\n",
+                "must be \"db_write\", \"notify\" or \"email\"",
             ),
             ("[[pipeline.p.step]]\nname = \"a b\"\n", "not a valid name"),
             ("[pipeline.\"a b\"]\n", "not a valid name"),
@@ -1337,8 +1340,10 @@ after = ["monday"]
         assert_eq!(one(text), built);
         let p = one("[[pipeline.p.step]]\nname = \"tell\"\nkind = \"notify\"\n");
         assert_eq!(p, Pipeline::new("p").step(Step::notify("tell")));
+        let p = one("[[pipeline.p.step]]\nname = \"mail\"\nkind = \"email\"\n");
+        assert_eq!(p, Pipeline::new("p").step(Step::email("mail")));
         for (keys, line, want) in [
-            ("kind = \"email\"\n", 3, "db_write"),
+            ("kind = \"sms\"\n", 3, "db_write"),
             ("run = \"h\"\nkind = \"db_write\"\n", 4, "runs no handler"),
             (
                 "kind = \"db_write\"\ndelay = \"1s\"\n",

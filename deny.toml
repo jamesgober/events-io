@@ -30,7 +30,12 @@ allow = [
     "0BSD",
 ]
 confidence-threshold = 0.93
-exceptions = []
+# webpki-roots (the Mozilla root certificates, through tls-net with the
+# email and HTTP steps) is data under CDLA-Permissive-2.0; allowed for that
+# crate only.
+exceptions = [
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
 
 [bans]
 multiple-versions = "warn"

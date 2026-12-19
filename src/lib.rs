@@ -58,9 +58,12 @@ pub use pipeline::{
     CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
+#[cfg(feature = "email")]
+pub use steps::wire::WIRE_KEY_LEN;
 pub use steps::{
     ValueError,
     db::{Applied, Database, DbError, MAX_ROW_BYTES, MAX_ROW_KEY, MemoryDatabase, Write, WriteOp},
+    email::{Email, MAX_ADDRESS, MAX_HTML, MAX_RECIPIENTS, MAX_SUBJECT, MAX_TEXT},
     notify::{MAX_BODY, MAX_DATA, MAX_RECIPIENT, MAX_TITLE, Notification, Notifier, NotifyError},
 };
 
@@ -97,6 +100,12 @@ pub mod fuzzing {
     /// decodes encodes back to the same bytes.
     pub fn notification_value(data: &[u8]) -> Result<(), String> {
         crate::steps::notify::fuzz_check(data)
+    }
+
+    /// Decodes `data` as an email: never panics, and whatever decodes
+    /// encodes back to the same bytes.
+    pub fn email_value(data: &[u8]) -> Result<(), String> {
+        crate::steps::email::fuzz_check(data)
     }
 
     /// Parses `data` as a cron expression: never panics, and each tick a
