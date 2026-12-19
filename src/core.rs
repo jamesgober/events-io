@@ -46,6 +46,13 @@ pub(crate) struct Event {
 }
 
 impl Event {
+    /// The event's tenant for quotas: its `tenant` header, or the bucket of
+    /// events without one (D-065).
+    pub(crate) fn tenant(&self) -> &[u8] {
+        self.header(crate::engine::TENANT_HEADER)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn from_entry(e: &Entry<'_>) -> Option<Self> {
         let Entry::EventAccepted {
             id,
@@ -706,12 +713,23 @@ pub(crate) struct Shard {
 }
 
 /// What applying one entry did to the counts the engine keeps.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Delta {
     /// Change in live runs.
     pub(crate) live: i64,
     /// Change in dead-lettered runs.
     pub(crate) dead: i64,
+    /// The event of the run whose live count changed, for its tenant's
+    /// count (an entry concerns one run).
+    pub(crate) event: Option<Arc<Event>>,
+}
+
+/// Deltas compare by their counts: which event they carry follows from the
+/// entry.
+impl PartialEq for Delta {
+    fn eq(&self, other: &Self) -> bool {
+        (self.live, self.dead) == (other.live, other.dead)
+    }
 }
 
 impl Shard {
@@ -774,12 +792,14 @@ impl Shard {
         if self.dead.remove(&id).is_some() {
             d.dead -= 1;
         }
+        let carried = Arc::clone(&event);
         if self
             .live
             .insert(id, Run::new(id, spec, version, event, at_ms))
             .is_none()
         {
             d.live += 1;
+            d.event = Some(carried);
         }
         d
     }
@@ -969,6 +989,7 @@ impl Shard {
             } => {
                 if let Some(mut r) = self.live.remove(run) {
                     d.live -= 1;
+                    d.event = Some(Arc::clone(&r.event));
                     r.end = Some(End {
                         kind: *end,
                         reason: (*reason).into(),
@@ -1010,6 +1031,7 @@ impl Shard {
                     }
                     r.refresh_all();
                     r.advance();
+                    d.event = Some(Arc::clone(&r.event));
                     self.live.insert(*run, r);
                     d.live += 1;
                 }
@@ -1353,7 +1375,14 @@ mod tests {
     fn test_dag_readiness_follows_completions() {
         let mut sh = Shard::default();
         let d = sh.start(rid(1), spec(), 1, event(), 7);
-        assert_eq!(d, Delta { live: 1, dead: 0 });
+        assert_eq!(
+            d,
+            Delta {
+                live: 1,
+                dead: 0,
+                event: None
+            }
+        );
         let r = sh.run(&rid(1)).map(|r| r.ready().collect::<Vec<_>>());
         assert_eq!(r, Some(vec![0, 1]));
         sh.apply(&completed(rid(1), 0, vec![]));
@@ -1376,7 +1405,14 @@ mod tests {
             end: RunEnd::Completed,
             reason: "",
         });
-        assert_eq!(d, Delta { live: -1, dead: 0 });
+        assert_eq!(
+            d,
+            Delta {
+                live: -1,
+                dead: 0,
+                event: None
+            }
+        );
         assert!(sh.run(&rid(1)).is_none());
     }
 
@@ -1398,13 +1434,27 @@ mod tests {
             end: RunEnd::DeadLettered,
             reason: "boom",
         });
-        assert_eq!(d, Delta { live: -1, dead: 1 });
+        assert_eq!(
+            d,
+            Delta {
+                live: -1,
+                dead: 1,
+                event: None
+            }
+        );
         assert!(sh.dead.contains_key(&rid(2)));
         let d = sh.apply(&Entry::DeadLetterReplayed {
             run: rid(2),
             new_run: rid(2),
         });
-        assert_eq!(d, Delta { live: 1, dead: -1 });
+        assert_eq!(
+            d,
+            Delta {
+                live: 1,
+                dead: -1,
+                event: None
+            }
+        );
         assert_eq!(s(&sh), Some((StepState::Ready, 1)));
         assert_eq!(sh.run(&rid(2)).map(|r| r.steps[0].failures.len()), Some(2));
         sh.apply(&Entry::RunFinished {
@@ -1417,7 +1467,14 @@ mod tests {
             run: rid(2),
             actor: "op",
         });
-        assert_eq!(d, Delta { live: 0, dead: -1 });
+        assert_eq!(
+            d,
+            Delta {
+                live: 0,
+                dead: -1,
+                event: None
+            }
+        );
         assert!(sh.run(&rid(2)).is_none());
     }
 

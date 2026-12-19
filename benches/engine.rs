@@ -507,6 +507,48 @@ fn b14() -> R {
     Ok(())
 }
 
+/// B-15: what the tenant quota costs (D-065). Emits of one-step runs in
+/// memory, inline, each with a `tenant` header (one of 64), timed through
+/// `send` and then through running them: no quota, then a quota that never
+/// refuses.
+fn b15() -> R {
+    let tenants: Vec<Vec<u8>> = (0..64u32)
+        .map(|i| format!("tenant-{i}").into_bytes())
+        .collect();
+    let mut each = Vec::new();
+    for quota in [false, true] {
+        let mut b = Engine::builder().inline();
+        if quota {
+            b = b.tenant_quota(1_000_000);
+        }
+        let engine = b.build()?;
+        engine.on("bench.quota", |_ctx| Ok(()))?;
+        let n = 50_000usize;
+        let t = Instant::now();
+        for i in 0..n {
+            engine
+                .emit_with("bench.quota", b"")
+                .header("tenant", &tenants[i % tenants.len()])
+                .send()?;
+        }
+        let emitted = t.elapsed();
+        let t = Instant::now();
+        assert_eq!(engine.run_until_idle()?, n);
+        let ran = t.elapsed();
+        let what = if quota { "quota" } else { "none" };
+        each.push(format!(
+            "{what}: emit {:?}, run {:?}",
+            emitted / u32::try_from(n)?,
+            ran / u32::try_from(n)?
+        ));
+    }
+    println!(
+        "B-15 emit with a tenant header, memory, inline: {}",
+        each.join("; ")
+    );
+    Ok(())
+}
+
 /// C-1: defining a cron pipeline, again and again: one whose expression
 /// fires (12 March on a Sunday, ticks years apart), and the worst case, one
 /// that never fires and is refused after a search of the whole 400-year
@@ -799,6 +841,7 @@ fn main() -> R {
         ("c1", c1),
         ("b10", b10),
         ("b11", b11),
+        ("b15", b15),
     ];
     // The cases behind a feature.
     let featured: &[Case] = &[

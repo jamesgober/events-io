@@ -33,6 +33,7 @@
 - `Engine::unseal` redefines a sealed pipeline unsealed and compacts; `Engine::pipeline` and pipeline files refuse to (D-064). A sealed pipeline with no key is refused at definition.
 - `DefineError::Sealing`, `OpenError::UnknownSealKey`, and `SEAL_KEY_LEN`.
 - A `sealed_envelope` fuzz target, sealing in the crash suite and the model test, and benchmark B-14.
+- Per-tenant quotas (T-13). `Builder::tenant_quota(n)` bounds the runs each tenant (the `tenant` header) may have in flight, and `tenant_quota_for(name, n)` sets one tenant's own limit. Events without a tenant header share the `NO_TENANT` bucket. An emit over its tenant's limit fails with `EmitError::TenantBusy` and records nothing; follow-ups, cron ticks and replays are counted but never refused. Counts are rebuilt on open (D-065). Benchmark B-15.
 
 ## [0.4.1] - 2026-12-18
 
