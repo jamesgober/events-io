@@ -114,7 +114,10 @@ type HandlerAcks = Arc<Mutex<Vec<Ack>>>;
 /// Makes an effect durable under its key, as an idempotent target would.
 /// When a sync fails, what it covered may be lost (outage drops it, as
 /// Linux may), so the target removes the file and reports the failure: the
-/// engine's retry writes it again from nothing.
+/// engine's retry writes it again from nothing. The removal is made durable
+/// too: without that, a power cut can bring back the name of an effect the
+/// target reported as never made, and a run cancelled while the step was
+/// failing would be left holding an effect no compensation covers.
 fn effect(dir: &Path, step: &str, run: RunId, payload: &[u8]) -> std::io::Result<()> {
     let effects = dir.join("effects");
     let path = effects.join(format!("{step}-{run}"));
@@ -122,7 +125,7 @@ fn effect(dir: &Path, step: &str, run: RunId, payload: &[u8]) -> std::io::Result
         .and_then(|()| fs::File::open(&path)?.sync_all())
         .and_then(|()| fs::File::open(&effects)?.sync_all());
     if made.is_err() {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path).and_then(|()| fs::File::open(&effects)?.sync_all());
     }
     made
 }
