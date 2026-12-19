@@ -779,6 +779,10 @@ fn step(s: &Section) -> Result<Step, FileError> {
     let mut wait: Option<(&Pair, StepWait)> = None;
     let mut effect: Option<(&Pair, Effect)> = None;
     let mut kind: Option<(&Pair, &str)> = None;
+    // An HTTP step's request: method, url and headers.
+    let mut method: Option<(&Pair, crate::steps::http::Method)> = None;
+    let mut url: Option<&Pair> = None;
+    let mut headers: Option<(&Pair, Vec<String>)> = None;
     let mut keys = PolicyKeys::default();
     // The condition: `when` names a predicate; `when_header` or
     // `when_output` names what to test, with `equals` or `not_equals` (or
@@ -834,12 +838,30 @@ fn step(s: &Section) -> Result<Step, FileError> {
                     "db_write" => crate::steps::DB_WRITE,
                     "notify" => crate::steps::NOTIFY,
                     "email" => crate::steps::EMAIL,
+                    "http" => crate::steps::HTTP,
                     _ => {
-                        return Err(invalid(p, "must be \"db_write\", \"notify\" or \"email\""));
+                        return Err(invalid(
+                            p,
+                            "must be \"db_write\", \"notify\", \"email\" or \"http\"",
+                        ));
                     }
                 };
                 kind = Some((p, builtin));
             }
+            "method" => {
+                let m = crate::steps::http::Method::parse(string(p)?).ok_or_else(|| {
+                    invalid(
+                        p,
+                        "must be \"GET\", \"POST\", \"PUT\", \"PATCH\" or \"DELETE\"",
+                    )
+                })?;
+                method = Some((p, m));
+            }
+            "url" => {
+                string(p)?;
+                url = Some(p);
+            }
+            "headers" => headers = Some((p, strings(p)?)),
             "effect" => {
                 let e = match string(p)? {
                     "at_least_once" => Effect::AtLeastOnce,
@@ -912,6 +934,7 @@ fn step(s: &Section) -> Result<Step, FileError> {
         }
         handler = Some(builtin.to_owned());
     }
+    let http = http_request(s, kind.map(|(_, k)| k), method, url, headers)?;
     if let (Some(_), Some((p, Effect::AtMostOnce))) = (&wait, &effect) {
         return Err(invalid(
             p,
@@ -927,7 +950,59 @@ fn step(s: &Section) -> Result<Step, FileError> {
     step.compensate = compensate;
     step.effect = effect.map_or(Effect::AtLeastOnce, |(_, e)| e);
     step.policy = keys.build();
+    step.http = http;
     Ok(step)
+}
+
+/// An HTTP step's request from its `method`, `url` and `headers` keys,
+/// which only a `kind = "http"` step has. Each header is `"name: value"`.
+/// The request itself is checked when the pipeline is defined.
+fn http_request(
+    s: &Section,
+    kind: Option<&str>,
+    method: Option<(&Pair, crate::steps::http::Method)>,
+    url: Option<&Pair>,
+    headers: Option<(&Pair, Vec<String>)>,
+) -> Result<Option<crate::steps::http::Http>, FileError> {
+    if kind != Some(crate::steps::HTTP) {
+        let stray = method
+            .map(|(p, _)| p)
+            .or(url)
+            .or(headers.as_ref().map(|(p, _)| *p));
+        return match stray {
+            Some(p) => Err(invalid(
+                p,
+                "only a kind = \"http\" step has method, url and headers",
+            )),
+            None => Ok(None),
+        };
+    }
+    let required = |key: &str| FileError::Invalid {
+        line: s.at.line,
+        column: s.at.column,
+        key: key.into(),
+        reason: "is required in a kind = \"http\" step".into(),
+    };
+    let (_, method) = method.ok_or_else(|| required("method"))?;
+    let url = url.ok_or_else(|| required("url"))?;
+    use crate::steps::http::{Http, Method};
+    let url = string(url)?;
+    let mut h = match method {
+        Method::Get => Http::get(url),
+        Method::Post => Http::post(url),
+        Method::Put => Http::put(url),
+        Method::Patch => Http::patch(url),
+        Method::Delete => Http::delete(url),
+    };
+    if let Some((p, list)) = headers {
+        for line in &list {
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(invalid(p, "each header is \"name: value\""));
+            };
+            h = h.header(name.trim(), value.trim());
+        }
+    }
+    Ok(Some(h))
 }
 
 /// `[node]`: single-node mode is the only mode until 0.6.0.
@@ -1215,8 +1290,8 @@ on = "a\u0062\U00000063\t\"\\"
                 "both as a table and as an array",
             ),
             (
-                "[[pipeline.p.step]]\nname = \"a\"\nkind = \"http\"\n",
-                "must be \"db_write\", \"notify\" or \"email\"",
+                "[[pipeline.p.step]]\nname = \"a\"\nkind = \"grpc\"\n",
+                "must be \"db_write\", \"notify\", \"email\" or \"http\"",
             ),
             ("[[pipeline.p.step]]\nname = \"a b\"\n", "not a valid name"),
             ("[pipeline.\"a b\"]\n", "not a valid name"),
@@ -1355,6 +1430,67 @@ after = ["monday"]
             assert!(
                 e.contains(&format!("line {line}")) && e.contains(want),
                 "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_keys_read_into_the_builder_request() {
+        use crate::Http;
+        let text = "[[pipeline.p.step]]\nname = \"submit\"\nkind = \"http\"\nmethod = \"POST\"\n\
+                    url = \"https://api.example.com/v1/orders\"\n\
+                    headers = [\"Content-Type: application/json\", \"x-trace:  t1 \"]\n";
+        let built = Pipeline::new("p").step(Step::http(
+            "submit",
+            Http::post("https://api.example.com/v1/orders")
+                .header("Content-Type", "application/json")
+                .header("x-trace", "t1"),
+        ));
+        assert_eq!(one(text), built);
+        let p = one(
+            "[[pipeline.p.step]]\nname = \"s\"\nkind = \"http\"\nmethod = \"DELETE\"\nurl = \"http://a.example/x\"\n",
+        );
+        assert_eq!(
+            p,
+            Pipeline::new("p").step(Step::http("s", Http::delete("http://a.example/x")))
+        );
+        for (keys, line, want) in [
+            (
+                "kind = \"http\"\nurl = \"https://a.example/\"\n",
+                1,
+                "\"method\" is required",
+            ),
+            (
+                "kind = \"http\"\nmethod = \"GET\"\n",
+                1,
+                "\"url\" is required",
+            ),
+            (
+                "kind = \"http\"\nmethod = \"HEAD\"\nurl = \"https://a.example/\"\n",
+                4,
+                "must be \"GET\"",
+            ),
+            (
+                "kind = \"http\"\nmethod = \"GET\"\nurl = \"https://a.example/\"\nheaders = [\"no-colon\"]\n",
+                6,
+                "name: value",
+            ),
+            ("method = \"GET\"\n", 3, "only a kind = \"http\" step"),
+            (
+                "run = \"h\"\nurl = \"https://a.example/\"\n",
+                4,
+                "only a kind = \"http\" step",
+            ),
+            (
+                "kind = \"email\"\nheaders = [\"a: b\"]\n",
+                4,
+                "only a kind = \"http\" step",
+            ),
+        ] {
+            let e = err(&format!("[[pipeline.p.step]]\nname = \"s\"\n{keys}"));
+            assert!(
+                e.contains(&format!("line {line}")) && e.contains(want),
+                "{keys:?}: {e}"
             );
         }
     }

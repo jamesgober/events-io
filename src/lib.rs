@@ -58,13 +58,22 @@ pub use pipeline::{
     CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
-#[cfg(feature = "email")]
+#[cfg(any(feature = "email", feature = "http"))]
 pub use steps::wire::WIRE_KEY_LEN;
 pub use steps::{
     ValueError,
     db::{Applied, Database, DbError, MAX_ROW_BYTES, MAX_ROW_KEY, MemoryDatabase, Write, WriteOp},
     email::{Email, MAX_ADDRESS, MAX_HTML, MAX_RECIPIENTS, MAX_SUBJECT, MAX_TEXT},
+    http::{Http, MAX_HTTP_HEADER_VALUE, MAX_HTTP_HEADERS, MAX_URL},
     notify::{MAX_BODY, MAX_DATA, MAX_RECIPIENT, MAX_TITLE, Notification, Notifier, NotifyError},
+};
+#[cfg(feature = "http")]
+pub use steps::{
+    egress::{EgressPolicy, Refusal, StandardEgress},
+    http_send::{DEFAULT_HTTP_TIMEOUT, HttpConfig, MAX_HTTP_TIMEOUT},
+    security::{
+        SECURITY_LOG_CAP, SIGNAL_EGRESS_REFUSED, SecurityLog, SecuritySignal, SecuritySink,
+    },
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
@@ -106,6 +115,19 @@ pub mod fuzzing {
     /// encodes back to the same bytes.
     pub fn email_value(data: &[u8]) -> Result<(), String> {
         crate::steps::email::fuzz_check(data)
+    }
+
+    /// Parses `data` as an HTTP step's URL: never panics, and whatever
+    /// parses renders to a URL that parses to the same place.
+    pub fn http_url(data: &[u8]) -> Result<(), String> {
+        crate::steps::http::fuzz_url(data)
+    }
+
+    /// Reads `data` as an HTTP server's reply: never panics, and a kept
+    /// body is within the cap.
+    #[cfg(feature = "http")]
+    pub fn http_response(data: &[u8]) -> Result<(), String> {
+        crate::steps::http_send::fuzz_response(data)
     }
 
     /// Parses `data` as a cron expression: never panics, and each tick a

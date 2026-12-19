@@ -1258,3 +1258,285 @@ mod email {
         }
     }
 }
+
+/// The HTTP step through a power cut at every operation (D-059).
+#[cfg(feature = "http")]
+mod http {
+    use std::{
+        io::{Read, Write},
+        net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, OnceLock, PoisonError},
+        time::Duration,
+    };
+
+    use http_net::{Response, ServerConn, ServerEvent};
+    use outage::{Acks, Budget, Outage, fs};
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        DeadLetterKind, Engine, Http, HttpConfig, IdempotencyKey, Policy, RunId, RunStatus,
+        SecurityLog, StandardEgress,
+        pipeline::{Effect, Pipeline, Retry, Step},
+        steps::wire::WireKey,
+    };
+
+    const KEY: [u8; crate::WIRE_KEY_LEN] = [6; crate::WIRE_KEY_LEN];
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Sent(RunId, Effect);
+
+    /// The suite's listener and the folder new connections store into, as
+    /// the email module's fake server does and for the same reason.
+    type Listener = (u16, Arc<Mutex<PathBuf>>);
+
+    fn listener() -> Result<&'static Listener, String> {
+        static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
+        LISTENER
+            .get_or_init(|| {
+                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                let current = Arc::new(Mutex::new(PathBuf::new()));
+                let at = Arc::clone(&current);
+                std::thread::spawn(move || {
+                    for conn in listener.incoming().flatten() {
+                        let folder = at.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        std::thread::spawn(move || {
+                            let _ = serve(conn, &folder);
+                        });
+                    }
+                });
+                Ok((port, current))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Points the listener at `dir`'s request folder; the port.
+    fn target(dir: &Path) -> Result<u16, String> {
+        let folder = dir.join("requests");
+        let created = !fs::exists(&folder).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        if created {
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        let (port, current) = listener()?;
+        *current.lock().unwrap_or_else(PoisonError::into_inner) = folder;
+        Ok(*port)
+    }
+
+    /// Reads one request, stores it, and answers 200, except to the first
+    /// copy of a key, whose reply is lost.
+    fn serve(mut conn: TcpStream, folder: &Path) -> std::io::Result<()> {
+        conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut http = ServerConn::new();
+        let mut raw = Vec::new();
+        let mut key = Vec::new();
+        loop {
+            match http.poll().map_err(std::io::Error::other)? {
+                ServerEvent::Request(req) => {
+                    key = req.header("idempotency-key").unwrap_or_default().to_vec();
+                }
+                ServerEvent::RequestEnd => break,
+                ServerEvent::NeedInput => {
+                    let buf = http.read_buf();
+                    let n = conn.read(buf)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    http.commit(n);
+                }
+                _ => {}
+            }
+        }
+        if !store(folder, &key, &raw)? {
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        http.respond(&Response::text(200, "applied"), &mut out)
+            .map_err(std::io::Error::other)?;
+        conn.write_all(&out)
+    }
+
+    /// Stores a request durably and whole under its key, as a target that
+    /// honours keys records what it applied. Whether a copy was there
+    /// before.
+    fn store(folder: &Path, key: &[u8], raw: &[u8]) -> std::io::Result<bool> {
+        let left: String = String::from_utf8_lossy(key).chars().take(16).collect();
+        let mut k = 0;
+        while fs::exists(folder.join(format!("{left}-{k}")))? {
+            k += 1;
+        }
+        let tmp = folder.join(format!("tmp.{left}"));
+        fs::write(&tmp, raw)?;
+        fs::File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, folder.join(format!("{left}-{k}")))?;
+        fs::File::open(folder)?.sync_all()?;
+        Ok(k > 0)
+    }
+
+    fn open(dir: &Path, port: u16) -> Result<Engine, String> {
+        let egress = StandardEgress::new()
+            .allow(IpAddr::V4(Ipv4Addr::LOCALHOST), 32)
+            .with_ports(&[port]);
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .http(
+                HttpConfig::new()
+                    .egress(egress)
+                    .timeout(Duration::from_secs(10)),
+            )
+            .security_sink(Arc::new(SecurityLog::new()))
+            .wire_key(&KEY)
+            .policy(
+                Policy::new().retries(Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO)),
+            )
+            .build()
+            .map_err(|e| format!("open: {e}"))?;
+        let url = format!("http://127.0.0.1:{port}/v1/orders");
+        for (topic, effect) in [
+            ("post.least", Effect::AtLeastOnce),
+            ("post.most", Effect::AtMostOnce),
+        ] {
+            engine
+                .pipeline(
+                    Pipeline::new(topic)
+                        .on(topic)
+                        .step(Step::http("send", Http::post(&url)).effect(effect)),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(engine)
+    }
+
+    fn idle(engine: &Engine) -> Result<(), String> {
+        while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
+        Ok(())
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<Sent>) -> Result<(), String> {
+        let engine = open(dir, target(dir)?)?;
+        for (i, (topic, effect)) in [
+            ("post.least", Effect::AtLeastOnce),
+            ("post.most", Effect::AtMostOnce),
+            ("post.least", Effect::AtLeastOnce),
+            ("post.most", Effect::AtMostOnce),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let em = engine.emit(topic, &[i as u8]).map_err(|x| x.to_string())?;
+            acks.push(Sent(em.runs[0], effect));
+            if i % 2 == 1 {
+                idle(&engine)?;
+            }
+        }
+        idle(&engine)?;
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    fn requests(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir.join("requests")).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp.") {
+                continue;
+            }
+            out.push((name, fs::read(entry.path()).map_err(|e| e.to_string())?));
+        }
+        Ok(out)
+    }
+
+    fn check(dir: &Path, acked: &[Sent]) -> Result<(), String> {
+        let engine = open(dir, target(dir)?)?;
+        idle(&engine)?;
+        let all = requests(dir)?;
+        let letters = engine.dead_letters().list();
+        let wire = WireKey::new(&KEY);
+        for Sent(run, effect) in acked {
+            // The send step is the pipeline's first: index 0.
+            let key = wire.id(&IdempotencyKey::new(*run, 0), "127.0.0.1");
+            let header = format!("idempotency-key: {key}\r\n");
+            let copies: Vec<&Vec<u8>> = all
+                .iter()
+                .filter(|(name, _)| name.starts_with(&key[..16]))
+                .map(|(_, d)| d)
+                .collect();
+            for c in &copies {
+                let text = String::from_utf8_lossy(c).to_ascii_lowercase();
+                if !text.contains(&header) {
+                    return Err(format!("a copy for run {run} has another key"));
+                }
+                if text.contains(&run.to_string().to_ascii_lowercase()) {
+                    return Err(format!("the run id {run} went out in a request"));
+                }
+            }
+            let status = engine.monitor().run(*run).map(|d| d.status);
+            match effect {
+                Effect::AtLeastOnce => {
+                    if copies.is_empty() || status != Some(RunStatus::Completed) {
+                        return Err(format!(
+                            "at-least-once run {run}: {} copies, {status:?}",
+                            copies.len()
+                        ));
+                    }
+                }
+                _ => {
+                    let unknown = letters
+                        .iter()
+                        .any(|d| d.run == *run && d.kind == DeadLetterKind::EffectUnknown);
+                    if copies.len() > 1 || !unknown {
+                        return Err(format!(
+                            "at-most-once run {run}: {} copies, unknown effect {unknown}",
+                            copies.len()
+                        ));
+                    }
+                }
+            }
+        }
+        let (live, _) = engine.inner().counts();
+        if live != 0 {
+            return Err(format!("{live} runs are stuck after recovery"));
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_http_resends_one_key_or_ends_unknown() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_crash_http_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(17)
+            .budget(Budget::new(4, 200))
+            .recovery(Budget::new(4, 1_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}

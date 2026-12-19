@@ -66,8 +66,8 @@ jobs:
             }
           }
           if (Get-Command cmake -ErrorAction SilentlyContinue) { exit 1 }
-      - name: Test the email step
-        run: cargo test --features email,prebuilt-nasm --lib email
+      - name: Test the email and HTTP steps
+        run: cargo test --features email,http,prebuilt-nasm --lib -- email http
 
   crash:
     name: Crash suite (${{ matrix.os }})
@@ -87,18 +87,18 @@ jobs:
       # recovery. outage is a dev-dependency only under `cfg(outage)`, so no
       # other build sees it.
       - name: Clippy (outage)
-        run: cargo clippy --all-targets --features email -- -D warnings
+        run: cargo clippy --all-targets --features email,http -- -D warnings
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       - name: Crash suite
-        run: cargo test --release --features email --lib crash -- --nocapture
+        run: cargo test --release --features email,http --lib crash -- --nocapture
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       # The full model run: 10,000 random operation sequences, each recovered
       # from the ledger after every operation and compared with the live
       # state. The ordinary test run does 256.
       - name: Model test (10,000 cases)
-        run: cargo test --release --features email --lib prop_model
+        run: cargo test --release --features email,http --lib prop_model
         env:
           EVENTS_IO_MODEL_CASES: "10000"
 
@@ -161,6 +161,10 @@ jobs:
         run: cargo fuzz run --target x86_64-unknown-linux-gnu notification_value -- -max_total_time=60
       - name: Fuzz email_value for 60 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu email_value -- -max_total_time=60
+      - name: Fuzz http_url for 120 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu http_url -- -max_total_time=120
+      - name: Fuzz http_response for 120 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu http_response -- -max_total_time=120
 
   security:
     name: Security (audit + deny)

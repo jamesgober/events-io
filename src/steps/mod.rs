@@ -6,9 +6,16 @@
 use std::fmt;
 
 pub(crate) mod db;
+#[cfg(feature = "http")]
+pub(crate) mod egress;
 pub(crate) mod email;
+pub(crate) mod http;
+#[cfg(feature = "http")]
+pub(crate) mod http_send;
 pub(crate) mod notify;
-#[cfg(feature = "email")]
+#[cfg(feature = "http")]
+pub(crate) mod security;
+#[cfg(any(feature = "email", feature = "http"))]
 pub(crate) mod wire;
 
 /// The handler name of [`Step::db_write`](crate::Step::db_write).
@@ -20,9 +27,12 @@ pub(crate) const NOTIFY: &str = "@notify";
 /// The handler name of [`Step::email`](crate::Step::email).
 pub(crate) const EMAIL: &str = "@email";
 
+/// The handler name of [`Step::http`](crate::Step::http).
+pub(crate) const HTTP: &str = "@http";
+
 /// Whether `name` is a built-in step's handler name.
 pub(crate) fn builtin(name: &str) -> bool {
-    matches!(name, DB_WRITE | NOTIFY | EMAIL)
+    matches!(name, DB_WRITE | NOTIFY | EMAIL | HTTP)
 }
 
 /// What the application must configure for the built-in `name`.
@@ -32,6 +42,10 @@ pub(crate) fn needs(name: &str) -> &'static str {
         NOTIFY => "Builder::notifier or Builder::notify_topic",
         EMAIL if cfg!(feature = "email") => "Builder::smtp and Builder::wire_key",
         EMAIL => "feature `email`, then Builder::smtp and Builder::wire_key",
+        HTTP if cfg!(feature = "http") => {
+            "Builder::http, Builder::security_sink and Builder::wire_key"
+        }
+        HTTP => "feature `http`, then Builder::http, Builder::security_sink and Builder::wire_key",
         _ => "a built-in this version does not have",
     }
 }

@@ -620,6 +620,8 @@ pub struct Step {
     wait: Option<StepWait>,
     effect: Effect,
     policy: Policy,
+    /// The request of a [`Step::http`] step.
+    http: Option<crate::steps::http::Http>,
 }
 
 /// What a step promises about its effect when the engine restarts, or its
@@ -705,6 +707,7 @@ impl Step {
             wait: None,
             effect: Effect::AtLeastOnce,
             policy: Policy::new(),
+            http: None,
         }
     }
 
@@ -801,6 +804,48 @@ impl Step {
     #[must_use]
     pub fn email(name: &str) -> Self {
         Self::new(name).run(crate::steps::EMAIL)
+    }
+
+    /// A built-in step that sends an HTTP request (feature `http`): the
+    /// method, URL and fixed headers come from `request`, which is stored
+    /// with the pipeline, and the body is the step's input (none for `GET`
+    /// and `DELETE`). Every request carries an `Idempotency-Key` derived
+    /// from the step's idempotency key and the URL's host under the
+    /// engine's wire key, the same on every retry, so a target that honours
+    /// it applies the request once. The raw key never leaves the process.
+    ///
+    /// The destination is checked before anything connects (by default:
+    /// public addresses, ports 80 and 443), and a refused one fails the
+    /// step for good and is reported as a security event. A 2xx completes
+    /// the step with the response body as its output. 408, 425, 429 and
+    /// 503, and a failure to connect, retry. Any other 5xx, or a connection
+    /// lost after the request was sent, is an unknown outcome: an
+    /// at-least-once step sends it again with the same key, and an
+    /// [`Effect::AtMostOnce`] step dead-letters as
+    /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown).
+    /// Redirects are not followed, and every other status fails the step
+    /// for good. Defining one needs `Builder::http`,
+    /// `Builder::security_sink` and `Builder::wire_key`; the request is
+    /// checked when the pipeline is defined.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Http, Pipeline, Step};
+    /// let p = Pipeline::new("orders")
+    ///     .on("order.placed")
+    ///     .step(Step::new("build"))
+    ///     .step(
+    ///         Step::http("submit", Http::post("https://api.example.com/v1/orders")
+    ///             .header("content-type", "application/json"))
+    ///         .input("build"),
+    ///     );
+    /// ```
+    #[must_use]
+    pub fn http(name: &str, request: crate::steps::http::Http) -> Self {
+        let mut s = Self::new(name).run(crate::steps::HTTP);
+        s.http = Some(request);
+        s
     }
 
     /// A step that waits for the next tick of a cron expression (five
@@ -1251,6 +1296,20 @@ impl Pipeline {
                     needs: crate::steps::needs(handler),
                 });
             }
+            let invalid_http = |reason| DefineError::InvalidHttp {
+                step: s.name.clone(),
+                reason,
+            };
+            let http = match (&s.http, handler == crate::steps::HTTP) {
+                (Some(h), true) => Some(Arc::new(h.resolve().map_err(invalid_http)?)),
+                (None, false) => None,
+                (None, true) => return Err(invalid_http("an HTTP step is made with Step::http")),
+                (Some(_), false) => {
+                    return Err(invalid_http(
+                        "an HTTP step runs no handler of its own: drop run",
+                    ));
+                }
+            };
             let wait = match &s.wait {
                 None => None,
                 Some(w) => {
@@ -1394,6 +1453,7 @@ impl Pipeline {
                 undoes: None,
                 wait,
                 effect: s.effect,
+                http,
             });
         }
         let spec = Spec::assemble(
@@ -1490,6 +1550,8 @@ pub(crate) struct StepSpec {
     /// What the step promises if it is interrupted. Always at least once
     /// for a compensation step.
     pub(crate) effect: Effect,
+    /// The request of an HTTP step.
+    pub(crate) http: Option<Arc<crate::steps::http::HttpSpec>>,
 }
 
 /// What a timer step waits for.
@@ -1556,8 +1618,9 @@ pub(crate) struct Spec {
 
 /// The format byte of an encoded spec. Format 1 (0.2.0) has no monitor
 /// settings, format 2 (0.3.0) no conditions, compensations or timers, and
-/// format 3 (0.4.0) no effect policies; all still decode, with the
-/// defaults.
+/// format 3 (0.4.0) no effect policies or HTTP requests; all still decode,
+/// with the defaults. Format 4 (0.5.0) adds the effect byte, and after it
+/// an HTTP step's request.
 const SPEC_FORMAT: u8 = 4;
 
 impl Spec {
@@ -1623,6 +1686,7 @@ impl Spec {
                 undoes: Some(i16),
                 wait: None,
                 effect: Effect::AtLeastOnce,
+                http: None,
             });
         }
         Ok(Self {
@@ -1731,6 +1795,10 @@ impl Spec {
                     Effect::AtLeastOnce => 0,
                     Effect::AtMostOnce => 1,
                 });
+                // An HTTP step's request follows its effect byte.
+                if let Some(h) = &s.http {
+                    h.encode(&mut out);
+                }
             }
         }
         // Flags: compensate on cancel, a cron trigger, catch-up none.
@@ -1918,6 +1986,13 @@ impl Spec {
                     _ => return Err(bad("unknown effect policy")),
                 }
             };
+            let http = if handler != crate::steps::HTTP {
+                None
+            } else if format < 4 {
+                return Err(bad("an HTTP step in a format before 4"));
+            } else {
+                Some(Arc::new(crate::steps::http::HttpSpec::decode(&mut r)?))
+            };
             steps.push(StepSpec {
                 name: sname.into(),
                 handler: handler.into(),
@@ -1936,6 +2011,7 @@ impl Spec {
                 undoes: None,
                 wait,
                 effect,
+                http,
             });
         }
         let extra = if format < 3 {
@@ -2295,6 +2371,50 @@ mod tests {
         Ok(())
     }
 
+    /// A pipeline with an HTTP step, for the seeds and the round trip.
+    fn http_spec() -> Result<Spec, DefineError> {
+        resolve(
+            &Pipeline::new("p")
+                .on("order.placed")
+                .step(Step::new("build"))
+                .step(
+                    Step::http(
+                        "send",
+                        crate::Http::put("https://API.example.com:8443/v1/o?x=1")
+                            .header("Content-Type", "application/json")
+                            .header("x-trace", "t"),
+                    )
+                    .input("build")
+                    .effect(Effect::AtMostOnce),
+                ),
+        )
+    }
+
+    #[test]
+    fn test_http_requests_round_trip_in_format_4_only() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = http_spec()?;
+        let h = spec.steps[1].http.as_deref().ok_or("no request")?;
+        assert_eq!(h.target.render(), "https://api.example.com:8443/v1/o?x=1");
+        assert!(spec.steps[0].http.is_none());
+        let bytes = spec.encode();
+        assert_eq!(Spec::decode("p", &bytes).ok().as_ref(), Some(&spec));
+        assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
+        // Format 3 has no place for the request: an HTTP step there is
+        // refused rather than decoded without one.
+        assert!(Spec::decode("p", &spec.encode_in(3)).is_err());
+        // Every cut of the request is refused.
+        let plain = resolve(
+            &Pipeline::new("p")
+                .on("order.placed")
+                .step(Step::new("build")),
+        )?;
+        let start = plain.encode().len() - 1;
+        for cut in start..bytes.len() {
+            assert!(Spec::decode("p", &bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        Ok(())
+    }
+
     /// Writes the fuzz target's seed corpus, `fuzz/seeds/spec_decode/`,
     /// when `EVENTS_IO_WRITE_SEEDS` is set; otherwise checks that every
     /// committed seed still decodes.
@@ -2307,6 +2427,7 @@ mod tests {
                 std::fs::write(dir.join(format!("format4-{i}")), spec.encode())?;
                 std::fs::write(dir.join(format!("format3-{i}")), spec.encode_in(3))?;
             }
+            std::fs::write(dir.join("format4-http"), http_spec()?.encode())?;
         }
         let mut seen = 0;
         for entry in std::fs::read_dir(&dir)? {

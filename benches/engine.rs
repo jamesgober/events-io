@@ -320,6 +320,110 @@ fn b12() -> R {
     Ok(())
 }
 
+/// B-13: an HTTP step against a server on loopback that answers 200 at
+/// once, over plain HTTP and over TLS (one connection and, for TLS, one
+/// full handshake per request: D-059), against a handler that does nothing
+/// with its input.
+#[cfg(feature = "http")]
+fn b13() -> R {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    fn serve<S: Read + Write>(io: &mut S) -> std::io::Result<()> {
+        let mut http = http_net::ServerConn::new();
+        loop {
+            match http.poll().map_err(std::io::Error::other)? {
+                http_net::ServerEvent::RequestEnd => break,
+                http_net::ServerEvent::NeedInput => {
+                    let buf = http.read_buf();
+                    let n = io.read(buf)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    http.commit(n);
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        http.respond(&http_net::Response::text(200, "ok"), &mut out)
+            .map_err(std::io::Error::other)?;
+        io.write_all(&out)?;
+        io.flush()
+    }
+
+    let data =
+        |name: &str| std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")));
+    let tls = tls_net::server_from_pem(&data("http-site.pem")?, &data("http-site.key")?)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let secure = TcpListener::bind("127.0.0.1:0")?;
+    let secure_port = secure.local_addr()?.port();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let _ = conn.set_nodelay(true);
+            let _ = serve(&mut conn);
+        }
+    });
+    std::thread::spawn(move || {
+        for conn in secure.incoming().flatten() {
+            let _ = conn.set_nodelay(true);
+            let tls = tls.clone();
+            std::thread::spawn(move || {
+                if let Ok(mut t) = tls.accept_stream(conn) {
+                    let _ = serve(&mut t);
+                    let _ = t.close();
+                }
+            });
+        }
+    });
+    let mut each = Vec::new();
+    for (what, url) in [
+        ("plain", String::new()),
+        ("http", format!("http://127.0.0.1:{port}/v1/orders")),
+        (
+            "https",
+            format!("https://localhost:{secure_port}/v1/orders"),
+        ),
+    ] {
+        let egress = events_io::StandardEgress::new()
+            .allow(IpAddr::V4(Ipv4Addr::LOCALHOST), 32)
+            .with_ports(&[port, secure_port]);
+        let engine = Engine::builder()
+            .inline()
+            .http(
+                events_io::HttpConfig::new()
+                    .egress(egress)
+                    .trust_pem(&data("http-ca.pem")?),
+            )
+            .security_sink(std::sync::Arc::new(events_io::SecurityLog::new()))
+            .wire_key(&[1; events_io::WIRE_KEY_LEN])
+            .build()?;
+        engine.handler("plain", |_ctx| Ok(()))?;
+        let send = if url.is_empty() {
+            Step::new("send").run("plain")
+        } else {
+            Step::http("send", events_io::Http::post(&url))
+        };
+        engine.pipeline(Pipeline::new("bench").on("bench.http").step(send))?;
+        let n: u32 = if what == "https" { 500 } else { 2_000 };
+        for i in 0..u64::from(n) {
+            engine.emit("bench.http", &i.to_le_bytes())?;
+        }
+        let t = Instant::now();
+        assert_eq!(engine.run_until_idle()?, n as usize);
+        each.push((what, t.elapsed() / n));
+    }
+    println!(
+        "B-13 one HTTP step, memory, inline, loopback: {}",
+        each.iter()
+            .map(|(w, d)| format!("{w} {d:?}/run"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
+}
+
 /// C-1: defining a cron pipeline, again and again: one whose expression
 /// fires (12 March on a Sunday, ticks years apart), and the worst case, one
 /// that never fires and is refused after a search of the whole 400-year
@@ -614,11 +718,14 @@ fn main() -> R {
         ("b11", b11),
     ];
     // Cases that need a feature.
-    #[cfg(feature = "email")]
-    const FEATURED: &[Case] = &[("b12", b12)];
-    #[cfg(not(feature = "email"))]
-    const FEATURED: &[Case] = &[];
-    cases.extend_from_slice(FEATURED);
+    // The cases behind a feature.
+    let featured: &[Case] = &[
+        #[cfg(feature = "email")]
+        ("b12", b12),
+        #[cfg(feature = "http")]
+        ("b13", b13),
+    ];
+    cases.extend_from_slice(featured);
     for (name, case) in cases {
         if only.is_empty() || only.split(',').any(|o| o == name) {
             case()?;

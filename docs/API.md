@@ -410,11 +410,11 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 | `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` is derived from the idempotency key, so a resend carries the same one and usually collapses into the first message in the recipient's client |
 | `Step::notify(name)` | hands the `Notification` the `input` step produced to the application's `Notifier` with the key, or sends it as an event on a topic | the notifier honours the key; always, on a topic |
 | `Step::db_write(name)` | applies the `Write` the `input` step produced through the application's `Database`, with the key | always, by the trait's contract |
-| `Step::http(name)` | sends a request with an `Idempotency-Key` header, over tls-net | the endpoint honours the header |
+| `Step::http(name, request)` | sends the request the definition holds, with the input as its body and an `Idempotency-Key` header, over http-net and tls-net | the endpoint honours the header |
 | `Step::delay(name, d)` | waits up to 365 days on a durable timer | always |
 | `Step::wait_cron(name, expr)` | waits for the next tick of a cron expression (UTC) | always |
 
-Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"`, `"notify"` or `"email"` (and later `"http"`) takes the place of `run`.
+Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"`, `"notify"`, `"email"` or `"http"` takes the place of `run`.
 
 ### Database writes
 
@@ -513,6 +513,75 @@ impl Email {
 - Limits, checked before anything is allocated: each address up to 512 bytes, 1 to 50 recipients, the subject up to 1 KiB, the text body up to 24 KiB and the HTML body up to 32 KiB. `Debug` shows counts and lengths only.
 - B-12 (pinned, five runs, feature `email`): building an email and sending it through `Step::email` to smtp-net's test server on loopback costs 300 us per run (298 to 312), against 3.5 us through a handler that only decodes it. The difference is the message build, the keyed `Message-ID` and the SMTP transaction (greeting, `MAIL`, `RCPT`, `DATA`, the message) on one pooled connection; it was not split further.
 
+### HTTP
+
+Delivered in 0.5.0 (FR-31), with feature `http` for sending; `Http` and `Step::http` are always there, so a definition checks without it.
+
+```rust
+impl Builder {
+    pub fn http(self, config: HttpConfig) -> Builder;
+    pub fn security_sink(self, sink: Arc<dyn SecuritySink>) -> Builder;
+    pub fn wire_key(self, key: &[u8; WIRE_KEY_LEN]) -> Builder;
+}
+impl Step { pub fn http(name: &str, request: Http) -> Step; }
+
+pub struct Http { /* method, url, headers */ }
+impl Http {
+    pub fn get(url: &str) -> Http;      // also post, put, patch, delete
+    pub fn header(self, name: &str, value: &str) -> Http;
+}
+
+pub struct HttpConfig { /* egress, timeout, max_response, trust, credentials */ }
+impl HttpConfig {
+    pub fn new() -> HttpConfig;
+    pub fn egress(self, policy: impl EgressPolicy) -> HttpConfig;   // default StandardEgress
+    pub fn timeout(self, total: Duration) -> HttpConfig;            // 30 s; 1 ms to 1 h
+    pub fn max_response(self, bytes: usize) -> HttpConfig;          // up to MAX_OUTPUT (64 KiB)
+    pub fn trust_pem(self, pem: &[u8]) -> HttpConfig;               // default: the Mozilla roots
+    pub fn credential(self, host: &str, name: &str, value: &[u8]) -> HttpConfig;
+}
+
+pub trait EgressPolicy: Send + Sync + 'static {
+    fn check(&self, host: &str, addrs: &[SocketAddr], port: u16) -> Result<SocketAddr, Refusal>;
+}
+pub trait SecuritySink: Send + Sync + 'static {
+    fn report(&self, signal: &SecuritySignal);
+}
+```
+
+```rust
+let engine = Engine::builder()
+    .http(HttpConfig::new().credential("api.example.com", "authorization", &token))
+    .security_sink(Arc::new(SecurityLog::new()))
+    .wire_key(&wire_key)
+    .build()?;
+engine.pipeline(
+    Pipeline::new("orders")
+        .on("order.placed")
+        .step(Step::new("build"))
+        .step(Step::http("submit", Http::post("https://api.example.com/v1/orders")
+            .header("content-type", "application/json")).input("build")),
+)?;
+```
+
+- The method, URL and fixed headers are part of the definition and stored with the pipeline (spec format 4); the body is the input step's output, and `GET` and `DELETE` send none. One request per connection (`connection: close`), so a retry never meets a connection a server half-closed (D-059).
+- Every request carries `Idempotency-Key`: keyed BLAKE3 under the wire key over the idempotency key and the URL's host (D-058), the same on every retry. The raw key, which holds the run id, never goes on the wire. An HTTP step is refused at definition without `http`, `security_sink` and `wire_key`.
+- The request is checked at definition (`DefineError::InvalidHttp`): `http` or `https` only, no user info or fragment, a URL of at most 2 KiB, at most 32 headers with values up to 1 KiB. Headers the client sets itself (`host`, `content-length`, `transfer-encoding`, `connection`, `idempotency-key` and the other hop-by-hop fields) are refused, and so are `authorization`, `cookie` and `proxy-*`, because a definition is stored in the ledger: credentials come from `HttpConfig::credential`, held in a wiping buffer and sent only over `https` (D-061).
+- Outcomes (D-059): a 2xx completes the step with the response body as its output, up to `max_response`; a larger body fails the step for good (the request was applied, and its answer cannot be kept). 408, 425, 429 and 503 retry, after `Retry-After` when it gives seconds (at most an hour). Any other 5xx, or a connection lost after the request went out, is an unknown outcome: at least once sends it again with the same key, and at most once dead-letters as `EffectUnknown`. A failure to resolve, connect or complete the TLS handshake retries: nothing was sent. Redirects are not followed, and every other status fails for good.
+- The total timeout bounds resolving, connecting, the handshake, sending and the whole response. The system resolver has no timeout of its own, so it runs on a helper thread that is left to finish if the deadline passes first. Keep the total under the step's timeout.
+- Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the like) are never read; a test runs a child process with all of them set to a listener that must see nothing.
+- When the pipeline is sealed (0.5.0 item 6), a response body kept as output is sealed like any other output (PLAN-0.5 D-e).
+- B-13 (pinned to two cores, five runs, feature `http`): one HTTP step against a server on loopback that answers 200 at once costs 170 us per run over plain HTTP (160 to 218) and 1.17 ms over TLS (1.13 to 1.33), against 1.3 us for a handler that does nothing. The server runs in the same process on the same two cores. Each request opens a connection (D-059), so the 1 ms between the two figures is a full TLS handshake plus the record layer per request; it was not split further.
+
+#### The destination check and security events
+
+The host is resolved once, the `EgressPolicy` picks the address, and the connection goes to that address, so a second lookup cannot swap it (D-060). `StandardEgress`, the default, allows ports 80 and 443 (`with_ports`) and refuses:
+
+- IPv4: `0.0.0.0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0/24`, `192.0.2/24`, `192.88.99/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4` and `240/4` (which holds the broadcast address).
+- IPv6: unspecified, loopback, `100::/64`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `fec0::/10` and `ff00::/8`; and the forms that embed an IPv4 address, each refused when the address inside is: IPv4-mapped, IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16` and Teredo `2001::/32` (whose client address is stored inverted).
+- `allow(net, prefix)` opens one range for an internal service; a refusal names the range, or the embedded form and the address inside it.
+
+A refused destination fails the step for good, with no retry, and is never contacted. It is reported to the `SecuritySink` as a `SecuritySignal` shaped after the portfolio's security signal records (generator `events-io`, `SIGNAL_EGRESS_REFUSED`, category `policy`, path `egress.destination.refused`, severity 7.0, confidence 95 of 100, the run, pipeline, step, host, port, address and reason, never payload bytes), and to the monitor as `MonitorEvent::SecurityRefusal`. `SecurityLog` keeps the latest 1,024 signals for an application that has no other sink yet; the coms bridge connects in process when it ships, so a refusal never stays only on the node.
 
 ### Effect policies
 
