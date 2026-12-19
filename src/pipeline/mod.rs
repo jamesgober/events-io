@@ -775,6 +775,34 @@ impl Step {
         Self::new(name).run(crate::steps::NOTIFY)
     }
 
+    /// A built-in step that sends an [`Email`](crate::Email) through the
+    /// engine's SMTP server (feature `email`). Its `Message-ID` is derived
+    /// from the step's idempotency key under the engine's wire key, so every
+    /// retry sends the same `Message-ID` and the raw key never leaves the
+    /// process. Its input, usually another step's output, is the encoded
+    /// email; an input that is not one, or an address that does not parse,
+    /// fails the step for good. When the connection drops after the message
+    /// was sent, the outcome is unknown: an at-least-once step sends it
+    /// again with the same `Message-ID`, and an
+    /// [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step dead-letters
+    /// as [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown).
+    /// Its output is the `Message-ID`. Defining one needs `Builder::smtp` and
+    /// `Builder::wire_key`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Effect, Pipeline, Step};
+    /// let p = Pipeline::new("receipt")
+    ///     .on("order.paid")
+    ///     .step(Step::new("compose"))
+    ///     .step(Step::email("send").input("compose").effect(Effect::AtMostOnce));
+    /// ```
+    #[must_use]
+    pub fn email(name: &str) -> Self {
+        Self::new(name).run(crate::steps::EMAIL)
+    }
+
     /// A step that waits for the next tick of a cron expression (five
     /// fields, UTC; see `docs/API.md`), counted from when the step became
     /// ready, on a durable timer, then completes. Like

@@ -106,7 +106,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Testing | `Builder::inline`, `Engine::run_until_idle` | 0.2.0 |
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
-| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `http`; sealing | 0.5.0 |
+| Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `http`; sealing | 0.5.0 |
 | Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
@@ -364,7 +364,7 @@ let engine = Engine::builder()
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
 | `seal_key(id, key)` | none | 0.5.0 |
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
-| `smtp(SmtpConfig)` | none | 0.5.0 |
+| `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
 | `listen(addr)`, `service_key(service, id, key)`, `routes(..)` | none | 0.6.0 |
 
 ### Step policy: per engine, per pipeline, per step
@@ -407,14 +407,14 @@ Delivered in 0.4.0 (delay, wait for cron) and 0.5.0 (the rest). Each runs on the
 
 | Constructor | What it does | Exactly once when |
 |---|---|---|
-| `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` comes from the idempotency key, so a resend usually collapses into the first message in the recipient's client |
+| `Step::email(name)` | sends the `Email` the `input` step produced, through smtp-net | never strictly: SMTP has no idempotency; see `Effect`. Its `Message-ID` is derived from the idempotency key, so a resend carries the same one and usually collapses into the first message in the recipient's client |
 | `Step::notify(name)` | hands the `Notification` the `input` step produced to the application's `Notifier` with the key, or sends it as an event on a topic | the notifier honours the key; always, on a topic |
 | `Step::db_write(name)` | applies the `Write` the `input` step produced through the application's `Database`, with the key | always, by the trait's contract |
 | `Step::http(name)` | sends a request with an `Idempotency-Key` header, over tls-net | the endpoint honours the header |
 | `Step::delay(name, d)` | waits up to 365 days on a durable timer | always |
 | `Step::wait_cron(name, expr)` | waits for the next tick of a cron expression (UTC) | always |
 
-Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"` or `"notify"` (and later `"email"`, `"http"`) takes the place of `run`.
+Built-in steps resolve to handler names no application can register (they start with `@`), which the engine registers when the seam is configured. So a built-in runs through the same path as a handler: leases, retries, effect policies, the monitor. Defining one whose seam is missing is refused with `DefineError::NotConfigured`. In a pipeline file, `kind = "db_write"`, `"notify"` or `"email"` (and later `"http"`) takes the place of `run`.
 
 ### Database writes
 
@@ -482,6 +482,37 @@ impl Notification {
 - With `notifier`, the step hands the notification over with its idempotency key; a notifier that honours the key (passing it to the provider as its deduplication id) notifies once. `NotifyError` behaves as `DbError` does.
 - With `notify_topic`, the step sends the encoded notification as an event on the topic, through its outbox: exactly once, with nothing outside to trust, for a pipeline of the same engine to deliver. A topic that is not valid fails `build` with `OpenError::InvalidConfig`. The later of the two settings wins.
 - Limits, checked before anything is allocated: the channel is a valid name; the recipient is 1 to 512 bytes, the title up to 1 KiB and the body up to 16 KiB of UTF-8; the data up to 40 KiB. `Debug` shows the channel and lengths only.
+
+### Email
+
+Delivered in 0.5.0 (FR-28), with feature `email`.
+
+```rust
+impl Builder {
+    pub fn smtp(self, server: smtp_net::Server, message_id_domain: &str) -> Builder;
+    pub fn wire_key(self, key: &[u8; WIRE_KEY_LEN]) -> Builder;   // 32 bytes
+}
+impl Step { pub fn email(name: &str) -> Step; }
+
+pub struct Email { /* from, to (1 to 50), subject, text, html */ }
+impl Email {
+    pub fn new(from: &str, to: &str, subject: &str) -> Email;
+    pub fn with_recipient(self, to: &str) -> Email;
+    pub fn with_text(self, text: &str) -> Email;
+    pub fn with_html(self, html: &str) -> Email;
+    pub fn encode(&self) -> Vec<u8>;
+    pub fn decode(bytes: &[u8]) -> Result<Email, ValueError>;
+}
+```
+
+- The server and its credentials come from code (`Builder::smtp`), never from a pipeline file. The engine keeps one smtp-net pool for it, with up to one connection per worker (at most 64). A server whose timeouts set no total gets 60 seconds per send; keep the total under the step's timeout.
+- The `Message-ID` is `<id>@<message_id_domain>`, where `id` is keyed BLAKE3 under the wire key over the label `events-io/wire-id/v1`, the idempotency key and the domain (D-058): the same on every retry, opaque, and different for another domain. The raw key, which holds the run id, never goes on the wire. The step's output is the `Message-ID`.
+- An email step is refused at definition without both `smtp` and `wire_key`. A `Message-ID` domain that is not a domain name fails `build` with `OpenError::InvalidConfig`.
+- The wire key comes from the application's secret store. events-io keeps it in crypt-io's wiping type, never reads it from a file and never makes one up. Changing it changes the `Message-ID` of runs still in flight, so their retries may arrive as new messages: change it only with no runs in flight.
+- Outcomes: accepted completes the step; a temporary failure (a busy server, a lost connection before the end of the data) retries, after the server's delay when it gives one; a refusal, an address that does not parse or an input that is not an email fails for good. A connection lost after the end of the data is an unknown outcome: an at-least-once step sends again with the same `Message-ID`, and an at-most-once step dead-letters as `EffectUnknown`.
+- Limits, checked before anything is allocated: each address up to 512 bytes, 1 to 50 recipients, the subject up to 1 KiB, the text body up to 24 KiB and the HTML body up to 32 KiB. `Debug` shows counts and lengths only.
+- B-12 (pinned, five runs, feature `email`): building an email and sending it through `Step::email` to smtp-net's test server on loopback costs 300 us per run (298 to 312), against 3.5 us through a handler that only decodes it. The difference is the message build, the keyed `Message-ID` and the SMTP transaction (greeting, `MAIL`, `RCPT`, `DATA`, the message) on one pooled connection; it was not split further.
+
 
 ### Effect policies
 

@@ -265,6 +265,61 @@ fn b11() -> R {
     Ok(())
 }
 
+/// B-12: a handler that builds an email, then `Step::email` sending it to
+/// smtp-net's test server on loopback (plaintext, one pooled connection),
+/// memory, inline; against the same pipeline whose second step only
+/// decodes the email. The difference is the SMTP transaction, the message
+/// build and the keyed `Message-ID`.
+#[cfg(feature = "email")]
+fn b12() -> R {
+    let server = smtp_net::testing::TestServer::builder()
+        .record(false)
+        .start()?;
+    let mut each = Vec::new();
+    for builtin in [false, true] {
+        let engine = Engine::builder()
+            .inline()
+            .smtp(server.server(), "example.com")
+            .wire_key(&[1; events_io::WIRE_KEY_LEN])
+            .build()?;
+        engine.handler("build", |ctx| {
+            let e = events_io::Email::new("no-reply@example.com", "user@example.org", "Receipt")
+                .with_text("Thank you for your order.");
+            ctx.set_output(&e.encode())?;
+            Ok(())
+        })?;
+        engine.handler("plain", |ctx| {
+            let e = events_io::Email::decode(ctx.input())
+                .map_err(|e| StepError::permanent(e.to_string()))?;
+            ctx.set_output(e.subject().as_bytes())?;
+            Ok(())
+        })?;
+        let send = if builtin {
+            Step::email("send")
+        } else {
+            Step::new("send").run("plain")
+        };
+        engine.pipeline(
+            Pipeline::new("bench")
+                .on("bench.mail")
+                .step(Step::new("build"))
+                .step(send.input("build")),
+        )?;
+        let n: u32 = 2_000;
+        for i in 0..u64::from(n) {
+            engine.emit("bench.mail", &i.to_le_bytes())?;
+        }
+        let t = Instant::now();
+        assert_eq!(engine.run_until_idle()?, 2 * n as usize);
+        each.push(t.elapsed() / n);
+    }
+    println!(
+        "B-12 build an email then send it, memory, inline, loopback SMTP: plain handler {:?}/run, email {:?}/run",
+        each[0], each[1]
+    );
+    Ok(())
+}
+
 /// C-1: defining a cron pipeline, again and again: one whose expression
 /// fires (12 March on a Sunday, ticks years apart), and the worst case, one
 /// that never fires and is refused after a search of the whole 400-year
@@ -544,7 +599,7 @@ fn main() -> R {
     // `EVENTS_IO_BENCH_ONLY=r1,b4` runs only those cases.
     let only = std::env::var("EVENTS_IO_BENCH_ONLY").unwrap_or_default();
     type Case = (&'static str, fn() -> R);
-    let cases: [Case; 12] = [
+    let mut cases: Vec<Case> = vec![
         ("b0", b0),
         ("b3", b3),
         ("b4", b4),
@@ -558,6 +613,12 @@ fn main() -> R {
         ("b10", b10),
         ("b11", b11),
     ];
+    // Cases that need a feature.
+    #[cfg(feature = "email")]
+    const FEATURED: &[Case] = &[("b12", b12)];
+    #[cfg(not(feature = "email"))]
+    const FEATURED: &[Case] = &[];
+    cases.extend_from_slice(FEATURED);
     for (name, case) in cases {
         if only.is_empty() || only.split(',').any(|o| o == name) {
             case()?;

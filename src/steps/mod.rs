@@ -6,7 +6,10 @@
 use std::fmt;
 
 pub(crate) mod db;
+pub(crate) mod email;
 pub(crate) mod notify;
+#[cfg(feature = "email")]
+pub(crate) mod wire;
 
 /// The handler name of [`Step::db_write`](crate::Step::db_write).
 pub(crate) const DB_WRITE: &str = "@db_write";
@@ -14,9 +17,12 @@ pub(crate) const DB_WRITE: &str = "@db_write";
 /// The handler name of [`Step::notify`](crate::Step::notify).
 pub(crate) const NOTIFY: &str = "@notify";
 
+/// The handler name of [`Step::email`](crate::Step::email).
+pub(crate) const EMAIL: &str = "@email";
+
 /// Whether `name` is a built-in step's handler name.
 pub(crate) fn builtin(name: &str) -> bool {
-    matches!(name, DB_WRITE | NOTIFY)
+    matches!(name, DB_WRITE | NOTIFY | EMAIL)
 }
 
 /// What the application must configure for the built-in `name`.
@@ -24,6 +30,8 @@ pub(crate) fn needs(name: &str) -> &'static str {
     match name {
         DB_WRITE => "Builder::database",
         NOTIFY => "Builder::notifier or Builder::notify_topic",
+        EMAIL if cfg!(feature = "email") => "Builder::smtp and Builder::wire_key",
+        EMAIL => "feature `email`, then Builder::smtp and Builder::wire_key",
         _ => "a built-in this version does not have",
     }
 }

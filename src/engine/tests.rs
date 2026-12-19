@@ -2077,3 +2077,216 @@ fn test_a_notify_step_needs_a_target_and_a_bad_topic_is_refused_at_open() -> R {
     engine.pipeline(Pipeline::new("p").on("x").step(Step::notify("tell")))?;
     Ok(())
 }
+
+/// The email step against smtp-net's in-process test server (D-058).
+#[cfg(feature = "email")]
+mod email {
+    use smtp_net::{
+        Stage,
+        testing::{Fault, TestServer},
+    };
+
+    use super::*;
+
+    const KEY: [u8; crate::WIRE_KEY_LEN] = [42; crate::WIRE_KEY_LEN];
+
+    type Kept = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn open(server: &TestServer) -> Result<Engine, OpenError> {
+        Engine::builder()
+            .inline()
+            .smtp(server.server(), "example.com")
+            .wire_key(&KEY)
+            .build()
+    }
+
+    /// "compose" turns the payload into an email to that address; "send"
+    /// sends it with `effect`; "keep" records the Message-ID it got.
+    fn define(engine: &Engine, effect: Effect, kept: &Kept) -> Result<(), DefineError> {
+        engine.handler("compose", |ctx| {
+            let to = String::from_utf8_lossy(ctx.input()).into_owned();
+            let e = crate::Email::new("Shop <no-reply@example.com>", &to, "Your receipt")
+                .with_text("Thank you.");
+            ctx.set_output(&e.encode())?;
+            Ok(())
+        })?;
+        let kept = Arc::clone(kept);
+        engine.handler("keep", move |ctx| {
+            let id = ctx.output_of("send").unwrap_or_default().to_vec();
+            kept.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .push(id);
+            Ok(())
+        })?;
+        engine.pipeline(
+            Pipeline::new("receipt")
+                .on("order.paid")
+                .policy(Policy::new().retries(now_retry()))
+                .step(Step::new("compose"))
+                .step(
+                    Step::email("send")
+                        .input("compose")
+                        .after(["compose"])
+                        .effect(effect),
+                )
+                .step(Step::new("keep").after(["send"])),
+        )?;
+        Ok(())
+    }
+
+    fn message_id(data: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(data);
+        text.lines()
+            .find_map(|l| l.strip_prefix("Message-ID: "))
+            .map(|v| v.trim().trim_matches(['<', '>']).to_owned())
+    }
+
+    #[test]
+    fn test_an_email_step_sends_with_a_message_id_derived_from_its_key() -> R {
+        let server = TestServer::start()?;
+        let engine = open(&server)?;
+        let kept: Kept = Arc::default();
+        define(&engine, Effect::AtLeastOnce, &kept)?;
+        let run = engine.emit("order.paid", b"user@example.org")?.runs[0];
+        engine.run_until_idle()?;
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        let got = server.received();
+        assert_eq!(got.len(), 1);
+        let id = message_id(&got[0].data).ok_or("no Message-ID")?;
+        let key = IdempotencyKey::new(run, 1);
+        let want = crate::steps::wire::WireKey::new(&KEY).id(&key, "example.com");
+        assert_eq!(id, format!("{want}@example.com"));
+        // The step's output is the Message-ID.
+        let kept = kept.lock().map_err(|_| "poisoned")?;
+        assert_eq!(kept.as_slice(), [id.clone().into_bytes()]);
+        // The raw key, and the run id in any form, never go on the wire.
+        let wire = String::from_utf8_lossy(&got[0].data).to_ascii_lowercase();
+        let run_hex = run.to_string().to_ascii_lowercase();
+        assert!(!wire.contains(&key.to_string().to_ascii_lowercase()));
+        assert!(!wire.contains(&run_hex), "the run id went out");
+        assert!(!wire.contains(&run_hex[..16]), "half the run id went out");
+        assert_eq!(got[0].recipients, ["user@example.org"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_email_lost_after_data_is_resent_with_the_same_message_id_or_dead_lettered() -> R {
+        // At least once: every try stores the message and loses the reply;
+        // each resend carries the same Message-ID, so the receiver can drop
+        // the copies.
+        let server = TestServer::builder()
+            .fault(Fault::CloseAfterDataEnd)
+            .start()?;
+        let engine = open(&server)?;
+        define(&engine, Effect::AtLeastOnce, &Kept::default())?;
+        engine.emit("order.paid", b"user@example.org")?;
+        engine.run_until_idle()?;
+        let got = server.received();
+        assert!(got.len() >= 2, "{} sends", got.len());
+        let first = message_id(&got[0].data).ok_or("no Message-ID")?;
+        assert!(
+            got.iter()
+                .all(|m| message_id(&m.data).as_ref() == Some(&first))
+        );
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
+        assert_eq!(dead[0].attempts as usize, got.len());
+
+        // At most once: one send, then the dead-letter queue.
+        let server = TestServer::builder()
+            .fault(Fault::CloseAfterDataEnd)
+            .start()?;
+        let engine = open(&server)?;
+        define(&engine, Effect::AtMostOnce, &Kept::default())?;
+        engine.emit("order.paid", b"user@example.org")?;
+        engine.run_until_idle()?;
+        assert_eq!(server.received().len(), 1);
+        let dead = engine.dead_letters().list();
+        assert_eq!(
+            (dead[0].kind, dead[0].attempts),
+            (DeadLetterKind::EffectUnknown, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_email_step_retries_a_busy_server_and_fails_a_refusal_for_good() -> R {
+        // A connection lost before the message: temporary, nothing sent.
+        let server = TestServer::builder()
+            .fault(Fault::CloseAt(Stage::Mail))
+            .start()?;
+        let engine = open(&server)?;
+        define(&engine, Effect::AtLeastOnce, &Kept::default())?;
+        engine.emit("order.paid", b"user@example.org")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert!(dead[0].attempts > 1, "a temporary failure was not retried");
+        assert!(server.received().is_empty());
+
+        let server = TestServer::builder()
+            .fault(Fault::ReplyAt {
+                stage: Stage::Rcpt,
+                reply: "550 5.1.1 no such user",
+            })
+            .start()?;
+        let engine = open(&server)?;
+        define(&engine, Effect::AtLeastOnce, &Kept::default())?;
+        engine.emit("order.paid", b"user@example.org")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!(
+            (dead[0].kind, dead[0].attempts),
+            (DeadLetterKind::StepFailed, 1)
+        );
+
+        // An address that does not parse, and an input that is not an
+        // email, fail for good without a connection.
+        let server = TestServer::start()?;
+        let engine = open(&server)?;
+        define(&engine, Effect::AtLeastOnce, &Kept::default())?;
+        engine.pipeline(Pipeline::new("raw").on("raw").step(Step::email("send")))?;
+        engine.emit("order.paid", b"not an address")?;
+        engine.emit("raw", b"not an email")?;
+        engine.run_until_idle()?;
+        let dead = engine.dead_letters().list();
+        assert_eq!(dead.len(), 2);
+        assert!(dead.iter().all(|d| d.attempts == 1));
+        assert!(dead.iter().any(|d| d.reason.contains("cannot be built")));
+        assert!(dead.iter().any(|d| d.reason.contains("not an email")));
+        assert_eq!(server.connections(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_email_step_needs_a_server_and_a_wire_key_and_a_domain() -> R {
+        let server = TestServer::start()?;
+        let p = || Pipeline::new("p").on("x").step(Step::email("send"));
+        for builder in [
+            Engine::builder().inline().wire_key(&KEY),
+            Engine::builder()
+                .inline()
+                .smtp(server.server(), "example.com"),
+        ] {
+            let engine = builder.build()?;
+            match engine.pipeline(p()) {
+                Err(DefineError::NotConfigured { needs, .. }) => {
+                    assert!(needs.contains("wire_key"), "{needs}");
+                }
+                other => return Err(format!("defined without its seam: {other:?}").into()),
+            }
+        }
+        match Engine::builder()
+            .inline()
+            .smtp(server.server(), "not a domain")
+            .wire_key(&KEY)
+            .build()
+        {
+            Err(OpenError::InvalidConfig { what, .. }) => assert_eq!(what, "Message-ID domain"),
+            other => return Err(format!("opened with a bad domain: {:?}", other.err()).into()),
+        }
+        // The builder's Debug never shows the key.
+        let b = format!("{:?}", Engine::builder().wire_key(&KEY));
+        assert!(!b.contains("42"), "{b}");
+        Ok(())
+    }
+}

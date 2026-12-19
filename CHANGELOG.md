@@ -21,6 +21,8 @@
 - A `db_write_value` fuzz target for the `Write` decoder.
 - Notifications (FR-29). `Step::notify(name)` sends the `Notification` its input holds: to the engine's `Notifier` (`Builder::notifier`) with the step's idempotency key, or as an event on a topic through the step's outbox (`Builder::notify_topic`), exactly once. `NotifyError` retries, fails, or is an unknown outcome. Pipeline files take `kind = "notify"`. A `notification_value` fuzz target covers the decoder.
 - `OpenError::InvalidConfig` for a builder setting that is not valid.
+- Email (FR-28), feature `email`. `Step::email(name)` sends the `Email` its input holds through the engine's SMTP server (`Builder::smtp`, on smtp-net 0.9 and tls-net 0.13 with aws-lc). Its `Message-ID` is keyed BLAKE3 under the application's wire key (`Builder::wire_key`) over the idempotency key and the domain, so retries carry the same one and the raw key never goes out (D-058). A lost reply after the data is an unknown outcome: at least once resends, at most once dead-letters. Pipeline files take `kind = "email"`. An `email_value` fuzz target covers the decoder.
+- Feature `prebuilt-nasm`: aws-lc's prebuilt objects, so a Windows build needs no NASM.
 
 ## [0.4.1] - 2026-12-18
 

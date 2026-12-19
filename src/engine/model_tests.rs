@@ -32,6 +32,11 @@
 //! The "tell" pipeline sends a notification to a topic: every run the
 //! reference expects to finish has it delivered exactly once.
 //!
+//! With feature `email`, the "mail" pipeline sends an email to a small
+//! SMTP server the whole test shares: every run the reference expects to
+//! finish delivered at least one copy, and every copy of a run carries the
+//! one `Message-ID` derived from its key.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -128,7 +133,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..9, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
+        4 => (0u8..10, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
             .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -143,8 +148,8 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const TOPICS: [&str; 9] = [
-    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell",
+const TOPICS: [&str; 10] = [
+    "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell", "t.mail",
 ];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
@@ -170,7 +175,108 @@ struct Seen {
     db: Arc<crate::MemoryDatabase>,
     /// Notifications delivered, by the run that sent them.
     told: HashMap<Vec<u8>, u32>,
+    /// The mail server of the "mail" pipeline, across restarts.
+    #[cfg(feature = "email")]
+    smtp: Option<&'static MailSink>,
 }
+
+/// The one mail server of the whole test: a listener that is never
+/// dropped, keeping the `Message-ID` of each message until a case drains
+/// them. A server per case (smtp-net's `TestServer`) ran Windows out of
+/// ephemeral ports within 10,000 cases, and a server whose drop then could
+/// not wake its own accept loop hung the test.
+#[cfg(feature = "email")]
+struct MailSink {
+    port: u16,
+    ids: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(feature = "email")]
+impl MailSink {
+    fn get() -> Result<&'static Self, String> {
+        static SINK: std::sync::OnceLock<Result<MailSink, String>> = std::sync::OnceLock::new();
+        SINK.get_or_init(|| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let ids = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&ids);
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let kept = Arc::clone(&kept);
+                    std::thread::spawn(move || {
+                        let _ = serve_mail(conn, &kept);
+                    });
+                }
+            });
+            Ok(MailSink { port, ids })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    fn server(&self) -> Result<smtp_net::Server, String> {
+        smtp_net::Server::builder("127.0.0.1", smtp_net::Security::PlaintextLoopback)
+            .port(self.port)
+            .timeouts(smtp_net::Timeouts::local())
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
+    /// The Message-IDs received since the last drain.
+    fn drain(&self) -> Vec<String> {
+        std::mem::take(&mut *self.ids.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// One SMTP connection: every message is accepted, and its `Message-ID`
+/// kept.
+#[cfg(feature = "email")]
+fn serve_mail(conn: std::net::TcpStream, ids: &Mutex<Vec<String>>) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    conn.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut out = conn.try_clone()?;
+    let mut lines = BufReader::new(conn);
+    out.write_all(b"220 model ESMTP\r\n")?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        match line.get(..4).unwrap_or("").to_ascii_uppercase().as_str() {
+            "EHLO" => out.write_all(b"250-model\r\n250 8BITMIME\r\n")?,
+            "MAIL" | "RCPT" | "RSET" | "NOOP" => out.write_all(b"250 2.0.0 ok\r\n")?,
+            "QUIT" => return out.write_all(b"221 2.0.0 bye\r\n"),
+            "DATA" => {
+                out.write_all(b"354 go\r\n")?;
+                let mut id = None;
+                loop {
+                    line.clear();
+                    if lines.read_line(&mut line)? == 0 {
+                        return Ok(());
+                    }
+                    if line == ".\r\n" {
+                        break;
+                    }
+                    if id.is_none() {
+                        id = line
+                            .strip_prefix("Message-ID: ")
+                            .map(|v| v.trim().trim_matches(['<', '>']).to_owned());
+                    }
+                }
+                ids.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(id.unwrap_or_default());
+                out.write_all(b"250 2.0.0 queued\r\n")?;
+            }
+            _ => out.write_all(b"502 5.5.1 no\r\n")?,
+        }
+    }
+}
+
+/// The wire key of the "mail" pipeline.
+#[cfg(feature = "email")]
+const WIRE: [u8; crate::WIRE_KEY_LEN] = [3; crate::WIRE_KEY_LEN];
 
 type Done = Arc<Mutex<Seen>>;
 
@@ -186,8 +292,14 @@ const VERDICTS: [Verdict; 6] = [
 fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     let mut builder = Engine::builder();
     if let Some(d) = done {
-        let db = Arc::clone(&d.lock().unwrap_or_else(PoisonError::into_inner).db);
-        builder = builder.database(db);
+        let seen = d.lock().unwrap_or_else(PoisonError::into_inner);
+        builder = builder.database(Arc::clone(&seen.db));
+        #[cfg(feature = "email")]
+        if let Some(server) = seen.smtp {
+            builder = builder
+                .smtp(server.server()?, "example.com")
+                .wire_key(&WIRE);
+        }
     }
     let engine = builder
         .notify_topic("n.out")
@@ -366,6 +478,25 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .step(Step::notify("n").input("compose")),
         )
         .map_err(err)?;
+    #[cfg(feature = "email")]
+    {
+        engine
+            .handler("compose_mail", |ctx| {
+                let e =
+                    crate::Email::new("no-reply@example.com", "u@example.org", "s").with_text("t");
+                ctx.set_output(&e.encode())?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        engine
+            .pipeline(
+                Pipeline::new("mail")
+                    .on("t.mail")
+                    .step(Step::new("compose_mail"))
+                    .step(Step::email("m").input("compose_mail")),
+            )
+            .map_err(err)?;
+    }
     let d = Arc::clone(done);
     engine
         .on("n.out", move |ctx| {
@@ -521,7 +652,7 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
             Some(_) => undo_plan(payload) == UNDO_NEVER,
         };
     }
-    if pipeline == "store" || pipeline == "tell" {
+    if pipeline == "store" || pipeline == "tell" || pipeline == "mail" {
         return false;
     }
     if pipeline == "once" {
@@ -550,6 +681,8 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.once" => &["one", "once"],
         "t.db" => &["one", "store"],
         "t.tell" => &["one", "tell"],
+        "t.mail" if cfg!(feature = "email") => &["one", "mail"],
+        "t.mail" => &["one"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -559,6 +692,13 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let store = Shared::default();
     let done: Done = Arc::default();
     let fail = |e: String| TestCaseError::fail(e);
+    #[cfg(feature = "email")]
+    {
+        let server = MailSink::get().map_err(fail)?;
+        // Whatever an earlier, failed case left.
+        let _ = server.drain();
+        done.lock().unwrap_or_else(PoisonError::into_inner).smtp = Some(server);
+    }
     let mut engine = open(&store, Some(&done)).map_err(fail)?;
     // Reference state: each run started directly, with whether it must end
     // dead; the first answer of each key; discarded runs.
@@ -571,6 +711,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     let mut marked: Vec<RunId> = Vec::new();
     let mut stored: Vec<RunId> = Vec::new();
     let mut told: Vec<RunId> = Vec::new();
+    #[cfg(feature = "email")]
+    let mut mailed: Vec<RunId> = Vec::new();
     // The test's clock, and the reference cron cursor: the definition time
     // the engine recorded, then each tick started.
     let yearly = crate::pipeline::cron::Cron::parse(YEARLY).map_err(fail)?;
@@ -619,6 +761,10 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                             }
                             if *name == "tell" {
                                 told.push(*run);
+                            }
+                            #[cfg(feature = "email")]
+                            if *name == "mail" {
+                                mailed.push(*run);
                             }
                         }
                         if let Some(k) = key {
@@ -789,6 +935,28 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             run,
             got
         );
+    }
+    // Every mail run the reference expects to finish delivered a copy, and
+    // every copy of a run carries the Message-ID derived from its key.
+    #[cfg(feature = "email")]
+    if let Some(server) = seen.smtp {
+        let wire = crate::steps::wire::WireKey::new(&WIRE);
+        let ids = server.drain();
+        let mut owned = 0;
+        for run in &mailed {
+            let want = format!(
+                "{}@example.com",
+                wire.id(&crate::IdempotencyKey::new(*run, 1), "example.com")
+            );
+            let copies = ids.iter().filter(|id| **id == want).count();
+            owned += copies;
+            prop_assert!(
+                copies > 0 || !expect.contains_key(run),
+                "mail run {} delivered nothing",
+                run
+            );
+        }
+        prop_assert_eq!(owned, ids.len(), "a message carries an id no run owns");
     }
     for run in &sagas {
         let undone = seen.undone.get(run).cloned().unwrap_or_default();

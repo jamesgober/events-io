@@ -59,6 +59,12 @@ path = "src/lib.rs"
 # #################################
 [features]
 default = []
+# The email step: Step::email, Builder::smtp, Builder::wire_key.
+email = ["dep:smtp-net", "dep:crypt-io"]
+# aws-lc's prebuilt NASM objects, so a Windows x86-64 build needs no NASM.
+# Passed to smtp-net and crypt-io (and tls-net through them); turns on
+# nothing else.
+prebuilt-nasm = ["smtp-net?/prebuilt-nasm", "crypt-io?/prebuilt-nasm"]
 
 
 # DEPENDENCIES
@@ -69,12 +75,21 @@ default = []
 wal-db = "1.8"
 # Random id prefixes and jitter.
 mod-rand = "1.1"
+# The email step (feature `email`): SMTP submission over tls-net 0.13 with
+# aws-lc, the portfolio's one TLS stack (dev/PLAN-0.5.md, TLS).
+smtp-net = { version = "0.9", optional = true }
+# Keyed BLAKE3 for the ids sent to third parties (D-058), and the wiping
+# type the wire key lives in. Only with a step that sends.
+crypt-io = { version = "1.12", optional = true, default-features = false, features = ["std", "zeroize", "mac-blake3"] }
 
 
 # DEV DEPENDENCIES
 # #################################
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+# smtp-net's in-process test server, for the email step's tests. Without
+# TLS, so a test build without `email` stays free of aws-lc.
+smtp-net = { version = "0.9", default-features = false, features = ["testing"] }
 
 # The crash-consistency kit, only under `--cfg outage`, so it never reaches a
 # normal or test build (dev/PLAN.md section 11).

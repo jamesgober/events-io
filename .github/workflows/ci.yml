@@ -48,6 +48,27 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
+  # needs neither NASM nor CMake: both are removed here before building.
+  windows-bare:
+    name: Windows without CMake or NASM
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Remove CMake and NASM
+        shell: pwsh
+        run: |
+          foreach ($tool in 'cmake', 'nasm') {
+            while ($found = Get-Command $tool -ErrorAction SilentlyContinue) {
+              Write-Host "removing $($found.Source)"
+              Remove-Item -Force $found.Source
+            }
+          }
+          if (Get-Command cmake -ErrorAction SilentlyContinue) { exit 1 }
+      - name: Test the email step
+        run: cargo test --features email,prebuilt-nasm --lib email
+
   crash:
     name: Crash suite (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,18 +87,18 @@ jobs:
       # recovery. outage is a dev-dependency only under `cfg(outage)`, so no
       # other build sees it.
       - name: Clippy (outage)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features email -- -D warnings
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       - name: Crash suite
-        run: cargo test --release --lib crash -- --nocapture
+        run: cargo test --release --features email --lib crash -- --nocapture
         env:
           RUSTFLAGS: "-D warnings --cfg outage"
       # The full model run: 10,000 random operation sequences, each recovered
       # from the ledger after every operation and compared with the live
       # state. The ordinary test run does 256.
       - name: Model test (10,000 cases)
-        run: cargo test --release --lib prop_model
+        run: cargo test --release --features email --lib prop_model
         env:
           EVENTS_IO_MODEL_CASES: "10000"
 
@@ -138,6 +159,8 @@ jobs:
         run: cargo fuzz run --target x86_64-unknown-linux-gnu db_write_value -- -max_total_time=60
       - name: Fuzz notification_value for 60 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu notification_value -- -max_total_time=60
+      - name: Fuzz email_value for 60 seconds
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu email_value -- -max_total_time=60
 
   security:
     name: Security (audit + deny)
@@ -156,13 +179,16 @@ jobs:
         run: cargo audit
       - name: Deny
         run: cargo deny check
-      # No third-party crate in the normal dependency tree (dev/PLAN.md 5.8):
-      # every runtime dependency is one of the portfolio's own crates.
+      # No third-party crate in events-io's own dependencies (dev/PLAN.md
+      # 5.8). The default build's whole tree is first party. The optional
+      # steps add first-party crates (smtp-net, crypt-io) that carry
+      # third-party crates of their own (rustls, aws-lc), so with all
+      # features only the direct dependencies are checked.
       - name: First-party dependencies only
         shell: bash
         run: |
-          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive) v'
-          for flags in "" "--all-features" "--no-default-features"; do
+          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive|smtp-net|crypt-io) v'
+          for flags in "" "--all-features --depth 1" "--no-default-features"; do
             tree=$(cargo tree -e normal --prefix none $flags)
             other=$(printf '%s\n' "$tree" | awk -v re="$allowed" '$0 !~ re' | sort -u)
             if [ -n "$other" ]; then

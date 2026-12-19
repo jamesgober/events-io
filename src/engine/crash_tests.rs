@@ -114,7 +114,10 @@ type HandlerAcks = Arc<Mutex<Vec<Ack>>>;
 /// Makes an effect durable under its key, as an idempotent target would.
 /// When a sync fails, what it covered may be lost (outage drops it, as
 /// Linux may), so the target removes the file and reports the failure: the
-/// engine's retry writes it again from nothing.
+/// engine's retry writes it again from nothing. The removal is made durable
+/// too: without that, a power cut can bring back the name of an effect the
+/// target reported as never made, and a run cancelled while the step was
+/// failing would be left holding an effect no compensation covers.
 fn effect(dir: &Path, step: &str, run: RunId, payload: &[u8]) -> std::io::Result<()> {
     let effects = dir.join("effects");
     let path = effects.join(format!("{step}-{run}"));
@@ -122,7 +125,7 @@ fn effect(dir: &Path, step: &str, run: RunId, payload: &[u8]) -> std::io::Result
         .and_then(|()| fs::File::open(&path)?.sync_all())
         .and_then(|()| fs::File::open(&effects)?.sync_all());
     if made.is_err() {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path).and_then(|()| fs::File::open(&effects)?.sync_all());
     }
     made
 }
@@ -924,4 +927,334 @@ fn test_crash_engine_failed_sync_is_never_acknowledged() {
         checked * 2 >= tried,
         "only {checked} of {tried} failed syncs were reached and had anything to check"
     );
+}
+
+/// The email step through a power cut at every operation (D-058).
+///
+/// The mail server is a small fake that stores each message as a synced
+/// file on the simulated disk before it answers, so a crash state holds
+/// exactly the messages delivered before the cut. The first time a
+/// `Message-ID` arrives, the server stores the message and closes without
+/// answering: the sender cannot know it was delivered. What is checked on
+/// every crash state, after recovery runs the engine to idle:
+/// - an acknowledged at-least-once run completed, and every copy the server
+///   holds carries the one `Message-ID` derived from the run's key;
+/// - an acknowledged at-most-once run sent its email at most once and ended
+///   as an unknown effect;
+/// - no message carries the raw idempotency key, and recovery leaves no run
+///   stuck.
+#[cfg(feature = "email")]
+mod email {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, OnceLock, PoisonError},
+        time::Duration,
+    };
+
+    use outage::{Acks, Budget, Outage, fs};
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        DeadLetterKind, Engine, IdempotencyKey, Policy, RunId, RunStatus, StepError,
+        pipeline::{Effect, Pipeline, Retry, Step},
+        steps::wire::WireKey,
+    };
+
+    const KEY: [u8; crate::WIRE_KEY_LEN] = [5; crate::WIRE_KEY_LEN];
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Sent(RunId, Effect);
+
+    /// The fake mail server. One listener serves the whole suite; each
+    /// connection stores into the mail folder of the crash state that was
+    /// current when it was accepted, so a connection left from an earlier
+    /// state never writes into a later one. (A listener per state cost two
+    /// more sockets a state, which with the model test running alongside
+    /// could use up the ephemeral ports on Windows.)
+    struct FakeSmtp {
+        port: u16,
+    }
+
+    /// The suite's listener and the folder new connections store into.
+    type Listener = (u16, Arc<Mutex<PathBuf>>);
+
+    fn listener() -> Result<&'static Listener, String> {
+        static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
+        LISTENER
+            .get_or_init(|| {
+                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                let current = Arc::new(Mutex::new(PathBuf::new()));
+                let at = Arc::clone(&current);
+                std::thread::spawn(move || {
+                    for conn in listener.incoming().flatten() {
+                        let mail = at.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        std::thread::spawn(move || {
+                            let _ = serve(conn, &mail);
+                        });
+                    }
+                });
+                Ok((port, current))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    impl FakeSmtp {
+        /// Points the listener at `dir`'s mail folder.
+        fn start(dir: &Path) -> Result<Self, String> {
+            let mail = dir.join("mail");
+            let created = !fs::exists(&mail).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&mail).map_err(|e| e.to_string())?;
+            if created {
+                fs::File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
+            let (port, current) = listener()?;
+            *current.lock().unwrap_or_else(PoisonError::into_inner) = mail;
+            Ok(Self { port: *port })
+        }
+
+        fn server(&self) -> Result<smtp_net::Server, String> {
+            let mut t = smtp_net::Timeouts::local();
+            t.total = Some(Duration::from_secs(10));
+            smtp_net::Server::builder("127.0.0.1", smtp_net::Security::PlaintextLoopback)
+                .port(self.port)
+                .timeouts(t)
+                .build()
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn serve(conn: TcpStream, mail: &Path) -> std::io::Result<()> {
+        conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut out = conn.try_clone()?;
+        let mut lines = BufReader::new(conn);
+        out.write_all(b"220 fake ESMTP\r\n")?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let verb = line.get(..4).unwrap_or("").to_ascii_uppercase();
+            match verb.as_str() {
+                "EHLO" => out.write_all(b"250-fake\r\n250 8BITMIME\r\n")?,
+                "MAIL" | "RCPT" | "RSET" | "NOOP" => out.write_all(b"250 2.0.0 ok\r\n")?,
+                "QUIT" => return out.write_all(b"221 2.0.0 bye\r\n"),
+                "DATA" => {
+                    out.write_all(b"354 go\r\n")?;
+                    let mut data = Vec::new();
+                    loop {
+                        line.clear();
+                        if lines.read_line(&mut line)? == 0 {
+                            return Ok(());
+                        }
+                        if line == ".\r\n" {
+                            break;
+                        }
+                        data.extend_from_slice(line.as_bytes());
+                    }
+                    if !store(mail, &data)? {
+                        // The first copy of this Message-ID: stored, and
+                        // the reply lost.
+                        return Ok(());
+                    }
+                    out.write_all(b"250 2.0.0 queued\r\n")?;
+                }
+                _ => out.write_all(b"502 5.5.1 no\r\n")?,
+            }
+        }
+    }
+
+    /// Stores a message durably and whole, as a mail server does before it
+    /// accepts one: written under a temporary name, synced, then renamed.
+    /// Whether a copy of its `Message-ID` was there before.
+    fn store(mail: &Path, data: &[u8]) -> std::io::Result<bool> {
+        let id = message_id(data).unwrap_or_default();
+        let left: String = id.chars().take(16).collect();
+        let mut k = 0;
+        while fs::exists(mail.join(format!("{left}-{k}")))? {
+            k += 1;
+        }
+        let tmp = mail.join(format!("tmp.{left}"));
+        fs::write(&tmp, data)?;
+        fs::File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, mail.join(format!("{left}-{k}")))?;
+        fs::File::open(mail)?.sync_all()?;
+        Ok(k > 0)
+    }
+
+    fn message_id(data: &[u8]) -> Option<String> {
+        String::from_utf8_lossy(data)
+            .lines()
+            .find_map(|l| l.strip_prefix("Message-ID: "))
+            .map(|v| v.trim().trim_matches(['<', '>']).to_owned())
+    }
+
+    fn open(dir: &Path, smtp: &FakeSmtp) -> Result<Engine, String> {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .smtp(smtp.server()?, "example.com")
+            .wire_key(&KEY)
+            .policy(
+                Policy::new().retries(Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO)),
+            )
+            .build()
+            .map_err(|e| format!("open: {e}"))?;
+        engine
+            .handler("compose", |ctx| {
+                let e = crate::Email::new("no-reply@example.com", "user@example.org", "Receipt")
+                    .with_text("Thank you.");
+                ctx.set_output(&e.encode())?;
+                Ok::<(), StepError>(())
+            })
+            .map_err(|e| e.to_string())?;
+        for (topic, effect) in [
+            ("mail.least", Effect::AtLeastOnce),
+            ("mail.most", Effect::AtMostOnce),
+        ] {
+            engine
+                .pipeline(
+                    Pipeline::new(topic)
+                        .on(topic)
+                        .step(Step::new("compose"))
+                        .step(Step::email("send").input("compose").effect(effect)),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(engine)
+    }
+
+    fn idle(engine: &Engine) -> Result<(), String> {
+        while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
+        Ok(())
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<Sent>) -> Result<(), String> {
+        let smtp = FakeSmtp::start(dir)?;
+        let engine = open(dir, &smtp)?;
+        for (i, (topic, effect)) in [
+            ("mail.least", Effect::AtLeastOnce),
+            ("mail.most", Effect::AtMostOnce),
+            ("mail.least", Effect::AtLeastOnce),
+            ("mail.most", Effect::AtMostOnce),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let em = engine.emit(topic, &[i as u8]).map_err(|x| x.to_string())?;
+            acks.push(Sent(em.runs[0], effect));
+            if i % 2 == 1 {
+                idle(&engine)?;
+            }
+        }
+        idle(&engine)?;
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    fn mails(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir.join("mail")).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp.") {
+                // Never renamed: the server did not store it.
+                continue;
+            }
+            out.push((name, fs::read(entry.path()).map_err(|e| e.to_string())?));
+        }
+        Ok(out)
+    }
+
+    fn check(dir: &Path, acked: &[Sent]) -> Result<(), String> {
+        let smtp = FakeSmtp::start(dir)?;
+        let engine = open(dir, &smtp)?;
+        idle(&engine)?;
+        let all = mails(dir)?;
+        let letters = engine.dead_letters().list();
+        let wire = WireKey::new(&KEY);
+        for Sent(run, effect) in acked {
+            let key = IdempotencyKey::new(*run, 1);
+            let id = format!("{}@example.com", wire.id(&key, "example.com"));
+            let copies: Vec<&Vec<u8>> = all
+                .iter()
+                .filter(|(name, _)| name.starts_with(&id[..16]))
+                .map(|(_, d)| d)
+                .collect();
+            for c in &copies {
+                if message_id(c).as_deref() != Some(id.as_str()) {
+                    return Err(format!("a copy for run {run} has another Message-ID"));
+                }
+                if String::from_utf8_lossy(c).contains(&run.to_string()) {
+                    return Err(format!("the run id {run} went out in an email"));
+                }
+            }
+            let status = engine.monitor().run(*run).map(|d| d.status);
+            match effect {
+                Effect::AtLeastOnce => {
+                    if copies.is_empty() || status != Some(RunStatus::Completed) {
+                        return Err(format!(
+                            "at-least-once run {run}: {} copies, {status:?}",
+                            copies.len()
+                        ));
+                    }
+                }
+                _ => {
+                    let unknown = letters
+                        .iter()
+                        .any(|d| d.run == *run && d.kind == DeadLetterKind::EffectUnknown);
+                    if copies.len() > 1 || !unknown {
+                        return Err(format!(
+                            "at-most-once run {run}: {} copies, unknown effect {unknown}",
+                            copies.len()
+                        ));
+                    }
+                }
+            }
+        }
+        let (live, _) = engine.inner().counts();
+        if live != 0 {
+            return Err(format!("{live} runs are stuck after recovery"));
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_email_resends_one_message_id_or_ends_unknown() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_crash_email_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(13)
+            .budget(Budget::new(4, 200))
+            .recovery(Budget::new(4, 1_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
