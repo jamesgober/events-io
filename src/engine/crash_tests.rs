@@ -748,7 +748,7 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             }
         }
     }
-    let letters = engine.dead_letters().list();
+    let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
     let dead: Vec<RunId> = letters.iter().map(|d| d.run).collect();
     let unknown = |run: &RunId| {
         letters
@@ -1281,7 +1281,7 @@ mod email {
         let engine = open(dir, &smtp)?;
         idle(&engine)?;
         let all = mails(dir)?;
-        let letters = engine.dead_letters().list();
+        let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
         let wire = WireKey::new(&KEY);
         for Sent(run, effect) in acked {
             let key = IdempotencyKey::new(*run, 1);
@@ -1299,7 +1299,11 @@ mod email {
                     return Err(format!("the run id {run} went out in an email"));
                 }
             }
-            let status = engine.monitor().run(*run).map(|d| d.status);
+            let status = engine
+                .monitor()
+                .run(*run)
+                .map_err(|e| e.to_string())?
+                .map(|d| d.status);
             match effect {
                 Effect::AtLeastOnce => {
                     if copies.is_empty() || status != Some(RunStatus::Completed) {
@@ -1561,7 +1565,7 @@ mod http {
         let engine = open(dir, target(dir)?)?;
         idle(&engine)?;
         let all = requests(dir)?;
-        let letters = engine.dead_letters().list();
+        let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
         let wire = WireKey::new(&KEY);
         for Sent(run, effect) in acked {
             // The send step is the pipeline's first: index 0.
@@ -1581,7 +1585,11 @@ mod http {
                     return Err(format!("the run id {run} went out in a request"));
                 }
             }
-            let status = engine.monitor().run(*run).map(|d| d.status);
+            let status = engine
+                .monitor()
+                .run(*run)
+                .map_err(|e| e.to_string())?
+                .map(|d| d.status);
             match effect {
                 Effect::AtLeastOnce => {
                     if copies.is_empty() || status != Some(RunStatus::Completed) {
@@ -1787,7 +1795,7 @@ mod seal {
         define(&engine)?;
         idle(&engine)?;
         for (i, run) in acked.iter().enumerate() {
-            let Some(detail) = engine.monitor().run(*run) else {
+            let Some(detail) = engine.monitor().run(*run).map_err(|e| e.to_string())? else {
                 return Err(format!("acknowledged run {run} is gone"));
             };
             if detail.status != RunStatus::Completed {
@@ -1969,6 +1977,16 @@ mod remote {
         .map_err(|e| e.to_string())
     }
 
+    /// A connected engine whose first connection has `fault`.
+    fn connected(host: &Arc<dyn Host>, fault: Fault) -> Result<Engine, String> {
+        Engine::connected_over(
+            Arc::new(Sim::new(Arc::clone(host), Script::new([fault]))),
+            &crate::RemoteKey::new(1, &SECRET),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// The cut of emit `i`. Client frames: hello, proving ping, request;
     /// engine frames: hello reply, welcome, pong, reply.
     fn fault(i: u8) -> Fault {
@@ -2010,21 +2028,18 @@ mod remote {
                 other => return Err(format!("emit {i}: {other:?}")),
             }
         }
-        // A remote define whose reply is lost: the resend finds it made.
-        let c = client(&host, Fault::CutUp(3))?;
-        let policy = c.policy().map_err(|e| format!("{e:?}"))?;
-        let spec = Pipeline::new("remote")
-            .on("remote.in")
-            .step(Step::new("pack"))
-            .resolve(&policy, &|_| true, &|_| true)
-            .map_err(|e| e.to_string())?
-            .encode();
-        let reply = c.define("remote", &spec);
-        c.close();
-        match reply {
-            Ok(Reply::Defined { version, .. }) => acks.push(Ack::Define(version)),
-            other => return Err(format!("define: {other:?}")),
-        }
+        // A define from a connected engine whose reply is lost: the
+        // resend finds it made.
+        let c = connected(&host, Fault::CutUp(3))?;
+        let v = c
+            .pipeline(
+                Pipeline::new("remote")
+                    .on("remote.in")
+                    .step(Step::new("pack")),
+            )
+            .map_err(|e| format!("define: {e}"))?;
+        let _ = c.shutdown(Duration::from_secs(1));
+        acks.push(Ack::Define(v.version));
         // Operations over cut links (D-070): one done with its reply lost,
         // one cut before it arrived, one cut on the way back.
         let live = engine
@@ -2036,18 +2051,27 @@ mod remote {
             (Operation::Replay, dead[0], Fault::CutUp(2)),
             (Operation::Discard, dead[1], Fault::CutDown(4)),
         ];
+        // Each through a connected engine (D-071).
         for (op, run, fault) in ops {
-            let c = client(&host, fault)?;
-            let reply = c.operate(op, run);
-            c.close();
-            match reply {
-                Ok(Reply::Done) => acks.push(match op {
-                    Operation::Cancel => Ack::Cancelled(run),
-                    Operation::Replay => Ack::Replayed(run),
-                    Operation::Discard => Ack::Discarded(run),
-                }),
-                other => return Err(format!("{op:?}: {other:?}")),
-            }
+            let c = connected(&host, fault)?;
+            let done = match op {
+                Operation::Cancel => c
+                    .cancel(run)
+                    .map(|()| Ack::Cancelled(run))
+                    .map_err(|e| e.to_string()),
+                Operation::Replay => c
+                    .dead_letters()
+                    .replay(run)
+                    .map(|()| Ack::Replayed(run))
+                    .map_err(|e| e.to_string()),
+                Operation::Discard => c
+                    .dead_letters()
+                    .discard(run)
+                    .map(|()| Ack::Discarded(run))
+                    .map_err(|e| e.to_string()),
+            };
+            let _ = c.shutdown(Duration::from_secs(1));
+            acks.push(done.map_err(|e| format!("{op:?}: {e}"))?);
         }
         engine
             .shutdown(Duration::from_secs(1))
@@ -2092,21 +2116,43 @@ mod remote {
                     }
                 }
                 Ack::Cancelled(run) => {
-                    let status = engine.monitor().run(*run).map(|d| d.status);
+                    let status = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .map(|d| d.status);
                     if status != Some(crate::RunStatus::Cancelled) {
                         return Err(format!("the acknowledged cancel left {status:?}"));
                     }
                 }
                 Ack::Replayed(run) => {
-                    let status = engine.monitor().run(*run).map(|d| d.status);
-                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    let status = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .map(|d| d.status);
+                    let dead = engine
+                        .dead_letters()
+                        .list()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|d| d.run == *run);
                     if dead || status != Some(crate::RunStatus::Running) {
                         return Err(format!("the acknowledged replay left {status:?}"));
                     }
                 }
                 Ack::Discarded(run) => {
-                    let found = engine.monitor().run(*run).is_some();
-                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    let found = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                    let dead = engine
+                        .dead_letters()
+                        .list()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|d| d.run == *run);
                     if dead || found {
                         return Err("the acknowledged discard left the run".into());
                     }

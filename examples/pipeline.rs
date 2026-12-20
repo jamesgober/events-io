@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.emit("payment.cleared", b"pay-7")?;
     println!("ran {} steps", engine.run_until_idle()?);
 
-    for dead in engine.dead_letters().list() {
+    for dead in engine.dead_letters().list()? {
         println!(
             "dead: {} at step {:?}: {}",
             dead.pipeline, dead.step, dead.reason
@@ -84,6 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.dead_letters().replay(dead.run)?;
     }
     println!("ran {} more after the replay", engine.run_until_idle()?);
-    assert!(engine.dead_letters().list().is_empty());
+    assert!(engine.dead_letters().list()?.is_empty());
     Ok(())
 }

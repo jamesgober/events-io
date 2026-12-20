@@ -15,7 +15,7 @@ use std::io;
 
 use crate::{
     RunId,
-    error::{CancelError, DeadLetterError, DefineError, EmitError, LedgerError},
+    error::{CancelError, DeadLetterError, DefineError, EmitError, LedgerError, MonitorError},
 };
 
 /// Error codes on the wire. Stable: a code keeps its meaning across
@@ -240,6 +240,9 @@ pub(crate) fn of_define(e: &DefineError) -> WireError {
         .with(ledger_kind(l), &l.to_string()),
         DefineError::NotAllowed { reason } => WireError::new(code::NOT_ALLOWED, reason.clone()),
         DefineError::Remote { code, reason } => WireError::new(*code, reason.clone()),
+        // Raised in a connected process only, never by the engine; carried
+        // as a refusal with its text.
+        DefineError::NotOwner { .. } => WireError::new(code::DEFINE_REFUSED, e.to_string()),
         _ => w,
     }
 }
@@ -348,6 +351,20 @@ pub(crate) fn dead(w: &WireError, run: RunId) -> DeadLetterError {
             reason: w.reason.clone(),
         },
         code => DeadLetterError::Remote {
+            code,
+            reason: w.reason.clone(),
+        },
+    }
+}
+
+/// A query's or a watch's error from the engine.
+pub(crate) fn monitor(w: &WireError) -> MonitorError {
+    match w.code {
+        code::SHUTTING_DOWN => MonitorError::ShuttingDown,
+        code::NOT_ALLOWED => MonitorError::NotAllowed {
+            reason: w.reason.clone(),
+        },
+        code => MonitorError::Remote {
             code,
             reason: w.reason.clone(),
         },

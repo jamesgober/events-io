@@ -706,7 +706,7 @@ remote = "media-workers"           # 0.6.0
 use events_io::{MonitorEvent, TaskFilter};
 
 let monitor = engine.monitor();
-let snap = monitor.snapshot();
+let snap = monitor.snapshot()?;                     // Err only over a link (MonitorError)
 for s in snap.stuck() {
     println!("{} {} {}", s.run, s.step, s.verdict);
 }
@@ -725,9 +725,10 @@ handle.stop();                                      // dropping it stops too
 
 ```rust
 impl Monitor {
-    pub fn snapshot(&self) -> Snapshot;
-    pub fn run(&self, id: RunId) -> Option<RunDetail>;        // live, dead-lettered, or in the history
-    pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo>;
+    // From 0.6.0 each returns a Result: a connected engine may get no answer.
+    pub fn snapshot(&self) -> Result<Snapshot, MonitorError>;
+    pub fn run(&self, id: RunId) -> Result<Option<RunDetail>, MonitorError>;  // live, dead-lettered, or in the history
+    pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskInfo>, MonitorError>;
     pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle;
 }
 ```
@@ -755,7 +756,7 @@ impl Monitor {
 ## Dead-letter queue
 
 ```rust
-for dead in engine.dead_letters().list() {
+for dead in engine.dead_letters().list()? {
     println!("{} {} {} {}", dead.run, dead.pipeline, dead.step, dead.reason);
 }
 engine.dead_letters().replay(run_id)?;   // a new attempt series from the failed steps
@@ -813,7 +814,7 @@ let engine = Engine::builder()
 - Limits: 1,024 requests in flight per connection; a hello must finish within 10 seconds (`remote.hello.slow` otherwise); a connection silent for four heartbeats (4 s) is closed.
 - With `Rights::MONITOR` a link reads the engine's snapshot, a run, the tasks and the dead letters, and watches the monitor's events; with `Rights::OPERATE` it cancels runs and replays or discards dead letters (D-070). A connection holds one watch, and drops the events it has no room for (more than 4,096 or 8 MiB unsent), reporting how many in a `Dropped` event.
 - An operation resent after a lost connection is done once: every copy gets the first one's answer. A copy resent across an engine restart counts as done when the run already stands where the first copy would have put it.
-- Errors keep their fields across a link. Remote mode adds three variants to `EmitError`, `DefineError`, `CancelError` and `DeadLetterError`: `Unavailable { after }` (no reply in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly).
+- Errors keep their fields across a link. Remote mode adds three variants to `EmitError`, `DefineError`, `CancelError` and `DeadLetterError`: `Unavailable { after }` (no reply in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly). A connected process refuses the calls that belong to the engine owning the ledger with `NotOwner { call }`: `DefineError::NotOwner` for `on`, `handler`, `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. `Monitor::snapshot`, `run` and `tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (`Unavailable`, `NotAllowed`, `ShuttingDown`, `Remote`; `#[non_exhaustive]`), so a caller can tell "nothing there" from "no answer". A local engine always answers `Ok`.
 
 ## Remote workers
 

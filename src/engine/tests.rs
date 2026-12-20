@@ -142,7 +142,7 @@ fn test_temporary_failures_retry_then_succeed_and_panics_count_as_temporary() ->
     let ran = engine.run_until_idle()?;
     assert_eq!(ran, 3);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert!(engine.dead_letters().list().is_empty());
+    assert!(engine.dead_letters().list()?.is_empty());
     assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }
@@ -166,7 +166,7 @@ fn test_exhausted_retries_and_permanent_failures_dead_letter_then_replay_and_dis
     let a = engine.emit("always", b"")?.runs[0];
     let b = engine.emit("bad", b"")?.runs[0];
     assert_eq!(engine.run_until_idle()?, 4);
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert_eq!(dead.len(), 2);
     let da = dead.iter().find(|d| d.run == a).ok_or("a not dead")?;
     assert_eq!(da.attempts, 3);
@@ -181,7 +181,7 @@ fn test_exhausted_retries_and_permanent_failures_dead_letter_then_replay_and_dis
     engine.dead_letters().replay(a)?;
     assert_eq!(engine.run_until_idle()?, 1);
     engine.dead_letters().discard(b)?;
-    assert!(engine.dead_letters().list().is_empty());
+    assert!(engine.dead_letters().list()?.is_empty());
     assert_eq!(engine.inner().counts(), (0, 0));
     assert!(matches!(
         engine.dead_letters().replay(b),
@@ -514,7 +514,7 @@ fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R 
     };
     let engine = open()?;
     assert_eq!(engine.inner().counts(), (1, 1));
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].run, dead_run);
     assert!(dead[0].reason.contains("no"));
@@ -795,7 +795,7 @@ fn test_header_and_output_conditions_skip_steps_and_a_skip_satisfies_what_comes_
         .find(|(n, _)| n == "reads_gold")
         .map(|(_, i)| i.clone());
     assert_eq!(input, Some(Vec::new()));
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     assert_eq!(
         snap.live_runs, 0,
         "a run whose last steps were skipped completes"
@@ -859,7 +859,7 @@ fn test_a_named_condition_waits_for_its_predicate_and_a_panicking_one_retries() 
     engine.run_until_idle()?;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(ran(&seen), ["a", "b"]);
-    let detail = engine.monitor().run(e.runs[0]).ok_or("no run")?;
+    let detail = engine.monitor().run(e.runs[0])?.ok_or("no run")?;
     assert_eq!(detail.steps[0].attempts, 2);
     Ok(())
 }
@@ -900,6 +900,8 @@ fn test_a_skip_survives_a_restart_a_compaction_and_a_dead_letter_replay() -> R {
         engine
             .monitor()
             .run(run)
+            .ok()
+            .flatten()
             .map(|d| d.steps.iter().map(|s| s.state).collect())
             .unwrap_or_default()
     };
@@ -920,7 +922,7 @@ fn test_a_skip_survives_a_restart_a_compaction_and_a_dead_letter_replay() -> R {
         "the replay runs only the failed step"
     );
     assert_eq!(
-        engine.monitor().run(run).map(|d| d.steps[1].state),
+        engine.monitor().run(run)?.map(|d| d.steps[1].state),
         Some(StepStatus::Skipped)
     );
     assert_eq!(engine.inner().counts(), (0, 0));
@@ -971,7 +973,7 @@ fn undone_steps(u: &Undone) -> Vec<String> {
 }
 
 fn status(engine: &Engine, run: RunId) -> Option<RunStatus> {
-    engine.monitor().run(run).map(|d| d.status)
+    engine.monitor().run(run).ok().flatten().map(|d| d.status)
 }
 
 #[test]
@@ -1001,7 +1003,7 @@ fn test_a_failed_run_compensates_its_completed_steps_in_reverse_order() -> R {
         ],
         "the step completed last is undone first, with its output and key"
     );
-    let d = engine.monitor().run(run).ok_or("no run")?;
+    let d = engine.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(d.status, RunStatus::Compensated);
     let reason = d.reason.clone().unwrap_or_default();
     assert!(reason.contains("card declined"), "{reason}");
@@ -1012,7 +1014,7 @@ fn test_a_failed_run_compensates_its_completed_steps_in_reverse_order() -> R {
         .map(|s| (s.name.as_str(), s.state))
         .collect();
     assert_eq!(comps, [("a", StepStatus::Done), ("c", StepStatus::Done)]);
-    assert!(engine.dead_letters().list().is_empty());
+    assert!(engine.dead_letters().list()?.is_empty());
     assert_eq!(engine.inner().counts(), (0, 0));
     Ok(())
 }
@@ -1059,7 +1061,7 @@ fn test_a_failed_compensation_dead_letters_and_a_replay_after_a_restart_finishes
         let run = engine.emit("x.y", b"")?.runs[0];
         engine.run_until_idle()?;
         assert_eq!(undone_steps(&undone), ["b"]);
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].step, "a", "the compensation that failed");
         assert!(
@@ -1074,6 +1076,8 @@ fn test_a_failed_compensation_dead_letters_and_a_replay_after_a_restart_finishes
         engine
             .monitor()
             .run(run)
+            .ok()
+            .flatten()
             .map(|d| {
                 d.steps
                     .iter()
@@ -1195,7 +1199,7 @@ fn test_cancel_refuses_the_result_of_a_step_in_flight() -> R {
     assert!(eventually(|| checkpoint.lock().is_ok_and(|c| c.is_some())));
     assert_eq!(*checkpoint.lock().map_err(|_| "poisoned")?, Some(true));
     std::thread::sleep(Duration::from_millis(50));
-    let d = engine.monitor().run(run).ok_or("no run")?;
+    let d = engine.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(d.status, RunStatus::Cancelled);
     assert_ne!(d.steps[0].state, StepStatus::Done, "its result was refused");
     assert_eq!(after.load(Ordering::SeqCst), 0);
@@ -1270,7 +1274,7 @@ fn test_a_delay_step_keeps_its_deadline_across_a_compaction_and_a_restart() -> R
         assert!(ran(&seen).is_empty());
         let deadline = engine.inner().timers.earliest().ok_or("no timer")?;
         assert!((before + hour..=after + hour).contains(&deadline));
-        let d = engine.monitor().run(run).ok_or("no run")?;
+        let d = engine.monitor().run(run)?.ok_or("no run")?;
         assert_eq!(d.steps[0].state, StepStatus::Running);
         engine.inner().compact()?;
         engine.shutdown(Duration::from_secs(1))?;
@@ -1442,7 +1446,7 @@ fn test_runs_in_flight_finish_on_their_version_across_a_restart_and_a_compaction
     assert_eq!(define(&engine, &["a", "c"])?, 2);
     engine.run_until_idle()?;
     let by_run = |run: RunId| -> Result<(u32, Vec<String>), Box<dyn std::error::Error>> {
-        let d = engine.monitor().run(run).ok_or("no run")?;
+        let d = engine.monitor().run(run)?.ok_or("no run")?;
         assert_eq!(d.status, RunStatus::Completed);
         Ok((d.version, d.steps.iter().map(|s| s.name.clone()).collect()))
     };
@@ -1543,7 +1547,7 @@ fn test_an_unknown_outcome_or_a_panic_dead_letters_an_at_most_once_step() -> R {
         let run = engine.emit("send", b"")?.runs[0];
         engine.run_until_idle()?;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "never tried again");
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
         assert!(
@@ -1577,7 +1581,7 @@ fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
     engine.emit("bad", b"")?;
     engine.run_until_idle()?;
     assert_eq!(
-        engine.dead_letters().list()[0].kind,
+        engine.dead_letters().list()?[0].kind,
         DeadLetterKind::StepFailed
     );
     Ok(())
@@ -1605,7 +1609,7 @@ fn test_an_effect_started_before_a_restart_is_never_run_again() -> R {
         let calls = effect_pipeline(&engine, Effect::AtMostOnce, &[])?;
         engine.run_until_idle()?;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "compact = {compact}");
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead.len(), 1, "compact = {compact}");
         assert_eq!(dead[0].run, run);
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
@@ -1627,7 +1631,7 @@ fn test_an_effect_started_before_a_restart_is_never_run_again() -> R {
         let calls = effect_pipeline(&engine, Effect::AtLeastOnce, &[])?;
         engine.run_until_idle()?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(engine.dead_letters().list().is_empty());
+        assert!(engine.dead_letters().list()?.is_empty());
     }
     Ok(())
 }
@@ -1650,7 +1654,7 @@ fn test_an_effect_started_then_fenced_is_never_run_again() -> R {
     assert!(inner.queue.try_pop().is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        engine.dead_letters().list()[0].kind,
+        engine.dead_letters().list()?[0].kind,
         DeadLetterKind::EffectUnknown
     );
     assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
@@ -1752,7 +1756,7 @@ fn test_a_db_write_step_applies_its_write_once_with_its_key() -> R {
     let calls = db.calls.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(calls, vec![IdempotencyKey::new(run, 1); 2]);
     // Its output is "new", which the condition after it saw.
-    let detail = engine.monitor().run(run).ok_or("no run")?;
+    let detail = engine.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(detail.steps[2].state, StepStatus::Done);
     Ok(())
 }
@@ -1762,7 +1766,7 @@ fn test_a_db_write_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R 
     let (engine, _db) = db_engine(&[2], Effect::AtLeastOnce)?;
     engine.emit("user", b"1")?;
     engine.run_until_idle()?;
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert_eq!(
         (dead[0].kind, dead[0].attempts),
         (DeadLetterKind::StepFailed, 1)
@@ -1785,7 +1789,7 @@ fn test_a_db_write_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R 
     engine.emit("user", b"3")?;
     engine.run_until_idle()?;
     assert_eq!(
-        engine.dead_letters().list()[0].kind,
+        engine.dead_letters().list()?[0].kind,
         DeadLetterKind::EffectUnknown
     );
     assert_eq!(db.calls.lock().map_err(|_| "poisoned")?.len(), 1);
@@ -1801,7 +1805,7 @@ fn test_a_db_write_step_refuses_an_input_that_is_not_a_write() -> R {
     engine.pipeline(Pipeline::new("p").on("x").step(Step::db_write("save")))?;
     engine.emit("x", b"not a write")?;
     engine.run_until_idle()?;
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert_eq!(dead[0].attempts, 1);
     assert!(dead[0].reason.contains("not a write"), "{}", dead[0].reason);
     Ok(())
@@ -1985,7 +1989,7 @@ fn test_a_notify_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R {
         )?;
         engine.emit("x", b"")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!((dead[0].kind, dead[0].attempts), (kind, 1));
     }
     // An input that is not a notification fails for good.
@@ -1994,7 +1998,7 @@ fn test_a_notify_step_fails_for_good_or_ends_unknown_as_its_error_says() -> R {
     engine.emit("x", b"not a notification")?;
     engine.run_until_idle()?;
     assert!(
-        engine.dead_letters().list()[0]
+        engine.dead_letters().list()?[0]
             .reason
             .contains("not a notification")
     );
@@ -2188,7 +2192,7 @@ mod email {
             got.iter()
                 .all(|m| message_id(&m.data).as_ref() == Some(&first))
         );
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
         assert_eq!(dead[0].attempts as usize, got.len());
 
@@ -2201,7 +2205,7 @@ mod email {
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
         assert_eq!(server.received().len(), 1);
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(
             (dead[0].kind, dead[0].attempts),
             (DeadLetterKind::EffectUnknown, 1)
@@ -2219,7 +2223,7 @@ mod email {
         define(&engine, Effect::AtLeastOnce, &Kept::default())?;
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert!(dead[0].attempts > 1, "a temporary failure was not retried");
         assert!(server.received().is_empty());
 
@@ -2233,7 +2237,7 @@ mod email {
         define(&engine, Effect::AtLeastOnce, &Kept::default())?;
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(
             (dead[0].kind, dead[0].attempts),
             (DeadLetterKind::StepFailed, 1)
@@ -2248,7 +2252,7 @@ mod email {
         engine.emit("order.paid", b"not an address")?;
         engine.emit("raw", b"not an email")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead.len(), 2);
         assert!(dead.iter().all(|d| d.attempts == 1));
         assert!(dead.iter().any(|d| d.reason.contains("cannot be built")));
@@ -2659,7 +2663,7 @@ mod http {
             define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
             engine.emit("order.placed", b"x")?;
             engine.run_until_idle()?;
-            let dead = engine.dead_letters().list();
+            let dead = engine.dead_letters().list()?;
             assert_eq!(dead.len(), 1, "{s}");
             assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
             assert!(dead[0].reason.contains(says), "{}", dead[0].reason);
@@ -2685,7 +2689,7 @@ mod http {
         define(&engine, Http::put(&server.url("/o/7")), Effect::AtMostOnce)?;
         engine.emit("order.placed", b"x")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
         assert_eq!(server.got().len(), 1);
         Ok(())
@@ -2712,7 +2716,7 @@ mod http {
         define(&engine, Http::post(&server.url("/")), Effect::AtMostOnce)?;
         engine.emit("order.placed", b"x")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
         assert_eq!(server.got().len(), 1);
         Ok(())
@@ -2749,7 +2753,7 @@ mod http {
         let t = Instant::now();
         engine.run_until_idle()?;
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
         Ok(())
     }
@@ -2762,7 +2766,7 @@ mod http {
         define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
         engine.emit("order.placed", b"x")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
         assert!(dead[0].reason.contains("16-byte cap"), "{}", dead[0].reason);
         assert_eq!(server.got().len(), 1);
@@ -2786,7 +2790,7 @@ mod http {
         rx: &mpsc::Receiver<MonitorEvent>,
         run: RunId,
     ) -> Result<crate::SecuritySignal, Box<dyn std::error::Error>> {
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].kind, DeadLetterKind::StepFailed);
         assert_eq!(dead[0].attempts, 1, "a refusal is not retried");
@@ -2917,7 +2921,7 @@ mod http {
         )?;
         engine.emit("order.placed", b"x")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert!(
             dead[0].reason.contains("TLS handshake"),
             "{}",
@@ -2936,7 +2940,7 @@ mod http {
         define(&engine, Http::get(&plain.url("/")), Effect::AtLeastOnce)?;
         engine.emit("order.placed", b"x")?;
         engine.run_until_idle()?;
-        let dead = engine.dead_letters().list();
+        let dead = engine.dead_letters().list()?;
         assert!(
             dead[0].reason.contains("only over https"),
             "{}",

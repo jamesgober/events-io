@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     CancelError, DeadLetterError, RunId,
-    engine::{Inner, MonitorEvent},
+    engine::{Inner, Monitor, MonitorEvent},
     pipeline::{Policy, Spec},
     steps::security::{SecuritySignal, SecuritySink},
 };
@@ -272,7 +272,7 @@ impl Host for Hosted {
 
     fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send> {
         match self.inner.upgrade() {
-            Some(inner) => Box::new(crate::Monitor { inner }.watch(sink)),
+            Some(inner) => Box::new(crate::Monitor::local(inner).watch(sink)),
             // Shutting down: nothing more will happen to watch.
             None => Box::new(()),
         }
@@ -307,7 +307,12 @@ impl Host for Hosted {
                 }
                 Err(e) => error_reply(req, &errors::of_emit(&e), out),
             },
-            Job::Define { req, name, spec } => {
+            Job::Define {
+                req,
+                name,
+                spec,
+                check,
+            } => {
                 let spec = match Spec::decode(&name, &spec) {
                     Ok(s) => s,
                     Err(e) => {
@@ -319,6 +324,15 @@ impl Host for Hosted {
                         return;
                     }
                 };
+                if check {
+                    match inner.link_check(&spec) {
+                        Ok(()) => {
+                            let _ = Msg::Done { req }.encode(out);
+                        }
+                        Err(e) => error_reply(req, &errors::of_define(&e), out),
+                    }
+                    return;
+                }
                 match inner.link_define(spec, key.id(), key.name()) {
                     Ok(v) => {
                         self.defined(&inner, key, peer, &v.name, v.version, v.new);
@@ -333,12 +347,9 @@ impl Host for Hosted {
                 }
             }
             Job::Query { req, query } => {
-                let monitor = crate::Monitor {
-                    inner: Arc::clone(&inner),
-                };
                 let body = match query {
-                    OwnedQuery::Snapshot => view::encode_snapshot(&monitor.snapshot()),
-                    OwnedQuery::Run(run) => view::encode_run(monitor.run(run).as_ref()),
+                    OwnedQuery::Snapshot => view::encode_snapshot(&Monitor::snapshot_of(&inner)),
+                    OwnedQuery::Run(run) => view::encode_run(Monitor::run_of(&inner, run).as_ref()),
                     OwnedQuery::Tasks {
                         pipeline,
                         older_than_ms,
@@ -348,7 +359,7 @@ impl Host for Hosted {
                         if let Some(p) = &pipeline {
                             filter = filter.pipeline(p);
                         }
-                        view::encode_tasks(&monitor.tasks(&filter))
+                        view::encode_tasks(&Monitor::tasks_of(&inner, &filter))
                     }
                     OwnedQuery::DeadLetters => view::encode_dead_letters(&inner.dead_list()),
                 };
@@ -676,13 +687,7 @@ fn operate(
 ) -> Result<(), WireError> {
     let restarted = first_epoch != 0 && first_epoch != inner.ledger_epoch();
     ops.once(key, || {
-        let status = || {
-            crate::Monitor {
-                inner: Arc::clone(inner),
-            }
-            .run(run)
-            .map(|d| d.status)
-        };
+        let status = || Monitor::run_of(inner, run).map(|d| d.status);
         match op {
             Operation::Cancel => match inner.cancel(run) {
                 Err(CancelError::Finished { .. })

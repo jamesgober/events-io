@@ -1,0 +1,415 @@
+//! A connected engine (D-071, feature `remote`): an [`Engine`] whose core
+//! is another process, the engine that owns the ledger, reached over a
+//! link.
+//!
+//! Every call becomes one request on the link and waits for its reply, up
+//! to the builder's `remote_timeout`; a request with no reply in time fails
+//! as unavailable, and nothing is buffered past it. What can be checked
+//! here is checked before anything is sent (an emit's topic, headers and
+//! sizes; a pipeline's resolution), so those errors are the local engine's
+//! own; the engine checks everything again. The engine's refusals come back
+//! as the same error kinds with their fields (D-070).
+//!
+//! The monitor's events reach the process through one watch on the link,
+//! started by the first `Monitor::watch` and stopped when the last handle
+//! drops; a thread of their own hands them to every sink, so a slow sink
+//! never holds up the link.
+//!
+//! [`Engine`]: crate::Engine
+
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use super::{
+    DeadLetter, Emitted, MonitorEvent, PipelineVersion,
+    monitor::{Health, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo},
+    watches::{LinkWatch, Watches},
+};
+use crate::{
+    CancelError, DeadLetterError, DefineError, EmitError, MonitorError, RunId,
+    pipeline::Pipeline,
+    remote::{
+        client::{Client, ClientConfig, ClientError, Dialer, Reply, Tcp},
+        errors::{self, WireError},
+        keys::RemoteKey,
+        view,
+        wire::{Operation, Query},
+    },
+    topic::check_topic,
+};
+
+/// The default `remote_timeout`.
+pub(crate) const REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most events waiting for the sinks; past it, events are dropped and
+/// counted (a `Dropped` event follows).
+const EVENTS: usize = 4096;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A connected engine's watches.
+type Sinks = Watches<Box<dyn MonitorSink>>;
+
+/// An engine reached over a link.
+pub(crate) struct Connected {
+    client: Client,
+    sinks: Arc<Sinks>,
+    /// Where the link's watch sends its events; `None` once closed.
+    events: Mutex<Option<SyncSender<MonitorEvent>>>,
+    delivery: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The one watch a connected engine keeps on its link.
+struct OnLink<'a> {
+    client: &'a Client,
+    events: &'a Mutex<Option<SyncSender<MonitorEvent>>>,
+}
+
+impl LinkWatch for OnLink<'_> {
+    fn start(&self) -> Result<(), String> {
+        let Some(tx) = lock(self.events).clone() else {
+            return Err("the engine is closed".to_owned());
+        };
+        match self.client.watch(tx) {
+            Ok(Reply::Done) => Ok(()),
+            Ok(Reply::Error(w)) => Err(w.reason),
+            Ok(other) => Err(format!("an unexpected reply from the engine: {other:?}")),
+            Err(e) => Err(no_answer(e)),
+        }
+    }
+
+    fn stop(&self) {
+        self.client.unwatch();
+    }
+}
+
+/// Why a request got no answer, in words.
+fn no_answer(e: ClientError) -> String {
+    match e {
+        ClientError::Unavailable { after } => {
+            format!("no reply from the engine within {} ms", after.as_millis())
+        }
+        ClientError::Closed => "the engine is closed".to_owned(),
+        ClientError::Invalid(r) => r.to_owned(),
+    }
+}
+
+/// What a request's failure to get a reply becomes in each error type.
+trait NoReply: Sized {
+    fn unavailable(after: Duration) -> Self;
+    fn closed() -> Self;
+    fn remote(reason: String) -> Self;
+
+    fn of(e: ClientError) -> Self {
+        match e {
+            ClientError::Unavailable { after } => Self::unavailable(after),
+            ClientError::Closed => Self::closed(),
+            ClientError::Invalid(reason) => Self::remote(reason.to_owned()),
+        }
+    }
+
+    fn unexpected(reply: &Reply) -> Self {
+        Self::remote(format!("an unexpected reply from the engine: {reply:?}"))
+    }
+}
+
+macro_rules! no_reply {
+    ($t:ty) => {
+        impl NoReply for $t {
+            fn unavailable(after: Duration) -> Self {
+                Self::Unavailable { after }
+            }
+            fn closed() -> Self {
+                Self::ShuttingDown
+            }
+            fn remote(reason: String) -> Self {
+                Self::Remote { code: 0, reason }
+            }
+        }
+    };
+}
+
+no_reply!(EmitError);
+no_reply!(DefineError);
+no_reply!(CancelError);
+no_reply!(DeadLetterError);
+no_reply!(MonitorError);
+
+impl Connected {
+    /// Starts the client and the thread that hands events to sinks; the
+    /// link connects in the background.
+    pub(crate) fn start(
+        addrs: Vec<String>,
+        key: &RemoteKey,
+        timeout: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start_with(addrs, key, timeout, Arc::new(Tcp))
+    }
+
+    /// As [`Connected::start`], dialing with `dialer` (the simulated
+    /// network, in tests).
+    pub(crate) fn start_with(
+        addrs: Vec<String>,
+        key: &RemoteKey,
+        timeout: Duration,
+        dialer: Arc<dyn Dialer>,
+    ) -> std::io::Result<Arc<Self>> {
+        let client = Client::start(
+            ClientConfig {
+                addrs,
+                key_id: key.id(),
+                secret: crypt_io::Zeroizing::new(*key.secret()),
+                timeout,
+                connect_timeout: CONNECT_TIMEOUT.min(timeout),
+            },
+            dialer,
+        )?;
+        let (tx, rx) = mpsc::sync_channel(EVENTS);
+        let sinks = Arc::new(Sinks::new());
+        let to = Arc::clone(&sinks);
+        let delivery = std::thread::Builder::new()
+            .name("events-io-watch".to_owned())
+            .spawn(move || deliver(&rx, &to))?;
+        Ok(Arc::new(Self {
+            client,
+            sinks,
+            events: Mutex::new(Some(tx)),
+            delivery: Mutex::new(Some(delivery)),
+        }))
+    }
+
+    /// Emits, after the checks a local engine makes before recording.
+    pub(crate) fn emit(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        key: Option<&[u8]>,
+        headers: &[(&str, &[u8])],
+        strict: bool,
+    ) -> Result<Emitted, EmitError> {
+        check_topic(topic).map_err(|f| EmitError::InvalidTopic {
+            topic: topic.to_owned(),
+            reason: f.describe(),
+        })?;
+        let generated;
+        let key = match key {
+            Some(k) => k,
+            None => {
+                generated = self.client.generate_key();
+                &generated
+            }
+        };
+        match self.client.emit(topic, payload, key, headers, strict) {
+            Ok(Reply::Emitted {
+                event,
+                runs,
+                duplicate,
+            }) => Ok(Emitted {
+                event,
+                runs,
+                duplicate,
+            }),
+            Ok(Reply::Error(w)) => Err(errors::emit(&w)),
+            Ok(other) => Err(EmitError::unexpected(&other)),
+            Err(e) => Err(EmitError::of(e)),
+        }
+    }
+
+    /// Defines a pipeline: resolved here under the engine's default policy,
+    /// checked again there against what the engine has.
+    pub(crate) fn define(&self, pipeline: &Pipeline) -> Result<PipelineVersion, DefineError> {
+        let policy = self.client.policy().map_err(DefineError::of)?;
+        // Handlers and conditions are the engine's to know.
+        let spec = pipeline.resolve(&policy, &|_| true, &|_| true)?;
+        self.define_encoded(&spec.name, &spec.encode())
+    }
+
+    fn define_encoded(&self, name: &str, spec: &[u8]) -> Result<PipelineVersion, DefineError> {
+        match self.client.define(name, spec) {
+            Ok(Reply::Defined { version, new }) => Ok(PipelineVersion {
+                name: name.to_owned(),
+                version,
+                new,
+            }),
+            Ok(Reply::Error(w)) => Err(errors::define(&w)),
+            Ok(other) => Err(DefineError::unexpected(&other)),
+            Err(e) => Err(DefineError::of(e)),
+        }
+    }
+
+    /// Defines every pipeline in a pipeline file, after resolving them all.
+    /// Every pipeline is checked by the engine before any is defined, so
+    /// a file with one bad pipeline defines none, as a local `load` does.
+    pub(crate) fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
+        let loaded = crate::pipeline::file::read(text)?;
+        let policy = self.client.policy().map_err(DefineError::of)?;
+        let mut specs = Vec::with_capacity(loaded.pipelines.len());
+        for p in &loaded.pipelines {
+            let spec = p.resolve(&policy, &|_| true, &|_| true)?;
+            specs.push((spec.name.to_string(), spec.encode()));
+        }
+        for (name, spec) in &specs {
+            match self.client.check(name, spec) {
+                Ok(Reply::Done) => {}
+                Ok(Reply::Error(w)) => return Err(errors::define(&w)),
+                Ok(other) => return Err(DefineError::unexpected(&other)),
+                Err(e) => return Err(DefineError::of(e)),
+            }
+        }
+        specs
+            .iter()
+            .map(|(name, spec)| self.define_encoded(name, spec))
+            .collect()
+    }
+
+    fn operate(&self, op: Operation, run: RunId) -> Result<(), WireOutcome> {
+        match self.client.operate(op, run) {
+            Ok(Reply::Done) => Ok(()),
+            Ok(Reply::Error(w)) => Err(WireOutcome::Refused(w)),
+            Ok(other) => Err(WireOutcome::Unexpected(other)),
+            Err(e) => Err(WireOutcome::NoReply(e)),
+        }
+    }
+
+    pub(crate) fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+        self.operate(Operation::Cancel, run).map_err(|o| match o {
+            WireOutcome::Refused(w) => errors::cancel(&w, run),
+            WireOutcome::Unexpected(r) => CancelError::unexpected(&r),
+            WireOutcome::NoReply(e) => CancelError::of(e),
+        })
+    }
+
+    pub(crate) fn dead_replay(&self, run: RunId) -> Result<(), DeadLetterError> {
+        self.dead(Operation::Replay, run)
+    }
+
+    pub(crate) fn dead_discard(&self, run: RunId) -> Result<(), DeadLetterError> {
+        self.dead(Operation::Discard, run)
+    }
+
+    fn dead(&self, op: Operation, run: RunId) -> Result<(), DeadLetterError> {
+        self.operate(op, run).map_err(|o| match o {
+            WireOutcome::Refused(w) => errors::dead(&w, run),
+            WireOutcome::Unexpected(r) => DeadLetterError::unexpected(&r),
+            WireOutcome::NoReply(e) => DeadLetterError::of(e),
+        })
+    }
+
+    /// A query's answer.
+    fn query(&self, query: Query<'_>) -> Result<Vec<u8>, MonitorError> {
+        match self.client.query(query) {
+            Ok(Reply::Answer(body)) => Ok(body),
+            Ok(Reply::Error(w)) => Err(errors::monitor(&w)),
+            Ok(other) => Err(MonitorError::unexpected(&other)),
+            Err(e) => Err(MonitorError::of(e)),
+        }
+    }
+
+    /// The engine's snapshot.
+    pub(crate) fn snapshot(&self) -> Result<Snapshot, MonitorError> {
+        view::decode_snapshot(&self.query(Query::Snapshot)?).map_err(undecoded)
+    }
+
+    /// A run of the engine's; `None` when it has none.
+    pub(crate) fn run(&self, run: RunId) -> Result<Option<RunDetail>, MonitorError> {
+        view::decode_run(&self.query(Query::Run(run))?).map_err(undecoded)
+    }
+
+    /// The engine's tasks under `filter`.
+    pub(crate) fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskInfo>, MonitorError> {
+        let q = Query::Tasks {
+            pipeline: filter.pipeline.as_deref(),
+            older_than_ms: filter.older_than_ms,
+        };
+        view::decode_tasks(&self.query(q)?).map_err(undecoded)
+    }
+
+    /// The engine's dead letters.
+    pub(crate) fn dead_list(&self) -> Result<Vec<DeadLetter>, MonitorError> {
+        view::decode_dead_letters(&self.query(Query::DeadLetters)?).map_err(undecoded)
+    }
+
+    fn link(&self) -> OnLink<'_> {
+        OnLink {
+            client: &self.client,
+            events: &self.events,
+        }
+    }
+
+    /// Adds a sink, starting the link's watch for the first one; the id to
+    /// remove it by. A watch the engine will not start is said to the
+    /// sinks, as a lost link is.
+    pub(crate) fn watch(&self, sink: Box<dyn MonitorSink>) -> u64 {
+        self.sinks.add(sink, &self.link(), |sinks, reason| {
+            let event = MonitorEvent::Health {
+                component: "link",
+                health: Health::Down,
+                detail: format!("the engine did not start the watch: {reason}"),
+            };
+            for (_, sink) in sinks {
+                sink.event(&event);
+            }
+        })
+    }
+
+    /// Removes a sink, stopping the link's watch with the last one.
+    pub(crate) fn unwatch(&self, id: u64) {
+        // Dropped here, with no lock held.
+        drop(self.sinks.remove(id, &self.link()));
+    }
+
+    /// Closes the link; calls made after fail as shutting down.
+    pub(crate) fn close(&self) {
+        self.client.close();
+        lock(&self.events).take();
+        // The client holds the other sender while watching: with both
+        // gone the thread ends.
+        self.client.unwatch();
+        self.sinks.closed();
+        if let Some(t) = lock(&self.delivery).take() {
+            // Closed from a sink (its handle on the engine dropped there):
+            // the thread ends by itself once this call returns.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+enum WireOutcome {
+    Refused(WireError),
+    Unexpected(Reply),
+    NoReply(ClientError),
+}
+
+/// Hands each event to every sink until both senders are gone.
+fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Sinks) {
+    while let Ok(event) = rx.recv() {
+        sinks.each(|sink| sink.event(&event));
+    }
+}
+
+/// An answer that did not decode.
+fn undecoded(e: crate::ledger::codec::DecodeError) -> MonitorError {
+    MonitorError::Remote {
+        code: 0,
+        reason: format!("the engine's answer did not decode: {}", e.describe()),
+    }
+}

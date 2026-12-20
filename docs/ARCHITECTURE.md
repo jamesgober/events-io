@@ -58,7 +58,9 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 | `remote/listen.rs` | the listener: net-io's server behind the door, the session that drives a `Line`, the job pool, the engine as a `Host`, and the table that does every copy of an operation once (D-069, D-070) |
 | `remote/client.rs` | the connected side of a link: dial, handshake, the proving ping, request numbers, heartbeats, and resending unanswered requests after a lost connection; generated dedupe keys, operation keys, and the standing watch (D-069, D-070) |
 | `remote/sim.rs` | tests only: the simulated network, which cuts, holds or refuses a connection at a chosen frame |
-| `engine/remote.rs` | the engine's side of a link request: emit and define as the core runs them for a link (D-069) |
+| `engine/remote.rs` | the engine's side of a link request: emit, define and check as the core runs them for a link (D-069, D-071) |
+| `engine/connected.rs` | feature `remote`: the connected engine, an `Engine` whose core is another process: each call one request on the link, the monitor's queries, and the sinks' delivery thread (D-071) |
+| `engine/watches.rs` | a connected engine's watches: the first sink starts the link's watch and the last one stops it (D-071; loom) |
 | `remote/door.rs` | the door: bouncer-io as net-io's gate, the link's offences turned into strikes and bans, and every refusal as a security signal and a monitor event (D-068) |
 | `engine/queue.rs` | the ready queue and the timer heap (retries, timer steps, the next cron tick) |
 | `engine/lease.rs` | the lease slot protocol and the monitor's wake-up |

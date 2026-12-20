@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     core::StepState,
-    error::CtxError,
+    error::{CtxError, MonitorError},
     id::{RunId, Token},
     ledger::{
         Ticket,
@@ -1226,14 +1226,14 @@ impl Watchers {
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let engine = events_io::Engine::builder().inline().build()?;
 /// let monitor = engine.monitor();
-/// let snap = monitor.snapshot();
+/// let snap = monitor.snapshot()?;
 /// assert_eq!(snap.live_runs, 0);
 /// assert!(snap.stuck().is_empty());
 /// # Ok(()) }
 /// ```
 #[derive(Clone)]
 pub struct Monitor {
-    pub(crate) inner: Arc<Inner>,
+    pub(crate) side: super::Side,
 }
 
 impl fmt::Debug for Monitor {
@@ -1243,6 +1243,14 @@ impl fmt::Debug for Monitor {
 }
 
 impl Monitor {
+    /// The monitor of an engine whose core is `inner`.
+    #[cfg(feature = "remote")]
+    pub(crate) fn local(inner: Arc<Inner>) -> Self {
+        Self {
+            side: super::Side::Local(inner),
+        }
+    }
+
     /// Everything at once: runs in flight by pipeline, the tasks workers
     /// hold, stuck tasks with their verdicts, workers, dead letters, the
     /// ledger, the health of the engine's parts and per-step latency.
@@ -1252,15 +1260,27 @@ impl Monitor {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// let snap = engine.monitor().snapshot();
+    /// let snap = engine.monitor().snapshot()?;
     /// let mut json = Vec::new();
     /// snap.write_json(&mut json)?;
     /// assert!(json.starts_with(b"{"));
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn snapshot(&self) -> Snapshot {
-        let inner = &self.inner;
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn snapshot(&self) -> Result<Snapshot, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::snapshot_of(inner)),
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => c.snapshot(),
+        }
+    }
+
+    /// The snapshot of an engine whose core is in this process.
+    pub(crate) fn snapshot_of(inner: &Arc<Inner>) -> Snapshot {
         let now = inner.mono();
         inner.watchdog(now);
         let mut pipelines: HashMap<Arc<str>, PipelineRuns> = HashMap::new();
@@ -1362,7 +1382,7 @@ impl Monitor {
             dead_letters,
             queued: inner.queue.len(),
             pipelines,
-            tasks: self.tasks(&TaskFilter::new()),
+            tasks: Self::tasks_of(inner, &TaskFilter::new()),
             stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
             workers,
             retired: lock(&inner.mon.retired).iter().cloned().collect(),
@@ -1392,13 +1412,26 @@ impl Monitor {
     /// engine.on("a.b", |_| Ok(()))?;
     /// let sent = engine.emit("a.b", b"")?;
     /// engine.run_until_idle()?;
-    /// let run = engine.monitor().run(sent.runs[0]).ok_or("no run")?;
+    /// let run = engine.monitor().run(sent.runs[0])?.ok_or("no run")?;
     /// assert_eq!(run.status, events_io::RunStatus::Completed);
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn run(&self, id: RunId) -> Option<RunDetail> {
-        let sh = self.inner.shard(&id);
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn run(&self, id: RunId) -> Result<Option<RunDetail>, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::run_of(inner, id)),
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => c.run(id),
+        }
+    }
+
+    /// A run of an engine whose core is in this process.
+    pub(crate) fn run_of(inner: &Arc<Inner>, id: RunId) -> Option<RunDetail> {
+        let sh = inner.shard(&id);
         let r = sh.find(&id)?;
         let status = match &r.end {
             None if r.ending.is_some() => RunStatus::Compensating,
@@ -1473,13 +1506,25 @@ impl Monitor {
     /// use events_io::TaskFilter;
     ///
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// let slow = engine.monitor().tasks(&TaskFilter::new().older_than(Duration::from_secs(60)));
+    /// let slow = engine.monitor().tasks(&TaskFilter::new().older_than(Duration::from_secs(60)))?;
     /// assert!(slow.is_empty());
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo> {
-        let inner = &self.inner;
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskInfo>, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::tasks_of(inner, filter)),
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => c.tasks(filter),
+        }
+    }
+
+    /// The tasks of an engine whose core is in this process.
+    pub(crate) fn tasks_of(inner: &Arc<Inner>, filter: &TaskFilter) -> Vec<TaskInfo> {
         let now = inner.mono();
         let mut out = Vec::new();
         for w in lock(&inner.mon.workers).iter() {
@@ -1538,8 +1583,19 @@ impl Monitor {
     /// assert!(matches!(first, events_io::MonitorEvent::RunStarted { .. }));
     /// # Ok(()) }
     /// ```
+    #[cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
     pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle {
-        let w = &self.inner.mon.watchers;
+        let inner = match &self.side {
+            super::Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => {
+                return WatchHandle {
+                    id: c.watch(Box::new(sink)),
+                    from: WatchFrom::Connected(Arc::downgrade(c)),
+                };
+            }
+        };
+        let w = &inner.mon.watchers;
         let id = w.next.fetch_add(1, Ordering::AcqRel);
         {
             let mut sinks = lock(&w.sinks);
@@ -1548,7 +1604,7 @@ impl Monitor {
         }
         let mut t = lock(&w.thread);
         if t.is_none() && !lock(&w.queue).stopped {
-            let me = Arc::downgrade(&self.inner);
+            let me = Arc::downgrade(inner);
             *t = std::thread::Builder::new()
                 .name("events-io-watch".into())
                 .spawn(move || {
@@ -1560,7 +1616,7 @@ impl Monitor {
         }
         WatchHandle {
             id,
-            inner: Arc::downgrade(&self.inner),
+            from: WatchFrom::Local(Arc::downgrade(inner)),
         }
     }
 }
@@ -1585,10 +1641,23 @@ impl MonitorSink for Sender<MonitorEvent> {
 }
 
 /// Stops a watch when dropped.
-#[derive(Debug)]
 pub struct WatchHandle {
     id: u64,
-    inner: Weak<Inner>,
+    from: WatchFrom,
+}
+
+enum WatchFrom {
+    Local(Weak<Inner>),
+    #[cfg(feature = "remote")]
+    Connected(Weak<super::connected::Connected>),
+}
+
+impl fmt::Debug for WatchHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchHandle")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WatchHandle {
@@ -1600,11 +1669,21 @@ impl WatchHandle {
 
 impl Drop for WatchHandle {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            let w = &inner.mon.watchers;
-            let mut sinks = lock(&w.sinks);
-            sinks.retain(|(id, _)| *id != self.id);
-            w.count.store(sinks.len(), Ordering::Release);
+        match &self.from {
+            WatchFrom::Local(inner) => {
+                if let Some(inner) = inner.upgrade() {
+                    let w = &inner.mon.watchers;
+                    let mut sinks = lock(&w.sinks);
+                    sinks.retain(|(id, _)| *id != self.id);
+                    w.count.store(sinks.len(), Ordering::Release);
+                }
+            }
+            #[cfg(feature = "remote")]
+            WatchFrom::Connected(c) => {
+                if let Some(c) = c.upgrade() {
+                    c.unwatch(self.id);
+                }
+            }
         }
     }
 }
@@ -1950,8 +2029,8 @@ pub struct TaskInfo {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskFilter {
-    pipeline: Option<String>,
-    older_than_ms: u64,
+    pub(crate) pipeline: Option<String>,
+    pub(crate) older_than_ms: u64,
 }
 
 impl TaskFilter {

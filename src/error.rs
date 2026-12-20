@@ -365,6 +365,13 @@ pub enum DefineError {
         /// The engine's reason.
         reason: String,
     },
+    /// In a connected process (feature `remote`): the call belongs to the
+    /// engine that owns the ledger (`unseal`), or to a process that serves
+    /// handlers (`on`, `handler`, `condition`).
+    NotOwner {
+        /// The call.
+        call: &'static str,
+    },
 }
 
 impl fmt::Display for DefineError {
@@ -447,6 +454,10 @@ impl fmt::Display for DefineError {
             Self::Remote { code, reason } => {
                 write!(f, "refused by the engine (code {code}): {reason}")
             }
+            Self::NotOwner { call } => write!(
+                f,
+                "`{call}` is for the engine that owns the ledger, not a connected process"
+            ),
         }
     }
 }
@@ -961,6 +972,12 @@ pub enum RunError {
     NotInline,
     /// The ledger failed; the engine has stopped. Restart the process.
     Ledger(LedgerError),
+    /// In a connected process (feature `remote`): the call belongs to the
+    /// engine that owns the ledger.
+    NotOwner {
+        /// The call.
+        call: &'static str,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -970,6 +987,10 @@ impl fmt::Display for RunError {
                 "`run_until_idle` drives an engine built with `Builder::inline`; this one has its own workers",
             ),
             Self::Ledger(e) => write!(f, "the engine stopped: {e}"),
+            Self::NotOwner { call } => write!(
+                f,
+                "`{call}` is for the engine that owns the ledger, not a connected process"
+            ),
         }
     }
 }
@@ -978,10 +999,72 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),
-            Self::NotInline => None,
+            Self::NotInline | Self::NotOwner { .. } => None,
         }
     }
 }
+
+/// A monitor call got no answer. An engine in this process always answers;
+/// a connected one (feature `remote`, D-071) asks the engine that owns the
+/// ledger, which may be unreachable or may refuse.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let engine = events_io::Engine::memory()?;
+/// match engine.monitor().snapshot() {
+///     Ok(snap) => println!("{} runs in flight", snap.live_runs),
+///     Err(e) => eprintln!("no snapshot: {e}"),
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MonitorError {
+    /// Over a link: no reply from the engine within the connected engine's
+    /// timeout, reconnects included.
+    Unavailable {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
+    /// Over a link: the key may not read the engine's state (it lacks the
+    /// `MONITOR` right). The engine reports the refusal as a security
+    /// signal.
+    NotAllowed {
+        /// Why.
+        reason: String,
+    },
+    /// The connected engine was shut down, or the engine is shutting down.
+    ShuttingDown,
+    /// Over a link: the engine refused for a reason this version has no
+    /// variant for, or its answer did not decode.
+    Remote {
+        /// The engine's error code; 0 for an answer that did not decode.
+        code: u16,
+        /// The reason.
+        reason: String,
+    },
+}
+
+impl fmt::Display for MonitorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable { after } => write!(
+                f,
+                "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
+            Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::Remote { code, reason } => {
+                write!(f, "refused by the engine (code {code}): {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MonitorError {}
 
 /// Shutdown did not finish cleanly. Everything acknowledged is still in the
 /// ledger and resumes at the next open.
