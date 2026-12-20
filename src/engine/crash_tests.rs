@@ -1934,6 +1934,7 @@ mod remote {
             door: DoorConfig::default(),
             jobs: 1,
             hello_timeout: Duration::from_secs(1),
+            resend: Duration::from_secs(60),
         };
         Arc::new(Hosted::new(
             Arc::downgrade(engine.inner()),

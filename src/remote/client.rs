@@ -8,7 +8,14 @@
 //! same dedupe key (the caller's, or one generated for it once), so the
 //! engine records it once however often it arrives. A request with no
 //! reply within the client's timeout fails as unavailable; nothing is
-//! buffered past it.
+//! buffered past it. An operation (a cancel, a replay, a discard) carries
+//! a key unique to it, so the engine does it once however many copies
+//! arrive, and the epoch of the connection it was first sent on (D-070).
+//!
+//! A watch is a standing request: sent again on every new connection, its
+//! events go to a bounded channel, and the loss and return of the link
+//! reach it as health events for the `link` component, since events may be
+//! missed in between.
 
 use std::{
     collections::BTreeMap,
@@ -17,6 +24,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc::{SyncSender, TrySendError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -28,10 +36,13 @@ use super::{
     channel::{Dialing, Opener, PSK_LEN, Sealer},
     errors::WireError,
     host::MAX_REQUESTS,
-    wire::{self, MAX_FRAME, Msg},
+    view,
+    wire::{self, MAX_FRAME, Msg, Operation, Query},
 };
 use crate::{
+    MonitorEvent,
     core::GENERATED_KEY,
+    engine::monitor::Health,
     id::{EventId, RunId},
     pipeline::Policy,
 };
@@ -159,7 +170,67 @@ pub(crate) struct ClientConfig {
 struct Pending {
     /// The encoded request, sent again after a reconnect.
     request: Vec<u8>,
+    /// An operation's request, encoded again for each send: its key, and
+    /// the epoch of the connection it was first sent on (0 until then).
+    op: Option<(Operation, RunId, [u8; 16], u32)>,
     reply: Option<Reply>,
+}
+
+impl Pending {
+    /// An operation's bytes, for request `req`, on a connection welcomed
+    /// with `epoch`; `None` for any other request, sent as it was encoded.
+    fn bytes(&mut self, req: u64, epoch: u32) -> Option<Vec<u8>> {
+        let (op, run, key, first) = self.op.as_mut()?;
+        let first_epoch = *first;
+        if *first == 0 {
+            *first = epoch;
+        }
+        let mut out = Vec::new();
+        let msg = Msg::Operate {
+            req,
+            op: *op,
+            run: *run,
+            key: *key,
+            first_epoch,
+        };
+        let _ = msg.encode(&mut out);
+        Some(out)
+    }
+}
+
+/// The watch on the link: its request and where its events go.
+struct Watching {
+    req: u64,
+    to: SyncSender<MonitorEvent>,
+    /// Events the channel had no room for since the last one it took.
+    dropped: u64,
+}
+
+impl Watching {
+    fn send(&mut self, event: MonitorEvent) {
+        if self.dropped > 0 {
+            match self.to.try_send(MonitorEvent::Dropped {
+                events: self.dropped,
+            }) {
+                Ok(()) => self.dropped = 0,
+                Err(_) => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return;
+                }
+            }
+        }
+        if let Err(TrySendError::Full(_)) = self.to.try_send(event) {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn link(&mut self, health: Health, detail: &str) {
+        self.send(MonitorEvent::Health {
+            component: "link",
+            health,
+            detail: detail.to_owned(),
+        });
+    }
 }
 
 struct State {
@@ -168,6 +239,7 @@ struct State {
     held: usize,
     next_req: u64,
     welcome: Option<(u32, u32, Policy)>,
+    watch: Option<Watching>,
     stopped: bool,
     /// Connections made, for the tests.
     connections: u64,
@@ -227,6 +299,7 @@ impl Client {
                 held: 0,
                 next_req: 1,
                 welcome: None,
+                watch: None,
                 stopped: false,
                 connections: 0,
             }),
@@ -316,9 +389,81 @@ impl Client {
         self.request(|req, out| Msg::Define { req, name, spec }.encode(out))
     }
 
+    /// Asks for part of the engine's state; the answer is encoded as
+    /// `remote::view` says.
+    pub(crate) fn query(&self, query: Query<'_>) -> Result<Reply, ClientError> {
+        self.request(|req, out| Msg::Query { req, query }.encode(out))
+    }
+
+    /// Operates on a run.
+    pub(crate) fn operate(&self, op: Operation, run: RunId) -> Result<Reply, ClientError> {
+        let n = self.shared.count.fetch_add(1, Ordering::Relaxed);
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&self.shared.prefix);
+        key[8..].copy_from_slice(&n.to_be_bytes());
+        self.send_request(
+            |req, out| {
+                Msg::Operate {
+                    req,
+                    op,
+                    run,
+                    key,
+                    first_epoch: 0,
+                }
+                .encode(out)
+            },
+            Some((op, run, key)),
+            None,
+        )
+    }
+
+    /// Watches the engine's monitor events into `to`, replacing any watch
+    /// already on; `Done` once the engine started it.
+    pub(crate) fn watch(&self, to: SyncSender<MonitorEvent>) -> Result<Reply, ClientError> {
+        let reply = self.send_request(|req, out| Msg::Watch { req }.encode(out), None, Some(to));
+        if !matches!(reply, Ok(Reply::Done)) {
+            lock(&self.shared.state).watch = None;
+        }
+        reply
+    }
+
+    /// Stops the watch. Nothing waits for the engine: events still on
+    /// their way are dropped here.
+    pub(crate) fn unwatch(&self) {
+        let w = lock(&self.shared.writer);
+        let watching = lock(&self.shared.state).watch.take();
+        drop(w);
+        if let Some(watching) = watching {
+            let mut msg = Vec::new();
+            let unwatch = Msg::Unwatch { req: watching.req };
+            if unwatch.encode(&mut msg).is_ok() {
+                let mut w = lock(&self.shared.writer);
+                if let Some(writer) = w.as_mut()
+                    && writer.send(&msg).is_err()
+                {
+                    writer.half.close();
+                    *w = None;
+                }
+            }
+        }
+    }
+
     fn request(
         &self,
         encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
+    ) -> Result<Reply, ClientError> {
+        self.send_request(encode, None, None)
+    }
+
+    /// Sends a request and waits for its reply. `op` makes it an
+    /// operation, whose copies carry its first epoch; `watch` installs a
+    /// watch under the request's id before it goes out, so no event that
+    /// follows its `Done` is missed.
+    fn send_request(
+        &self,
+        encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
+        op: Option<(Operation, RunId, [u8; 16])>,
+        watch: Option<SyncSender<MonitorEvent>>,
     ) -> Result<Reply, ClientError> {
         let s = &self.shared;
         let start = Instant::now();
@@ -359,19 +504,28 @@ impl Client {
                 return Err(ClientError::Invalid(e.reason));
             }
             st.next_req += 1;
-            if let Some(writer) = w.as_mut()
-                && writer.send(&request).is_err()
-            {
-                writer.half.close();
-                *w = None;
+            if let Some(to) = watch {
+                st.watch = Some(Watching {
+                    req,
+                    to,
+                    dropped: 0,
+                });
             }
-            st.pending.insert(
-                req,
-                Pending {
-                    request,
-                    reply: None,
-                },
-            );
+            let mut pending = Pending {
+                request,
+                op: op.map(|(op, run, key)| (op, run, key, 0)),
+                reply: None,
+            };
+            if let Some(writer) = w.as_mut() {
+                let epoch = st.welcome.map_or(0, |(e, _, _)| e);
+                let bytes = pending.bytes(req, epoch);
+                let bytes = bytes.as_deref().unwrap_or(&pending.request);
+                if writer.send(bytes).is_err() {
+                    writer.half.close();
+                    *w = None;
+                }
+            }
+            st.pending.insert(req, pending);
             req
         };
         let mut st = lock(&s.state);
@@ -553,10 +707,24 @@ impl Shared {
                 out: Vec::new(),
                 last: Instant::now(),
             };
-            for p in st.pending.values().filter(|p| p.reply.is_none()) {
-                if let Err(e) = writer.send(&p.request) {
+            for (req, p) in st.pending.iter_mut().filter(|(_, p)| p.reply.is_none()) {
+                let bytes = p.bytes(*req, epoch);
+                if let Err(e) = writer.send(bytes.as_deref().unwrap_or(&p.request)) {
                     writer.half.close();
                     return Err(e);
+                }
+            }
+            // The watch again; its Done is for no pending request.
+            let again = st.connections > 0;
+            if let Some(watching) = st.watch.as_mut() {
+                let mut msg = Vec::new();
+                let _ = Msg::Watch { req: watching.req }.encode(&mut msg);
+                if let Err(e) = writer.send(&msg) {
+                    writer.half.close();
+                    return Err(e);
+                }
+                if again {
+                    watching.link(Health::Ok, "linked to the engine again");
                 }
             }
             st.welcome = Some((epoch, heartbeat_ms, policy));
@@ -637,6 +805,15 @@ impl Shared {
             writer.half.close();
         }
         *w = None;
+        let mut st = lock(&self.state);
+        if !st.stopped
+            && let Some(watching) = st.watch.as_mut()
+        {
+            watching.link(
+                Health::Down,
+                "lost the link to the engine; events until it is back are missed",
+            );
+        }
     }
 
     /// Hands a reply to its request; `false` ends the link.
@@ -679,6 +856,18 @@ impl Shared {
             ),
             Msg::Answer { req, body } => (*req, Reply::Answer(body.to_vec())),
             Msg::Done { req } => (*req, Reply::Done),
+            Msg::Event { req, body } => {
+                // An event the engine cannot encode readably ends the link,
+                // as any malformed message does.
+                let Ok(event) = view::decode_event(body) else {
+                    return false;
+                };
+                let mut st = lock(&self.state);
+                if let Some(watching) = st.watch.as_mut().filter(|w| w.req == *req) {
+                    watching.send(event);
+                }
+                return true;
+            }
             Msg::Pong { .. } => return true,
             _ => return false,
         };

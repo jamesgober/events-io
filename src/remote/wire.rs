@@ -192,11 +192,16 @@ pub(crate) enum Msg<'a> {
         req: u64,
         body: &'a [u8],
     },
-    /// An operation on a run.
+    /// An operation on a run (D-070). `key` is unique to the request, so
+    /// every copy of it is done once; `first_epoch` is the ledger epoch of
+    /// the connection it was first sent on (0 when this is that send), so
+    /// the engine can tell a copy resent across its restart.
     Operate {
         req: u64,
         op: Operation,
         run: RunId,
+        key: [u8; 16],
+        first_epoch: u32,
     },
     /// An operation that was done.
     Done {
@@ -683,11 +688,19 @@ impl Msg<'_> {
                 put_u64(out, *req);
                 put_bytes(out, body, MAX_ANSWER, "answer over its limit")?;
             }
-            Self::Operate { req, op, run } => {
+            Self::Operate {
+                req,
+                op,
+                run,
+                key,
+                first_epoch,
+            } => {
                 out.push(T_OPERATE);
                 put_u64(out, *req);
                 out.push(*op as u8);
                 out.extend_from_slice(&run.to_bytes());
+                out.extend_from_slice(key);
+                put_varint(out, u64::from(*first_epoch));
             }
             Self::Done { req } => {
                 out.push(T_DONE);
@@ -1097,6 +1110,8 @@ impl<'a> Msg<'a> {
                     req,
                     op,
                     run: RunId::from_bytes(r.fixed16()?),
+                    key: r.fixed16()?,
+                    first_epoch: r.u32()?,
                 }
             }
             T_DONE => Self::Done { req: u64_of(r)? },
@@ -1640,16 +1655,22 @@ mod tests {
                 req: 45,
                 op: Operation::Cancel,
                 run: RunId::from_bytes([5; 16]),
+                key: [1; 16],
+                first_epoch: 0,
             },
             Msg::Operate {
                 req: 46,
                 op: Operation::Replay,
                 run: RunId::from_bytes([6; 16]),
+                key: [2; 16],
+                first_epoch: 7,
             },
             Msg::Operate {
                 req: 47,
                 op: Operation::Discard,
                 run: RunId::from_bytes([7; 16]),
+                key: [3; 16],
+                first_epoch: u32::MAX,
             },
             Msg::Done { req: 45 },
             Msg::Watch { req: 48 },

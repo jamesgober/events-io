@@ -6,8 +6,13 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 pub(crate) use super::errors::code;
-use super::{door::LinkRefusal, errors::WireError, keys::PeerKey, wire::Msg};
-use crate::pipeline::Policy;
+use super::{
+    door::LinkRefusal,
+    errors::WireError,
+    keys::PeerKey,
+    wire::{Msg, Operation, Query},
+};
+use crate::{RunId, pipeline::Policy};
 
 /// The requests a connection may have in flight at once. A client keeps
 /// below it; one past it is answered `TOO_MANY_REQUESTS` at once, so the
@@ -31,6 +36,29 @@ pub(crate) enum Job {
         name: String,
         spec: Vec<u8>,
     },
+    Query {
+        req: u64,
+        query: OwnedQuery,
+    },
+    Operate {
+        req: u64,
+        op: Operation,
+        run: RunId,
+        key: [u8; 16],
+        first_epoch: u32,
+    },
+}
+
+/// A query with its own copy of what it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedQuery {
+    Snapshot,
+    Run(RunId),
+    Tasks {
+        pipeline: Option<String>,
+        older_than_ms: u64,
+    },
+    DeadLetters,
 }
 
 impl Job {
@@ -60,13 +88,44 @@ impl Job {
                 name: (*name).to_owned(),
                 spec: spec.to_vec(),
             },
+            Msg::Query { req, query } => Self::Query {
+                req: *req,
+                query: match query {
+                    Query::Snapshot => OwnedQuery::Snapshot,
+                    Query::Run(run) => OwnedQuery::Run(*run),
+                    Query::Tasks {
+                        pipeline,
+                        older_than_ms,
+                    } => OwnedQuery::Tasks {
+                        pipeline: pipeline.map(str::to_owned),
+                        older_than_ms: *older_than_ms,
+                    },
+                    Query::DeadLetters => OwnedQuery::DeadLetters,
+                },
+            },
+            Msg::Operate {
+                req,
+                op,
+                run,
+                key,
+                first_epoch,
+            } => Self::Operate {
+                req: *req,
+                op: *op,
+                run: *run,
+                key: *key,
+                first_epoch: *first_epoch,
+            },
             _ => return None,
         })
     }
 
     pub(crate) fn req(&self) -> u64 {
         match self {
-            Self::Emit { req, .. } | Self::Define { req, .. } => *req,
+            Self::Emit { req, .. }
+            | Self::Define { req, .. }
+            | Self::Query { req, .. }
+            | Self::Operate { req, .. } => *req,
         }
     }
 }
@@ -89,6 +148,10 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Runs a job for `key` (on the link from `peer`) and encodes its
     /// reply. Blocks until the reply is due (an emit's record is durable).
     fn run(&self, job: Job, key: &PeerKey, peer: Option<SocketAddr>, out: &mut Vec<u8>);
+
+    /// Starts a watch of the engine's monitor events; the watch stops when
+    /// the returned guard is dropped.
+    fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send>;
 }
 
 /// Encodes an error reply. A subject or reason past the wire's limits is

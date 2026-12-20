@@ -444,6 +444,7 @@ fn remote_emit(
         door: DoorConfig::default(),
         jobs: 1,
         hello_timeout: Duration::from_secs(1),
+        resend: Duration::from_secs(60),
     };
     let host: Arc<dyn crate::remote::host::Host> = Arc::new(Hosted::new(
         Arc::downgrade(engine.inner()),

@@ -1065,6 +1065,7 @@ impl Builder {
             door: crate::remote::door::DoorConfig::default(),
             jobs: crate::remote::listen::JOBS,
             hello_timeout: crate::remote::listen::HELLO_TIMEOUT,
+            resend: self.resend_window,
         };
         config.check().map_err(invalid)?;
         Ok(Some((config, sink)))
