@@ -741,6 +741,91 @@ fn test_a_watch_reports_a_lost_link_and_starts_again_on_the_next() -> R {
     Ok(())
 }
 
+/// A host whose second watch is installed `late` after it is asked for:
+/// an engine slow to take the watch on a new connection.
+struct LateWatch {
+    host: Arc<dyn Host>,
+    late: Duration,
+    watches: std::sync::atomic::AtomicUsize,
+}
+
+impl Host for LateWatch {
+    fn welcome(&self) -> (u32, u32, crate::pipeline::Policy) {
+        self.host.welcome()
+    }
+    fn keys(&self) -> &std::collections::HashMap<u32, Arc<PeerKey>> {
+        self.host.keys()
+    }
+    fn remote_define(&self) -> bool {
+        self.host.remote_define()
+    }
+    fn report(&self, refusal: &super::door::LinkRefusal) {
+        self.host.report(refusal);
+    }
+    fn run(
+        &self,
+        job: super::host::Job,
+        key: &PeerKey,
+        peer: Option<std::net::SocketAddr>,
+        out: &mut Vec<u8>,
+    ) {
+        self.host.run(job, key, peer, out);
+    }
+    fn watch(&self, sink: Box<dyn FnMut(&MonitorEvent) + Send>) -> Box<dyn Send> {
+        if self
+            .watches
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            std::thread::sleep(self.late);
+        }
+        self.host.watch(sink)
+    }
+}
+
+/// The link is reported back up only once the engine has the watch again:
+/// an event right after the `Ok` health event reaches the watch.
+#[test]
+fn test_a_watch_reports_the_link_up_only_once_the_engine_has_it_again() -> R {
+    let (engine, _) = cut_engine()?;
+    let log = Arc::new(SecurityLog::new());
+    let cfg = config(vec![web(Rights::MONITOR)], true);
+    let host: Arc<dyn Host> = Arc::new(LateWatch {
+        host: host(&engine, &cfg, &log),
+        // The line installs the watch on its own thread, so this holds its
+        // pongs too: under three 50 ms heartbeats, or the client drops it.
+        late: Duration::from_millis(100),
+        watches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    // The hello reply, the welcome, the pong, then the watch's Done: the
+    // cut comes after it.
+    let sim = Arc::new(Sim::new(host, Script::new([Fault::CutDown(4)])));
+    let c = client(sim, "engine", 1, &SECRET)?;
+    let (tx, rx) = mpsc::sync_channel(64);
+    assert!(matches!(c.watch(tx), Ok(Reply::Done)));
+    let mut healths = Vec::new();
+    while healths.len() < 2 {
+        if let MonitorEvent::Health {
+            component: "link",
+            health,
+            ..
+        } = rx.recv_timeout(Duration::from_secs(5))?
+        {
+            healths.push(health);
+        }
+    }
+    assert_eq!(healths, [crate::Health::Down, crate::Health::Ok]);
+    let _ = engine.emit("order.placed", b"right after")?;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(MonitorEvent::RunStarted { .. }) => break,
+            Ok(_) => {}
+            Err(_) => return Err("an event right after the link was back up was missed".into()),
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_a_watch_asked_before_the_link_is_up_is_sent_once() -> R {
     let (engine, _) = cut_engine()?;
