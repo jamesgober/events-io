@@ -392,7 +392,14 @@ pub(crate) fn allows(key: &PeerKey, msg: &Msg<'_>, remote_define: bool) -> Resul
         | Msg::Fail { .. }
         | Msg::Skip { .. }
         | Msg::ProbeReply { .. } => need(Rights::SERVE, "run tasks"),
+        Msg::Query { .. } | Msg::Watch { .. } | Msg::Unwatch { .. } => {
+            need(Rights::MONITOR, "read the engine's state")
+        }
+        Msg::Operate { .. } => need(Rights::OPERATE, "operate on runs"),
         Msg::Bye { .. } | Msg::Ping { .. } => Ok(()),
+        Msg::Answer { .. } => Err(Denied::NotFromPeer("answer")),
+        Msg::Done { .. } => Err(Denied::NotFromPeer("done")),
+        Msg::Event { .. } => Err(Denied::NotFromPeer("event")),
         Msg::Pong { .. } => Err(Denied::NotFromPeer("pong")),
         Msg::Welcome { .. } => Err(Denied::NotFromPeer("welcome")),
         Msg::Emitted { .. } => Err(Denied::NotFromPeer("emitted")),

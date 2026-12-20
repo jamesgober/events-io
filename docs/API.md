@@ -785,7 +785,7 @@ A replayed run keeps its completed steps and its history; its failed steps start
 
 ## Remote mode: the engine's side
 
-Delivered in 0.6.0 (D-069), with feature `remote`. The engine listens; connected processes emit and define pipelines over sealed links (D-068).
+Delivered in 0.6.0 (D-069, D-070), with feature `remote`. The engine listens; connected processes emit, define pipelines, read the engine's state, watch its monitor and operate on runs over sealed links (D-068).
 
 ```rust
 impl Builder {
@@ -811,6 +811,9 @@ let engine = Engine::builder()
 - A request beyond its key's rights, or a define with `remote_define(false)`, is answered with `NOT_ALLOWED` and reported as `rights.exceeded`; the connection stays. A failed handshake, a frame that does not open or a message only the engine sends closes the link and counts against the source at the door.
 - A remote define is checked here: each built-in step must be configured on this engine and each named condition registered on it. It is a `remote.define` security signal and a `MonitorEvent::RemoteDefine` naming the key, and the ledger records which key made each new version.
 - Limits: 1,024 requests in flight per connection; a hello must finish within 10 seconds (`remote.hello.slow` otherwise); a connection silent for four heartbeats (4 s) is closed.
+- With `Rights::MONITOR` a link reads the engine's snapshot, a run, the tasks and the dead letters, and watches the monitor's events; with `Rights::OPERATE` it cancels runs and replays or discards dead letters (D-070). A connection holds one watch, and drops the events it has no room for (more than 4,096 or 8 MiB unsent), reporting how many in a `Dropped` event.
+- An operation resent after a lost connection is done once: every copy gets the first one's answer. A copy resent across an engine restart counts as done when the run already stands where the first copy would have put it.
+- Errors keep their fields across a link. Remote mode adds three variants to `EmitError`, `DefineError`, `CancelError` and `DeadLetterError`: `Unavailable { after }` (no reply in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly).
 
 ## Remote workers
 

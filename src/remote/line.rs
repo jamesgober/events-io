@@ -29,8 +29,10 @@ use crypt_io::Zeroizing;
 use super::{
     channel::{self, Channel, ChannelError},
     door::{LinkRefusal, Offence, Who},
+    errors::WireError,
     host::{Host, Job, MAX_REQUESTS, code, error_reply},
     keys::{PeerKey, allows},
+    view,
     wire::{self, MAX_FRAME, Msg},
 };
 
@@ -51,14 +53,32 @@ pub(crate) trait Spawn: Send + Sync + 'static {
 /// read takes what is waiting).
 pub(crate) struct Replies {
     queue: Mutex<VecDeque<Vec<u8>>>,
+    /// A watch's events, bounded: the engine's watch thread never waits on
+    /// a slow link (D-070).
+    events: Mutex<Events>,
     woken: AtomicBool,
     wake: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// The most events a connection holds unsent.
+pub(crate) const EVENT_QUEUE: usize = 4096;
+
+/// The most bytes of events a connection holds unsent.
+pub(crate) const EVENT_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct Events {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Events dropped since the last take, for the queue being full.
+    dropped: u64,
 }
 
 impl Replies {
     pub(crate) fn new(wake: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            events: Mutex::new(Events::default()),
             woken: AtomicBool::new(false),
             wake,
         }
@@ -76,6 +96,26 @@ impl Replies {
         }
     }
 
+    /// Queues an encoded event, or counts it dropped when the connection
+    /// already holds as many as it may; wakes as [`Replies::push`] does.
+    pub(crate) fn event(&self, event: Vec<u8>) {
+        {
+            let mut ev = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ev.queue.len() < EVENT_QUEUE && ev.bytes.saturating_add(event.len()) <= EVENT_BYTES {
+                ev.bytes += event.len();
+                ev.queue.push_back(event);
+            } else {
+                ev.dropped = ev.dropped.saturating_add(1);
+            }
+        }
+        if !self.woken.swap(true, Ordering::AcqRel) && !(self.wake)() {
+            self.woken.store(false, Ordering::Release);
+        }
+    }
+
     /// Takes every queued reply into `out`.
     pub(crate) fn take(&self, out: &mut Vec<Vec<u8>>) {
         // Cleared before taking: a reply pushed after this wakes again.
@@ -86,6 +126,19 @@ impl Replies {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain(..),
         );
+    }
+
+    /// Takes every queued event into `out`; returns how many were dropped
+    /// since the last take. Call after [`Replies::take`], which clears the
+    /// wake flag.
+    pub(crate) fn take_events(&self, out: &mut Vec<Vec<u8>>) -> u64 {
+        let mut ev = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        out.extend(ev.queue.drain(..));
+        ev.bytes = 0;
+        std::mem::take(&mut ev.dropped)
     }
 }
 
@@ -129,6 +182,9 @@ pub(crate) struct Line {
     /// The last opened message (wiped when dropped).
     opened: Zeroizing<Vec<u8>>,
     taken: Vec<Vec<u8>>,
+    /// The watch on this connection (at most one): its request and the
+    /// guard that stops it when dropped.
+    watch: Option<(u64, Box<dyn Send>)>,
 }
 
 impl Line {
@@ -151,6 +207,7 @@ impl Line {
             in_flight: 0,
             opened: Zeroizing::new(Vec::new()),
             taken: Vec::new(),
+            watch: None,
         }
     }
 
@@ -307,13 +364,21 @@ impl Line {
         let key = Arc::clone(key);
         if let Err(denied) = allows(&key, &msg, self.host.remote_define()) {
             let (refusal, offence) = LinkRefusal::denied(self.who(), &denied);
-            return match Job::of(&msg) {
+            let req = match &msg {
+                Msg::Watch { req } | Msg::Unwatch { req } => Some(*req),
+                other => Job::of(other).map(|job| job.req()),
+            };
+            return match req {
                 // A request the key may not make is answered and reported;
                 // the connection stays, since its other requests are fine.
-                Some(job) => {
+                Some(req) => {
                     self.host.report(&refusal);
                     let mut reply = Vec::new();
-                    error_reply(job.req(), code::NOT_ALLOWED, &refusal.reason, &mut reply);
+                    error_reply(
+                        req,
+                        &WireError::new(code::NOT_ALLOWED, refusal.reason.clone()),
+                        &mut reply,
+                    );
                     self.send_encoded(&reply)
                 }
                 None => Some(self.refuse(&refusal, offence)),
@@ -325,14 +390,18 @@ impl Line {
                 self.state = State::Done;
                 Some(Next::Close)
             }
+            Msg::Watch { req } => self.watch(req),
+            Msg::Unwatch { req } => self.unwatch(req),
             other => match Job::of(&other) {
                 Some(job) => {
                     if self.in_flight >= MAX_REQUESTS {
                         let mut reply = Vec::new();
                         error_reply(
                             job.req(),
-                            code::TOO_MANY_REQUESTS,
-                            "the connection has as many requests in flight as it may",
+                            &WireError::new(
+                                code::TOO_MANY_REQUESTS,
+                                "the connection has as many requests in flight as it may",
+                            ),
                             &mut reply,
                         );
                         return self.send_encoded(&reply);
@@ -361,6 +430,46 @@ impl Line {
         }
     }
 
+    /// Starts the connection's watch: answered `Done`, then its events.
+    fn watch(&mut self, req: u64) -> Option<Next> {
+        if self.watch.is_some() {
+            let mut reply = Vec::new();
+            let e = WireError::new(code::TOO_MANY_REQUESTS, "a connection holds one watch");
+            error_reply(req, &e, &mut reply);
+            return self.send_encoded(&reply);
+        }
+        let replies = Arc::clone(&self.replies);
+        let sink = Box::new(move |event: &crate::MonitorEvent| {
+            let mut bytes = Vec::new();
+            let Ok(body) = view::encode_event(event) else {
+                return;
+            };
+            let msg = Msg::Event { req, body: &body };
+            if msg.encode(&mut bytes).is_ok() {
+                replies.event(bytes);
+            }
+        });
+        let guard = self.host.watch(sink);
+        self.watch = Some((req, guard));
+        self.send(&Msg::Done { req })
+    }
+
+    /// Stops the watch `req`: its events already queued are sent, then
+    /// `Done`, after which no event for it follows.
+    fn unwatch(&mut self, req: u64) -> Option<Next> {
+        match self.watch.take() {
+            Some((on, guard)) if on == req => {
+                // Dropped first: once it returns no event is queued.
+                drop(guard);
+                if let Some(next) = self.flush(Some(req)) {
+                    return Some(next);
+                }
+            }
+            other => self.watch = other,
+        }
+        self.send(&Msg::Done { req })
+    }
+
     fn send(&mut self, msg: &Msg<'_>) -> Option<Next> {
         let mut bytes = Vec::new();
         if msg.encode(&mut bytes).is_err() {
@@ -386,22 +495,42 @@ impl Line {
         }
     }
 
-    /// Seals the replies the pool finished. Called on a wake.
+    /// Seals the replies the pool finished and the watch's events. Called
+    /// on a wake.
     pub(crate) fn wake(&mut self) -> Next {
+        let req = self.watch.as_ref().map(|(req, _)| *req);
+        let next = self.flush(req).unwrap_or(Next::Go);
+        if matches!(self.state, State::Done) && next == Next::Go {
+            return Next::Close;
+        }
+        next
+    }
+
+    /// Seals what is queued: replies, then events, then a `Dropped` event
+    /// (for the watch `req`) when the queue was full; `Some` when the
+    /// connection must end.
+    fn flush(&mut self, req: Option<u64>) -> Option<Next> {
         let mut taken = std::mem::take(&mut self.taken);
         self.replies.take(&mut taken);
-        let mut next = Next::Go;
+        let mut next = None;
         for reply in taken.drain(..) {
             self.in_flight = self.in_flight.saturating_sub(1);
-            if next == Next::Go
-                && let Some(n) = self.send_encoded(&reply)
-            {
-                next = n;
+            if next.is_none() {
+                next = self.send_encoded(&reply);
+            }
+        }
+        let dropped = self.replies.take_events(&mut taken);
+        for event in taken.drain(..) {
+            if next.is_none() {
+                next = self.send_encoded(&event);
             }
         }
         self.taken = taken;
-        if matches!(self.state, State::Done) && next == Next::Go {
-            return Next::Close;
+        if let (Some(req), true, None) = (req, dropped > 0, next) {
+            let body = view::encode_event(&crate::MonitorEvent::Dropped { events: dropped });
+            if let Ok(body) = body {
+                next = self.send(&Msg::Event { req, body: &body });
+            }
         }
         next
     }
@@ -428,10 +557,40 @@ mod tests {
 
     const SECRET: [u8; 32] = [7; 32];
 
-    /// A host that answers every emit and records refusals.
+    type Sink = Box<dyn FnMut(&crate::MonitorEvent) + Send>;
+
+    /// A host that answers every emit and records refusals; its watch
+    /// hands events to whatever sink is on.
     struct TestHost {
         keys: HashMap<u32, Arc<PeerKey>>,
         seen: Mutex<Vec<LinkRefusal>>,
+        sink: Arc<Mutex<Option<Sink>>>,
+    }
+
+    impl TestHost {
+        /// Sends an event to the watch, as the engine's watch thread does.
+        fn publish(&self, event: &crate::MonitorEvent) {
+            if let Some(sink) = self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                sink(event);
+            }
+        }
+    }
+
+    /// Stops the test host's watch when dropped.
+    struct Unsink(Arc<Mutex<Option<Sink>>>);
+
+    impl Drop for Unsink {
+        fn drop(&mut self) {
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     impl Host for TestHost {
@@ -459,6 +618,13 @@ mod tests {
             }
             .encode(out);
         }
+        fn watch(&self, sink: Sink) -> Box<dyn Send> {
+            *self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+            Box::new(Unsink(Arc::clone(&self.sink)))
+        }
     }
 
     /// Runs jobs at once, or holds them.
@@ -485,6 +651,7 @@ mod tests {
         let host = Arc::new(TestHost {
             keys: HashMap::from([(1, key)]),
             seen: Mutex::new(Vec::new()),
+            sink: Arc::new(Mutex::new(None)),
         });
         let replies = Arc::new(Replies::new(Box::new(|| true)));
         let jobs = Arc::new(Jobs {
@@ -596,6 +763,134 @@ mod tests {
             line.input(&sealed(&mut ch, &Msg::Bye { reason: "" })?),
             Next::Close
         );
+        Ok(())
+    }
+
+    fn worker(n: u32) -> crate::MonitorEvent {
+        crate::MonitorEvent::WorkerStarted { worker: n }
+    }
+
+    /// The events in a line's replies, decoded; other replies as text.
+    fn events(
+        line: &mut Line,
+        ch: &mut Channel,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let out = std::mem::take(line.output());
+        let mut rest = &out[..];
+        let mut got = Vec::new();
+        while let Some((body, next)) = wire::split(rest, MAX_FRAME).map_err(|e| e.describe())? {
+            let mut h = [0u8; 4];
+            h.copy_from_slice(&rest[..4]);
+            let opened = ch.opener.open(h, body)?;
+            got.push(match Msg::decode(&opened).map_err(|e| e.describe())? {
+                Msg::Event { req, body } => {
+                    let e = view::decode_event(body).map_err(|e| e.describe())?;
+                    format!("{req}: {e:?}")
+                }
+                other => format!("{other:?}"),
+            });
+            rest = next;
+        }
+        Ok(got)
+    }
+
+    #[test]
+    fn test_a_watch_streams_events_until_unwatched() -> R {
+        let (mut line, host) = new_line(Rights::MONITOR, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Watch { req: 3 })?),
+            Next::Go
+        );
+        assert_eq!(events(&mut line, &mut ch)?, ["Done { req: 3 }"]);
+        host.publish(&worker(1));
+        host.publish(&worker(2));
+        assert_eq!(line.wake(), Next::Go);
+        assert_eq!(
+            events(&mut line, &mut ch)?,
+            [
+                "3: WorkerStarted { worker: 1 }",
+                "3: WorkerStarted { worker: 2 }"
+            ]
+        );
+        // One watch to a connection.
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Watch { req: 4 })?),
+            Next::Go
+        );
+        let got = events(&mut line, &mut ch)?;
+        assert!(got[0].starts_with("Error { req: 4, code: 12,"), "{got:?}");
+        // Unwatching sends what is queued, then Done, then nothing more.
+        host.publish(&worker(3));
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Unwatch { req: 3 })?),
+            Next::Go
+        );
+        assert_eq!(
+            events(&mut line, &mut ch)?,
+            ["3: WorkerStarted { worker: 3 }", "Done { req: 3 }"]
+        );
+        host.publish(&worker(4));
+        assert_eq!(line.wake(), Next::Go);
+        assert!(events(&mut line, &mut ch)?.is_empty());
+        // A watch can start again; one already stopped is just Done.
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Unwatch { req: 3 })?),
+            Next::Go
+        );
+        assert_eq!(events(&mut line, &mut ch)?, ["Done { req: 3 }"]);
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Watch { req: 5 })?),
+            Next::Go
+        );
+        assert_eq!(events(&mut line, &mut ch)?, ["Done { req: 5 }"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_slow_watcher_loses_events_counted_not_the_engine_time() -> R {
+        let (mut line, host) = new_line(Rights::MONITOR, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Watch { req: 1 })?),
+            Next::Go
+        );
+        let _ = events(&mut line, &mut ch)?;
+        let over = 25u32;
+        let total = u32::try_from(EVENT_QUEUE)? + over;
+        for n in 0..total {
+            host.publish(&worker(n));
+        }
+        assert_eq!(line.wake(), Next::Go);
+        let got = events(&mut line, &mut ch)?;
+        assert_eq!(got.len(), EVENT_QUEUE + 1);
+        assert_eq!(got[0], "1: WorkerStarted { worker: 0 }");
+        assert_eq!(got[EVENT_QUEUE], format!("1: Dropped {{ events: {over} }}"));
+        // The count starts again.
+        host.publish(&worker(1));
+        assert_eq!(line.wake(), Next::Go);
+        assert_eq!(
+            events(&mut line, &mut ch)?,
+            ["1: WorkerStarted { worker: 1 }"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_watch_needs_the_monitor_right() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Watch { req: 2 })?),
+            Next::Go
+        );
+        let got = events(&mut line, &mut ch)?;
+        assert!(got[0].starts_with("Error { req: 2, code: 11,"), "{got:?}");
+        assert_eq!(paths(&host), ["remote.rights.exceeded"]);
+        // Nothing is watched.
+        host.publish(&worker(1));
+        assert_eq!(line.wake(), Next::Go);
+        assert!(events(&mut line, &mut ch)?.is_empty());
         Ok(())
     }
 
@@ -757,6 +1052,37 @@ mod loom_tests {
             // Then the wakes that are due: a pending wake means a take.
             if replies.woken.load(Ordering::Acquire) {
                 replies.take(&mut got);
+            }
+            got.sort();
+            assert_eq!(got, vec![vec![0], vec![1]]);
+        });
+    }
+
+    /// A reply and an event pushed while the connection takes: both are
+    /// taken, since they share the wake.
+    #[test]
+    fn loom_an_event_and_a_reply_share_the_wake() {
+        loom::model(|| {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let w = Arc::clone(&wakes);
+            let replies = Arc::new(Replies::new(Box::new(move || {
+                w.fetch_add(1, Ordering::AcqRel);
+                true
+            })));
+            let r = Arc::clone(&replies);
+            let reply = thread::spawn(move || r.push(vec![0]));
+            let r = Arc::clone(&replies);
+            let event = thread::spawn(move || r.event(vec![1]));
+            let mut got = Vec::new();
+            if wakes.load(Ordering::Acquire) > 0 {
+                replies.take(&mut got);
+                let _ = replies.take_events(&mut got);
+            }
+            let _ = reply.join();
+            let _ = event.join();
+            if replies.woken.load(Ordering::Acquire) {
+                replies.take(&mut got);
+                let _ = replies.take_events(&mut got);
             }
             got.sort();
             assert_eq!(got, vec![vec![0], vec![1]]);

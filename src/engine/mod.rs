@@ -12,7 +12,7 @@
 mod ctx;
 mod lease;
 mod link;
-mod monitor;
+pub(crate) mod monitor;
 mod queue;
 mod quota;
 #[cfg(feature = "remote")]
@@ -1065,6 +1065,7 @@ impl Builder {
             door: crate::remote::door::DoorConfig::default(),
             jobs: crate::remote::listen::JOBS,
             hello_timeout: crate::remote::listen::HELLO_TIMEOUT,
+            resend: self.resend_window,
         };
         config.check().map_err(invalid)?;
         Ok(Some((config, sink)))
@@ -3683,7 +3684,7 @@ impl Inner {
 
     // ------------------------------------------------------------ cancel
 
-    fn cancel(&self, run: RunId) -> Result<(), CancelError> {
+    pub(crate) fn cancel(&self, run: RunId) -> Result<(), CancelError> {
         if !self.running() {
             return Err(CancelError::ShuttingDown);
         }
@@ -3698,7 +3699,10 @@ impl Inner {
                 });
             };
             if r.ending.is_some() {
-                return Ok(());
+                drop(sh);
+                // Already ending: done once what ended it is durable, which
+                // may still be on its way (a repeated cancel, D-070).
+                return self.settle().map_err(CancelError::Ledger);
             }
             let pipeline = r.spec.name.to_string();
             let now = now_ms();
@@ -3755,7 +3759,14 @@ impl Inner {
 
     // ------------------------------------------------------------ dead letters
 
-    fn dead_list(&self) -> Vec<DeadLetter> {
+    /// Waits until everything submitted so far is durable: the state a
+    /// caller just saw is then on stable storage.
+    pub(crate) fn settle(&self) -> Result<(), crate::LedgerError> {
+        let t = self.ledger.submit(&[])?;
+        self.ledger.wait(t)
+    }
+
+    pub(crate) fn dead_list(&self) -> Vec<DeadLetter> {
         let mut out = Vec::new();
         for sh in self.shards.iter() {
             let sh = lock(sh);
@@ -3801,7 +3812,7 @@ impl Inner {
         out
     }
 
-    fn dead_replay(&self, run: RunId) -> Result<(), DeadLetterError> {
+    pub(crate) fn dead_replay(&self, run: RunId) -> Result<(), DeadLetterError> {
         if !self.running() {
             return Err(DeadLetterError::ShuttingDown);
         }
@@ -3846,7 +3857,7 @@ impl Inner {
         Ok(())
     }
 
-    fn dead_discard(&self, run: RunId) -> Result<(), DeadLetterError> {
+    pub(crate) fn dead_discard(&self, run: RunId) -> Result<(), DeadLetterError> {
         if !self.running() {
             return Err(DeadLetterError::ShuttingDown);
         }

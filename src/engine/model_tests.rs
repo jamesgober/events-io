@@ -407,17 +407,16 @@ const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
 /// An emit over a link on the simulated network, with fault `fault`; the
 /// answer, and whether the engine may have seen the request before the
 /// connection that answered it.
+/// A client over the simulated network to `engine`, whose first
+/// connection has fault `fault`; and whether that fault lets the request
+/// reach the engine before the cut (so its resend is a copy).
 #[cfg(feature = "remote")]
-fn remote_emit(
+fn linked(
     engine: &Engine,
-    topic: &str,
-    payload: &[u8],
-    key: Option<&[u8]>,
-    tenant: Option<&[u8]>,
     fault: u8,
-) -> Result<(super::Emitted, bool), TestCaseError> {
+) -> Result<(crate::remote::client::Client, bool), TestCaseError> {
     use crate::remote::{
-        client::{Client, ClientConfig, Reply},
+        client::{Client, ClientConfig},
         door::DoorConfig,
         keys::{PeerKey, Rights},
         listen::{Config, Hosted},
@@ -426,7 +425,7 @@ fn remote_emit(
     const SECRET: [u8; 32] = [3; 32];
     // Client frames: hello, proving ping, request; engine frames: hello
     // reply, welcome, pong, reply.
-    let (faults, resent) = match fault {
+    let (faults, resent) = match fault % 6 {
         0 => (vec![Fault::None], false),
         1 => (vec![Fault::CutUp(2)], false),
         2 => (vec![Fault::CutUp(3)], true),
@@ -444,6 +443,7 @@ fn remote_emit(
         door: DoorConfig::default(),
         jobs: 1,
         hello_timeout: Duration::from_secs(1),
+        resend: Duration::from_secs(60),
     };
     let host: Arc<dyn crate::remote::host::Host> = Arc::new(Hosted::new(
         Arc::downgrade(engine.inner()),
@@ -461,6 +461,20 @@ fn remote_emit(
         Arc::new(Sim::new(host, Script::new(faults))),
     )
     .map_err(|e| TestCaseError::fail(e.to_string()))?;
+    Ok((client, resent))
+}
+
+#[cfg(feature = "remote")]
+fn remote_emit(
+    engine: &Engine,
+    topic: &str,
+    payload: &[u8],
+    key: Option<&[u8]>,
+    tenant: Option<&[u8]>,
+    fault: u8,
+) -> Result<(super::Emitted, bool), TestCaseError> {
+    use crate::remote::client::Reply;
+    let (client, resent) = linked(engine, fault)?;
     let generated;
     let key = match key {
         Some(k) => k,
@@ -486,6 +500,48 @@ fn remote_emit(
             resent,
         )),
         other => Err(TestCaseError::fail(format!("remote emit: {other:?}"))),
+    }
+}
+
+/// What the model operates on a run with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operating {
+    Cancel,
+    Replay,
+    Discard,
+}
+
+/// Operates on `run`: locally when `via` is below 128, otherwise (with
+/// feature `remote`) over a link with fault `via` (D-070).
+fn operate(engine: &Engine, what: Operating, run: RunId, via: u8) -> Result<(), TestCaseError> {
+    #[cfg(feature = "remote")]
+    if via >= 128 {
+        use crate::remote::{client::Reply, wire::Operation};
+        let (client, _) = linked(engine, via)?;
+        let op = match what {
+            Operating::Cancel => Operation::Cancel,
+            Operating::Replay => Operation::Replay,
+            Operating::Discard => Operation::Discard,
+        };
+        let reply = client.operate(op, run);
+        client.close();
+        return match reply {
+            Ok(Reply::Done) => Ok(()),
+            other => Err(TestCaseError::fail(format!("remote {what:?}: {other:?}"))),
+        };
+    }
+    let _ = via;
+    let fail = |e: String| TestCaseError::fail(e);
+    match what {
+        Operating::Cancel => engine.cancel(run).map_err(|e| fail(e.to_string())),
+        Operating::Replay => engine
+            .dead_letters()
+            .replay(run)
+            .map_err(|e| fail(e.to_string())),
+        Operating::Discard => engine
+            .dead_letters()
+            .discard(run)
+            .map_err(|e| fail(e.to_string())),
     }
 }
 
@@ -1149,7 +1205,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 live.sort();
                 if !live.is_empty() {
                     let run = live[usize::from(*i) % live.len()];
-                    engine.cancel(run).map_err(|e| fail(e.to_string()))?;
+                    operate(&engine, Operating::Cancel, run, *i)?;
                     // Its end now depends on how far it got; the
                     // compensation check below still holds for it.
                     expect.remove(&run);
@@ -1205,12 +1261,11 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                         }
                     }
                     if matches!(op, Op::Replay(_)) {
-                        engine.dead_letters().replay(run)
+                        operate(&engine, Operating::Replay, run, *i)?;
                     } else {
                         discarded.push(run);
-                        engine.dead_letters().discard(run)
+                        operate(&engine, Operating::Discard, run, *i)?;
                     }
-                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
                 }
             }
         }

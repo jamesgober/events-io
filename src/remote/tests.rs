@@ -12,6 +12,7 @@ use crypt_io::Zeroizing;
 use super::{
     client::{Client, ClientConfig, Dialer, Reply, Tcp},
     door::DoorConfig,
+    errors::WireError,
     host::{Host, code},
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
@@ -39,6 +40,7 @@ fn config(keys: Vec<PeerKey>, define: bool) -> Config {
         door: DoorConfig::default(),
         jobs: 4,
         hello_timeout: Duration::from_millis(300),
+        resend: Duration::from_secs(60),
     }
 }
 
@@ -145,11 +147,11 @@ fn test_remote_emit_over_tcp_records_once_and_a_resend_is_a_duplicate() -> R {
     assert_eq!(detail.status, crate::RunStatus::Completed);
     // Errors keep their meaning across the link.
     match c.emit("bad topic!", b"", b"k", &[], false) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::INVALID_TOPIC),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::INVALID_TOPIC),
         other => return Err(format!("{other:?}").into()),
     }
     match c.emit("no.match", b"", b"k2", &[], true) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NO_PIPELINE),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NO_PIPELINE),
         other => return Err(format!("{other:?}").into()),
     }
     assert!(paths(&log).is_empty(), "{:?}", paths(&log));
@@ -248,7 +250,7 @@ fn test_a_request_beyond_the_keys_rights_is_refused_reported_and_the_link_stays(
     let p = Pipeline::new("x").on("x.in").step(Step::new("pack"));
     let bytes = spec(&c, &p)?;
     match c.define("x", &bytes) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NOT_ALLOWED),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NOT_ALLOWED),
         other => return Err(format!("{other:?}").into()),
     }
     let s = signal(&log, "remote.rights.exceeded").ok_or("no rights signal")?;
@@ -277,7 +279,9 @@ fn test_remote_define_off_refuses_a_define_from_a_key_that_may_define() -> R {
     let c = client(sim, "engine", 1, &SECRET)?;
     let bytes = spec(&c, &Pipeline::new("x").on("x.in").step(Step::new("pack")))?;
     match c.define("x", &bytes) {
-        Ok(Reply::Error { code: c, reason }) => {
+        Ok(Reply::Error(WireError {
+            code: c, reason, ..
+        })) => {
             assert_eq!(c, code::NOT_ALLOWED);
             assert!(reason.contains("no definitions from links"), "{reason}");
         }
@@ -285,7 +289,7 @@ fn test_remote_define_off_refuses_a_define_from_a_key_that_may_define() -> R {
     }
     assert!(signal(&log, "remote.rights.exceeded").is_some());
     match c.emit("x.in", b"", b"k", &[], true) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NO_PIPELINE),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NO_PIPELINE),
         other => return Err(format!("{other:?}").into()),
     }
     Ok(())
@@ -304,15 +308,19 @@ fn test_a_define_is_checked_against_the_engines_seams() -> R {
         .step(Step::new("pack").when(crate::Condition::named("vip")));
     let bytes = spec(&c, &p)?;
     match c.define("c", &bytes) {
-        Ok(Reply::Error { code: c, reason }) => {
-            assert_eq!(c, code::DEFINE_REFUSED);
-            assert!(reason.contains("vip"), "{reason}");
+        Ok(Reply::Error(w)) => {
+            assert_eq!(w.code, code::UNKNOWN_CONDITION);
+            // Rebuilt as the error a local engine gives.
+            assert!(matches!(
+                super::errors::define(&w),
+                crate::DefineError::UnknownCondition { name } if name == "vip"
+            ));
         }
         other => return Err(format!("{other:?}").into()),
     }
     // Bytes that are not a definition.
     match c.define("c", b"\x09nonsense") {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::BAD_DEFINITION),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::BAD_DEFINITION),
         other => return Err(format!("{other:?}").into()),
     }
     Ok(())
@@ -354,6 +362,404 @@ fn test_an_unknown_key_id_is_reported() -> R {
 }
 
 /// Counts the runs whose event payload is `payload`.
+/// An inline engine listening on TCP with `orders` and a `jobs` pipeline
+/// whose step fails for good.
+fn operated(log: &Arc<SecurityLog>, rights: Rights) -> Result<Engine, Box<dyn std::error::Error>> {
+    let engine = Engine::builder()
+        .inline()
+        .listen("127.0.0.1:0")
+        .peer_key(web(rights))
+        .security_sink(log.clone())
+        .build()?;
+    failing(&engine)?;
+    Ok(engine)
+}
+
+fn failing(engine: &Engine) -> R {
+    engine.handler("pack", |_| Ok(()))?;
+    engine.handler("fail", |_| Err(crate::StepError::permanent("no stock")))?;
+    engine.pipeline(
+        Pipeline::new("orders")
+            .on("order.placed")
+            .step(Step::new("pack")),
+    )?;
+    engine.pipeline(Pipeline::new("jobs").on("job.bad").step(Step::new("fail")))?;
+    Ok(())
+}
+
+fn answer(r: Result<Reply, super::client::ClientError>) -> Result<Vec<u8>, String> {
+    match r {
+        Ok(Reply::Answer(body)) => Ok(body),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn refused(r: Result<Reply, super::client::ClientError>) -> Result<u16, String> {
+    match r {
+        Ok(Reply::Error(e)) => Ok(e.code),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn test_queries_over_tcp_answer_as_the_engine_does_locally() -> R {
+    use super::{view, wire::Query};
+    let log = Arc::new(SecurityLog::new());
+    let engine = operated(&log, Rights::MONITOR)?;
+    let live = engine.emit("order.placed", b"1")?.runs[0];
+    let dead = engine.emit("job.bad", b"2")?.runs[0];
+    engine.run_until_idle()?;
+    let _ = engine.emit("order.placed", b"3")?;
+    let addr = engine.listening()[0].to_string();
+    let c = client(Arc::new(Tcp), &addr, 1, &SECRET)?;
+    let d = |e: crate::ledger::codec::DecodeError| e.describe();
+
+    let run = view::decode_run(&answer(c.query(Query::Run(live)))?).map_err(d)?;
+    assert_eq!(
+        format!("{run:?}"),
+        format!("{:?}", engine.monitor().run(live))
+    );
+    let none = view::decode_run(&answer(
+        c.query(Query::Run(crate::RunId::from_bytes([9; 16]))),
+    )?)
+    .map_err(d)?;
+    assert!(none.is_none());
+    let letters = view::decode_dead_letters(&answer(c.query(Query::DeadLetters))?).map_err(d)?;
+    assert_eq!(
+        format!("{letters:?}"),
+        format!("{:?}", engine.dead_letters().list())
+    );
+    assert_eq!(letters[0].run, dead);
+    let snap = view::decode_snapshot(&answer(c.query(Query::Snapshot))?).map_err(d)?;
+    let here = engine.monitor().snapshot();
+    assert_eq!(
+        (
+            snap.live_runs,
+            snap.dead_letters,
+            snap.queued,
+            snap.pipelines.len()
+        ),
+        (
+            here.live_runs,
+            here.dead_letters,
+            here.queued,
+            here.pipelines.len()
+        )
+    );
+    let tasks = Query::Tasks {
+        pipeline: Some("orders"),
+        older_than_ms: 0,
+    };
+    let tasks = view::decode_tasks(&answer(c.query(tasks))?).map_err(d)?;
+    let filter = crate::TaskFilter::new().pipeline("orders");
+    assert_eq!(
+        format!("{tasks:?}"),
+        format!("{:?}", engine.monitor().tasks(&filter))
+    );
+    assert!(paths(&log).is_empty(), "{:?}", paths(&log));
+
+    // A key without the monitor right is refused, reported, and kept.
+    let log = Arc::new(SecurityLog::new());
+    let other = operated(&log, Rights::EMIT)?;
+    let addr = other.listening()[0].to_string();
+    let c = client(Arc::new(Tcp), &addr, 1, &SECRET)?;
+    assert_eq!(refused(c.query(Query::Snapshot))?, code::NOT_ALLOWED);
+    assert_eq!(paths(&log), ["remote.rights.exceeded"]);
+    assert!(emitted(c.emit("order.placed", b"", b"k", &[], true)).is_ok());
+    Ok(())
+}
+
+#[test]
+fn test_operations_over_tcp_act_as_they_do_locally() -> R {
+    use super::wire::Operation;
+    let log = Arc::new(SecurityLog::new());
+    let engine = operated(&log, Rights::OPERATE)?;
+    let live = engine.emit("order.placed", b"1")?.runs[0];
+    let dead = engine.emit("job.bad", b"2")?.runs[0];
+    let gone = engine.emit("job.bad", b"3")?.runs[0];
+    let addr = engine.listening()[0].to_string();
+    let c = client(Arc::new(Tcp), &addr, 1, &SECRET)?;
+    // The order is still live; the jobs fail when run.
+    assert!(matches!(
+        c.operate(Operation::Cancel, live),
+        Ok(Reply::Done)
+    ));
+    assert_eq!(
+        engine.monitor().run(live).map(|d| d.status),
+        Some(crate::RunStatus::Cancelled)
+    );
+    assert_eq!(refused(c.operate(Operation::Cancel, live))?, code::FINISHED);
+    engine.run_until_idle()?;
+    assert_eq!(engine.dead_letters().list().len(), 2);
+    assert!(matches!(
+        c.operate(Operation::Replay, dead),
+        Ok(Reply::Done)
+    ));
+    assert!(matches!(
+        c.operate(Operation::Discard, gone),
+        Ok(Reply::Done)
+    ));
+    let left: Vec<_> = engine.dead_letters().list().iter().map(|d| d.run).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(
+        refused(c.operate(Operation::Discard, gone))?,
+        code::UNKNOWN_RUN
+    );
+    let nobody = crate::RunId::from_bytes([3; 16]);
+    assert_eq!(
+        refused(c.operate(Operation::Cancel, nobody))?,
+        code::UNKNOWN_RUN
+    );
+    // The replayed run fails again, as it would locally.
+    engine.run_until_idle()?;
+    assert_eq!(engine.dead_letters().list()[0].run, dead);
+    // Errors come back as the local engine's.
+    let w = match c.operate(Operation::Cancel, live) {
+        Ok(Reply::Error(w)) => w,
+        other => return Err(format!("{other:?}").into()),
+    };
+    assert!(matches!(
+        super::errors::cancel(&w, live),
+        crate::CancelError::Finished { run } if run == live
+    ));
+    assert!(paths(&log).is_empty(), "{:?}", paths(&log));
+    Ok(())
+}
+
+/// An inline engine on the simulated network with a dead-lettered run, a
+/// finished one and a live one.
+fn cut_engine() -> Result<(Engine, [crate::RunId; 3]), Box<dyn std::error::Error>> {
+    let engine = Engine::builder().inline().build()?;
+    failing(&engine)?;
+    let dead = engine.emit("job.bad", b"1")?.runs[0];
+    let gone = engine.emit("job.bad", b"2")?.runs[0];
+    engine.run_until_idle()?;
+    let live = engine.emit("order.placed", b"3")?.runs[0];
+    Ok((engine, [dead, gone, live]))
+}
+
+#[test]
+fn test_an_operation_resent_after_a_cut_counts_as_done_once() -> R {
+    use super::wire::Operation;
+    for op in [Operation::Cancel, Operation::Replay, Operation::Discard] {
+        let (engine, [dead, gone, live]) = cut_engine()?;
+        let log = Arc::new(SecurityLog::new());
+        let cfg = config(vec![web(Rights::OPERATE)], true);
+        // The hello, the proving ping, then the operation: the cut comes
+        // after the engine did it, before its reply left.
+        let sim = Arc::new(Sim::new(
+            host(&engine, &cfg, &log),
+            Script::new([Fault::CutUp(3)]),
+        ));
+        let c = client(sim, "engine", 1, &SECRET)?;
+        let run = match op {
+            Operation::Cancel => live,
+            Operation::Replay => dead,
+            Operation::Discard => gone,
+        };
+        let reply = c.operate(op, run);
+        assert!(matches!(reply, Ok(Reply::Done)), "{op:?}: {reply:?}");
+        assert_eq!(c.connections(), 2, "{op:?}");
+        let status = engine.monitor().run(run).map(|d| d.status);
+        let letters = engine.dead_letters().list();
+        match op {
+            Operation::Cancel => assert_eq!(status, Some(crate::RunStatus::Cancelled)),
+            Operation::Replay => {
+                assert_eq!(status, Some(crate::RunStatus::Running));
+                assert!(letters.iter().all(|d| d.run != dead));
+            }
+            Operation::Discard => {
+                assert!(status.is_none());
+                assert!(letters.iter().all(|d| d.run != gone));
+            }
+        }
+        // A first copy that never arrived is not taken as done: a discard
+        // of a run the engine never had is refused even after a cut.
+        if op == Operation::Discard {
+            let (engine, _) = cut_engine()?;
+            let sim = Arc::new(Sim::new(
+                host(&engine, &cfg, &log),
+                Script::new([Fault::CutUp(2), Fault::Refuse]),
+            ));
+            let c = client(sim, "engine", 1, &SECRET)?;
+            let nobody = crate::RunId::from_bytes([4; 16]);
+            assert_eq!(refused(c.operate(op, nobody))?, code::UNKNOWN_RUN);
+        }
+    }
+    Ok(())
+}
+
+/// Runs an operation job on the host as a link would, and decodes the
+/// reply.
+fn job(
+    host: &Arc<dyn Host>,
+    op: super::wire::Operation,
+    run: crate::RunId,
+    key: u8,
+    first_epoch: u32,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    let peer_key = web(Rights::OPERATE);
+    let job = super::host::Job::Operate {
+        req: 1,
+        op,
+        run,
+        key: [key; 16],
+        first_epoch,
+    };
+    host.run(job, &peer_key, None, &mut out);
+    Ok(
+        match super::wire::Msg::decode(&out).map_err(|e| e.describe())? {
+            super::wire::Msg::Error { code, .. } => format!("error {code}"),
+            other => format!("{other:?}"),
+        },
+    )
+}
+
+#[test]
+fn test_every_copy_of_an_operation_gets_the_first_copys_outcome() -> R {
+    use super::wire::Operation;
+    let (engine, [dead, _gone, live]) = cut_engine()?;
+    let log = Arc::new(SecurityLog::new());
+    let cfg = config(vec![web(Rights::OPERATE)], true);
+    let host = host(&engine, &cfg, &log);
+    let epoch = engine.inner().ledger_epoch();
+    // A copy gets the first one's outcome, refusals included.
+    assert_eq!(
+        job(&host, Operation::Cancel, live, 1, 0)?,
+        "Done { req: 1 }"
+    );
+    assert_eq!(
+        job(&host, Operation::Cancel, live, 1, epoch)?,
+        "Done { req: 1 }"
+    );
+    let finished = format!("error {}", code::FINISHED);
+    assert_eq!(job(&host, Operation::Cancel, live, 2, 0)?, finished);
+    assert_eq!(job(&host, Operation::Cancel, live, 2, epoch)?, finished);
+    // The same run under a new key is a new request.
+    assert_eq!(
+        job(&host, Operation::Replay, dead, 3, 0)?,
+        "Done { req: 1 }"
+    );
+    let unknown = format!("error {}", code::UNKNOWN_RUN);
+    assert_eq!(job(&host, Operation::Replay, dead, 4, 0)?, unknown);
+    // A copy resent across a restart (first sent in another epoch) finds no
+    // record: the run's state answers for its first copy.
+    let before = epoch + 1;
+    assert_eq!(
+        job(&host, Operation::Cancel, live, 5, before)?,
+        "Done { req: 1 }"
+    );
+    assert_eq!(
+        job(&host, Operation::Replay, dead, 6, before)?,
+        "Done { req: 1 }"
+    );
+    let nobody = crate::RunId::from_bytes([4; 16]);
+    assert_eq!(
+        job(&host, Operation::Discard, nobody, 7, before)?,
+        "Done { req: 1 }"
+    );
+    // But not for a copy from this engine's own epoch.
+    assert_eq!(job(&host, Operation::Discard, nobody, 8, epoch)?, unknown);
+    Ok(())
+}
+
+#[test]
+fn test_a_watch_over_tcp_streams_the_engines_events() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let engine = operated(&log, Rights::MONITOR | Rights::EMIT)?;
+    let addr = engine.listening()[0].to_string();
+    let c = client(Arc::new(Tcp), &addr, 1, &SECRET)?;
+    let (tx, rx) = mpsc::sync_channel(1024);
+    let started = c.watch(tx);
+    assert!(matches!(started, Ok(Reply::Done)), "{started:?}");
+    let (runs, _) = emitted(c.emit("order.placed", b"w", b"w-1", &[], true))?;
+    engine.run_until_idle()?;
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|e| matches!(e, MonitorEvent::RunFinished { run, .. } if *run == runs[0]))
+    {
+        seen.push(rx.recv_timeout(Duration::from_secs(5))?);
+    }
+    assert!(
+        matches!(seen[0], MonitorEvent::RunStarted { run, .. } if run == runs[0]),
+        "{seen:?}"
+    );
+    // Stopped: nothing more arrives.
+    c.unwatch();
+    std::thread::sleep(Duration::from_millis(100));
+    while rx.try_recv().is_ok() {}
+    let _ = emitted(c.emit("order.placed", b"x", b"w-2", &[], true))?;
+    engine.run_until_idle()?;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn test_a_watch_reports_a_lost_link_and_starts_again_on_the_next() -> R {
+    let (engine, _) = cut_engine()?;
+    let log = Arc::new(SecurityLog::new());
+    let cfg = config(vec![web(Rights::MONITOR)], true);
+    // The hello reply, the welcome, the pong, then the watch's Done: the
+    // cut comes after it.
+    let sim = Arc::new(Sim::new(
+        host(&engine, &cfg, &log),
+        Script::new([Fault::CutDown(4)]),
+    ));
+    let c = client(sim, "engine", 1, &SECRET)?;
+    let (tx, rx) = mpsc::sync_channel(64);
+    assert!(matches!(c.watch(tx), Ok(Reply::Done)));
+    let health =
+        |rx: &mpsc::Receiver<MonitorEvent>| -> Result<crate::Health, Box<dyn std::error::Error>> {
+            loop {
+                if let MonitorEvent::Health {
+                    component: "link",
+                    health,
+                    ..
+                } = rx.recv_timeout(Duration::from_secs(5))?
+                {
+                    return Ok(health);
+                }
+            }
+        };
+    assert_eq!(health(&rx)?, crate::Health::Down);
+    assert_eq!(health(&rx)?, crate::Health::Ok);
+    // The watch is on again: events flow on the new link.
+    let _ = engine.emit("order.placed", b"again")?;
+    loop {
+        if let MonitorEvent::RunStarted { .. } = rx.recv_timeout(Duration::from_secs(5))? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_watch_asked_before_the_link_is_up_is_sent_once() -> R {
+    let (engine, _) = cut_engine()?;
+    let log = Arc::new(SecurityLog::new());
+    let cfg = config(vec![web(Rights::MONITOR)], true);
+    // The first connection is refused, so the watch is still waiting for
+    // its answer when the second one comes up.
+    let sim = Arc::new(Sim::new(
+        host(&engine, &cfg, &log),
+        Script::new([Fault::Refuse]),
+    ));
+    let c = client(sim, "engine", 1, &SECRET)?;
+    let (tx, rx) = mpsc::sync_channel(64);
+    let started = c.watch(tx);
+    assert!(matches!(started, Ok(Reply::Done)), "{started:?}");
+    let _ = engine.emit("order.placed", b"once")?;
+    loop {
+        if let MonitorEvent::RunStarted { .. } = rx.recv_timeout(Duration::from_secs(5))? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn runs_of(engine: &Engine, payload: &[u8]) -> usize {
     engine.inner().runs_with_payload(payload)
 }

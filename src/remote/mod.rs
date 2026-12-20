@@ -11,6 +11,7 @@
 pub(crate) mod channel;
 pub(crate) mod client;
 pub(crate) mod door;
+pub(crate) mod errors;
 pub(crate) mod host;
 pub(crate) mod keys;
 pub(crate) mod line;
@@ -19,4 +20,5 @@ pub(crate) mod listen;
 pub(crate) mod sim;
 #[cfg(test)]
 mod tests;
+pub(crate) mod view;
 pub(crate) mod wire;

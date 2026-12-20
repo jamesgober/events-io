@@ -19,12 +19,16 @@ use net_io::{
 
 use super::{
     door::{Door, DoorConfig, LinkRefusal, Report},
-    host::{Host, Job, code, define_error, emit_error, error_reply},
+    errors::{self, WireError},
+    host::{Host, Job, OwnedQuery, code, error_reply},
     keys::PeerKey,
     line::{Line, Next, Replies, Spawn},
+    view,
     wire::Msg,
+    wire::Operation,
 };
 use crate::{
+    CancelError, DeadLetterError, RunId,
     engine::{Inner, MonitorEvent},
     pipeline::{Policy, Spec},
     steps::security::{SecuritySignal, SecuritySink},
@@ -53,6 +57,9 @@ pub(crate) struct Config {
     pub(crate) jobs: usize,
     /// How long a new connection has to finish its hello.
     pub(crate) hello_timeout: Duration,
+    /// How long a request's copies are recognised (an operation's outcome
+    /// kept for them).
+    pub(crate) resend: Duration,
 }
 
 impl Config {
@@ -174,6 +181,7 @@ pub(crate) struct Hosted {
     define: bool,
     heartbeat_ms: u32,
     sink: Arc<dyn SecuritySink>,
+    ops: Ops,
 }
 
 impl Hosted {
@@ -188,6 +196,7 @@ impl Hosted {
             define: config.define,
             heartbeat_ms: u32::try_from(config.heartbeat.as_millis()).unwrap_or(u32::MAX),
             sink,
+            ops: Ops::new(config.resend),
         }
     }
 
@@ -261,12 +270,19 @@ impl Host for Hosted {
         }
     }
 
+    fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send> {
+        match self.inner.upgrade() {
+            Some(inner) => Box::new(crate::Monitor { inner }.watch(sink)),
+            // Shutting down: nothing more will happen to watch.
+            None => Box::new(()),
+        }
+    }
+
     fn run(&self, job: Job, key: &PeerKey, peer: Option<SocketAddr>, out: &mut Vec<u8>) {
         let Some(inner) = self.inner.upgrade() else {
             error_reply(
                 job.req(),
-                code::SHUTTING_DOWN,
-                "the engine is shutting down",
+                &WireError::new(code::SHUTTING_DOWN, "the engine is shutting down"),
                 out,
             );
             return;
@@ -289,16 +305,17 @@ impl Host for Hosted {
                     }
                     .encode(out);
                 }
-                Err(e) => {
-                    let (c, reason) = emit_error(&e);
-                    error_reply(req, c, &reason, out);
-                }
+                Err(e) => error_reply(req, &errors::of_emit(&e), out),
             },
             Job::Define { req, name, spec } => {
                 let spec = match Spec::decode(&name, &spec) {
                     Ok(s) => s,
                     Err(e) => {
-                        error_reply(req, code::BAD_DEFINITION, &e.describe(), out);
+                        error_reply(
+                            req,
+                            &WireError::new(code::BAD_DEFINITION, e.describe()),
+                            out,
+                        );
                         return;
                     }
                 };
@@ -312,10 +329,52 @@ impl Host for Hosted {
                         }
                         .encode(out);
                     }
-                    Err(e) => {
-                        let (c, reason) = define_error(&e);
-                        error_reply(req, c, &reason, out);
+                    Err(e) => error_reply(req, &errors::of_define(&e), out),
+                }
+            }
+            Job::Query { req, query } => {
+                let monitor = crate::Monitor {
+                    inner: Arc::clone(&inner),
+                };
+                let body = match query {
+                    OwnedQuery::Snapshot => view::encode_snapshot(&monitor.snapshot()),
+                    OwnedQuery::Run(run) => view::encode_run(monitor.run(run).as_ref()),
+                    OwnedQuery::Tasks {
+                        pipeline,
+                        older_than_ms,
+                    } => {
+                        let mut filter = crate::TaskFilter::new()
+                            .older_than(Duration::from_millis(older_than_ms));
+                        if let Some(p) = &pipeline {
+                            filter = filter.pipeline(p);
+                        }
+                        view::encode_tasks(&monitor.tasks(&filter))
                     }
+                    OwnedQuery::DeadLetters => view::encode_dead_letters(&inner.dead_list()),
+                };
+                let sent = body.and_then(|body| Msg::Answer { req, body: &body }.encode(out));
+                if let Err(e) = sent {
+                    out.clear();
+                    error_reply(
+                        req,
+                        &WireError::new(code::TOO_LARGE, format!("the answer: {}", e.reason)),
+                        out,
+                    );
+                }
+            }
+            Job::Operate {
+                req,
+                op,
+                run,
+                key,
+                first_epoch,
+            } => {
+                let done = operate(&inner, &self.ops, op, run, key, first_epoch);
+                match done {
+                    Ok(()) => {
+                        let _ = Msg::Done { req }.encode(out);
+                    }
+                    Err(e) => error_reply(req, &e, out),
                 }
             }
         }
@@ -527,4 +586,126 @@ impl Drop for Listening {
     fn drop(&mut self) {
         self.stop(Duration::ZERO);
     }
+}
+
+/// The operations links asked for, by request key, kept for the resend
+/// window (D-070): whichever copy of a request arrives first does it, and
+/// every other copy waits for and returns its outcome. At most
+/// [`OPS_KEPT`] finished ones are kept, the oldest dropped first.
+pub(crate) struct Ops {
+    table: Mutex<OpTable>,
+    done: Condvar,
+    window: Duration,
+}
+
+/// The most finished operations kept for their copies.
+pub(crate) const OPS_KEPT: usize = 1 << 16;
+
+#[derive(Default)]
+struct OpTable {
+    by_key: HashMap<[u8; 16], Option<Result<(), WireError>>>,
+    /// Finished keys in the order they finished.
+    finished: VecDeque<([u8; 16], Instant)>,
+}
+
+impl Ops {
+    pub(crate) fn new(window: Duration) -> Self {
+        Self {
+            table: Mutex::new(OpTable::default()),
+            done: Condvar::new(),
+            window,
+        }
+    }
+
+    /// Runs `op` for `key` unless a copy did or is doing it, in which case
+    /// that copy's outcome is returned.
+    fn once(
+        &self,
+        key: [u8; 16],
+        op: impl FnOnce() -> Result<(), WireError>,
+    ) -> Result<(), WireError> {
+        {
+            let mut t = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                match t.by_key.get(&key) {
+                    None => break,
+                    Some(Some(outcome)) => return outcome.clone(),
+                    Some(None) => {
+                        t = self.done.wait(t).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+            t.by_key.insert(key, None);
+        }
+        let outcome = op();
+        let mut t = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        while let Some((old, at)) = t.finished.front().copied() {
+            if t.finished.len() < OPS_KEPT && now.duration_since(at) < self.window {
+                break;
+            }
+            t.finished.pop_front();
+            t.by_key.remove(&old);
+        }
+        t.by_key.insert(key, Some(outcome.clone()));
+        t.finished.push_back((key, now));
+        drop(t);
+        self.done.notify_all();
+        outcome
+    }
+}
+
+/// Runs an operation from a link, once for every copy of its request.
+///
+/// A copy resent across an engine restart finds no record of its first
+/// copy, which may have been done before the restart. It counts as done
+/// when the run is already where the first copy would have put it
+/// (cancelled, replayed, discarded), once that is durable. That can be
+/// wrong both ways, only for such a copy: a replay is done again if the run
+/// was replayed, failed and dead-lettered again before the copy arrived,
+/// and an operation whose first copy would have been refused (a discard of
+/// a run the engine never had) is answered done. D-070 accepts that, as
+/// D-069 accepts the duplicate a client crash can cause.
+fn operate(
+    inner: &Arc<Inner>,
+    ops: &Ops,
+    op: Operation,
+    run: RunId,
+    key: [u8; 16],
+    first_epoch: u32,
+) -> Result<(), WireError> {
+    let restarted = first_epoch != 0 && first_epoch != inner.ledger_epoch();
+    ops.once(key, || {
+        let status = || {
+            crate::Monitor {
+                inner: Arc::clone(inner),
+            }
+            .run(run)
+            .map(|d| d.status)
+        };
+        match op {
+            Operation::Cancel => match inner.cancel(run) {
+                Err(CancelError::Finished { .. })
+                    if restarted && status() == Some(crate::RunStatus::Cancelled) =>
+                {
+                    inner
+                        .settle()
+                        .map_err(|e| errors::of_cancel(&CancelError::Ledger(e)))
+                }
+                r => r.map_err(|e| errors::of_cancel(&e)),
+            },
+            Operation::Replay => match inner.dead_replay(run) {
+                Err(DeadLetterError::UnknownRun { .. }) if restarted && status().is_some() => inner
+                    .settle()
+                    .map_err(|e| errors::of_dead(&DeadLetterError::Ledger(e))),
+                r => r.map_err(|e| errors::of_dead(&e)),
+            },
+            Operation::Discard => match inner.dead_discard(run) {
+                Err(DeadLetterError::UnknownRun { .. }) if restarted && status().is_none() => inner
+                    .settle()
+                    .map_err(|e| errors::of_dead(&DeadLetterError::Ledger(e))),
+                r => r.map_err(|e| errors::of_dead(&e)),
+            },
+        }
+    })
 }
