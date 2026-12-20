@@ -128,6 +128,30 @@ impl Inner {
             .sum()
     }
 
+    /// A step as recorded, live, dead or kept in history, for the tests:
+    /// the token that completed it, its output, its last checkpoint's
+    /// sequence number and its sub-tasks' names.
+    #[cfg(all(test, outage))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn step_view(
+        &self,
+        run: RunId,
+        step: u16,
+    ) -> Option<(Option<u64>, Option<Vec<u8>>, Option<u64>, Vec<String>)> {
+        let sh = self.shard(&run);
+        let s = sh.find(&run)?.steps.get(usize::from(step))?;
+        let by = match s.state {
+            StepState::Done { by } => Some(by.get()),
+            _ => None,
+        };
+        Some((
+            by,
+            s.output.as_ref().map(|o| o.to_vec()),
+            s.checkpoint.as_ref().map(|(seq, _)| *seq),
+            s.subtasks.iter().map(|(n, _)| n.to_string()).collect(),
+        ))
+    }
+
     /// The link key that defined a pipeline version, for the tests.
     #[cfg(test)]
     pub(crate) fn defined_by(
@@ -397,11 +421,11 @@ impl Inner {
             Found::Held(t) if t.run == r.run && t.step == r.step => t,
             Found::Held(_) => return (refused(ask), None),
             Found::Forged { key_id } => return (refused(ask), Some(key_id)),
-            Found::Settled if settles(ask) => return (ack(Status::Already), None),
+            Found::Settled if settles(ask) => return (self.already(), None),
             Found::Settled => return (refused(ask), None),
             Found::Unknown => {
                 let answer = if settles(ask) && self.done_by(r.run, r.step, r.token) {
-                    ack(Status::Already)
+                    self.already()
                 } else {
                     refused(ask)
                 };
@@ -434,6 +458,10 @@ impl Inner {
                 Err(e) => ctx_answer(&e),
             },
             OwnedAsk::SubtaskRecorded(name) => match Inner::subtask_recorded(self, &task, name) {
+                // An output found in memory is answered once it is durable.
+                Ok(Some(_)) if self.barrier().is_err() => {
+                    TaskAnswer::Failed("the ledger failed".to_owned())
+                }
                 Ok(value) => TaskAnswer::Ack {
                     status: Status::Recorded,
                     seq: None,
@@ -498,7 +526,7 @@ impl Inner {
             None => {
                 self.serving.release(token);
                 if self.done_by(task.run, task.step, task.token) {
-                    ack(Status::Already)
+                    self.already()
                 } else {
                     ack(Status::Refused)
                 }
@@ -506,6 +534,22 @@ impl Inner {
         };
         self.pump_remote();
         answer
+    }
+
+    /// Waits until everything submitted so far is durable.
+    fn barrier(&self) -> Result<(), crate::LedgerError> {
+        let t = self.ledger.submit(&[])?;
+        self.ledger.wait(t)
+    }
+
+    /// `Already`, once the record it stands on is durable. What the state
+    /// in memory shows was submitted before it showed it, so a barrier
+    /// taken now covers it; a ledger that failed answers nothing.
+    fn already(&self) -> TaskAnswer {
+        match self.barrier() {
+            Ok(()) => ack(Status::Already),
+            Err(e) => TaskAnswer::Failed(e.to_string()),
+        }
     }
 
     /// Whether the step was completed by the attempt holding `token`. A run

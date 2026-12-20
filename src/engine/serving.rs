@@ -313,6 +313,13 @@ impl Serving {
     }
 
     /// The tokens a connection holds (for a test, or a probe).
+    /// The task out on a link under `token`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn task(&self, token: u64) -> Option<Arc<Task>> {
+        let t = lock(&self.table);
+        t.leases.get(&token).map(|l| Arc::clone(&l.task))
+    }
+
     #[cfg(test)]
     pub(crate) fn held_by(&self, id: ServerId) -> Vec<u64> {
         let t = lock(&self.table);

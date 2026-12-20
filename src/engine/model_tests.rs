@@ -58,6 +58,17 @@
 //! answers its first runs, and an emit without one (a generated key over
 //! the link) starts its runs once, however often the client resends it.
 //!
+//! With feature `remote` too, the "far" pipeline's step is served on a link
+//! (D-072): the test is its worker, over the simulated network. Each `Far`
+//! operation collects the tasks out on links over a clean connection, then
+//! answers one over a connection with a fault (a cut before or after the
+//! request, or the reply held), as its plan says: it completes, checkpoints
+//! and records a sub-task first, fails for good, or fails once then
+//! completes. Or the monitor judges the task lost, and its result must be
+//! refused; or a result from before a restart is sent, and must be refused
+//! (or found already recorded). A step's result is recorded once, however
+//! often a cut makes the worker resend it.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -153,11 +164,14 @@ enum Op {
     /// its effect started and goes no further; then its worker is replaced
     /// (even) or the engine restarts (odd). Any other task runs.
     Mark(u8),
+    /// With feature `remote`, the worker of the "far" pipeline acts on one
+    /// task out on a link.
+    Far(u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..11, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3), 0u8..LOCAL + 6)
+        4 => (0u8..12, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3), 0u8..LOCAL + 6)
             .prop_map(|(topic, payload, key, via)| Op::Emit { topic, payload, key, via }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
@@ -169,15 +183,16 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<u8>().prop_map(Op::Cancel),
         1 => (0u8..15).prop_map(Op::Cron),
         1 => any::<u8>().prop_map(Op::Mark),
+        2 => any::<u8>().prop_map(Op::Far),
     ]
 }
 
 /// The share of emits that stay local: [`LOCAL`] in `LOCAL + 6`.
 const LOCAL: u8 = 10;
 
-const TOPICS: [&str; 11] = [
+const TOPICS: [&str; 12] = [
     "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell", "t.mail",
-    "t.http",
+    "t.http", "t.far",
 ];
 
 /// The cron trigger of pipeline "yearly". A tick a year keeps the real
@@ -565,6 +580,10 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .wire_key(&WIRE);
         }
     }
+    #[cfg(feature = "remote")]
+    if done.is_some() {
+        builder = builder.serve_any();
+    }
     let engine = builder
         .notify_topic("n.out")
         .inline()
@@ -797,6 +816,15 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
                 .step(Step::new("a").run("h").effect(Effect::AtMostOnce)),
         )
         .map_err(err)?;
+    // Served on a link: the test is its worker.
+    #[cfg(feature = "remote")]
+    engine
+        .pipeline(
+            Pipeline::new("far")
+                .on("t.far")
+                .step(Step::new("a").run("far")),
+        )
+        .map_err(err)?;
     Ok(engine)
 }
 
@@ -819,7 +847,7 @@ struct Summary {
     tenants: Vec<(Vec<u8>, usize)>,
 }
 
-fn summary(engine: &Engine) -> Summary {
+fn summary(engine: &Engine, now: u64) -> Summary {
     let inner = engine.inner();
     let mut runs = BTreeMap::new();
     for sh in inner.shards.iter() {
@@ -838,6 +866,10 @@ fn summary(engine: &Engine) -> Summary {
                     let state = match s.state {
                         // A running step has no worker after a restart.
                         StepState::Running { .. } => StepState::Ready,
+                        // A retry that is due may have woken: ready in
+                        // memory, which nothing records (a step served on a
+                        // link waits ready while no link serves it).
+                        StepState::Retry { at_ms } if at_ms <= now => StepState::Ready,
                         other => other,
                     };
                     format!(
@@ -914,9 +946,11 @@ fn tenants_of_live_runs(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
 }
 
 fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseError> {
-    let live = summary(engine);
+    // One clock for both, so a retry falls due in both or in neither.
+    let now = crate::engine::now_ms();
+    let live = summary(engine, now);
     let copy = open(&store.copy(), None).map_err(TestCaseError::fail)?;
-    let back = summary(&copy);
+    let back = summary(&copy, now);
     drop(copy);
     prop_assert_eq!(&live, &back, "recovered state differs from the live state");
     prop_assert_eq!(
@@ -969,6 +1003,9 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
     if matches!(pipeline, "store" | "tell" | "mail" | "post") {
         return false;
     }
+    if pipeline == "far" {
+        return plan(payload, 0) == 2;
+    }
     if pipeline == "once" {
         // A panic is an unknown outcome for an at-most-once step.
         return matches!(plan(payload, 0), 2 | 3);
@@ -999,6 +1036,8 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
         "t.mail" => &["one"],
         "t.http" if cfg!(feature = "http") => &["one", "post"],
         "t.http" => &["one"],
+        "t.far" if cfg!(feature = "remote") => &["one", "far"],
+        "t.far" => &["one"],
         "f.x" => &["follow"],
         _ => &[],
     }
@@ -1022,6 +1061,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         done.lock().unwrap_or_else(PoisonError::into_inner).http = Some(server);
     }
     let mut engine = open(&store, Some(&done)).map_err(fail)?;
+    #[cfg(feature = "remote")]
+    let mut worker = far::Far::default();
     // Reference state: each run started directly, with whether it must end
     // dead; the first answer of each key; discarded runs.
     let mut expect: BTreeMap<RunId, bool> = BTreeMap::new();
@@ -1144,6 +1185,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     .shutdown(Duration::from_secs(1))
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
                 engine = open(&store, Some(&done)).map_err(fail)?;
+                #[cfg(feature = "remote")]
+                worker.reopened();
             }
             Op::Fence(v) => {
                 let inner = engine.inner();
@@ -1217,9 +1260,17 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                                 .shutdown(Duration::from_secs(1))
                                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
                             engine = open(&store, Some(&done)).map_err(fail)?;
+                            #[cfg(feature = "remote")]
+                            worker.reopened();
                         }
                     }
                 }
+            }
+            Op::Far(n) => {
+                #[cfg(feature = "remote")]
+                far::act(&engine, &mut worker, *n, &done)?;
+                #[cfg(not(feature = "remote"))]
+                let _ = n;
             }
             Op::Replay(i) | Op::Discard(i) => {
                 let dead = engine.dead_letters().list()?;
@@ -1245,6 +1296,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         }
         check(&engine, &store, &done)?;
     }
+    // The worker answers every task still out on a link.
+    #[cfg(feature = "remote")]
+    far::finish(&engine, &mut worker, &done)?;
     engine.run_until_idle().map_err(|e| fail(e.to_string()))?;
     check(&engine, &store, &done)?;
     prop_assert_eq!(engine.inner().counts().0, 0, "runs left unfinished");
@@ -1379,5 +1433,345 @@ proptest! {
         ops in proptest::collection::vec(op(), 1..40),
     ) {
         run(&ops)?;
+    }
+}
+
+/// The worker of the "far" pipeline: the test itself, over the simulated
+/// network (D-072).
+#[cfg(feature = "remote")]
+mod far {
+    use std::{
+        sync::{Arc, Mutex, PoisonError},
+        time::{Duration, Instant},
+    };
+
+    use proptest::prelude::*;
+
+    use super::{Done, Engine, Verdict, plan};
+    use crate::{
+        core::StepState,
+        id::RunId,
+        remote::{
+            client::{Client, ClientConfig, Reply, Served},
+            door::DoorConfig,
+            host::Host,
+            keys::{PeerKey, Rights},
+            listen::{Config, Hosted},
+            sim::{Fault, Script, Sim},
+            wire::{FailKind, Msg, Query, Status, TaskRef},
+        },
+    };
+
+    const SECRET: [u8; 32] = [4; 32];
+
+    /// A task as it was pushed.
+    #[derive(Clone)]
+    struct Pushed {
+        task: TaskRef,
+        attempt: u32,
+        payload: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct Catch(Mutex<Vec<Pushed>>);
+
+    impl Served for Catch {
+        fn task(&self, msg: &Msg<'_>) {
+            if let Msg::Task {
+                task,
+                attempt,
+                payload,
+                ..
+            } = msg
+            {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Pushed {
+                        task: *task,
+                        attempt: *attempt,
+                        payload: payload.to_vec(),
+                    });
+            }
+        }
+        fn pong(&self, _: u64) {}
+    }
+
+    /// What the worker was pushed: this engine's tasks, and those from
+    /// before the last restart.
+    #[derive(Default)]
+    pub(super) struct Far {
+        catch: Arc<Catch>,
+        stale: Vec<TaskRef>,
+    }
+
+    impl Far {
+        /// The engine restarted: every task pushed so far is stale.
+        pub(super) fn reopened(&mut self) {
+            let old =
+                std::mem::take(&mut *self.catch.0.lock().unwrap_or_else(PoisonError::into_inner));
+            self.stale.extend(old.into_iter().map(|p| p.task));
+        }
+
+        fn pushed(&self, token: u64) -> Option<Pushed> {
+            self.catch
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|p| p.task.token.get() == token)
+                .cloned()
+        }
+    }
+
+    fn fail(e: impl std::fmt::Display) -> TestCaseError {
+        TestCaseError::fail(format!("far: {e}"))
+    }
+
+    /// A client to `engine` over the simulated network, its first
+    /// connection with `fault`.
+    fn client(engine: &Engine, fault: Fault) -> Result<Client, TestCaseError> {
+        let config = Config {
+            addr: String::new(),
+            keys: vec![Arc::new(
+                PeerKey::new("far", 1, &SECRET).rights(Rights::ALL),
+            )],
+            define: true,
+            heartbeat: Duration::from_millis(10),
+            door: DoorConfig::default(),
+            jobs: 1,
+            hello_timeout: Duration::from_secs(1),
+            resend: Duration::from_secs(60),
+        };
+        let host: Arc<dyn Host> = Arc::new(Hosted::new(
+            Arc::downgrade(engine.inner()),
+            &config,
+            Arc::new(crate::SecurityLog::new()),
+        ));
+        Client::start(
+            ClientConfig {
+                addrs: vec!["engine".to_owned()],
+                key_id: 1,
+                secret: crypt_io::Zeroizing::new(SECRET),
+                timeout: Duration::from_secs(10),
+                connect_timeout: Duration::from_secs(1),
+            },
+            Arc::new(Sim::new(host, Script::new([fault]))),
+        )
+        .map_err(fail)
+    }
+
+    /// The "far" steps running now, and their tokens.
+    fn running(engine: &Engine) -> Vec<(RunId, u64)> {
+        let mut out = Vec::new();
+        for sh in engine.inner().shards.iter() {
+            let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
+            for r in sh.live.values().filter(|r| &*r.spec.name == "far") {
+                if let Some(StepState::Running { token }) = r.steps.first().map(|s| s.state) {
+                    out.push((r.id, token.get()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Serves "far" on a clean connection until every running step's task
+    /// has been pushed: a serve dispatches the steps waiting for it and
+    /// hands out the tasks waiting for room, and a query after it on the
+    /// same connection is answered only once that is done.
+    fn collect(engine: &Engine, far: &Far) -> Result<Vec<Pushed>, TestCaseError> {
+        let c = client(engine, Fault::None)?;
+        c.serve(64, vec!["far".to_owned()], far.catch.clone());
+        match c.query(Query::Snapshot) {
+            Ok(Reply::Answer(_)) => {}
+            other => return Err(fail(format!("barrier: {other:?}"))),
+        }
+        let start = Instant::now();
+        let out = loop {
+            let want = running(engine);
+            let got: Vec<Pushed> = want.iter().filter_map(|(_, t)| far.pushed(*t)).collect();
+            if got.len() == want.len() {
+                break got;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(fail(format!(
+                    "{} of {} tasks pushed",
+                    got.len(),
+                    want.len()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        c.close();
+        Ok(out)
+    }
+
+    /// The cut of the connection a request goes on: clean, the request
+    /// cut on its way, the reply lost after it was done, or the engine's
+    /// frames held until the client gives up on it. Client frames: hello,
+    /// proving ping, then the requests; engine frames: hello reply,
+    /// welcome, pong, then the answers.
+    fn fault(n: u8) -> Fault {
+        match n % 5 {
+            0 => Fault::None,
+            1 => Fault::CutUp(2),
+            2 => Fault::CutUp(3),
+            3 => Fault::CutDown(4),
+            _ => Fault::HoldDown(3),
+        }
+    }
+
+    fn ask(
+        c: &Client,
+        encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
+    ) -> Result<Reply, TestCaseError> {
+        c.task_request(encode).map_err(|e| fail(format!("{e:?}")))
+    }
+
+    fn status(r: &Reply) -> Option<Status> {
+        match r {
+            Reply::Ack { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    fn complete(c: &Client, task: TaskRef, output: &[u8]) -> Result<Reply, TestCaseError> {
+        ask(c, |req, o| {
+            Msg::Complete {
+                req,
+                task,
+                output: Some(output),
+                emits: Vec::new(),
+                micros: 1,
+            }
+            .encode(o)
+        })
+    }
+
+    /// Answers `p` as its plan says, over a connection with `fault`.
+    fn answer(engine: &Engine, p: &Pushed, fault: Fault, done: &Done) -> Result<(), TestCaseError> {
+        let c = client(engine, fault)?;
+        let t = p.task;
+        let held = |r: &Reply| -> Result<(), TestCaseError> {
+            match status(r) {
+                Some(Status::Recorded | Status::Already) => Ok(()),
+                _ => Err(fail(format!("a held task was answered {r:?}"))),
+            }
+        };
+        let fail_with = |kind: FailKind, reason: &'static str| {
+            ask(&c, |req, o| {
+                Msg::Fail {
+                    req,
+                    task: t,
+                    kind,
+                    reason,
+                }
+                .encode(o)
+            })
+        };
+        match plan(&p.payload, 0) {
+            2 => held(&fail_with(FailKind::Permanent, "far: no")?)?,
+            3 if p.attempt == 1 => held(&fail_with(FailKind::Retry, "far: again")?)?,
+            n => {
+                if n == 4 {
+                    let state = [u8::try_from(p.attempt).unwrap_or(u8::MAX)];
+                    held(&ask(&c, |req, o| {
+                        Msg::Checkpoint {
+                            req,
+                            task: t,
+                            state: &state,
+                        }
+                        .encode(o)
+                    })?)?;
+                    held(&ask(&c, |req, o| {
+                        Msg::SubtaskDone {
+                            req,
+                            task: t,
+                            name: "s",
+                            output: &[1],
+                        }
+                        .encode(o)
+                    })?)?;
+                }
+                held(&complete(&c, t, &p.payload)?)?;
+                *done
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .done
+                    .entry((t.run, "a".to_owned()))
+                    .or_default() += 1;
+            }
+        }
+        c.close();
+        Ok(())
+    }
+
+    /// The monitor judges `p` lost; its result is then refused.
+    fn lose(engine: &Engine, p: &Pushed, fault: Fault) -> Result<(), TestCaseError> {
+        let inner = engine.inner();
+        let token = p.task.token.get();
+        let Some(task) = inner.serving.task(token) else {
+            return Err(fail("a running task has no lease"));
+        };
+        let lease = inner.lease_of(&task);
+        if let Some(t) = inner.fence(&lease, Verdict::Lost, None) {
+            let _ = inner.ledger.wait(t);
+        }
+        inner.remote_fenced(token);
+        let c = client(engine, fault)?;
+        let r = complete(&c, p.task, &p.payload)?;
+        c.close();
+        match status(&r) {
+            Some(Status::Refused) => Ok(()),
+            _ => Err(fail(format!("a lost task's result was answered {r:?}"))),
+        }
+    }
+
+    /// One `Far` operation.
+    pub(super) fn act(
+        engine: &Engine,
+        far: &mut Far,
+        n: u8,
+        done: &Done,
+    ) -> Result<(), TestCaseError> {
+        let pushed = collect(engine, far)?;
+        if n % 8 == 7 && !far.stale.is_empty() {
+            let t = far.stale[usize::from(n / 8) % far.stale.len()];
+            let c = client(engine, fault(n))?;
+            let r = complete(&c, t, b"stale")?;
+            c.close();
+            // Answered from the step's record: already recorded by that
+            // very attempt, or refused.
+            return match status(&r) {
+                Some(Status::Refused | Status::Already) => Ok(()),
+                _ => Err(fail(format!("a stale result was answered {r:?}"))),
+            };
+        }
+        if pushed.is_empty() {
+            return Ok(());
+        }
+        let p = &pushed[usize::from(n / 8) % pushed.len()];
+        if n % 8 == 6 {
+            lose(engine, p, fault(n))
+        } else {
+            answer(engine, p, fault(n), done)
+        }
+    }
+
+    /// Answers every task until no "far" step is left running.
+    pub(super) fn finish(engine: &Engine, far: &mut Far, done: &Done) -> Result<(), TestCaseError> {
+        for _ in 0..64 {
+            engine.run_until_idle().map_err(fail)?;
+            let pushed = collect(engine, far)?;
+            if pushed.is_empty() {
+                return Ok(());
+            }
+            for p in &pushed {
+                answer(engine, p, Fault::None, done)?;
+            }
+        }
+        Err(fail("far steps still running after 64 rounds"))
     }
 }

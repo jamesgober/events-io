@@ -353,6 +353,10 @@ pub struct Builder {
     /// How long generated dedupe keys are kept.
     #[cfg(feature = "remote")]
     resend_window: Duration,
+    /// Tests: any handler may be named before a link serves it, without
+    /// listening.
+    #[cfg(all(test, feature = "remote"))]
+    serve_any: bool,
     /// The engine to connect to instead of owning a ledger (D-071).
     #[cfg(feature = "remote")]
     connect: Option<(Vec<String>, crate::remote::keys::RemoteKey)>,
@@ -420,6 +424,8 @@ impl Default for Builder {
             remote_define: true,
             #[cfg(feature = "remote")]
             resend_window: Duration::from_secs(15 * 60),
+            #[cfg(all(test, feature = "remote"))]
+            serve_any: false,
             #[cfg(feature = "remote")]
             connect: None,
             #[cfg(feature = "remote")]
@@ -1125,6 +1131,15 @@ impl Builder {
         };
         config.check().map_err(invalid)?;
         Ok(Some((config, sink)))
+    }
+
+    /// Tests: pipelines may name any handler for a link to serve, without
+    /// listening (the model test drives links on the simulated network).
+    #[cfg(all(test, feature = "remote"))]
+    #[must_use]
+    pub(crate) fn serve_any(mut self) -> Self {
+        self.serve_any = true;
+        self
     }
 
     /// Connects to the engine at `addrs` (tried in turn) with `key`,
@@ -2273,6 +2288,12 @@ impl Inner {
         let builtins = Handlers::builtin(&mut b)?;
         #[cfg(feature = "remote")]
         let servable = serving::Servable::of(b.listen.is_some(), &b.peer_keys);
+        #[cfg(all(test, feature = "remote"))]
+        let servable = if b.serve_any {
+            serving::Servable::Any
+        } else {
+            servable
+        };
         let keep = Keep {
             runs: b.history.div_ceil(SHARDS),
             retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),
