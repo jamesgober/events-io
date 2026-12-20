@@ -971,6 +971,65 @@ fn test_crash_engine_a_repeated_define_after_a_failed_sync_fails_too() {
     );
 }
 
+/// A cancel repeated after the first one's sync failed fails too: the run
+/// is ending in memory, but the ending is not durable (D-070; a link
+/// resends a cancel whose reply was lost).
+#[test]
+fn test_crash_engine_a_repeated_cancel_after_a_failed_sync_fails_too() {
+    let _serial = serial();
+    let outcome = std::cell::RefCell::new(Vec::new());
+    let _ = Outage::new().model(model()).budget(Budget::new(1, 1)).run(
+        |dir, _acks: &mut Acks<Ack>| -> Result<(), String> {
+            let engine = Engine::builder()
+                .inline()
+                .dir(dir)
+                .segment_size(SEGMENT)
+                .build()
+                .map_err(|e| e.to_string())?;
+            engine.handler("a", |_| Ok(())).map_err(|e| e.to_string())?;
+            engine
+                .handler("undo", |_| Ok(()))
+                .map_err(|e| e.to_string())?;
+            // A completed step with a compensation: the cancel compensates,
+            // so the run is ending, not finished.
+            engine
+                .pipeline(
+                    Pipeline::new("p")
+                        .on("p.in")
+                        .compensate_on_cancel(true)
+                        .step(Step::new("one").run("a").compensate("undo"))
+                        .step(Step::new("two").run("a")),
+                )
+                .map_err(|e| e.to_string())?;
+            let e = engine.emit("p.in", b"").map_err(|e| e.to_string())?;
+            let run = *e.runs.first().ok_or("no run")?;
+            if let Some(task) = engine.inner().queue.try_pop() {
+                engine.inner().run_inline(&task);
+            }
+            let mut scope = failpoint::global_scope();
+            scope.arm(
+                "outage.fs.sync",
+                When::Nth(1),
+                Action::Error(std::io::ErrorKind::Other),
+            );
+            let first = engine.cancel(run);
+            let again = engine.cancel(run);
+            outcome
+                .borrow_mut()
+                .extend([format!("{first:?}"), format!("{again:?}")]);
+            Ok(())
+        },
+        |_dir, _acks: &[Ack]| Ok::<(), String>(()),
+    );
+    let got = outcome.borrow();
+    assert!(got.len() >= 2, "{got:?}");
+    assert!(got[0].starts_with("Err"), "{got:?}");
+    assert!(
+        got[1].starts_with("Err"),
+        "the repeat reported success: {got:?}"
+    );
+}
+
 /// The email step through a power cut at every operation (D-058).
 ///
 /// The mail server is a small fake that stores each message as a synced
