@@ -40,7 +40,7 @@
   - The same `Engine` and `Monitor`, with every call going over a link to the engine that owns the ledger: emits, pipelines, the monitor, cancels and dead letters.
   - Loading a pipeline file over a link defines none of its pipelines when one is refused, as a local load does. The engine checks each one first with a new `Check` request, which records nothing.
   - Calls that belong to the owner fail with a new `NotOwner` variant: `DefineError::NotOwner` for `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. (`on` and `handler` serve remote workers, below.)
-  - A connected process keeps one watch on its link however many it has, modeled under loom.
+  - A connected process keeps one watch on its link however many it has, modeled under loom. After a lost link, the link is reported back up (`Health::Ok`) only once the engine has answered the watch on the new connection, so an event right after it is not missed; a watch the engine refuses then is reported `Down`.
   - A monitor call with no answer from the engine fails with the new `MonitorError` (see Changed).
 - Remote workers, the task exchange (D-072, not yet public):
   - A connected engine's `handler` and `on` serve the handler to the engine. Its steps run in the connected process, up to its `workers` count at once, and the engine records their results, checkpoints and sub-tasks.

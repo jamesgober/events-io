@@ -263,6 +263,9 @@ struct Watching {
     to: SyncSender<MonitorEvent>,
     /// Events the channel had no room for since the last one it took.
     dropped: u64,
+    /// Sent again on a new connection and not answered yet: its answer
+    /// says whether the link is back up for it.
+    again: bool,
 }
 
 impl Watching {
@@ -576,6 +579,7 @@ impl Client {
                     req,
                     to,
                     dropped: 0,
+                    again: false,
                 });
             }
             let mut pending = Pending {
@@ -851,9 +855,9 @@ impl Shared {
                     writer.half.close();
                     return Err(e);
                 }
-                if again {
-                    watching.link(Health::Ok, "linked to the engine again");
-                }
+                // Reported back up on the engine's answer: until the engine
+                // has the watch again, its events are still missed.
+                watching.again = again;
             }
             st.welcome = Some((epoch, heartbeat_ms, policy));
             st.connections += 1;
@@ -1042,6 +1046,17 @@ impl Shared {
             _ => return false,
         };
         let mut st = lock(&self.state);
+        if let Some(watching) = st.watch.as_mut().filter(|w| w.req == req && w.again) {
+            watching.again = false;
+            match &reply {
+                Reply::Done => watching.link(Health::Ok, "linked to the engine again"),
+                Reply::Error(e) => watching.link(
+                    Health::Down,
+                    &format!("the engine refused the watch again: {}", e.reason),
+                ),
+                _ => {}
+            }
+        }
         if let Some(p) = st.pending.get_mut(&req) {
             p.answer(reply);
             drop(st);
