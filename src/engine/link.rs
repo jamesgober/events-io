@@ -1,0 +1,430 @@
+//! The link between the engine core and its peers (PLAN-0.6 section 2,
+//! D-066).
+//!
+//! A peer is whatever emits events or runs tasks: the local runner's worker
+//! threads today, remote processes from 0.6.0 on. It reaches the core only
+//! through [`ToCore`], one method per message of the remote protocol, and the
+//! core hands it tasks only through [`ToPeer`]. In a single node both sides
+//! are in one process and every call is a plain function call: a cluster of
+//! one over an in-process link (WASP W-36), so the path a remote worker takes
+//! is the path every local step takes.
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Instant,
+};
+
+use super::{
+    Accept, Inner, MonitorEvent,
+    ctx::{self, Ctx, FollowUp, Task, panic_message},
+    monitor::WorkerSlot,
+    queue::Queue,
+};
+use crate::{
+    Emitted, StepError,
+    error::{CtxError, EmitError},
+    pipeline::Effect,
+};
+
+/// What a peer may ask of the core. Each method is one request of the
+/// remote protocol and its reply; the in-process link is the core itself.
+///
+/// Task methods take the task the peer was given and the worker it runs on,
+/// which the core checks against what it recorded (the token fences stale
+/// attempts).
+pub(super) trait ToCore: Send + Sync {
+    /// Records an event and starts its runs.
+    fn emit(&self, a: &Accept<'_>) -> Result<Emitted, EmitError>;
+
+    /// Whether the task still holds its step, and whether its run is live.
+    fn hold(&self, task: &Task) -> (bool, bool);
+
+    /// Records, durably, that an at-most-once step's effect is starting.
+    /// False if the task no longer holds its step or nothing could be
+    /// recorded: the handler must not run.
+    fn effect_started(&self, task: &Task) -> bool;
+
+    /// Records a checkpoint, durably; its sequence number.
+    fn checkpoint(&self, task: &Task, worker: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError>;
+
+    /// A sub-task's output, if one was recorded since the task was sent.
+    fn subtask_recorded(&self, task: &Task, name: &str) -> Result<Option<Arc<[u8]>>, CtxError>;
+
+    /// Records a sub-task's output, durably; the output kept.
+    fn subtask_done(&self, task: &Task, name: &str, output: Vec<u8>)
+    -> Result<Arc<[u8]>, CtxError>;
+
+    /// Records a step's completion.
+    fn complete(
+        &self,
+        task: &Task,
+        worker: &WorkerSlot,
+        output: Option<&[u8]>,
+        emits: &[FollowUp],
+        micros: u64,
+    );
+
+    /// Records a compensation's completion.
+    fn compensated(&self, task: &Task, worker: &WorkerSlot, micros: u64);
+
+    /// Records a failed attempt.
+    fn fail(&self, task: &Task, worker: &WorkerSlot, err: &StepError);
+
+    /// Records that the step's condition is false.
+    fn skip(&self, task: &Task);
+
+    /// A monitor event a step raised (a refused HTTP destination). Only
+    /// the HTTP step raises one today.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    fn event(&self, event: MonitorEvent);
+
+    /// The peer's monotonic clock, in milliseconds, for its leases.
+    fn mono(&self) -> u64;
+}
+
+/// How the core hands a task to a peer.
+pub(super) trait ToPeer: Send + Sync {
+    /// Sends a task to be run.
+    fn deliver(&self, task: Task);
+}
+
+/// The local runner: its workers take tasks from this queue.
+impl ToPeer for Queue<Task> {
+    fn deliver(&self, task: Task) {
+        self.push(task);
+    }
+}
+
+/// The in-process link: the core answers its own peers directly.
+impl ToCore for Inner {
+    fn emit(&self, a: &Accept<'_>) -> Result<Emitted, EmitError> {
+        self.accept(a, None)
+    }
+
+    fn hold(&self, task: &Task) -> (bool, bool) {
+        self.current(task)
+    }
+
+    fn effect_started(&self, task: &Task) -> bool {
+        self.mark_effect(task)
+    }
+
+    fn checkpoint(&self, task: &Task, worker: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError> {
+        Inner::checkpoint(self, task, worker, state)
+    }
+
+    fn subtask_recorded(&self, task: &Task, name: &str) -> Result<Option<Arc<[u8]>>, CtxError> {
+        Inner::subtask_recorded(self, task, name)
+    }
+
+    fn subtask_done(
+        &self,
+        task: &Task,
+        name: &str,
+        output: Vec<u8>,
+    ) -> Result<Arc<[u8]>, CtxError> {
+        Inner::subtask_done(self, task, name, output)
+    }
+
+    fn complete(
+        &self,
+        task: &Task,
+        worker: &WorkerSlot,
+        output: Option<&[u8]>,
+        emits: &[FollowUp],
+        micros: u64,
+    ) {
+        Inner::complete(self, task, worker, output, emits, micros);
+    }
+
+    fn compensated(&self, task: &Task, worker: &WorkerSlot, micros: u64) {
+        Inner::compensated(self, task, worker, micros);
+    }
+
+    fn fail(&self, task: &Task, worker: &WorkerSlot, err: &StepError) {
+        Inner::fail(self, task, worker, err);
+    }
+
+    fn skip(&self, task: &Task) {
+        Inner::skip(self, task);
+    }
+
+    fn event(&self, event: MonitorEvent) {
+        self.publish(|| event);
+    }
+
+    fn mono(&self) -> u64 {
+        Inner::mono(self)
+    }
+}
+
+/// Runs one task on a peer and reports its result to the core. A task that
+/// no longer holds its step is dropped without running its handler; one
+/// whose run went to the dead-letter queue while it waited records a
+/// failure instead.
+pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
+    match core.hold(task) {
+        (true, true) => {}
+        (true, false) => {
+            core.fail(
+                task,
+                slot,
+                &StepError::permanent(
+                    "not run: the run went to the dead-letter queue while this step waited",
+                ),
+            );
+            return;
+        }
+        (false, _) => return,
+    }
+    if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
+        let check = ctx::Check::new(task);
+        match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
+            Ok(true) => {}
+            Ok(false) => {
+                core.skip(task);
+                return;
+            }
+            Err(p) => {
+                let reason = format!("the step's condition panicked: {}", panic_message(&*p));
+                core.fail(task, slot, &StepError::retry(reason));
+                return;
+            }
+        }
+    }
+    let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
+    if at_most_once && !core.effect_started(task) {
+        return;
+    }
+    let started = Instant::now();
+    let mut ctx = Ctx::new(task, core, slot);
+    let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
+    let outcome = match result {
+        Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
+        Ok(Err(e)) => Err(e),
+        // A handler that panicked may have had its effect.
+        Err(p) if at_most_once => Err(StepError::unknown(format!(
+            "the handler panicked: {}",
+            panic_message(&*p)
+        ))),
+        Err(p) => Err(StepError::retry(panic_message(&*p))),
+    };
+    drop(ctx);
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    match outcome {
+        Ok(_) if task.spec.steps[usize::from(task.step)].undoes.is_some() => {
+            core.compensated(task, slot, micros);
+        }
+        Ok((output, emits)) => core.complete(task, slot, output.as_deref(), &emits, micros),
+        Err(e) => core.fail(task, slot, &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::{Condition, Engine, Pipeline, Step};
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    /// The in-process link, with every message a peer sends written down.
+    struct Recorder<'a> {
+        core: &'a Inner,
+        said: Mutex<Vec<&'static str>>,
+    }
+
+    impl Recorder<'_> {
+        fn say(&self, what: &'static str) {
+            self.said
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(what);
+        }
+
+        fn said(&self) -> Vec<&'static str> {
+            self.said
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl ToCore for Recorder<'_> {
+        fn emit(&self, a: &Accept<'_>) -> Result<Emitted, EmitError> {
+            self.say("emit");
+            self.core.emit(a)
+        }
+        fn hold(&self, task: &Task) -> (bool, bool) {
+            self.say("hold");
+            self.core.hold(task)
+        }
+        fn effect_started(&self, task: &Task) -> bool {
+            self.say("effect_started");
+            ToCore::effect_started(self.core, task)
+        }
+        fn checkpoint(
+            &self,
+            task: &Task,
+            worker: &WorkerSlot,
+            state: &[u8],
+        ) -> Result<u64, CtxError> {
+            self.say("checkpoint");
+            ToCore::checkpoint(self.core, task, worker, state)
+        }
+        fn subtask_recorded(&self, task: &Task, name: &str) -> Result<Option<Arc<[u8]>>, CtxError> {
+            self.say("subtask_recorded");
+            ToCore::subtask_recorded(self.core, task, name)
+        }
+        fn subtask_done(
+            &self,
+            task: &Task,
+            name: &str,
+            output: Vec<u8>,
+        ) -> Result<Arc<[u8]>, CtxError> {
+            self.say("subtask_done");
+            ToCore::subtask_done(self.core, task, name, output)
+        }
+        fn complete(
+            &self,
+            task: &Task,
+            worker: &WorkerSlot,
+            output: Option<&[u8]>,
+            emits: &[FollowUp],
+            micros: u64,
+        ) {
+            self.say("complete");
+            ToCore::complete(self.core, task, worker, output, emits, micros);
+        }
+        fn compensated(&self, task: &Task, worker: &WorkerSlot, micros: u64) {
+            self.say("compensated");
+            ToCore::compensated(self.core, task, worker, micros);
+        }
+        fn fail(&self, task: &Task, worker: &WorkerSlot, err: &StepError) {
+            self.say("fail");
+            ToCore::fail(self.core, task, worker, err);
+        }
+        fn skip(&self, task: &Task) {
+            self.say("skip");
+            ToCore::skip(self.core, task);
+        }
+        fn event(&self, event: MonitorEvent) {
+            self.say("event");
+            ToCore::event(self.core, event);
+        }
+        fn mono(&self) -> u64 {
+            ToCore::mono(self.core)
+        }
+    }
+
+    /// Emits `topic` through the recorder, then runs the one task it makes
+    /// through the recorder too, as a worker would: what the peer said, in
+    /// order.
+    fn run_one(
+        engine: &Engine,
+        topic: &str,
+    ) -> Result<Vec<&'static str>, Box<dyn std::error::Error>> {
+        let inner = engine.inner();
+        let rec = Recorder {
+            core: inner,
+            said: Mutex::new(Vec::new()),
+        };
+        rec.emit(&Accept {
+            topic,
+            payload: b"in",
+            key: None,
+            headers: Vec::new(),
+            strict: true,
+            capacity: true,
+            cron: None,
+        })?;
+        let task = inner.queue.try_pop().ok_or("no task was delivered")?;
+        let slot = WorkerSlot::new(0);
+        slot.take_bare(task.token.get(), ToCore::mono(&**inner), 0);
+        execute(&rec, &task, &slot);
+        slot.release(task.token.get());
+        Ok(rec.said())
+    }
+
+    fn engine() -> Result<Engine, Box<dyn std::error::Error>> {
+        let engine = Engine::builder().inline().build()?;
+        engine.handler("ok", |ctx| ctx.set_output(b"out").map_err(StepError::from))?;
+        engine.handler("work", |ctx| {
+            ctx.checkpoint(b"half")?;
+            ctx.subtask("part", |_| Ok(b"p".to_vec()))?;
+            Ok(())
+        })?;
+        engine.handler("bad", |_| Err(StepError::retry("not yet")))?;
+        engine.pipeline(Pipeline::new("plain").on("t.plain").step(Step::new("ok")))?;
+        engine.pipeline(
+            Pipeline::new("once")
+                .on("t.once")
+                .step(Step::new("work").effect(Effect::AtMostOnce)),
+        )?;
+        engine.pipeline(
+            Pipeline::new("skipped")
+                .on("t.skip")
+                .step(Step::new("ok").when(Condition::header("tier").exists())),
+        )?;
+        engine.pipeline(Pipeline::new("failing").on("t.bad").step(Step::new("bad")))?;
+        engine.pipeline(
+            Pipeline::new("working")
+                .on("t.work")
+                .step(Step::new("work")),
+        )?;
+        Ok(engine)
+    }
+
+    #[test]
+    fn test_each_outcome_crosses_the_link_in_protocol_order() -> R {
+        let engine = engine()?;
+        assert_eq!(run_one(&engine, "t.plain")?, ["emit", "hold", "complete"]);
+        // The effect is recorded before the handler runs: the handler's
+        // checkpoint comes after the mark.
+        assert_eq!(
+            run_one(&engine, "t.once")?,
+            [
+                "emit",
+                "hold",
+                "effect_started",
+                "checkpoint",
+                "subtask_recorded",
+                "subtask_done",
+                "complete"
+            ]
+        );
+        assert_eq!(run_one(&engine, "t.skip")?, ["emit", "hold", "skip"]);
+        assert_eq!(run_one(&engine, "t.bad")?, ["emit", "hold", "fail"]);
+        assert_eq!(
+            run_one(&engine, "t.work")?,
+            [
+                "emit",
+                "hold",
+                "checkpoint",
+                "subtask_recorded",
+                "subtask_done",
+                "complete"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_stale_task_says_nothing_after_hold() -> R {
+        let engine = engine()?;
+        let inner = engine.inner();
+        engine.emit_with("t.plain", b"").strict().send()?;
+        let task = inner.queue.try_pop().ok_or("no task")?;
+        // Run it once through the core; the copy is now stale.
+        inner.run_inline(&task);
+        let rec = Recorder {
+            core: inner,
+            said: Mutex::new(Vec::new()),
+        };
+        execute(&rec, &task, &WorkerSlot::new(0));
+        assert_eq!(rec.said(), ["hold"]);
+        Ok(())
+    }
+}

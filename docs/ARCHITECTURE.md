@@ -47,6 +47,7 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 | `topic.rs` | topic names and the trigger matcher (`*`, `#`) |
 | `engine/mod.rs` | `Engine`, `Builder`, emit, dispatch, completion, failure, compensation, cancel, timers, cron triggers, the outbox, dead letters, shutdown |
 | `engine/ctx.rs` | `Ctx` and `StepError` |
+| `engine/link.rs` | the link between the core and its peers: `ToCore` (what a worker or an emitter may ask of the core, one method per message of the remote protocol), `ToPeer` (how the core hands out tasks), and the worker side of running a task (D-066) |
 | `engine/queue.rs` | the ready queue and the timer heap (retries, timer steps, the next cron tick) |
 | `engine/lease.rs` | the lease slot protocol and the monitor's wake-up |
 | `engine/monitor.rs` | the monitor thread, verdicts, fencing, worker replacement, the watchdog, `Monitor` and `watch` |
@@ -73,9 +74,11 @@ Apply only changes state; acting happens after durability, so the state after a 
 
 ## The path of a step
 
+Everything that crosses between the core and a peer (a worker thread, an emitter) goes through the link in `engine/link.rs`: the peer reaches the core only through `ToCore`, and the core hands out tasks only through `ToPeer`. In a single node both sides are in one process and every call is a plain function call, a cluster of one over an in-process link; remote workers and emitters (0.6.0) use the same calls over the network (D-066).
+
 1. `emit` matches the topic to pipelines and records `EventAccepted` and one `RunStarted` per pipeline in one unit, then waits for it to be durable. The runs' first steps are dispatched.
 2. Dispatch marks each ready step `Running { token }` with a fresh token, records `TaskStarted` (not waited for, D-009), and puts the task on the ready queue.
-3. A worker takes the task, fills its lease slot, checks the step still runs under the task's token, and calls the handler with a `Ctx`.
+3. A worker takes the task, fills its lease slot, asks the core (`hold`) whether the step still runs under the task's token, and calls the handler with a `Ctx`. An at-most-once step first records its effect (`effect_started`) and waits for it to be durable.
 4. The handler's result is recorded under the shard lock, only if the step still runs under the task's token: `StepCompleted` with the step's output and outbox, or `StepFailed` with the reason and the time of the next attempt.
 5. The worker hands the durability wait to the acknowledger thread and takes its next task at once. The acknowledger waits, then acts: the next steps are dispatched, a retry timer is armed, follow-up events are emitted and marked sent.
 

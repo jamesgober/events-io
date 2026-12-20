@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use super::{Inner, monitor::WorkerSlot};
+use super::{link::ToCore, monitor::WorkerSlot};
 use crate::{
     core::Event,
     error::CtxError,
@@ -171,7 +171,8 @@ pub(crate) struct FollowUp {
 /// ```
 pub struct Ctx<'a> {
     task: &'a Task,
-    inner: &'a Inner,
+    /// The core, through the link: the only way a step reaches it.
+    core: &'a dyn ToCore,
     slot: &'a WorkerSlot,
     pub(crate) output: Option<Vec<u8>>,
     pub(crate) emits: Vec<FollowUp>,
@@ -193,10 +194,10 @@ impl fmt::Debug for Ctx<'_> {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(task: &'a Task, inner: &'a Inner, slot: &'a WorkerSlot) -> Self {
+    pub(super) fn new(task: &'a Task, core: &'a dyn ToCore, slot: &'a WorkerSlot) -> Self {
         Self {
             task,
-            inner,
+            core,
             slot,
             output: None,
             emits: Vec::new(),
@@ -266,7 +267,7 @@ impl<'a> Ctx<'a> {
     /// Queues a monitor event for the watchers.
     #[cfg(feature = "http")]
     pub(crate) fn publish(&self, make: impl FnOnce() -> crate::engine::MonitorEvent) {
-        self.inner.publish(make);
+        self.core.event(make());
     }
 
     /// The attempt number, 1 for the first. A worker replaced after a crash
@@ -372,10 +373,7 @@ impl<'a> Ctx<'a> {
     /// # let _ = crunch;
     /// ```
     pub fn heartbeat(&self) -> Result<(), CtxError> {
-        if self
-            .slot
-            .heartbeat(self.task.token.get(), self.inner.mono())
-        {
+        if self.slot.heartbeat(self.task.token.get(), self.core.mono()) {
             Ok(())
         } else {
             Err(CtxError::Fenced)
@@ -408,7 +406,7 @@ impl<'a> Ctx<'a> {
         let n = n.min(u64::MAX / 2 - 1);
         if self
             .slot
-            .progress(self.task.token.get(), n, self.inner.mono())
+            .progress(self.task.token.get(), n, self.core.mono())
         {
             Ok(())
         } else {
@@ -450,7 +448,7 @@ impl<'a> Ctx<'a> {
                 limit: MAX_CHECKPOINT,
             });
         }
-        self.inner.checkpoint(self.task, self.slot, state)?;
+        self.core.checkpoint(self.task, self.slot, state)?;
         self.resume = Some(state.into());
         Ok(())
     }
@@ -520,7 +518,7 @@ impl<'a> Ctx<'a> {
         }
         // Recorded since the task was dispatched, by a worker it replaced?
         // And does this task still hold its step?
-        match self.inner.subtask_recorded(self.task, name) {
+        match self.core.subtask_recorded(self.task, name) {
             Ok(Some(o)) => {
                 self.done.push((name.into(), Arc::clone(&o)));
                 return Ok(o.to_vec());
@@ -538,7 +536,7 @@ impl<'a> Ctx<'a> {
             }));
         }
         let kept = self
-            .inner
+            .core
             .subtask_done(self.task, name, out)
             .map_err(|e| match e {
                 CtxError::TooLarge { .. } => StepError::permanent(e),

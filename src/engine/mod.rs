@@ -11,6 +11,7 @@
 
 mod ctx;
 mod lease;
+mod link;
 mod monitor;
 mod queue;
 mod quota;
@@ -18,7 +19,6 @@ mod quota;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
@@ -32,7 +32,8 @@ pub use ctx::{
     Check, Ctx, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS, MAX_OUTPUT, MAX_REASON,
     MAX_SUBTASK_BYTES, MAX_SUBTASKS, StepError,
 };
-use ctx::{CondFn, ErrorKind, FollowUp, HandlerFn, Task, panic_message};
+use ctx::{CondFn, ErrorKind, FollowUp, HandlerFn, Task};
+use link::{ToCore, ToPeer};
 use mod_rand::tier1::Xoshiro256;
 pub use monitor::{
     AttemptFailure, ComponentHealth, Health, LedgerInfo, Monitor, MonitorEvent, MonitorSink,
@@ -1655,18 +1656,17 @@ impl<'a> EmitBuilder<'a> {
             .iter()
             .map(|(name, value)| Header { name, value })
             .collect();
-        self.engine.inner.accept(
-            &Accept {
-                topic: self.topic,
-                payload: self.payload,
-                key: self.key,
-                headers,
-                strict: self.strict,
-                capacity: true,
-                cron: None,
-            },
-            None,
-        )
+        // Through the link, as from any peer (D-066).
+        let core: &dyn ToCore = &*self.engine.inner;
+        core.emit(&Accept {
+            topic: self.topic,
+            payload: self.payload,
+            key: self.key,
+            headers,
+            strict: self.strict,
+            capacity: true,
+            cron: None,
+        })
     }
 }
 
@@ -2839,8 +2839,9 @@ impl Inner {
                 });
             }
         }
+        // To the runner, through the link (D-066).
         for t in tasks {
-            self.queue.push(t);
+            self.queue.deliver(t);
         }
         // Armed once the deadline is durable, as a retry is.
         for (ticket, at, step) in timers {
@@ -2864,67 +2865,6 @@ impl Inner {
             .and_then(|r| r.steps.get(usize::from(task.step)))
             .is_some_and(|s| s.state == StepState::Running { token: task.token });
         (holds, sh.live.contains_key(&task.run))
-    }
-
-    /// Runs one task and records its result. A task that no longer holds its
-    /// step is dropped without running its handler; one whose run went to
-    /// the dead-letter queue while it waited records a failure instead.
-    fn execute(&self, task: &Task, slot: &WorkerSlot) {
-        match self.current(task) {
-            (true, true) => {}
-            (true, false) => {
-                self.fail(
-                    task,
-                    slot,
-                    &StepError::permanent(
-                        "not run: the run went to the dead-letter queue while this step waited",
-                    ),
-                );
-                return;
-            }
-            (false, _) => return,
-        }
-        if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
-            let check = ctx::Check::new(task);
-            match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.skip(task);
-                    return;
-                }
-                Err(p) => {
-                    let reason = format!("the step's condition panicked: {}", panic_message(&*p));
-                    self.fail(task, slot, &StepError::retry(reason));
-                    return;
-                }
-            }
-        }
-        let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
-        if at_most_once && !self.mark_effect(task) {
-            return;
-        }
-        let started = Instant::now();
-        let mut ctx = Ctx::new(task, self, slot);
-        let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
-        let outcome = match result {
-            Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
-            Ok(Err(e)) => Err(e),
-            // A handler that panicked may have had its effect.
-            Err(p) if at_most_once => Err(StepError::unknown(format!(
-                "the handler panicked: {}",
-                panic_message(&*p)
-            ))),
-            Err(p) => Err(StepError::retry(panic_message(&*p))),
-        };
-        drop(ctx);
-        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        match outcome {
-            Ok(_) if task.spec.steps[usize::from(task.step)].undoes.is_some() => {
-                self.compensated(task, slot, micros);
-            }
-            Ok((output, emits)) => self.complete(task, slot, output.as_deref(), &emits, micros),
-            Err(e) => self.fail(task, slot, &e),
-        }
     }
 
     /// Records that an at-most-once step's effect is starting, and waits
@@ -3938,7 +3878,7 @@ impl Inner {
             attempt: task.attempt,
             worker: 0,
         });
-        self.execute(task, slot);
+        link::execute(self, task, slot);
         slot.release(task.token.get());
         let _ = slot.pay_done();
     }
