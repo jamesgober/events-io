@@ -344,6 +344,27 @@ pub enum DefineError {
     /// A pipeline file could not be read or is not valid
     /// ([`Engine::load`](crate::Engine::load)).
     File(FileError),
+    /// Over a link (feature `remote`): no reply from the engine within
+    /// the connected engine's `remote_timeout`. Whether the request took
+    /// effect is not known; a resend with the same key is safe.
+    Unavailable {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
+    /// Over a link: the engine refused the request, since the link's key
+    /// may not make it.
+    NotAllowed {
+        /// The engine's reason.
+        reason: String,
+    },
+    /// Over a link: the engine refused the request for a reason this
+    /// version has no variant for (a newer engine).
+    Remote {
+        /// The engine's error code.
+        code: u16,
+        /// The engine's reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for DefineError {
@@ -417,6 +438,15 @@ impl fmt::Display for DefineError {
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
             Self::File(e) => write!(f, "{e}"),
+            Self::Unavailable { after } => write!(
+                f,
+                "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
+            Self::Remote { code, reason } => {
+                write!(f, "refused by the engine (code {code}): {reason}")
+            }
         }
     }
 }
@@ -604,6 +634,27 @@ pub enum EmitError {
     ShuttingDown,
     /// The event could not be recorded.
     Ledger(LedgerError),
+    /// Over a link (feature `remote`): no reply from the engine within
+    /// the connected engine's `remote_timeout`. Whether the request took
+    /// effect is not known; a resend with the same key is safe.
+    Unavailable {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
+    /// Over a link: the engine refused the request, since the link's key
+    /// may not make it.
+    NotAllowed {
+        /// The engine's reason.
+        reason: String,
+    },
+    /// Over a link: the engine refused the request for a reason this
+    /// version has no variant for (a newer engine).
+    Remote {
+        /// The engine's error code.
+        code: u16,
+        /// The engine's reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for EmitError {
@@ -636,6 +687,15 @@ impl fmt::Display for EmitError {
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the event could not be recorded: {e}"),
+            Self::Unavailable { after } => write!(
+                f,
+                "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
+            Self::Remote { code, reason } => {
+                write!(f, "refused by the engine (code {code}): {reason}")
+            }
         }
     }
 }
@@ -746,6 +806,27 @@ pub enum DeadLetterError {
     ShuttingDown,
     /// The operation could not be recorded.
     Ledger(LedgerError),
+    /// Over a link (feature `remote`): no reply from the engine within
+    /// the connected engine's `remote_timeout`. Whether the request took
+    /// effect is not known; a resend with the same key is safe.
+    Unavailable {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
+    /// Over a link: the engine refused the request, since the link's key
+    /// may not make it.
+    NotAllowed {
+        /// The engine's reason.
+        reason: String,
+    },
+    /// Over a link: the engine refused the request for a reason this
+    /// version has no variant for (a newer engine).
+    Remote {
+        /// The engine's error code.
+        code: u16,
+        /// The engine's reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for DeadLetterError {
@@ -760,6 +841,15 @@ impl fmt::Display for DeadLetterError {
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
+            Self::Unavailable { after } => write!(
+                f,
+                "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
+            Self::Remote { code, reason } => {
+                write!(f, "refused by the engine (code {code}): {reason}")
+            }
         }
     }
 }
@@ -800,6 +890,27 @@ pub enum CancelError {
     ShuttingDown,
     /// The cancel could not be recorded.
     Ledger(LedgerError),
+    /// Over a link (feature `remote`): no reply from the engine within
+    /// the connected engine's `remote_timeout`. Whether the request took
+    /// effect is not known; a resend with the same key is safe.
+    Unavailable {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
+    /// Over a link: the engine refused the request, since the link's key
+    /// may not make it.
+    NotAllowed {
+        /// The engine's reason.
+        reason: String,
+    },
+    /// Over a link: the engine refused the request for a reason this
+    /// version has no variant for (a newer engine).
+    Remote {
+        /// The engine's error code.
+        code: u16,
+        /// The engine's reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for CancelError {
@@ -812,6 +923,15 @@ impl fmt::Display for CancelError {
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
             Self::Ledger(e) => write!(f, "the cancel could not be recorded: {e}"),
+            Self::Unavailable { after } => write!(
+                f,
+                "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
+            Self::Remote { code, reason } => {
+                write!(f, "refused by the engine (code {code}): {reason}")
+            }
         }
     }
 }

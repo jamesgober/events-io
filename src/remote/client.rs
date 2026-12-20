@@ -26,6 +26,7 @@ use crypt_io::Zeroizing;
 
 use super::{
     channel::{Dialing, Opener, PSK_LEN, Sealer},
+    errors::WireError,
     host::MAX_REQUESTS,
     wire::{self, MAX_FRAME, Msg},
 };
@@ -126,10 +127,11 @@ pub(crate) enum Reply {
         version: u32,
         new: bool,
     },
-    Error {
-        code: u16,
-        reason: String,
-    },
+    /// A query's answer, encoded as `remote::view` says.
+    Answer(Vec<u8>),
+    /// An operation that was done.
+    Done,
+    Error(WireError),
 }
 
 /// Why a request got no reply.
@@ -660,13 +662,23 @@ impl Shared {
                     new: *new,
                 },
             ),
-            Msg::Error { req, code, reason } => (
+            Msg::Error {
+                req,
+                code,
+                value,
+                subject,
+                reason,
+            } => (
                 *req,
-                Reply::Error {
+                Reply::Error(WireError {
                     code: *code,
+                    value: *value,
+                    subject: (*subject).to_owned(),
                     reason: (*reason).to_owned(),
-                },
+                }),
             ),
+            Msg::Answer { req, body } => (*req, Reply::Answer(body.to_vec())),
+            Msg::Done { req } => (*req, Reply::Done),
             Msg::Pong { .. } => return true,
             _ => return false,
         };

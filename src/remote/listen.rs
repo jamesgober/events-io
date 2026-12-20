@@ -19,7 +19,8 @@ use net_io::{
 
 use super::{
     door::{Door, DoorConfig, LinkRefusal, Report},
-    host::{Host, Job, code, define_error, emit_error, error_reply},
+    errors::{self, WireError},
+    host::{Host, Job, code, error_reply},
     keys::PeerKey,
     line::{Line, Next, Replies, Spawn},
     wire::Msg,
@@ -265,8 +266,7 @@ impl Host for Hosted {
         let Some(inner) = self.inner.upgrade() else {
             error_reply(
                 job.req(),
-                code::SHUTTING_DOWN,
-                "the engine is shutting down",
+                &WireError::new(code::SHUTTING_DOWN, "the engine is shutting down"),
                 out,
             );
             return;
@@ -289,16 +289,17 @@ impl Host for Hosted {
                     }
                     .encode(out);
                 }
-                Err(e) => {
-                    let (c, reason) = emit_error(&e);
-                    error_reply(req, c, &reason, out);
-                }
+                Err(e) => error_reply(req, &errors::of_emit(&e), out),
             },
             Job::Define { req, name, spec } => {
                 let spec = match Spec::decode(&name, &spec) {
                     Ok(s) => s,
                     Err(e) => {
-                        error_reply(req, code::BAD_DEFINITION, &e.describe(), out);
+                        error_reply(
+                            req,
+                            &WireError::new(code::BAD_DEFINITION, e.describe()),
+                            out,
+                        );
                         return;
                     }
                 };
@@ -312,10 +313,7 @@ impl Host for Hosted {
                         }
                         .encode(out);
                     }
-                    Err(e) => {
-                        let (c, reason) = define_error(&e);
-                        error_reply(req, c, &reason, out);
-                    }
+                    Err(e) => error_reply(req, &errors::of_define(&e), out),
                 }
             }
         }

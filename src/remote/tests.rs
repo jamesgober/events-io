@@ -12,6 +12,7 @@ use crypt_io::Zeroizing;
 use super::{
     client::{Client, ClientConfig, Dialer, Reply, Tcp},
     door::DoorConfig,
+    errors::WireError,
     host::{Host, code},
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
@@ -145,11 +146,11 @@ fn test_remote_emit_over_tcp_records_once_and_a_resend_is_a_duplicate() -> R {
     assert_eq!(detail.status, crate::RunStatus::Completed);
     // Errors keep their meaning across the link.
     match c.emit("bad topic!", b"", b"k", &[], false) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::INVALID_TOPIC),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::INVALID_TOPIC),
         other => return Err(format!("{other:?}").into()),
     }
     match c.emit("no.match", b"", b"k2", &[], true) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NO_PIPELINE),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NO_PIPELINE),
         other => return Err(format!("{other:?}").into()),
     }
     assert!(paths(&log).is_empty(), "{:?}", paths(&log));
@@ -248,7 +249,7 @@ fn test_a_request_beyond_the_keys_rights_is_refused_reported_and_the_link_stays(
     let p = Pipeline::new("x").on("x.in").step(Step::new("pack"));
     let bytes = spec(&c, &p)?;
     match c.define("x", &bytes) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NOT_ALLOWED),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NOT_ALLOWED),
         other => return Err(format!("{other:?}").into()),
     }
     let s = signal(&log, "remote.rights.exceeded").ok_or("no rights signal")?;
@@ -277,7 +278,9 @@ fn test_remote_define_off_refuses_a_define_from_a_key_that_may_define() -> R {
     let c = client(sim, "engine", 1, &SECRET)?;
     let bytes = spec(&c, &Pipeline::new("x").on("x.in").step(Step::new("pack")))?;
     match c.define("x", &bytes) {
-        Ok(Reply::Error { code: c, reason }) => {
+        Ok(Reply::Error(WireError {
+            code: c, reason, ..
+        })) => {
             assert_eq!(c, code::NOT_ALLOWED);
             assert!(reason.contains("no definitions from links"), "{reason}");
         }
@@ -285,7 +288,7 @@ fn test_remote_define_off_refuses_a_define_from_a_key_that_may_define() -> R {
     }
     assert!(signal(&log, "remote.rights.exceeded").is_some());
     match c.emit("x.in", b"", b"k", &[], true) {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::NO_PIPELINE),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::NO_PIPELINE),
         other => return Err(format!("{other:?}").into()),
     }
     Ok(())
@@ -304,15 +307,19 @@ fn test_a_define_is_checked_against_the_engines_seams() -> R {
         .step(Step::new("pack").when(crate::Condition::named("vip")));
     let bytes = spec(&c, &p)?;
     match c.define("c", &bytes) {
-        Ok(Reply::Error { code: c, reason }) => {
-            assert_eq!(c, code::DEFINE_REFUSED);
-            assert!(reason.contains("vip"), "{reason}");
+        Ok(Reply::Error(w)) => {
+            assert_eq!(w.code, code::UNKNOWN_CONDITION);
+            // Rebuilt as the error a local engine gives.
+            assert!(matches!(
+                super::errors::define(&w),
+                crate::DefineError::UnknownCondition { name } if name == "vip"
+            ));
         }
         other => return Err(format!("{other:?}").into()),
     }
     // Bytes that are not a definition.
     match c.define("c", b"\x09nonsense") {
-        Ok(Reply::Error { code: c, .. }) => assert_eq!(c, code::BAD_DEFINITION),
+        Ok(Reply::Error(WireError { code: c, .. })) => assert_eq!(c, code::BAD_DEFINITION),
         other => return Err(format!("{other:?}").into()),
     }
     Ok(())

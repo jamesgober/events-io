@@ -35,19 +35,30 @@ pub(crate) fn builtin(name: &str) -> bool {
     matches!(name, DB_WRITE | NOTIFY | EMAIL | HTTP)
 }
 
+/// Every text [`needs`] gives, in a fixed order: a link sends the index,
+/// so a connected process names what the engine lacks whatever its own
+/// features (D-070). Only appended to.
+pub(crate) const NEEDS: [&str; 7] = [
+    "Builder::database",
+    "Builder::notifier or Builder::notify_topic",
+    "Builder::smtp and Builder::wire_key",
+    "feature `email`, then Builder::smtp and Builder::wire_key",
+    "Builder::http, Builder::security_sink and Builder::wire_key",
+    "feature `http`, then Builder::http, Builder::security_sink and Builder::wire_key",
+    "a built-in this version does not have",
+];
+
 /// What the application must configure for the built-in `name`.
 pub(crate) fn needs(name: &str) -> &'static str {
-    match name {
-        DB_WRITE => "Builder::database",
-        NOTIFY => "Builder::notifier or Builder::notify_topic",
-        EMAIL if cfg!(feature = "email") => "Builder::smtp and Builder::wire_key",
-        EMAIL => "feature `email`, then Builder::smtp and Builder::wire_key",
-        HTTP if cfg!(feature = "http") => {
-            "Builder::http, Builder::security_sink and Builder::wire_key"
-        }
-        HTTP => "feature `http`, then Builder::http, Builder::security_sink and Builder::wire_key",
-        _ => "a built-in this version does not have",
-    }
+    NEEDS[match name {
+        DB_WRITE => 0,
+        NOTIFY => 1,
+        EMAIL if cfg!(feature = "email") => 2,
+        EMAIL => 3,
+        HTTP if cfg!(feature = "http") => 4,
+        HTTP => 5,
+        _ => 6,
+    }]
 }
 
 /// A value a built-in step reads as its input (a [`Write`](crate::Write))

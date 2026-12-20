@@ -29,6 +29,7 @@ use crypt_io::Zeroizing;
 use super::{
     channel::{self, Channel, ChannelError},
     door::{LinkRefusal, Offence, Who},
+    errors::WireError,
     host::{Host, Job, MAX_REQUESTS, code, error_reply},
     keys::{PeerKey, allows},
     wire::{self, MAX_FRAME, Msg},
@@ -313,7 +314,11 @@ impl Line {
                 Some(job) => {
                     self.host.report(&refusal);
                     let mut reply = Vec::new();
-                    error_reply(job.req(), code::NOT_ALLOWED, &refusal.reason, &mut reply);
+                    error_reply(
+                        job.req(),
+                        &WireError::new(code::NOT_ALLOWED, refusal.reason.clone()),
+                        &mut reply,
+                    );
                     self.send_encoded(&reply)
                 }
                 None => Some(self.refuse(&refusal, offence)),
@@ -331,8 +336,10 @@ impl Line {
                         let mut reply = Vec::new();
                         error_reply(
                             job.req(),
-                            code::TOO_MANY_REQUESTS,
-                            "the connection has as many requests in flight as it may",
+                            &WireError::new(
+                                code::TOO_MANY_REQUESTS,
+                                "the connection has as many requests in flight as it may",
+                            ),
                             &mut reply,
                         );
                         return self.send_encoded(&reply);

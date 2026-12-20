@@ -49,6 +49,44 @@ pub(crate) const MAX_SPEC: usize = 1024 * 1024;
 /// An X25519 public key.
 pub(crate) const PUBLIC_LEN: usize = 32;
 
+/// The largest answer to a query: a snapshot, a run, a task list or the
+/// dead letters, encoded (D-070).
+pub(crate) const MAX_ANSWER: usize = 16 * 1024 * 1024;
+
+/// The longest subject an `Error` names (a topic, a tenant, a step or a
+/// pipeline).
+pub(crate) const SUBJECT_MAX: usize = 256;
+
+/// The largest monitor event sent to a watcher, encoded.
+pub(crate) const MAX_EVENT: usize = 256 * 1024;
+
+/// What a query asks the engine for (needs `MONITOR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Query<'a> {
+    /// `Monitor::snapshot`.
+    Snapshot,
+    /// `Monitor::run`.
+    Run(RunId),
+    /// `Monitor::tasks`, with the filter's pipeline and age.
+    Tasks {
+        pipeline: Option<&'a str>,
+        older_than_ms: u64,
+    },
+    /// `DeadLetters::list`.
+    DeadLetters,
+}
+
+/// What an operation does to a run (needs `OPERATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operation {
+    /// `Engine::cancel`.
+    Cancel = 1,
+    /// `DeadLetters::replay`.
+    Replay = 2,
+    /// `DeadLetters::discard`.
+    Discard = 3,
+}
+
 /// What the dialling side is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -134,11 +172,50 @@ pub(crate) enum Msg<'a> {
         runs: Vec<RunId>,
         duplicate: bool,
     },
-    /// A request that failed: a stable code and the reason.
+    /// A request that failed: a stable code, what the connected side
+    /// needs to rebuild the typed error (a number, such as a limit, and a
+    /// subject, such as a topic or a step), and the reason as text.
     Error {
         req: u64,
         code: u16,
+        value: u64,
+        subject: &'a str,
         reason: &'a str,
+    },
+    /// A question about the engine's state.
+    Query {
+        req: u64,
+        query: Query<'a>,
+    },
+    /// A query's answer, encoded as `remote::view` says.
+    Answer {
+        req: u64,
+        body: &'a [u8],
+    },
+    /// An operation on a run.
+    Operate {
+        req: u64,
+        op: Operation,
+        run: RunId,
+    },
+    /// An operation that was done.
+    Done {
+        req: u64,
+    },
+    /// Start sending monitor events, each as an `Event` naming this
+    /// request.
+    Watch {
+        req: u64,
+    },
+    /// Stop the watch `req` started.
+    Unwatch {
+        req: u64,
+    },
+    /// A monitor event for the watch `req` started, encoded as
+    /// `remote::view` says.
+    Event {
+        req: u64,
+        body: &'a [u8],
     },
     /// A pipeline definition to define: its name and its resolved, encoded
     /// form.
@@ -308,6 +385,13 @@ const T_NOT_OWNER: u8 = 24;
 const T_BYE: u8 = 25;
 const T_PING: u8 = 26;
 const T_PONG: u8 = 27;
+const T_QUERY: u8 = 28;
+const T_ANSWER: u8 = 29;
+const T_OPERATE: u8 = 30;
+const T_DONE: u8 = 31;
+const T_WATCH: u8 = 32;
+const T_UNWATCH: u8 = 33;
+const T_EVENT: u8 = 34;
 
 // ---------------------------------------------------------------- framing
 
@@ -550,11 +634,77 @@ impl Msg<'_> {
                 }
                 put_bool(out, *duplicate);
             }
-            Self::Error { req, code, reason } => {
+            Self::Error {
+                req,
+                code,
+                value,
+                subject,
+                reason,
+            } => {
                 out.push(T_ERROR);
                 put_u64(out, *req);
                 put_varint(out, u64::from(*code));
+                put_varint(out, *value);
+                put_bytes(
+                    out,
+                    subject.as_bytes(),
+                    SUBJECT_MAX,
+                    "subject over its limit",
+                )?;
                 put_bytes(out, reason.as_bytes(), REASON_MAX, "reason over its limit")?;
+            }
+            Self::Query { req, query } => {
+                out.push(T_QUERY);
+                put_u64(out, *req);
+                match query {
+                    Query::Snapshot => out.push(1),
+                    Query::Run(run) => {
+                        out.push(2);
+                        out.extend_from_slice(&run.to_bytes());
+                    }
+                    Query::Tasks {
+                        pipeline,
+                        older_than_ms,
+                    } => {
+                        out.push(3);
+                        put_opt_bytes(
+                            out,
+                            pipeline.map(str::as_bytes),
+                            NAME_MAX,
+                            "pipeline name over its limit",
+                        )?;
+                        put_varint(out, *older_than_ms);
+                    }
+                    Query::DeadLetters => out.push(4),
+                }
+            }
+            Self::Answer { req, body } => {
+                out.push(T_ANSWER);
+                put_u64(out, *req);
+                put_bytes(out, body, MAX_ANSWER, "answer over its limit")?;
+            }
+            Self::Operate { req, op, run } => {
+                out.push(T_OPERATE);
+                put_u64(out, *req);
+                out.push(*op as u8);
+                out.extend_from_slice(&run.to_bytes());
+            }
+            Self::Done { req } => {
+                out.push(T_DONE);
+                put_u64(out, *req);
+            }
+            Self::Watch { req } => {
+                out.push(T_WATCH);
+                put_u64(out, *req);
+            }
+            Self::Unwatch { req } => {
+                out.push(T_UNWATCH);
+                put_u64(out, *req);
+            }
+            Self::Event { req, body } => {
+                out.push(T_EVENT);
+                put_u64(out, *req);
+                put_bytes(out, body, MAX_EVENT, "event over its limit")?;
             }
             Self::Define { req, name, spec } => {
                 out.push(T_DEFINE);
@@ -906,7 +1056,55 @@ impl<'a> Msg<'a> {
             T_ERROR => Self::Error {
                 req: u64_of(r)?,
                 code: r.u16()?,
+                value: r.varint()?,
+                subject: r.str(SUBJECT_MAX, "subject over its limit")?,
                 reason: r.str(REASON_MAX, "reason over its limit")?,
+            },
+            T_QUERY => {
+                let req = u64_of(r)?;
+                let query = match r.u8()? {
+                    1 => Query::Snapshot,
+                    2 => Query::Run(RunId::from_bytes(r.fixed16()?)),
+                    3 => {
+                        let pipeline = match r.u8()? {
+                            0 => None,
+                            1 => Some(r.str(NAME_MAX, "pipeline name over its limit")?),
+                            _ => return r.err("bad presence flag"),
+                        };
+                        Query::Tasks {
+                            pipeline,
+                            older_than_ms: r.varint()?,
+                        }
+                    }
+                    4 => Query::DeadLetters,
+                    _ => return r.err("unknown query"),
+                };
+                Self::Query { req, query }
+            }
+            T_ANSWER => Self::Answer {
+                req: u64_of(r)?,
+                body: r.bytes(MAX_ANSWER, "answer over its limit")?,
+            },
+            T_OPERATE => {
+                let req = u64_of(r)?;
+                let op = match r.u8()? {
+                    1 => Operation::Cancel,
+                    2 => Operation::Replay,
+                    3 => Operation::Discard,
+                    _ => return r.err("unknown operation"),
+                };
+                Self::Operate {
+                    req,
+                    op,
+                    run: RunId::from_bytes(r.fixed16()?),
+                }
+            }
+            T_DONE => Self::Done { req: u64_of(r)? },
+            T_WATCH => Self::Watch { req: u64_of(r)? },
+            T_UNWATCH => Self::Unwatch { req: u64_of(r)? },
+            T_EVENT => Self::Event {
+                req: u64_of(r)?,
+                body: r.bytes(MAX_EVENT, "event over its limit")?,
             },
             T_DEFINE => Self::Define {
                 req: u64_of(r)?,
@@ -1240,6 +1438,8 @@ mod tests {
             Msg::Error {
                 req: 2,
                 code: 7,
+                value: 5,
+                subject: "acme",
                 reason: "tenant busy",
             },
             Msg::Define {
@@ -1401,6 +1601,58 @@ mod tests {
             },
             Msg::Ping { nonce: 9 },
             Msg::Pong { nonce: u64::MAX },
+            Msg::Query {
+                req: 40,
+                query: Query::Snapshot,
+            },
+            Msg::Query {
+                req: 41,
+                query: Query::Run(RunId::from_bytes([4; 16])),
+            },
+            Msg::Query {
+                req: 42,
+                query: Query::Tasks {
+                    pipeline: Some("orders"),
+                    older_than_ms: 30_000,
+                },
+            },
+            Msg::Query {
+                req: 43,
+                query: Query::Tasks {
+                    pipeline: None,
+                    older_than_ms: 0,
+                },
+            },
+            Msg::Query {
+                req: 44,
+                query: Query::DeadLetters,
+            },
+            Msg::Answer {
+                req: 40,
+                body: b"\x01answer",
+            },
+            Msg::Operate {
+                req: 45,
+                op: Operation::Cancel,
+                run: RunId::from_bytes([5; 16]),
+            },
+            Msg::Operate {
+                req: 46,
+                op: Operation::Replay,
+                run: RunId::from_bytes([6; 16]),
+            },
+            Msg::Operate {
+                req: 47,
+                op: Operation::Discard,
+                run: RunId::from_bytes([7; 16]),
+            },
+            Msg::Done { req: 45 },
+            Msg::Watch { req: 48 },
+            Msg::Unwatch { req: 48 },
+            Msg::Event {
+                req: 48,
+                body: b"\x02event",
+            },
         ]
     }
 
@@ -1424,7 +1676,7 @@ mod tests {
         }
         tags.sort_unstable();
         tags.dedup();
-        assert_eq!(tags, (T_WELCOME..=T_PONG).collect::<Vec<_>>());
+        assert_eq!(tags, (T_WELCOME..=T_EVENT).collect::<Vec<_>>());
         Ok(())
     }
 
