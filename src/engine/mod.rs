@@ -353,6 +353,16 @@ pub struct Builder {
     /// How long generated dedupe keys are kept.
     #[cfg(feature = "remote")]
     resend_window: Duration,
+    /// How long a remote worker has to answer a probe.
+    #[cfg(feature = "remote")]
+    probe_timeout: Duration,
+    /// How long a misbehaving remote worker is given no tasks.
+    #[cfg(feature = "remote")]
+    quarantine_for: Duration,
+    /// The door's budget per source address: connections open at once, and
+    /// new ones per second.
+    #[cfg(feature = "remote")]
+    door_budget: (u32, u32),
     /// Tests: any handler may be named before a link serves it, without
     /// listening.
     #[cfg(all(test, feature = "remote"))]
@@ -424,6 +434,15 @@ impl Default for Builder {
             remote_define: true,
             #[cfg(feature = "remote")]
             resend_window: Duration::from_secs(15 * 60),
+            #[cfg(feature = "remote")]
+            probe_timeout: Duration::from_secs(2),
+            #[cfg(feature = "remote")]
+            quarantine_for: Duration::from_secs(600),
+            #[cfg(feature = "remote")]
+            door_budget: (
+                crate::remote::door::CONNECTIONS,
+                crate::remote::door::PER_SECOND,
+            ),
             #[cfg(all(test, feature = "remote"))]
             serve_any: false,
             #[cfg(feature = "remote")]
@@ -1095,6 +1114,70 @@ impl Builder {
         self
     }
 
+    /// How long a remote worker has to answer a probe (feature `remote`;
+    /// default 2 seconds). When a task's lease lapses (its worker sent
+    /// nothing for the step's heartbeat timeout), the engine asks the
+    /// worker's connection which tasks it runs: a task it runs is judged
+    /// `Frozen`, one it does not `Lost`, and no answer in time `Dead`, which
+    /// also closes the connection. Each verdict sends the step again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().probe_timeout(std::time::Duration::from_secs(5));
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn probe_timeout(mut self, d: Duration) -> Self {
+        self.owned.push("probe_timeout");
+        self.probe_timeout = d.max(Duration::from_millis(1));
+        self
+    }
+
+    /// How long a misbehaving remote worker is given no tasks (feature
+    /// `remote`; default 10 minutes). A worker misbehaves when three of its
+    /// failed attempts were followed by a success on another worker before
+    /// it succeeded itself, as a local worker is retired for (it is
+    /// reported as `MonitorEvent::WorkerRetired` with `Verdict::Misbehaving`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().quarantine_for(std::time::Duration::from_secs(60));
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn quarantine_for(mut self, d: Duration) -> Self {
+        self.owned.push("quarantine_for");
+        self.quarantine_for = d;
+        self
+    }
+
+    /// The door's budget per source address (feature `remote`): at most
+    /// `connections` open at once and `per_second` new ones each second, in
+    /// bursts of up to `connections` (default 256 and 50, so a fleet of 256
+    /// workers on one host reconnects at once). An address prefix (an IPv4
+    /// /24, an IPv6 /48) gets four times the connections and ten times the
+    /// rate. A connection over budget is refused before any byte is read.
+    /// Zero counts as one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// // Up to 1,000 workers behind one address.
+    /// let b = events_io::Engine::builder().door_budget(1_000, 100);
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn door_budget(mut self, connections: u32, per_second: u32) -> Self {
+        self.owned.push("door_budget");
+        self.door_budget = (connections.max(1), per_second.max(1));
+        self
+    }
+
     /// The link settings, checked before the ledger opens.
     #[cfg(feature = "remote")]
     #[allow(clippy::type_complexity)]
@@ -1125,7 +1208,11 @@ impl Builder {
             keys: self.peer_keys.clone(),
             define: self.remote_define,
             heartbeat: crate::remote::listen::HEARTBEAT,
-            door: crate::remote::door::DoorConfig::default(),
+            door: crate::remote::door::DoorConfig {
+                connections: self.door_budget.0,
+                per_second: self.door_budget.1,
+                ..crate::remote::door::DoorConfig::default()
+            },
             jobs: crate::remote::listen::JOBS,
             hello_timeout: crate::remote::listen::HELLO_TIMEOUT,
             resend: self.resend_window,
@@ -2420,7 +2507,10 @@ impl Inner {
             dedupe: Mutex::new(dedupe),
             handlers: Mutex::new(builtins),
             #[cfg(feature = "remote")]
-            serving: serving::Serving::default(),
+            serving: serving::Serving::new(serving::Judging {
+                probe_ms: u64::try_from(b.probe_timeout.as_millis()).unwrap_or(u64::MAX),
+                quarantine_ms: u64::try_from(b.quarantine_for.as_millis()).unwrap_or(u64::MAX),
+            }),
             #[cfg(feature = "remote")]
             served: Arc::new(|_| Err(StepError::permanent("this step is served on a link"))),
             #[cfg(feature = "remote")]
@@ -4071,6 +4161,10 @@ impl Inner {
         };
         self.ledger.wait(ticket).map_err(CancelError::Ledger)?;
         if finished {
+            // A run that compensates lets its running steps finish; one
+            // that ended tells its remote workers to stop.
+            #[cfg(feature = "remote")]
+            self.remote_cancelled(run);
             self.publish(|| MonitorEvent::RunFinished {
                 run,
                 pipeline: pipeline.clone(),

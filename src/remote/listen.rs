@@ -288,12 +288,25 @@ impl Host for Hosted {
         Some((id, Box::new(guard)))
     }
 
-    fn heartbeat(&self, from: u64, task: &TaskRef, key: &PeerKey, peer: Option<SocketAddr>) {
+    fn heartbeat(
+        &self,
+        from: u64,
+        task: &TaskRef,
+        progress: Option<u64>,
+        key: &PeerKey,
+        peer: Option<SocketAddr>,
+    ) {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        if inner.link_heartbeat(from, task).is_some() {
+        if inner.link_heartbeat(from, task, progress).is_some() {
             self.forged(&inner, key, peer, task);
+        }
+    }
+
+    fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.link_probed(from, nonce, tokens);
         }
     }
 

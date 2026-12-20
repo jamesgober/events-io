@@ -1495,6 +1495,8 @@ mod far {
             }
         }
         fn pong(&self, _: u64) {}
+        fn probe(&self, _: u64) {}
+        fn cancel(&self, _: &TaskRef) {}
     }
 
     /// What the worker was pushed: this engine's tasks, and those from

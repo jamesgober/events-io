@@ -341,6 +341,22 @@ impl Inner {
         });
     }
 
+    /// A remote worker (a serving connection, by its worker id) was judged
+    /// `verdict` and given no more tasks: reported as a local worker's
+    /// retirement is.
+    #[cfg(feature = "remote")]
+    pub(crate) fn remote_retired(&self, worker: u32, verdict: Verdict) {
+        push_recent(
+            &self.mon.retired,
+            RetiredWorker {
+                worker,
+                verdict,
+                at_ms: now_ms(),
+            },
+        );
+        self.publish(|| MonitorEvent::WorkerRetired { worker, verdict });
+    }
+
     /// A step completed on `worker` after failing on `failed_on`: those
     /// workers become more suspect, and `worker` is cleared.
     pub(crate) fn note_success(&self, worker: &WorkerSlot, failed_on: &[u32]) {
@@ -355,6 +371,11 @@ impl Inner {
                 continue;
             }
             seen.push(*w);
+            #[cfg(feature = "remote")]
+            if *w & super::serving::REMOTE_WORKER != 0 {
+                self.remote_mark(*w);
+                continue;
+            }
             let slot = lock(&self.mon.workers).iter().find(|s| s.id == *w).cloned();
             if let Some(s) = slot {
                 let n = s.suspect.fetch_add(1, Ordering::AcqRel) + 1;
@@ -448,6 +469,11 @@ impl Inner {
                 panic!("events-io test: the monitor failed");
             }
             let mut next = self.scan(now);
+            // Tasks out on links are judged from their leases (D-073).
+            #[cfg(feature = "remote")]
+            if let Some(d) = self.remote_sweep(now) {
+                next = Some(next.map_or(d, |n| n.min(d)));
+            }
             if next_health == 0 {
                 // Woken after sleeping idle: something was taken or ended.
                 // Look, and keep looking while work is in flight.
@@ -537,7 +563,7 @@ impl Inner {
         // queued while they wait for a connection with room (D-072).
         #[cfg(feature = "remote")]
         {
-            let (on_links, waiting) = self.remote_health(now);
+            let (on_links, waiting) = self.remote_health();
             held.extend(on_links);
             queued.extend(waiting);
         }

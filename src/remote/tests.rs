@@ -794,10 +794,14 @@ impl Host for LateWatch {
         &self,
         from: u64,
         task: &super::wire::TaskRef,
+        progress: Option<u64>,
         key: &PeerKey,
         peer: Option<std::net::SocketAddr>,
     ) {
-        self.host.heartbeat(from, task, key, peer);
+        self.host.heartbeat(from, task, progress, key, peer);
+    }
+    fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
+        self.host.probed(from, nonce, tokens);
     }
 }
 
@@ -1016,6 +1020,7 @@ fn test_repeated_failed_handshakes_ban_the_source_at_the_door() -> R {
     cfg.door = DoorConfig {
         strikes: 2,
         window: Duration::from_secs(60),
+        ..DoorConfig::default()
     };
     let mut l = listening(&engine, &cfg, &log)?;
     let addr = l.addrs()[0].to_string();

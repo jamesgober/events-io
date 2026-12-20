@@ -91,6 +91,52 @@ struct Running {
     beat_sent: u64,
 }
 
+/// The most cancelled tokens kept for tasks that had not started.
+const CANCELLED_MAX: usize = 1024;
+
+/// The tasks running here, and the tokens cancelled before their task
+/// started. Kept under one lock, so a cancel that races a task's start is
+/// never lost: either the task starts first and the cancel fences it, or
+/// the cancel comes first and the task never starts.
+struct Held<R> {
+    running: HashMap<u64, R>,
+    cancelled: VecDeque<u64>,
+}
+
+impl<R> Held<R> {
+    fn new() -> Self {
+        Self {
+            running: HashMap::new(),
+            cancelled: VecDeque::new(),
+        }
+    }
+
+    /// Starts the task `token`; `false` (and the token forgotten) when it
+    /// was cancelled first.
+    fn start(&mut self, token: u64, r: R) -> bool {
+        if let Some(i) = self.cancelled.iter().position(|t| *t == token) {
+            self.cancelled.remove(i);
+            return false;
+        }
+        self.running.insert(token, r);
+        true
+    }
+
+    /// Cancels the task `token`: its entry if it runs; otherwise the token is
+    /// kept (the most recent [`CANCELLED_MAX`]), in case its task is still
+    /// queued. Tokens are never reused, so one kept for a task that already
+    /// ended stops nothing.
+    fn cancel(&mut self, token: u64) -> Option<&R> {
+        if !self.running.contains_key(&token) {
+            if self.cancelled.len() >= CANCELLED_MAX {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back(token);
+        }
+        self.running.get(&token)
+    }
+}
+
 /// The pings in flight, and the tasks whose heartbeats each one covers.
 struct Ping {
     nonce: u64,
@@ -111,7 +157,7 @@ pub(crate) struct Worker {
     /// The definitions the engine sent, by pipeline and version.
     specs: Mutex<Specs>,
     queue: Queue<Pushed>,
-    running: Mutex<HashMap<u64, Running>>,
+    running: Mutex<Held<Running>>,
     pings: Mutex<VecDeque<Ping>>,
     next_ping: AtomicU64,
     timer: Mutex<Timer>,
@@ -136,6 +182,18 @@ impl Served for ToWorker {
             w.pong(nonce);
         }
     }
+
+    fn probe(&self, nonce: u64) {
+        if let Some(w) = self.0.upgrade() {
+            w.probe(nonce);
+        }
+    }
+
+    fn cancel(&self, task: &TaskRef) {
+        if let Some(w) = self.0.upgrade() {
+            w.cancel(task);
+        }
+    }
 }
 
 impl Worker {
@@ -146,7 +204,7 @@ impl Worker {
             handlers: Mutex::new(HashMap::new()),
             specs: Mutex::new(HashMap::new()),
             queue: Queue::new(),
-            running: Mutex::new(HashMap::new()),
+            running: Mutex::new(Held::new()),
             pings: Mutex::new(VecDeque::new()),
             next_ping: AtomicU64::new(0),
             timer: Mutex::new(Timer { stopped: false }),
@@ -327,8 +385,10 @@ impl Worker {
         };
         let token = p.task.token.get();
         let now = self.mono();
+        // The slot holds the token before the task counts as running, so a
+        // cancel that finds it running can fence it.
         slot.take_bare(token, now, task.resume.as_ref().map_or(0, |(s, _)| *s));
-        lock(&self.running).insert(
+        let started = lock(&self.running).start(
             token,
             Running {
                 task: p.task,
@@ -338,9 +398,14 @@ impl Worker {
                 beat_sent: now,
             },
         );
+        if !started {
+            // The engine took it away before it started: nothing to say.
+            slot.release(token);
+            return;
+        }
         self.tick.notify_all();
         execute(&link, &task, slot);
-        lock(&self.running).remove(&token);
+        lock(&self.running).running.remove(&token);
         slot.release(token);
     }
 
@@ -355,8 +420,8 @@ impl Worker {
                 let mut beats = Vec::new();
                 let mut round = ROUND_MAX;
                 {
-                    let mut running = lock(&self.running);
-                    for (token, r) in running.iter_mut() {
+                    let mut held = lock(&self.running);
+                    for (token, r) in held.running.iter_mut() {
                         let (beat, progress, _) = r.slot.beats();
                         if now.saturating_sub(r.renewed) > r.lease_ms {
                             // The engine has not heard from the task for a
@@ -421,11 +486,37 @@ impl Worker {
         self.renew(&ping.tokens, ping.at);
     }
 
+    /// The engine asks which tasks run here: answered at once, from the
+    /// thread that reads the link, so a worker whose handlers are all stuck
+    /// still answers (and its stuck tasks are judged frozen, not dead).
+    fn probe(&self, nonce: u64) {
+        let tokens: Vec<crate::Token> = lock(&self.running)
+            .running
+            .iter()
+            .filter(|(t, r)| r.slot.holds(**t))
+            .map(|(_, r)| r.task.token)
+            .collect();
+        let _ = self.client.send_now(&Msg::ProbeReply { nonce, tokens });
+    }
+
+    /// The engine took the task away (fenced it, or its run ended): a
+    /// running task is fenced here, so `Ctx::is_fenced` turns true and its
+    /// result is dropped; a queued one never starts.
+    fn cancel(&self, task: &TaskRef) {
+        let token = task.token.get();
+        let mut held = lock(&self.running);
+        if let Some(r) = held.cancel(token)
+            && r.task.secret == task.secret
+        {
+            r.slot.fence(token);
+        }
+    }
+
     /// The engine heard from these tasks at `at` (or later).
     fn renew(&self, tokens: &[u64], at: u64) {
-        let mut running = lock(&self.running);
+        let mut held = lock(&self.running);
         for t in tokens {
-            if let Some(r) = running.get_mut(t) {
+            if let Some(r) = held.running.get_mut(t) {
                 r.renewed = r.renewed.max(at);
             }
         }
@@ -441,7 +532,7 @@ impl Worker {
         let _ = self.queue.wait_empty(deadline);
         lock(&self.timer).stopped = true;
         self.tick.notify_all();
-        let busy = lock(&self.running).len();
+        let busy = lock(&self.running).running.len();
         let threads = std::mem::take(&mut *lock(&self.threads));
         for t in threads {
             // A thread still in a handler past the deadline is left to end
@@ -712,5 +803,61 @@ impl ToCore for OnLink<'_> {
 
     fn mono(&self) -> u64 {
         self.worker.mono()
+    }
+}
+
+#[cfg(all(test, not(events_io_loom)))]
+mod held_tests {
+    use super::Held;
+
+    #[test]
+    fn test_a_task_cancelled_before_it_starts_never_starts() {
+        let mut h: Held<()> = Held::new();
+        assert!(h.cancel(7).is_none());
+        assert!(!h.start(7, ()));
+        // Forgotten once refused: the token is never reused anyway.
+        assert!(h.cancelled.is_empty());
+        assert!(h.start(8, ()));
+        assert!(h.cancel(8).is_some(), "a running task is found");
+    }
+
+    #[test]
+    fn test_the_cancelled_tokens_kept_are_bounded() {
+        let mut h: Held<()> = Held::new();
+        for t in 0..(super::CANCELLED_MAX as u64 + 10) {
+            let _ = h.cancel(t);
+        }
+        assert_eq!(h.cancelled.len(), super::CANCELLED_MAX);
+        assert!(h.start(0, ()), "the oldest was let go");
+    }
+}
+
+#[cfg(all(test, events_io_loom))]
+mod loom_tests {
+    use loom::sync::{Arc, Mutex};
+
+    use super::Held;
+
+    /// A cancel that races a task's start is never lost: the task either
+    /// never starts, or the cancel finds it running.
+    #[test]
+    fn loom_a_cancel_that_races_a_start_is_never_lost() {
+        loom::model(|| {
+            let held = Arc::new(Mutex::new(Held::<()>::new()));
+            let h = Arc::clone(&held);
+            let canceller = loom::thread::spawn(move || {
+                h.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cancel(1)
+                    .is_some()
+            });
+            let started = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .start(1, ());
+            let found = canceller.join().unwrap_or(false);
+            assert!(!started || found, "a started task missed its cancel");
+            assert!(!(found && !started));
+        });
     }
 }

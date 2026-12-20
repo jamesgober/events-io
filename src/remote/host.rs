@@ -268,8 +268,20 @@ pub(crate) trait Host: Send + Sync + 'static {
         sink: Arc<dyn TaskSink>,
     ) -> Option<(u64, Box<dyn Send>)>;
 
-    /// A heartbeat for `task` from the serving connection `from`.
-    fn heartbeat(&self, from: u64, task: &TaskRef, key: &PeerKey, peer: Option<SocketAddr>);
+    /// A heartbeat for `task` from the serving connection `from`, with the
+    /// progress it reports.
+    fn heartbeat(
+        &self,
+        from: u64,
+        task: &TaskRef,
+        progress: Option<u64>,
+        key: &PeerKey,
+        peer: Option<SocketAddr>,
+    );
+
+    /// The answer to the probe `nonce` from the serving connection `from`:
+    /// the tasks its worker runs.
+    fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]);
 }
 
 /// Encodes an error reply. A subject or reason past the wire's limits is

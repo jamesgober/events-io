@@ -63,6 +63,8 @@ pub(crate) struct Replies {
     tasks: Mutex<VecDeque<Vec<u8>>>,
     /// The connection ended: tasks are no longer taken.
     closed: AtomicBool,
+    /// The engine ends the connection: its worker was judged dead.
+    ended: AtomicBool,
     woken: AtomicBool,
     wake: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -88,6 +90,7 @@ impl Replies {
             events: Mutex::new(Events::default()),
             tasks: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             woken: AtomicBool::new(false),
             wake,
         }
@@ -146,6 +149,21 @@ impl Replies {
         self.closed.store(true, Ordering::Release);
     }
 
+    /// Ends the connection from the engine's side: tasks are refused from
+    /// now on, and the connection closes at its next wake.
+    pub(crate) fn end(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ended.store(true, Ordering::Release);
+        if !self.woken.swap(true, Ordering::AcqRel) && !(self.wake)() {
+            self.woken.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the engine ended the connection.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
     /// Takes every queued task into `out`. Call after [`Replies::take`].
     pub(crate) fn take_tasks(&self, out: &mut Vec<Vec<u8>>) {
         out.extend(
@@ -188,6 +206,10 @@ struct LinkTasks(Arc<Replies>);
 impl TaskSink for LinkTasks {
     fn push(&self, frame: Vec<u8>) -> bool {
         self.0.task(frame)
+    }
+
+    fn close(&self) {
+        self.0.end();
     }
 }
 
@@ -455,9 +477,16 @@ impl Line {
                 self.serve(&key, capacity, &handlers);
                 None
             }
-            Msg::Heartbeat { task, .. } => {
+            Msg::Heartbeat { task, progress } => {
                 let from = self.serving.as_ref().map_or(0, |(id, _)| *id);
-                self.host.heartbeat(from, &task, &key, self.peer);
+                self.host.heartbeat(from, &task, progress, &key, self.peer);
+                None
+            }
+            // A connection that does not serve was sent no probe.
+            Msg::ProbeReply { nonce, tokens } => {
+                if let Some((id, _)) = &self.serving {
+                    self.host.probed(*id, nonce, &tokens);
+                }
                 None
             }
             other => match Job::of(&other) {
@@ -578,6 +607,15 @@ impl Line {
     /// Seals the replies the pool finished and the watch's events. Called
     /// on a wake.
     pub(crate) fn wake(&mut self) -> Next {
+        if self.replies.ended() && !matches!(self.state, State::Done) {
+            self.serving = None;
+            let bye = Msg::Bye {
+                reason: "no answer to a probe: the worker was judged dead",
+            };
+            let _ = self.send(&bye);
+            self.state = State::Done;
+            return Next::Close;
+        }
         let req = self.watch.as_ref().map(|(req, _)| *req);
         let next = self.flush(req).unwrap_or(Next::Go);
         if matches!(self.state, State::Done) && next == Next::Go {
@@ -655,6 +693,8 @@ mod tests {
         /// The serving connection's task sink, and the heartbeats it sent.
         tasks: Mutex<Option<Arc<dyn TaskSink>>>,
         beats: Mutex<Vec<(u64, u64)>>,
+        /// The probe answers it got: connection, nonce, tokens.
+        probes: Mutex<Vec<(u64, u64, Vec<u64>)>>,
     }
 
     impl TestHost {
@@ -728,11 +768,24 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
             Some((7, Box::new(())))
         }
-        fn heartbeat(&self, from: u64, task: &TaskRef, _key: &PeerKey, _peer: Option<SocketAddr>) {
+        fn heartbeat(
+            &self,
+            from: u64,
+            task: &TaskRef,
+            _progress: Option<u64>,
+            _key: &PeerKey,
+            _peer: Option<SocketAddr>,
+        ) {
             self.beats
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((from, task.token.get()));
+        }
+        fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
+            self.probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((from, nonce, tokens.iter().map(|t| t.get()).collect()));
         }
     }
 
@@ -763,6 +816,7 @@ mod tests {
             sink: Arc::new(Mutex::new(None)),
             tasks: Mutex::new(None),
             beats: Mutex::new(Vec::new()),
+            probes: Mutex::new(Vec::new()),
         });
         let replies = Arc::new(Replies::new(Box::new(|| true)));
         let jobs = Arc::new(Jobs {

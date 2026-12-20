@@ -173,6 +173,10 @@ pub(crate) trait Served: Send + Sync {
     /// The answer to a worker ping: every message sent before it reached
     /// the engine.
     fn pong(&self, nonce: u64);
+    /// The engine asks which tasks the worker runs (`Msg::Probe`).
+    fn probe(&self, nonce: u64);
+    /// The engine took a task away, or its run ended (`Msg::Cancel`).
+    fn cancel(&self, task: &crate::remote::wire::TaskRef);
 }
 
 /// What the client serves: sent on every new connection.
@@ -1018,6 +1022,21 @@ impl Shared {
                     return false;
                 };
                 to.task(msg);
+                return true;
+            }
+            // Asked of a worker; a client that does not serve ignores them.
+            Msg::Probe { .. } | Msg::Cancel { .. } => {
+                let to = lock(&self.state)
+                    .serving
+                    .as_ref()
+                    .map(|s| Arc::clone(&s.to));
+                if let Some(to) = to {
+                    match msg {
+                        Msg::Probe { nonce } => to.probe(*nonce),
+                        Msg::Cancel { task } => to.cancel(task),
+                        _ => {}
+                    }
+                }
                 return true;
             }
             Msg::Pong { nonce } if nonce & WORKER_PING != 0 => {
