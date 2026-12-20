@@ -1,6 +1,6 @@
 # events-io 0.6.0 plan: remote mode
 
-A design note, for approval before any code. Sources: `ROADMAP.md` v0.6.0; `PLAN.md` 6.8, 6.9, 6.11, 6.12, 4.3, T-4 to T-8, D-009, D-016, D-037, O-3; WASP W-36. Decisions taken here go into `PLAN.md` section 18 as D-066 onward when the code that needs them lands. Departures from `PLAN.md` 6.11 and `docs/API.md` are marked **(changes the plan)**.
+A design note. **Approved on 2026-12-20**, with the conditions recorded in section 10; build in the order of section 8. Sources: `ROADMAP.md` v0.6.0; `PLAN.md` 6.8, 6.9, 6.11, 6.12, 4.3, T-4 to T-8, D-009, D-016, D-037, O-3; WASP W-36. Decisions taken here go into `PLAN.md` section 18 as D-066 onward when the code that needs them lands. Departures from `PLAN.md` 6.11 and `docs/API.md` are marked **(changes the plan)**.
 
 ## 1. What an application sees
 
@@ -69,8 +69,9 @@ How it is driven:
 
 - **Keys:** each peer key has a key id, a 32-byte secret (crypt-io's minimum), a name for the audit trail, and rights. The engine accepts several ids at once, so keys rotate without downtime. Held in crypt-io's wiping types. An application that keeps keys in `key-vault` passes them in; events-io does not depend on it (it brings third-party crates outside crypt-io).
 - **Handshake:** `Hello { version, key_id, x25519_public }` is the only frame decoded before authentication, with a handshake timeout. The context bound into the keys is `EIO/1`, the key id and the role. There is no separate confirmation message: the first sealed frame (`Welcome`) failing to open is a failed handshake, as crypt-io's KEX notes describe.
-- **Frames:** sealed with AES-256-GCM-SIV (crypt-io, the feature `seal` already uses), one key per direction, the nonce a per-direction counter, the frame header as associated data. The receiver requires the counter to be exactly one more than the last, so frames cannot be replayed, reordered, dropped silently or moved between connections (T-7). A connection rekeys by reconnecting before 2^32 frames or 24 hours. crypt-io's ChaCha20-Poly1305 takes no caller nonce, so it would need a random nonce and 12 more bytes per frame; benchmark R-6 measures both and the choice is recorded.
+- **Frames:** sealed with AES-256-GCM-SIV (crypt-io, the feature `seal` already uses), one key per direction, the nonce a per-direction counter, the frame header as associated data. The receiver requires the counter to be exactly one more than the last, so frames cannot be replayed, reordered, dropped silently or moved between connections (T-7). Frame keys come only from the handshake: each connection has its own, and they are never reused across connections or written anywhere. A connection rekeys by reconnecting after 2^32 frames or 24 hours, whichever comes first: the counter is 64 bits, so that is 2^32 times short of its limit, and well inside AES-GCM-SIV's bounds for one key. crypt-io's ChaCha20-Poly1305 takes no caller nonce, so it would need a random nonce and 12 more bytes per frame; benchmark R-6 measures both and the choice is recorded.
 - **Rights:** `EMIT`, `DEFINE`, `SERVE` (optionally limited to named handlers), `MONITOR`, `OPERATE` (dead letters, cancel). Checked on the engine for every frame; a frame beyond the key's rights is refused and reported.
+- **Remote define:** any key with `DEFINE` may define and redefine pipelines. Every define and redefine from a link is an audit record and a security signal (`remote.define`), both naming the key id and its name. The host can turn remote define off (`Builder::remote_define(false)`, or `remote_define = false` in the deployment file); a define from a link is then refused and reported.
 - **Workers are not trusted with tasks they were not given (T-5):** every `Task` carries the token and a 64-bit random lease secret; `Complete`, `Fail`, `Checkpoint` and `Heartbeat` must present both, compared in constant time (crypt-io's tag compare).
 - **The door:** net-io's `Gate` admits or refuses a connection before any byte is read, and its `Limits` bound connections per source, handshake time and minimum rate (slowloris, T-6). `bouncer-io` 0.12 (published, feature `net-io`) implements that `Gate` with strikes and bans: a failed handshake, a malformed frame or a slow peer is a strike, and repeated strikes ban the source. This adds `bouncer-io`, `better-bucket`, `clock-lib` and `rate-net` (all first-party and published) to the dependency allowlist under feature `remote`; their trees are checked by the allowlist script before the item merges.
 
@@ -133,7 +134,13 @@ The rule from 0.1.0 stands: the engine's ledger is the only durable state, and n
 
 ### 5.3 The engine itself
 
-- **Standby engine:** a second engine on the same ledger directory (shared storage) waits on the ledger lock. When it takes the lock it writes a new epoch, which fences every token of the old engine, and opens its listener. Clients and workers rotate through their address list; a reply of `NotOwner { hint }` sends them to the right address. The frame is reserved now so a later cluster with a leader needs no protocol change.
+- **Standby engine (conditional).** A lock on shared storage is not fencing by itself: NFS and SMB locks can be lost silently, and an old engine that was paused (a long stall, a frozen VM) can wake and write after the standby took over. So item 7 is built only once this section says how an old engine is stopped from writing and acknowledging, and a crash-suite test freezes the old engine across a takeover and passes. If that cannot be made sound on shared storage, 0.6.0 ships without the standby, failover is left to cluster mode on raft-io, and `NotOwner` stays reserved either way. Clients and workers keep their address list in both cases.
+- **The candidate, to be proven before item 7:**
+  - Each epoch writes only to segment files of its own; no file is ever written by two engines. An old engine that wakes can only append to its own old files.
+  - Taking over: the standby makes a new owner record durable (the epoch, in a small file it alone writes), then measures how long the old engine's last segment is, and records that length in its first entry. Every replay reads the old epoch's files only up to that recorded length, so anything an old engine appends later is never read.
+  - Acknowledging: after a group commit is durable and before anything it holds is acknowledged, the committer reads the owner record. A newer epoch means it fails closed: nothing is acknowledged and the engine stops.
+  - Why that is enough: the old engine acknowledges a record only if it read the owner record after the record was durable and found itself still the owner. The standby measures the old files only after its owner record is durable. So any record that was acknowledged was durable before the takeover, and lies inside the measured length. A record durable after the takeover is never acknowledged, and a client's resend with the same key records it again under the new engine.
+  - What it needs: the owner record must be visible to another host once it is durable (NFS close-to-open consistency gives this to a reader that opens the file afresh; SMB is to be checked), and the ledger must keep segments per epoch, which may need a wal-db change (to be raised as a gap). It costs one small read per group commit, measured before item 7.
 - **The ledger's durability and dedupe** do not change: the group commit, strict open, epochs and compaction are the 0.5.0 ones. Remote mode is a new way in, not a new store.
 
 ## 6. The dist suite
@@ -211,11 +218,13 @@ One PR per item, merged when green, as in 0.5.0; 0.6.0 ships at the last.
 - **D-h** `Complete` is answered `Recorded`, `Already` or `Refused`, so a worker can resend after an engine crash without guessing.
 - **D-i** No dist-suite dependency in 0.6.0; three crate-private seams (ownership, record-level ledger, presence); O-3 corrected.
 
-## 10. For approval
+## 10. Approval (2026-12-20)
 
-1. The API in section 1: `connect` in place of `dir`, `worker::connect` dropped.
-2. The 3% budget for the in-process link, and that item 1 does not merge if it misses.
-3. Adding bouncer-io (with better-bucket, clock-lib and rate-net) under feature `remote`.
-4. AES-256-GCM-SIV with counter nonces as the frame cipher, pending R-6.
-5. A generator id for events-io's security signals: no registry exists yet (bouncer-io uses 2, auth-gate 20). Proposed: ask for one when `sec-signals` is designed, and use the path strings (`remote.handshake.failed`) until then.
-6. Who may define pipelines: any key with `DEFINE`, or the engine host only. Proposed: any key with `DEFINE`, so a service ships its pipelines with its handlers.
+1. `connect` in place of `dir`, `worker::connect` dropped: approved.
+2. The 3% budget, with no merge on a miss: approved; measured alternately and pinned, as for 0.5.0.
+3. bouncer-io, better-bucket, clock-lib and rate-net under feature `remote`: approved.
+4. AES-256-GCM-SIV with per-direction counter nonces: approved, with R-6 deciding it against ChaCha20-Poly1305. Keys only from the handshake, never reused across connections, rekeyed far short of the counter's limit (section 4).
+5. Path strings for signal ids until `sec-signals` assigns a generator id: approved.
+6. Any key with `DEFINE` may define pipelines: approved, provided every define and redefine is an audit record and a security signal naming the key, and the host can turn remote define off (section 4).
+7. The standby engine (item 7) is conditional on a written and tested fencing design (section 5.3); otherwise it is left to cluster mode, with `NotOwner` reserved.
+8. The duplicate a client crash can cause with a generated key is accepted as documented.
