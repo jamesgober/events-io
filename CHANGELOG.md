@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

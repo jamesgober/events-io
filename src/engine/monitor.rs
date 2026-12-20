@@ -292,7 +292,7 @@ impl Inner {
                     continue;
                 }
             }
-            self.execute(&task, slot);
+            super::link::execute(&*self, &task, slot);
             slot.release(token);
             if slot.pay_done() {
                 self.queue.done();

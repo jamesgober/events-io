@@ -37,8 +37,8 @@ W-36: single-node and cluster are the same code; single-node runs as a cluster o
 
 events-io meets it like this:
 
-- **One message set.** Everything that crosses between the engine core and the outside is one enum, `Msg`: `Emit`, `Emitted`, `Define`, `Serve`, `Task`, `Heartbeat`, `EffectStarted`, `Checkpoint`, `Subtask`, `Complete`, `Fail`, `Ack`, `Probe`, `ProbeReply`, `Cancel`, `Query`, `Reply`, `NotOwner`, `Bye`.
-- **One seam, two links.** A `Link` carries `Msg` values between the core and a peer. The in-process link passes them by value, with no encoding, no copy of payloads (they are `Arc`), and no thread hop that the local path does not already have. The network link encodes them as `EIO/1` frames over net-io.
+- **One message set.** Everything that crosses between the engine core and the outside is one set of messages: emit, define, serve, task, heartbeat, effect started, checkpoint, sub-task, complete, compensated, fail, skip, ack, probe, cancel, query, `NotOwner`, bye. Built (item 1, D-066) as typed methods on a `ToCore` trait, one per request and its reply, and a `ToPeer` trait that hands out tasks, rather than one enum with a reply enum, so no reply can be of the wrong kind.
+- **One seam, two links.** The in-process link is the core itself: every message is a function call, with no encoding, no copy of payloads (they are `Arc`), and no thread hop that the local path does not already have. The network link encodes each message as an `EIO/1` frame over net-io.
 - **The local runner is a peer on the in-process link.** Its workers receive `Task`, send `Heartbeat`, `Checkpoint`, `Complete`, and wait for `Ack`, through the same dispatch, lease, fencing and completion code a remote worker uses. Local emits go through the same `Emit` path. So every single-node test, the crash suite and the model test exercise the remote code path, as W-36 asks.
 - **Nothing starts unless configured.** With no `listen`, no listener, no accept thread, no handshake code runs. With no `connect`, no client thread runs.
 - **Data formats are the same** in both modes: the ledger is the engine's, whichever process emitted or ran the step. Going from one process to several needs no conversion.
@@ -58,7 +58,7 @@ All published, all first-party, all already in events-io's dependency tree or on
 
 How it is driven:
 
-- **Engine side:** a net-io `Server`. Each connection has a `Session` that owns a bounded queue of outgoing `Msg`. The dispatcher pushes a task onto the queue and posts a wake through the `Completer` (net-io may merge wakes, so the queue, not the wake, is the source of truth). A full queue is back-pressure: the task stays ready in its shard, as it does when the local runner is full (6.8). `Step::Park` keeps an idle worker link open without reads timing it out.
+- **Engine side:** a net-io `Server`. Each connection has a `Session` that owns a bounded queue of outgoing messages. The dispatcher pushes a task onto the queue and posts a wake through the `Completer` (net-io may merge wakes, so the queue, not the wake, is the source of truth). A full queue is back-pressure: the task stays ready in its shard, as it does when the local runner is full (6.8). `Step::Park` keeps an idle worker link open without reads timing it out.
 - **Client side:** `TcpConnection::connect_retry` with backoff over the address list. net-io client connections cannot be split for duplex use, so one thread per connection interleaves reads (short read timeout) with heartbeats and outgoing frames.
 - **Timeouts:** net-io's blocking idle timeout defaults to 5 s; events-io sets it above three heartbeat intervals and sends a heartbeat or a frame at least every interval (default 1 s), so a quiet link is never cut by the transport.
 - **Gaps owned by events-io:** framing and the message schema, the per-connection queue, reconnect and lease recovery above net-io's socket reconnect.
@@ -162,7 +162,7 @@ They stay crate-private until a second implementation exists (as the `Runner` se
 
 ## 7. Tests
 
-- **A simulated network.** A test link (the `Link` seam again) that runs the network link's code over memory, with a fault script: drop a frame, cut the connection after a given frame, delay, duplicate a reconnect, split one way or both ways. Deterministic, seeded, and fast enough for the crash suite.
+- **A simulated network.** A test transport under the network link that runs the network link's code over memory, with a fault script: drop a frame, cut the connection after a given frame, delay, duplicate a reconnect, split one way or both ways. Deterministic, seeded, and fast enough for the crash suite.
 - **Crash suite in remote mode** (outage kit): the engine on the simulated disk, an emitter and two workers on the simulated network. The engine crashes at every crash point, and the network is cut at every frame boundary of every exchange in section 5. Checks, in every state: every acknowledged emit is recorded exactly once per key; every step's completion is recorded once; no acknowledged completion, checkpoint or sub-task is lost; at-most-once steps never run twice; C-2 holds against a key-honouring target; a split never lets a fenced worker's result in.
 - **Process suites** (the ROADMAP exit): real worker processes killed, frozen (suspended) and partitioned (through a proxy that drops traffic), and a standby engine taking over from a killed one. On Windows locally and on Linux in CI, at one node and at engine plus two workers.
 - **Model test:** new operations (connect, disconnect, split, heal, resend) on the client side; the live state must still equal a replay after every operation.
@@ -197,7 +197,7 @@ They stay crate-private until a second implementation exists (as the `Runner` se
 
 One PR per item, merged when green, as in 0.5.0; 0.6.0 ships at the last.
 
-1. The `Msg` set, the `Link` seam and the in-process link; the local runner and local emits through it. The 3% gate (R-1).
+1. The message set (`ToCore`, `ToPeer`) and the in-process link; the local runner and local emits through it. The 3% gate (R-1).
 2. The `EIO/1` codec, `wire_decode` and `hello` fuzz targets.
 3. The handshake, sealed frames, rights, the door (net-io `Gate`, `Limits`, bouncer-io) and the security signals.
 4. `listen` and `connect`: remote emit, define, monitor and operate. The simulated network and the remote crash suite start here.
@@ -209,7 +209,7 @@ One PR per item, merged when green, as in 0.5.0; 0.6.0 ships at the last.
 ## 9. Decisions proposed (D-066 onward)
 
 - **D-a** One `Engine` type for every role; `Builder::connect` replaces the drafted `worker::connect`.
-- **D-b** A `Msg` set and a `Link` seam; single-node is a cluster of one over an in-process link, within a 3% budget (W-36).
+- **D-b** One message set (`ToCore`, `ToPeer`; D-066); single-node is a cluster of one over an in-process link, within a 3% budget (W-36).
 - **D-c** net-io 0.8.12 for transport, tls-net optional underneath, an events-io framing codec.
 - **D-d** crypt-io's `kex::Handshake` replaces D-016's handshake (forward secrecy); frames sealed with AES-256-GCM-SIV under counter nonces, unless R-6 shows ChaCha20-Poly1305 with a random nonce is cheaper overall.
 - **D-e** bouncer-io and net-io's `Gate` and `Limits` at the door; four first-party crates join the allowlist under `remote`.
