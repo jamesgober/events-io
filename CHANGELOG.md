@@ -47,7 +47,7 @@
   - A handler the engine registered itself runs on its own workers. Otherwise its tasks go to the connections serving it, to the one with the most room; a step whose handler nobody serves waits for one.
   - Each task carries a fresh random secret. A message without it is refused and reported as a new `remote.task.forged` security signal naming the key.
   - A remote task the engine stops hearing from is judged lost and sent again, and a worker that cannot reach the engine fences its task itself. A result is answered once durable, as recorded, already recorded (a resend) or refused (a fenced attempt), and the worker resends it until it has an answer. An at-most-once handler runs only after its start is recorded.
-  - Worker tests over TCP and the simulated network (cuts at every frame, a split, engine restarts), a remote-worker crash workload, remote workers in the model test, loom models of the task queue, and benchmark R-3: R3SUMMARY
+  - Worker tests over TCP and the simulated network (cuts at every frame, a split, engine restarts), a remote-worker crash workload, remote workers in the model test, loom models of the task queue, and benchmark R-3: over loopback, a one-step run on a remote worker takes 125 us against 36 us on a local worker, and 8 remote workers finish a run every 42 us against 5.1 us locally. Single-node speed is unchanged against main (B-3 and B-4 within 3% on aligned builds, the emit path's code identical).
 
 ### Changed
 
