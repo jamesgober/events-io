@@ -2007,8 +2007,13 @@ impl<'a> EmitBuilder<'a> {
             Side::Local(inner) => inner,
             #[cfg(feature = "remote")]
             Side::Connected(c) => {
-                let headers: Vec<(&str, &[u8])> = self.headers.clone();
-                return c.emit(self.topic, self.payload, self.key, &headers, self.strict);
+                return c.emit(
+                    self.topic,
+                    self.payload,
+                    self.key,
+                    &self.headers,
+                    self.strict,
+                );
             }
         };
         // Through the link, as from any peer (D-066).

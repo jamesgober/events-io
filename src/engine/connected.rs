@@ -345,12 +345,14 @@ impl Connected {
 
     /// Removes a sink, stopping the link's watch with the last one.
     pub(crate) fn unwatch(&self, id: u64) {
+        // Lock order: `watching`, then `sinks`. Checked under `watching`, so
+        // a watch added meanwhile is never left without the link's watch.
+        let mut on = lock(&self.watching);
         let empty = {
             let mut s = lock(&self.sinks);
             s.list.retain(|(i, _)| *i != id);
             s.list.is_empty()
         };
-        let mut on = lock(&self.watching);
         if empty && *on {
             self.client.unwatch();
             *on = false;
@@ -365,7 +367,11 @@ impl Connected {
         // gone the thread ends.
         self.client.unwatch();
         if let Some(t) = lock(&self.delivery).take() {
-            let _ = t.join();
+            // Closed from a sink (its handle on the engine dropped there):
+            // the thread ends by itself once this call returns.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
 }
