@@ -225,8 +225,8 @@ pub enum Verdict {
     Stalled,
     /// The worker's thread ended outside its handler, holding the task.
     Crashed,
-    /// A remote worker does not answer, or its connection is gone (remote
-    /// workers arrive in 0.6.0).
+    /// A remote worker answered no probe in time, or its connection is
+    /// gone (feature `remote`).
     Dead,
     /// The ledger says the task runs, but no worker holds it.
     Lost,

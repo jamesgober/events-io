@@ -2303,6 +2303,9 @@ mod remote_workers {
         /// The completion carrying this token, from a fenced attempt, was
         /// refused.
         Refused(RunId, u64),
+        /// The step was taken away with this verdict, then completed by its
+        /// next attempt, which was acknowledged.
+        Judged(RunId, crate::Verdict),
     }
 
     fn key() -> PeerKey {
@@ -2317,7 +2320,8 @@ mod remote_workers {
             .dir(dir)
             .segment_size(SEGMENT)
             .workers(1)
-            .health_every(Duration::from_millis(20));
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_millis(100));
         if serving {
             b = b
                 .listen("127.0.0.1:0")
@@ -2363,9 +2367,9 @@ mod remote_workers {
         ))
     }
 
-    /// The tasks a worker was pushed.
+    /// The tasks a worker was pushed, and the probes it was sent.
     #[derive(Default)]
-    struct Catch(Mutex<Vec<TaskRef>>);
+    struct Catch(Mutex<Vec<TaskRef>>, Mutex<Vec<u64>>);
 
     impl Served for Catch {
         fn task(&self, msg: &Msg<'_>) {
@@ -2377,9 +2381,35 @@ mod remote_workers {
             }
         }
         fn pong(&self, _: u64) {}
+        fn probe(&self, nonce: u64) {
+            self.1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(nonce);
+        }
+        fn cancel(&self, _: &TaskRef) {}
     }
 
     impl Catch {
+        /// The first probe sent, waiting up to 5 s.
+        fn probe(&self) -> Result<u64, String> {
+            let start = Instant::now();
+            loop {
+                if let Some(n) = self
+                    .1
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .first()
+                {
+                    return Ok(*n);
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err("no probe came".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         /// The `nth` task (from 0) pushed for `run`, waiting up to 5 s.
         fn wait(&self, run: RunId, nth: usize) -> Result<TaskRef, String> {
             let start = Instant::now();
@@ -2530,27 +2560,42 @@ mod remote_workers {
             run_task(&c, t, charge, acks)?;
             c.close();
         }
-        // A worker that goes silent: the engine judges its task lost and
-        // sends it again; the first attempt's result is refused.
-        let (c, catch) = worker(&host, Fault::None)?;
-        let run = engine
-            .emit("work.in", b"lost")
-            .map_err(|e| e.to_string())?
-            .runs[0];
-        acks.push(Ack::Emit(run));
-        let old = catch.wait(run, 0)?;
-        let new = catch.wait(run, 1)?;
-        match complete(&c, old)? {
-            Reply::Ack {
-                status: Status::Refused,
-                ..
-            } => acks.push(Ack::Refused(run, old.token.get())),
-            other => return Err(format!("a fenced result was answered {other:?}")),
+        // Workers that go silent: the engine probes each. One answers that
+        // it runs the task (frozen), one answers nothing (dead, and its
+        // connection is closed). Either way the task is sent again, and the
+        // first attempt's result is refused.
+        for (payload, verdict) in [
+            (&b"frozen"[..], crate::Verdict::Frozen),
+            (&b"dead"[..], crate::Verdict::Dead),
+        ] {
+            let (c, catch) = worker(&host, Fault::None)?;
+            let run = engine
+                .emit("work.in", payload)
+                .map_err(|e| e.to_string())?
+                .runs[0];
+            acks.push(Ack::Emit(run));
+            let old = catch.wait(run, 0)?;
+            if verdict == crate::Verdict::Frozen {
+                let nonce = catch.probe()?;
+                let _ = c.send_now(&Msg::ProbeReply {
+                    nonce,
+                    tokens: vec![old.token],
+                });
+            }
+            let new = catch.wait(run, 1)?;
+            match complete(&c, old)? {
+                Reply::Ack {
+                    status: Status::Refused,
+                    ..
+                } => acks.push(Ack::Refused(run, old.token.get())),
+                other => return Err(format!("a fenced result was answered {other:?}")),
+            }
+            if recorded(&complete(&c, new)?) {
+                acks.push(Ack::Completed(run, new.token.get()));
+                acks.push(Ack::Judged(run, verdict));
+            }
+            c.close();
         }
-        if recorded(&complete(&c, new)?) {
-            acks.push(Ack::Completed(run, new.token.get()));
-        }
-        c.close();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|e| e.to_string())?;
@@ -2610,6 +2655,20 @@ mod remote_workers {
                     let (by, _, _, _) = view(*run).ok_or("no run")?;
                     if by == Some(*token) {
                         return Err(format!("{run} was completed by its refused attempt"));
+                    }
+                }
+                // The fence was written before the completion that was
+                // acknowledged, so it is durable too.
+                Ack::Judged(run, verdict) => {
+                    let fences = {
+                        let sh = inner.shard(run);
+                        sh.find(run)
+                            .and_then(|r| r.steps.first())
+                            .map(|s| s.fences.clone())
+                            .unwrap_or_default()
+                    };
+                    if !fences.contains(verdict) {
+                        return Err(format!("{run} lost its {verdict} fence: {fences:?}"));
                     }
                 }
             }

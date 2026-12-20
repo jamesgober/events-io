@@ -856,8 +856,8 @@ mod loom_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .start(1, ());
             let found = canceller.join().unwrap_or(false);
-            assert!(!started || found, "a started task missed its cancel");
-            assert!(!(found && !started));
+            // Started before the cancel came, or never: never both missed.
+            assert_eq!(started, found, "a started task missed its cancel");
         });
     }
 }

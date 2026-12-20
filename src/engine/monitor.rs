@@ -1831,9 +1831,12 @@ pub enum MonitorEvent {
         /// Its number.
         worker: u32,
     },
-    /// A worker was retired, abandoned, or found ended.
+    /// A worker was retired, abandoned, or found ended. A remote worker
+    /// (feature `remote`) is retired when it answers no probe (`Dead`; its
+    /// connection is closed) or is quarantined (`Misbehaving`).
     WorkerRetired {
-        /// Its number.
+        /// Its number. A remote worker's, one per connection, has the top
+        /// bit set (`0x8000_0000`).
         worker: u32,
         /// Why.
         verdict: Verdict,
@@ -2145,7 +2148,8 @@ pub struct WorkerInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RetiredWorker {
-    /// Its number.
+    /// Its number. A remote worker's, one per connection, has the top bit
+    /// set (`0x8000_0000`).
     pub worker: u32,
     /// Why.
     pub verdict: Verdict,

@@ -155,6 +155,8 @@ pub(crate) struct Lease {
     /// while none was reported).
     progress: u64,
     progress_at: u64,
+    /// Asked about by the probe out, and not renewed since.
+    probed: bool,
     /// A probe's answer about it, for the next sweep.
     verdict: Option<Verdict>,
     /// Its result was recorded: kept until `until`, so a resend after a lost
@@ -387,6 +389,7 @@ impl Serving {
             Found::Held(_) => {
                 if let Some(l) = lock(&self.table).leases.get_mut(&token) {
                     l.until = now.saturating_add(l.silence_ms);
+                    l.probed = false;
                     l.verdict = None;
                     if let Some(p) = progress
                         && (l.progress_at == 0 || p != l.progress)
@@ -569,6 +572,11 @@ impl Serving {
         for (id, tokens) in to_probe {
             t.next_probe += 1;
             let nonce = t.next_probe;
+            for token in &tokens {
+                if let Some(l) = t.leases.get_mut(token) {
+                    l.probed = true;
+                }
+            }
             if let Some(s) = t.servers.get_mut(&id) {
                 let deadline = now.saturating_add(probe_ms);
                 s.probe = Some(Probe {
@@ -615,10 +623,10 @@ impl Serving {
     }
 
     /// A probe's answer from `from`: the worker runs `tokens`. Each task the
-    /// probe asked about whose lease is still lapsed is judged `Frozen` if
+    /// probe asked about that was not renewed since is judged `Frozen` if
     /// the worker runs it and `Lost` if not; the next sweep acts on it.
     /// Returns whether any was judged.
-    pub(crate) fn probed(&self, from: ServerId, nonce: u64, tokens: &[u64], now: u64) -> bool {
+    pub(crate) fn probed(&self, from: ServerId, nonce: u64, tokens: &[u64]) -> bool {
         let mut t = lock(&self.table);
         let Some(probe) = t
             .servers
@@ -631,7 +639,7 @@ impl Serving {
         for token in probe.tokens {
             if let Some(l) = t.leases.get_mut(&token)
                 && !l.settled
-                && l.until <= now
+                && l.probed
                 && l.server == from
             {
                 l.verdict = Some(if tokens.contains(&token) {
@@ -669,6 +677,12 @@ impl Serving {
         if let Some(s) = t.servers.get_mut(&u64::from(worker & !REMOTE_WORKER)) {
             s.marks = 0;
         }
+    }
+
+    /// How long a probe's answer is waited for, for the tests.
+    #[cfg(test)]
+    pub(crate) fn probe_ms(&self) -> u64 {
+        self.judging.probe_ms
     }
 
     /// The task out on a link under `token`, for the tests.
@@ -751,6 +765,7 @@ impl Table {
                 stall_ms: limits.stall_ms,
                 progress: 0,
                 progress_at: 0,
+                probed: false,
                 verdict: None,
                 settled: false,
             },
@@ -1021,11 +1036,8 @@ mod tests {
     #[test]
     fn test_a_probe_answered_with_the_task_judges_it_frozen_and_the_server_suspect() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(
-            !s.probed(a, nonce + 1, &[1], 110),
-            "another nonce is no answer"
-        );
-        assert!(s.probed(a, nonce, &[1], 110));
+        assert!(!s.probed(a, nonce + 1, &[1]), "another nonce is no answer");
+        assert!(s.probed(a, nonce, &[1]));
         let sw = s.sweep(110);
         assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
         assert!(held(&s).is_empty(), "the lease is gone, its room freed");
@@ -1040,7 +1052,7 @@ mod tests {
     #[test]
     fn test_a_probe_answered_without_the_task_judges_it_lost() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(s.probed(a, nonce, &[], 110));
+        assert!(s.probed(a, nonce, &[]));
         assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
         // Lost says nothing about the server: it takes tasks at once.
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_some());
@@ -1050,7 +1062,7 @@ mod tests {
     #[test]
     fn test_a_heartbeat_after_the_probe_answer_keeps_the_task() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(s.probed(a, nonce, &[1], 110));
+        assert!(s.probed(a, nonce, &[1]));
         assert_eq!(s.renew(1, 11, a, 111, None), Found::Held(()));
         assert!(s.sweep(112).judged.is_empty());
         Ok(())
@@ -1086,7 +1098,7 @@ mod tests {
         let (s, a, nonce) = probed_at_100()?;
         s.place(&handler(), task(2)?, 12, lim(10, 10_000), 100);
         assert!(s.sweep(120).probes.is_empty(), "one probe at a time");
-        assert!(s.probed(a, nonce, &[1, 2], 121));
+        assert!(s.probed(a, nonce, &[1, 2]));
         let sw = s.sweep(121);
         assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
         assert_eq!(sw.probes.len(), 1, "then the next probe asks about 2");

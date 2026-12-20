@@ -1233,23 +1233,80 @@ impl Builder {
     /// Connects to the engine at `addrs` (tried in turn) with `key`,
     /// instead of owning a ledger (feature `remote`, D-071). The engine built
     /// is the same type, and every call goes over the link: emits, pipeline
-    /// definitions, the monitor, cancels and dead letters. Calls that belong
-    /// to the engine that owns the ledger are refused: at build for the
-    /// builder's (`InvalidConfig { what: "connect" }`), and at the call for
-    /// the engine's (`NotOwner`).
+    /// definitions, the monitor, cancels and dead letters. Handlers it
+    /// registers are served to the engine that owns the ledger, which pushes
+    /// their tasks here to run on [`workers`](Self::workers) threads (D-072),
+    /// so a local application goes remote by changing this one builder line.
+    ///
+    /// Calls that belong to the engine that owns the ledger are refused: at
+    /// build for the builder's (`InvalidConfig { what: "connect" }`), and at
+    /// the call for the engine's (`NotOwner`). `build` does not wait for the
+    /// link: the first call does, up to
+    /// [`remote_timeout`](Self::remote_timeout).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use events_io::{Engine, PeerKey, RemoteKey, Rights, SecurityLog};
+    /// let secret = [7u8; 32];
+    /// // The engine that owns the ledger.
+    /// let owner = Engine::builder()
+    ///     .memory()
+    ///     .listen("127.0.0.1:0")
+    ///     .peer_key(PeerKey::new("app", 1, &secret).rights(Rights::ALL))
+    ///     .security_sink(Arc::new(SecurityLog::new()))
+    ///     .build()?;
+    /// let addr = owner.listening()[0].to_string();
+    /// // Another process: the same calls, over the link.
+    /// let app = Engine::builder()
+    ///     .connect(&[&addr], RemoteKey::new(1, &secret))
+    ///     .build()?;
+    /// app.handler("greet", |ctx| {
+    ///     ctx.set_output(b"hello")?;
+    ///     Ok(())
+    /// })?;
+    /// app.pipeline(
+    ///     events_io::Pipeline::new("hi")
+    ///         .on("user.joined")
+    ///         .step(events_io::Step::new("greet")),
+    /// )?;
+    /// let run = app.emit("user.joined", b"ada")?.runs[0];
+    /// # let start = std::time::Instant::now();
+    /// # while app.monitor().run(run)?.ok_or("no run")?.status == events_io::RunStatus::Running
+    /// #     && start.elapsed() < std::time::Duration::from_secs(10)
+    /// # {
+    /// #     std::thread::sleep(std::time::Duration::from_millis(5));
+    /// # }
+    /// assert_eq!(
+    ///     app.monitor().run(run)?.ok_or("no run")?.status,
+    ///     events_io::RunStatus::Completed
+    /// );
+    /// app.shutdown(std::time::Duration::from_secs(1))?;
+    /// owner.shutdown(std::time::Duration::from_secs(1))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "remote")]
-    #[allow(dead_code)]
-    pub(crate) fn connect(mut self, addrs: &[&str], key: crate::remote::keys::RemoteKey) -> Self {
+    #[must_use]
+    pub fn connect(mut self, addrs: &[&str], key: crate::remote::keys::RemoteKey) -> Self {
         self.connect = Some((addrs.iter().map(|a| (*a).to_owned()).collect(), key));
         self
     }
 
     /// How long a connected engine's call waits for its reply, reconnects
-    /// included; past it the call fails as unavailable. The default is 30
-    /// seconds.
+    /// included (feature `remote`; default 30 seconds); past it the call
+    /// fails as unavailable, for an emit `EmitError::Unavailable`. Only for
+    /// an engine built with [`connect`](Self::connect).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().remote_timeout(std::time::Duration::from_secs(5));
+    /// # let _ = b;
+    /// ```
     #[cfg(feature = "remote")]
-    #[allow(dead_code)]
-    pub(crate) fn remote_timeout(mut self, timeout: Duration) -> Self {
+    #[must_use]
+    pub fn remote_timeout(mut self, timeout: Duration) -> Self {
         self.remote_timeout = timeout;
         self
     }

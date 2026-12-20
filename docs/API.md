@@ -107,7 +107,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
-| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`; `Transport` | 0.6.0 |
+| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
 
@@ -831,7 +831,10 @@ worker.handler("media.thumbnails", make_thumbnails)?;
 - The key needs `Rights::SERVE`, and `PeerKey::serve_only` limits which handlers it may serve. A handler the engine registered itself runs on the engine's workers; otherwise its tasks go to the connections serving it, each holding at most its `workers` count, to the one with the most room. A step whose handler nobody serves waits until someone does.
 - Named conditions run on the engine before a task is sent; a connected process cannot register one.
 - Each task carries a fresh random secret, and every message about it must carry it back. One that does not is refused and reported as a `remote.task.forged` security signal naming the key.
-- The handler heartbeats as locally. A remote task the engine stops hearing from for its heartbeat timeout is `Lost` and goes out again with a new token and the same attempt number; the step's timeout is `TimedOut`. A worker that cannot reach the engine for as long fences the task itself: `Ctx::is_fenced` turns true and its result is not sent.
+- The handler heartbeats as locally, and `Ctx::progress` travels with the heartbeats. When the engine stops hearing from a remote task for its heartbeat timeout, it probes the worker's connection (D-073). A task the worker runs is `Frozen`, one it does not is `Lost`, and no answer within `Builder::probe_timeout` (default 2 s), or no connection to ask, is `Dead`: the connection is closed and the worker reported retired. Heartbeats whose progress has not moved for the stall timeout are `Stalled`, and the step's timeout is `TimedOut`. Every verdict sends the step again with a new token and the same attempt number, from its last checkpoint. A worker that cannot reach the engine for a whole heartbeat timeout fences the task itself: `Ctx::is_fenced` turns true and its result is not sent.
+- A task taken away is sent a `Cancel`, as is every task of a run that `Engine::cancel` ends (a run that compensates lets its running steps finish). The worker fences a running task (`Ctx::is_fenced` turns true) and drops a queued one.
+- A connection with a frozen or stalled task gets no tasks for one heartbeat timeout. One whose failed attempts succeed on another worker three times, before it succeeds itself, is quarantined: no tasks for `Builder::quarantine_for` (default 10 minutes), reported as `WorkerRetired` with `Verdict::Misbehaving`. A remote worker's id has the top bit set. A worker that reconnects is a new connection and starts unmarked.
+- The door admits up to 256 connections per address at once and 50 new ones per second, in bursts of 256, so a fleet on one host reconnects at once after the engine restarts; `Builder::door_budget(connections, per_second)` changes it.
 - A result is answered `Recorded` once durable, `Already` when the same attempt's result was recorded before (a resend after a lost answer or an engine restart), and `Refused` otherwise (a fenced attempt). The worker resends a result over each new connection until it is answered. An at-most-once handler runs only after its start is recorded.
 - `Engine::shutdown` on a worker stops taking tasks, waits up to the deadline for the running ones, and counts those still running in `ShutdownReport::busy_workers`; the engine sends them again once their leases lapse.
 
@@ -1010,6 +1013,9 @@ pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-mem
 | retention | 7 days | audit queries for a week of finished runs |
 | history | 10,000 runs | the history is in memory: a bound by count as well as age |
 | health checks | every 5 s while work is in flight | a component failing is noticed within seconds; an idle engine makes no wake-ups |
+| probe timeout | 2 s | a live worker answers from its reading thread at once; a dead one is judged within the heartbeat timeout plus 2 s |
+| quarantine | 10 min | long enough for an operator to look; a worker that reconnects starts clean |
+| door budget | 256 connections and 50 new per second, per address | a fleet on one host reconnects at once; a flood from one address is still cut |
 
 ---
 

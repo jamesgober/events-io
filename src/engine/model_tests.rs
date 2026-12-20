@@ -1499,6 +1499,31 @@ mod far {
         fn cancel(&self, _: &TaskRef) {}
     }
 
+    /// A worker's connection that records the probes it is sent and the
+    /// tasks it is told to stop.
+    #[derive(Default)]
+    struct Probed {
+        probes: Mutex<Vec<u64>>,
+        cancels: Mutex<Vec<u64>>,
+    }
+
+    impl Served for Probed {
+        fn task(&self, _: &Msg<'_>) {}
+        fn pong(&self, _: u64) {}
+        fn probe(&self, nonce: u64) {
+            self.probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(nonce);
+        }
+        fn cancel(&self, task: &TaskRef) {
+            self.cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(task.token.get());
+        }
+    }
+
     /// What the worker was pushed: this engine's tasks, and those from
     /// before the last restart.
     #[derive(Default)]
@@ -1749,6 +1774,126 @@ mod far {
         }
     }
 
+    /// Waits up to 5 s for `f`.
+    fn until(what: &str, f: impl Fn() -> bool) -> Result<(), TestCaseError> {
+        let start = Instant::now();
+        while !f() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(fail(format!("timed out waiting for {what}")));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// A query on `c`, answered once everything sent before it was handled.
+    fn barrier(c: &Client) -> Result<(), TestCaseError> {
+        match c.query(Query::Snapshot) {
+            Ok(Reply::Answer(_)) => Ok(()),
+            other => Err(fail(format!("barrier: {other:?}"))),
+        }
+    }
+
+    /// The monitor's sweep finds `p`'s lease lapsed and probes the
+    /// connection holding it (D-073). The worker answers that it runs it
+    /// (`Frozen`), that it does not (`Lost`), or nothing (`Dead`, and the
+    /// connection is closed). A frozen or lost task is told to stop; any
+    /// verdict sends the step again, and the old attempt's result is
+    /// refused.
+    fn probe(engine: &Engine, p: &Pushed, n: u8) -> Result<(), TestCaseError> {
+        let inner = engine.inner();
+        let token = p.task.token.get();
+        let c = client(engine, Fault::None)?;
+        let seen = Arc::new(Probed::default());
+        c.serve(1, vec!["far".to_owned()], seen.clone());
+        // Connected and serving; then a heartbeat from this connection
+        // moves the lease to it.
+        barrier(&c)?;
+        if !c.send_now(&Msg::Heartbeat {
+            task: p.task,
+            progress: None,
+        }) {
+            return Err(fail("the heartbeat was not sent"));
+        }
+        barrier(&c)?;
+        let Some(task) = inner.serving.task(token) else {
+            return Err(fail("a running task has no lease"));
+        };
+        let silence = task.spec.steps[usize::from(task.step)].watch.heartbeat_ms;
+        let lapsed = inner.mono().saturating_add(silence).saturating_add(1);
+        let _ = inner.remote_sweep(lapsed);
+        until("the probe", || {
+            !seen
+                .probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        })?;
+        let nonce = seen
+            .probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .copied()
+            .unwrap_or(0);
+        let (verdict, at) = match (n / 8) % 3 {
+            0 => (Verdict::Frozen, Some(vec![p.task.token])),
+            1 => (Verdict::Lost, Some(Vec::new())),
+            _ => (Verdict::Dead, None),
+        };
+        let at = match at {
+            Some(tokens) => {
+                if !c.send_now(&Msg::ProbeReply { nonce, tokens }) {
+                    return Err(fail("the probe's answer was not sent"));
+                }
+                barrier(&c)?;
+                lapsed
+            }
+            None => lapsed.saturating_add(inner.serving.probe_ms()),
+        };
+        let _ = inner.remote_sweep(at);
+        inner.settle().map_err(fail)?;
+        if inner.serving.task(token).is_some() {
+            return Err(fail(format!("a task judged {verdict} kept its lease")));
+        }
+        {
+            let run = p.task.run;
+            let sh = inner.shard(&run);
+            let last = sh
+                .find(&run)
+                .and_then(|r| r.steps.first())
+                .and_then(|s| s.fences.last().copied());
+            if last.is_some_and(|v| v != verdict) {
+                return Err(fail(format!("judged {last:?}, not {verdict}")));
+            }
+        }
+        if verdict == Verdict::Dead {
+            if !seen
+                .cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            {
+                return Err(fail("a dead connection was sent a cancel"));
+            }
+        } else {
+            until("the cancel", || {
+                seen.cancels
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&token)
+            })?;
+        }
+        c.close();
+        let c = client(engine, Fault::None)?;
+        let r = complete(&c, p.task, &p.payload)?;
+        c.close();
+        match status(&r) {
+            Some(Status::Refused) => Ok(()),
+            _ => Err(fail(format!("a task judged {verdict} was answered {r:?}"))),
+        }
+    }
+
     /// One `Far` operation.
     pub(super) fn act(
         engine: &Engine,
@@ -1775,6 +1920,8 @@ mod far {
         let p = &pushed[usize::from(n / 8) % pushed.len()];
         if n % 8 == 6 {
             lose(engine, p, fault(n))
+        } else if n % 8 == 5 {
+            probe(engine, p, n)
         } else {
             answer(engine, p, fault(n), done)
         }

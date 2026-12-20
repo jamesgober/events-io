@@ -640,7 +640,7 @@ impl Inner {
     /// `tokens`. The monitor acts on it at once.
     pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
         let tokens: Vec<u64> = tokens.iter().map(|t| t.get()).collect();
-        if self.serving.probed(from, nonce, &tokens, self.mono()) {
+        if self.serving.probed(from, nonce, &tokens) {
             self.mon.wake.poke();
         }
     }
