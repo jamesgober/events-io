@@ -15,9 +15,9 @@ use std::net::{IpAddr, SocketAddr};
 use crate::{
     DeadLetter, DeadLetterKind, MonitorEvent, RunId,
     engine::monitor::{
-        AttemptFailure, ComponentHealth, Health, LedgerInfo, PipelineRuns, RetiredWorker,
-        RunDetail, RunStatus, Snapshot, StepDetail, StepLatency, StepStatus, Stuck, TaskInfo,
-        WorkerInfo, WorkerState,
+        AttemptFailure, ComponentHealth, Health, LedgerInfo, PipelineRuns, RemoteWorker,
+        RetiredWorker, RunDetail, RunStatus, Snapshot, StepDetail, StepLatency, StepStatus, Stuck,
+        TaskInfo, WorkerInfo, WorkerState,
     },
     id::EventId,
     ledger::{
@@ -666,6 +666,20 @@ pub(crate) fn encode_snapshot(s: &Snapshot) -> Result<Vec<u8>, EncodeError> {
         w.u(l.p99_us);
         w.u(l.max_us);
     }
+    w.len(s.remote_workers.len())?;
+    for k in &s.remote_workers {
+        w.u(u64::from(k.worker));
+        w.u(u64::from(k.key_id));
+        w.opt_text(k.instance.as_deref())?;
+        w.len(k.handlers.len())?;
+        for h in &k.handlers {
+            w.name(h)?;
+        }
+        w.u(u64::from(k.capacity));
+        w.u(u64::from(k.held));
+        w.b(k.suspect);
+        w.b(k.quarantined);
+    }
     Ok(w.0)
 }
 
@@ -757,6 +771,28 @@ pub(crate) fn decode_snapshot(body: &[u8]) -> Result<Snapshot, DecodeError> {
             max_us: r.varint()?,
         });
     }
+    let n = list_of(&mut r, 8)?;
+    let mut remote_workers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let worker = u32_of(&mut r)?;
+        let key_id = u32_of(&mut r)?;
+        let instance = opt_text_of(&mut r)?;
+        let m = list_of(&mut r, 1)?;
+        let mut handlers = Vec::with_capacity(m);
+        for _ in 0..m {
+            handlers.push(name_of(&mut r)?);
+        }
+        remote_workers.push(RemoteWorker {
+            worker,
+            key_id,
+            instance,
+            handlers,
+            capacity: u32_of(&mut r)?,
+            held: u32_of(&mut r)?,
+            suspect: bool_of(&mut r)?,
+            quarantined: bool_of(&mut r)?,
+        });
+    }
     let s = Snapshot {
         at_ms,
         live_runs,
@@ -773,6 +809,7 @@ pub(crate) fn decode_snapshot(body: &[u8]) -> Result<Snapshot, DecodeError> {
         monitor_restarts,
         watch_dropped,
         latency,
+        remote_workers,
     };
     finish(&r, s)
 }
@@ -959,6 +996,20 @@ pub(crate) fn encode_event(e: &MonitorEvent) -> Result<Vec<u8>, EncodeError> {
             w.u(u64::from(*key_id));
             w.name(key_name)?;
         }
+        MonitorEvent::RemoteWorkerJoined {
+            worker,
+            key_id,
+            instance,
+        } => {
+            w.byte(17);
+            w.u(u64::from(*worker));
+            w.u(u64::from(*key_id));
+            w.opt_text(instance.as_deref())?;
+        }
+        MonitorEvent::RemoteWorkerLeft { worker } => {
+            w.byte(18);
+            w.u(u64::from(*worker));
+        }
     }
     Ok(w.0)
 }
@@ -1060,6 +1111,12 @@ pub(crate) fn decode_event(body: &[u8]) -> Result<MonitorEvent, DecodeError> {
             key_id: u32_of(r)?,
             key_name: name_of(r)?,
         },
+        17 => MonitorEvent::RemoteWorkerJoined {
+            worker: u32_of(r)?,
+            key_id: u32_of(r)?,
+            instance: opt_text_of(r)?,
+        },
+        18 => MonitorEvent::RemoteWorkerLeft { worker: u32_of(r)? },
         _ => return r.err("unknown event"),
     };
     finish(r, e)
@@ -1221,6 +1278,19 @@ pub(crate) mod tests {
                 key_id: 1,
                 key_name: "web".into(),
             },
+            MonitorEvent::RemoteWorkerJoined {
+                worker: 0x8000_0001,
+                key_id: 2,
+                instance: Some("5d1f-0-1".into()),
+            },
+            MonitorEvent::RemoteWorkerJoined {
+                worker: 0x8000_0002,
+                key_id: 2,
+                instance: None,
+            },
+            MonitorEvent::RemoteWorkerLeft {
+                worker: 0x8000_0001,
+            },
         ]
     }
 
@@ -1297,6 +1367,16 @@ pub(crate) mod tests {
                 p90_us: 20,
                 p99_us: 30,
                 max_us: 40,
+            }],
+            remote_workers: vec![RemoteWorker {
+                worker: 0x8000_0003,
+                key_id: 2,
+                instance: Some("5d1f-0-1".into()),
+                handlers: vec!["pack".into(), "ship".into()],
+                capacity: 4,
+                held: 1,
+                suspect: false,
+                quarantined: true,
             }],
         }
     }

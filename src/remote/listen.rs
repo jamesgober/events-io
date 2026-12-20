@@ -277,10 +277,11 @@ impl Host for Hosted {
         key: &PeerKey,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn TaskSink>,
     ) -> Option<(u64, Box<dyn Send>)> {
         let inner = self.inner.upgrade()?;
-        let id = inner.serve_open(key.id(), capacity, handlers, sink);
+        let id = inner.serve_open(key.id(), capacity, handlers, instance, sink);
         let guard = Unserve {
             inner: Arc::downgrade(&inner),
             id,

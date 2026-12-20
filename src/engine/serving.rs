@@ -100,6 +100,8 @@ struct Table {
 
 struct Server {
     key_id: u32,
+    /// The instance a supervisor started the worker as, if it says.
+    instance: Option<Arc<str>>,
     capacity: u32,
     held: u32,
     handlers: Vec<Arc<str>>,
@@ -245,6 +247,7 @@ impl Serving {
         key_id: u32,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn TaskSink>,
     ) -> ServerId {
         let mut t = lock(&self.table);
@@ -254,6 +257,7 @@ impl Serving {
             id,
             Server {
                 key_id,
+                instance: instance.map(Arc::from),
                 capacity: capacity.max(1),
                 held: 0,
                 handlers: handlers.iter().map(|h| Arc::from(*h)).collect(),
@@ -268,6 +272,29 @@ impl Serving {
             },
         );
         id
+    }
+
+    /// The open serving connections, as a snapshot shows them, by worker
+    /// id.
+    pub(crate) fn workers(&self, now: u64) -> Vec<crate::RemoteWorker> {
+        let t = lock(&self.table);
+        let mut out: Vec<crate::RemoteWorker> = t
+            .servers
+            .iter()
+            .filter(|(_, s)| s.open)
+            .map(|(id, s)| crate::RemoteWorker {
+                worker: worker_id(*id),
+                key_id: s.key_id,
+                instance: s.instance.as_deref().map(str::to_owned),
+                handlers: s.handlers.iter().map(|h| h.to_string()).collect(),
+                capacity: s.capacity,
+                held: s.held,
+                suspect: s.suspect_until > now,
+                quarantined: s.quarantined_until > now,
+            })
+            .collect();
+        out.sort_by_key(|w| w.worker);
+        out
     }
 
     /// The connection `id` closed. Its tasks keep their leases until they
@@ -955,8 +982,8 @@ mod tests {
     #[test]
     fn test_a_task_goes_to_the_connection_with_most_room_and_waits_when_all_are_full() -> R {
         let s = Serving::default();
-        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
-        let b = s.open(2, 2, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let b = s.open(2, 2, &["h"], None, Arc::new(Frames::default()));
         // b has more room, then each has one left: the one used least
         // recently (a), then b.
         let first = s.place(&handler(), task(1)?, 11, LIMITS, 0);
@@ -984,7 +1011,7 @@ mod tests {
     #[test]
     fn test_a_spec_is_sent_once_per_connection_and_version() -> R {
         let s = Serving::default();
-        s.open(1, 4, &["h"], Arc::new(Frames::default()));
+        s.open(1, 4, &["h"], None, Arc::new(Frames::default()));
         let with = |n| -> Result<bool, Box<dyn std::error::Error>> {
             Ok(s.place(&handler(), task(n)?, n, LIMITS, 0)
                 .ok_or("not placed")?
@@ -998,7 +1025,7 @@ mod tests {
     #[test]
     fn test_a_lease_is_probed_only_once_it_lapses() -> R {
         let s = Serving::default();
-        let a = s.open(1, 4, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 4, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
         assert!(s.sweep(99).probes.is_empty());
         assert_eq!(s.renew(1, 11, a, 90, None), Found::Held(()));
@@ -1018,7 +1045,7 @@ mod tests {
             probe_ms: 50,
             quarantine_ms: 1_000,
         });
-        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
         let sw = s.sweep(100);
         let nonce = sw.probes.first().ok_or("no probe")?.1;
@@ -1083,7 +1110,7 @@ mod tests {
     #[test]
     fn test_a_lapsed_lease_with_no_connection_to_ask_is_dead_at_once() -> R {
         let s = Serving::default();
-        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
         let _ = s.close(a);
         let sw = s.sweep(100);
@@ -1108,7 +1135,7 @@ mod tests {
     #[test]
     fn test_heartbeats_without_progress_judge_the_task_stalled() -> R {
         let s = Serving::default();
-        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
         let l = Limits {
             silence_ms: 100,
             timeout_ms: 10_000,
@@ -1137,7 +1164,7 @@ mod tests {
             probe_ms: 50,
             quarantine_ms: 1_000,
         });
-        let a = s.open(1, 4, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 4, &["h"], None, Arc::new(Frames::default()));
         let w = worker_id(a);
         assert!(!s.mark(w, 0) && !s.mark(w, 0));
         s.clear_marks(w);
@@ -1153,7 +1180,7 @@ mod tests {
     #[test]
     fn test_a_cancelled_run_releases_its_tasks_and_forgets_those_waiting() -> R {
         let s = Serving::default();
-        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         let one = task(1)?;
         let run = one.run;
         s.place(&handler(), one, 11, LIMITS, 0);
@@ -1170,7 +1197,7 @@ mod tests {
     #[test]
     fn test_a_released_lease_says_where_its_cancel_goes() -> R {
         let s = Serving::default();
-        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         s.place(&handler(), task(2)?, 12, LIMITS, 0);
         assert!(matches!(s.release(1), Some(Some(_))));
@@ -1186,7 +1213,7 @@ mod tests {
     #[test]
     fn test_a_wrong_secret_is_forged_and_an_unknown_token_unknown() -> R {
         let s = Serving::default();
-        let a = s.open(7, 4, &["h"], Arc::new(Frames::default()));
+        let a = s.open(7, 4, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         assert!(matches!(s.find(1, 12, a), Found::Forged { key_id: 7 }));
         assert_eq!(s.renew(1, 12, a, 5, None), Found::Forged { key_id: 7 });
@@ -1198,7 +1225,7 @@ mod tests {
     #[test]
     fn test_a_lease_moves_to_the_workers_next_connection_and_keeps_its_room() -> R {
         let s = Serving::default();
-        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         // The connection drops: its lease stays, and nobody serves "h".
         assert_eq!(s.close(a), vec![handler()]);
@@ -1206,7 +1233,7 @@ mod tests {
         assert!(held(&s).contains(&1));
         // The worker reconnects; its heartbeat moves the lease, which then
         // fills the new connection's room.
-        let b = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         assert_eq!(s.renew(1, 11, b, 2, None), Found::Held(()));
         assert_eq!(s.held_by(b), vec![1]);
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 2).is_none());
@@ -1216,7 +1243,7 @@ mod tests {
     #[test]
     fn test_a_settled_result_is_known_for_one_window_then_forgotten() -> R {
         let s = Serving::default();
-        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
         s.settle(1, 10);
         assert!(matches!(s.find(1, 11, a), Found::Settled));
@@ -1229,7 +1256,7 @@ mod tests {
     #[test]
     fn test_a_task_past_its_timeout_is_timed_out() -> R {
         let s = Serving::default();
-        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, lim(100, 500), 0);
         let _ = s.renew(1, 11, a, 450, None);
         assert!(s.sweep(499).judged.is_empty());
@@ -1241,10 +1268,10 @@ mod tests {
     #[test]
     fn test_the_pump_stops_without_a_secret() -> R {
         let s = Serving::default();
-        s.open(1, 4, &["x"], Arc::new(Frames::default()));
+        s.open(1, 4, &["x"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         // "h" has no server, so its task waits; then one appears.
-        s.open(2, 4, &["h"], Arc::new(Frames::default()));
+        s.open(2, 4, &["h"], None, Arc::new(Frames::default()));
         assert!(s.pump(0, || None, |_| LIMITS).is_empty());
         assert_eq!(s.pump(0, || Some(5), |_| LIMITS).len(), 1);
         Ok(())

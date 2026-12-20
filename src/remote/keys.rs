@@ -459,6 +459,7 @@ mod tests {
                 Msg::Serve {
                     capacity: 1,
                     handlers: vec!["h"],
+                    instance: None,
                 },
                 Rights::SERVE,
             ),
@@ -557,6 +558,7 @@ mod tests {
         let serve = |hs: Vec<&'static str>| Msg::Serve {
             capacity: 1,
             handlers: hs,
+            instance: None,
         };
         assert_eq!(allows(&key, &serve(vec!["send_email"]), true), Ok(()));
         assert_eq!(allows(&key, &serve(vec![]), true), Ok(()));

@@ -183,6 +183,7 @@ pub(crate) trait Served: Send + Sync {
 struct Serving {
     capacity: u32,
     handlers: Vec<String>,
+    instance: Option<String>,
     to: Arc<dyn Served>,
 }
 
@@ -192,6 +193,7 @@ impl Serving {
         let _ = Msg::Serve {
             capacity: self.capacity,
             handlers: self.handlers.iter().map(String::as_str).collect(),
+            instance: self.instance.as_deref(),
         }
         .encode(&mut out);
         out
@@ -632,11 +634,24 @@ impl Client {
     /// every new connection; the engine's tasks go to `to`. A second call
     /// replaces the first.
     pub(crate) fn serve(&self, capacity: u32, handlers: Vec<String>, to: Arc<dyn Served>) {
+        self.serve_as(capacity, handlers, None, to);
+    }
+
+    /// As [`serve`](Self::serve), naming the instance a supervisor started
+    /// this process as.
+    pub(crate) fn serve_as(
+        &self,
+        capacity: u32,
+        handlers: Vec<String>,
+        instance: Option<String>,
+        to: Arc<dyn Served>,
+    ) {
         let mut w = lock(&self.shared.writer);
         let mut st = lock(&self.shared.state);
         let serving = Serving {
             capacity,
             handlers,
+            instance,
             to,
         };
         if let Some(writer) = w.as_mut()

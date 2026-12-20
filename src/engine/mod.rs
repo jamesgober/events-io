@@ -49,8 +49,9 @@ use link::{ToCore, ToPeer};
 use mod_rand::tier1::Xoshiro256;
 pub use monitor::{
     AttemptFailure, ComponentHealth, Health, LedgerInfo, Monitor, MonitorEvent, MonitorSink,
-    PipelineRuns, RetiredWorker, RunDetail, RunStatus, Snapshot, StepDetail, StepLatency,
-    StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo, WorkerState,
+    PipelineRuns, RemoteWorker, RetiredWorker, RunDetail, RunStatus, Snapshot, StepDetail,
+    StepLatency, StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo,
+    WorkerState,
 };
 use monitor::{Monitoring, WorkerSlot};
 use queue::{Queue, Timers};
