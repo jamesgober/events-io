@@ -12,7 +12,7 @@ use std::{
 
 use super::{
     Accept, Emitted, Inner, PipelineVersion, Ticket, check_emit,
-    ctx::{self, FollowUp, Task, panic_message},
+    ctx::{self, FollowUp, HandlerFn, Task, panic_message},
     lock,
     monitor::WorkerSlot,
     serving::{Found, Limits, Placed, ServerId, TaskSink},
@@ -261,10 +261,25 @@ fn standin(task: &Task, now: u64) -> WorkerSlot {
 }
 
 impl Inner {
-    /// Sends a task whose handler is served on a link. Its condition is
-    /// checked here first: conditions are this engine's (D-071), so the
-    /// worker never sees a step that is skipped.
-    pub(crate) fn send_remote(&self, handler: &Arc<str>, task: Task) {
+    /// For a step whose handler is not registered here: the stand-in
+    /// handler of a task served on a link, if a link serves it. Kept out of
+    /// `dispatch`, the hot path of every local run (D-071's release gate).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn link_served(&self, handler: &str) -> Option<HandlerFn> {
+        self.serving
+            .serves(handler)
+            .then(|| Arc::clone(&self.served))
+    }
+
+    /// Sends a task whose handler is served on a link (its handler is the
+    /// stand-in [`Inner::link_served`] gave it). Its condition is checked
+    /// here first: conditions are this engine's (D-071), so the worker
+    /// never sees a step that is skipped. Not inlined, so `dispatch`
+    /// carries no remote code but this call.
+    #[inline(never)]
+    pub(crate) fn send_remote(&self, task: Task) {
+        let handler = Arc::clone(&task.spec.steps[usize::from(task.step)].handler);
         if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
             let check = ctx::Check::new(&task);
             match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
@@ -289,7 +304,7 @@ impl Inner {
         let l = limits(&task);
         if let Some(p) = self
             .serving
-            .place(handler, Arc::new(task), secret, l, self.mono())
+            .place(&handler, Arc::new(task), secret, l, self.mono())
         {
             self.push_task(&p);
         }

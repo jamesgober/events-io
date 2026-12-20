@@ -486,8 +486,9 @@ impl Builder {
     }
 
     /// The number of worker threads (default: available parallelism, at
-    /// least 2). For a connected engine (feature `remote`), how many of its
-    /// handlers' tasks it runs at once.
+    /// least 2). For a connected engine (feature `remote`), how many tasks
+    /// of the handlers it serves it runs at once: the engine sends it no
+    /// more than that.
     ///
     /// # Examples
     ///
@@ -1461,7 +1462,9 @@ impl Engine {
     }
 
     /// Runs `handler` for every event whose topic matches `pattern`: a
-    /// one-step pipeline named `on:<pattern>`.
+    /// one-step pipeline named `on:<pattern>`. In a connected process
+    /// (feature `remote`), the pipeline is defined at the engine and the
+    /// handler served from here, as [`Engine::handler`] says.
     ///
     /// # Errors
     ///
@@ -1502,6 +1505,11 @@ impl Engine {
     /// Registers a handler under `name`, for pipeline steps to run. Register
     /// every handler at start, before defining the pipelines that use it:
     /// steps of recovered runs wait for their handler to be registered.
+    ///
+    /// In a connected process (feature `remote`), the handler is served to
+    /// the engine: its steps run here, up to [`Builder::workers`] at once,
+    /// and their results, checkpoints and sub-tasks are recorded there. A
+    /// handler the engine also has runs on the engine's own workers.
     ///
     /// # Errors
     ///
@@ -1857,6 +1865,9 @@ impl Engine {
 
     /// Stops taking events, waits up to `deadline` for running steps, and
     /// closes the ledger. Steps that did not finish resume at the next open.
+    /// In a connected process (feature `remote`), stops taking tasks, waits
+    /// up to `deadline` for the running ones and closes the link; the
+    /// engine sends a task that did not finish again.
     ///
     /// # Errors
     ///
@@ -1876,10 +1887,11 @@ impl Engine {
             Side::Local(inner) => inner.shutdown(deadline),
             #[cfg(feature = "remote")]
             Side::Connected(c) => {
-                let busy = c.shutdown(deadline);
+                // A task still running here is the engine's to send again
+                // once its lease lapses; nothing it returns now is sent.
                 Ok(ShutdownReport {
-                    busy_workers: busy,
-                    abandoned_workers: busy,
+                    busy_workers: c.shutdown(deadline),
+                    abandoned_workers: 0,
                 })
             }
         }
@@ -3182,6 +3194,14 @@ impl Inner {
 
     // ------------------------------------------------------------ dispatch
 
+    /// Without feature `remote` no link serves a handler.
+    #[cfg(not(feature = "remote"))]
+    #[inline(always)]
+    #[allow(clippy::unused_self)]
+    fn link_served(&self, _: &str) -> Option<HandlerFn> {
+        None
+    }
+
     /// Gives each ready step of `run` to a worker: a fresh token, the
     /// `TaskStarted` record (not waited on, D-009), and the task on the
     /// queue. A step whose handler is not registered yet waits for it.
@@ -3190,9 +3210,6 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
-        // Tasks whose handler is served on a link, with that handler.
-        #[cfg(feature = "remote")]
-        let mut on_links: Vec<(Arc<str>, Task)> = Vec::new();
         let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
         {
             let mut sh = self.shard(&run);
@@ -3303,23 +3320,21 @@ impl Inner {
                     continue;
                 }
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
-                let (handler, check, on_link) = {
+                let (handler, check) = {
                     let mut h = lock(&self.handlers);
                     // A handler registered here runs here; one served on a
                     // link runs there (D-072).
-                    let (f, on_link) = match h.map.get(&handler_name) {
-                        Some(f) => (Arc::clone(f), false),
-                        #[cfg(feature = "remote")]
-                        None if self.serving.serves(&handler_name) => {
-                            (Arc::clone(&self.served), true)
-                        }
-                        None => {
-                            h.parked
-                                .entry(handler_name)
-                                .or_default()
-                                .insert((run, step));
-                            continue;
-                        }
+                    let Some(f) = h
+                        .map
+                        .get(&handler_name)
+                        .map(Arc::clone)
+                        .or_else(|| self.link_served(&handler_name))
+                    else {
+                        h.parked
+                            .entry(handler_name)
+                            .or_default()
+                            .insert((run, step));
+                        continue;
                     };
                     // A step whose predicate is not registered yet waits for
                     // it, as for its handler.
@@ -3336,7 +3351,7 @@ impl Inner {
                         },
                         _ => None,
                     };
-                    (f, check, on_link)
+                    (f, check)
                 };
                 let Ok(token) = self.ledger.next_token() else {
                     return;
@@ -3392,24 +3407,18 @@ impl Inner {
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
                 };
-                #[cfg(feature = "remote")]
-                if on_link {
-                    on_links.push((handler_name, task));
-                    continue;
-                }
-                #[cfg(not(feature = "remote"))]
-                let _ = on_link;
                 tasks.push(task);
             }
         }
-        // To the runner, through the link (D-066).
+        // To the runner, through the link (D-066), or to the connections
+        // that serve the task's handler (D-072).
         for t in tasks {
+            #[cfg(feature = "remote")]
+            if Arc::ptr_eq(&t.handler, &self.served) {
+                self.send_remote(t);
+                continue;
+            }
             self.queue.deliver(t);
-        }
-        // To the connections that serve them (D-072).
-        #[cfg(feature = "remote")]
-        for (handler, t) in on_links {
-            self.send_remote(&handler, t);
         }
         // Armed once the deadline is durable, as a retry is.
         for (ticket, at, step) in timers {

@@ -39,9 +39,15 @@
 - The connected engine (D-071, not yet public):
   - The same `Engine` and `Monitor`, with every call going over a link to the engine that owns the ledger: emits, pipelines, the monitor, cancels and dead letters.
   - Loading a pipeline file over a link defines none of its pipelines when one is refused, as a local load does. The engine checks each one first with a new `Check` request, which records nothing.
-  - Calls that belong to the owner fail with a new `NotOwner` variant: `DefineError::NotOwner` for `on`, `handler`, `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`.
+  - Calls that belong to the owner fail with a new `NotOwner` variant: `DefineError::NotOwner` for `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. (`on` and `handler` serve remote workers, below.)
   - A connected process keeps one watch on its link however many it has, modeled under loom.
   - A monitor call with no answer from the engine fails with the new `MonitorError` (see Changed).
+- Remote workers, the task exchange (D-072, not yet public):
+  - A connected engine's `handler` and `on` serve the handler to the engine. Its steps run in the connected process, up to its `workers` count at once, and the engine records their results, checkpoints and sub-tasks.
+  - A handler the engine registered itself runs on its own workers. Otherwise its tasks go to the connections serving it, to the one with the most room; a step whose handler nobody serves waits for one.
+  - Each task carries a fresh random secret. A message without it is refused and reported as a new `remote.task.forged` security signal naming the key.
+  - A remote task the engine stops hearing from is judged lost and sent again, and a worker that cannot reach the engine fences its task itself. A result is answered once durable, as recorded, already recorded (a resend) or refused (a fenced attempt), and the worker resends it until it has an answer. An at-most-once handler runs only after its start is recorded.
+  - Worker tests over TCP and the simulated network (cuts at every frame, a split, engine restarts), a remote-worker crash workload, remote workers in the model test, loom models of the task queue, and benchmark R-3: R3SUMMARY
 
 ### Changed
 
