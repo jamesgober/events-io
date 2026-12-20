@@ -2805,7 +2805,7 @@ mod http {
         );
         assert_eq!(
             (s.run, s.pipeline.as_str(), s.step.as_str()),
-            (run, "orders", "send")
+            (Some(run), "orders", "send")
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

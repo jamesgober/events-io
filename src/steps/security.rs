@@ -11,6 +11,9 @@ use crate::id::RunId;
 /// A refusal is never only a local log line: the HTTP step reports each
 /// destination it refuses here, and also to the monitor as
 /// [`MonitorEvent::SecurityRefusal`](crate::MonitorEvent::SecurityRefusal).
+/// In remote mode every link the engine refuses (an unknown key, a failed
+/// handshake, a frame that does not open, rights exceeded, a banned source)
+/// is reported here and to the monitor as `MonitorEvent::LinkRefusal`.
 /// The application connects the sink to its security pipeline; an HTTP
 /// step cannot be defined without one.
 ///
@@ -54,32 +57,42 @@ pub struct SecuritySignal {
     pub id: u32,
     /// Bumped when the detection logic changes.
     pub revision: u16,
-    /// One of the fixed categories; a refused destination is `"policy"`.
+    /// One of the fixed categories; a refused destination is `"policy"`,
+    /// a refused link `"auth"` or `"abuse"`, a definition from a link
+    /// `"audit"`.
     pub category: &'static str,
-    /// A readable name, such as `"egress.destination.refused"`.
+    /// A readable name, such as `"egress.destination.refused"` or
+    /// `"remote.handshake.failed"`.
     pub path: &'static str,
     /// How bad it is if true, in tenths on the 0 to 10 scale (70 is 7.0,
     /// High).
     pub severity: u8,
     /// How sure the detector is, 0 to 100 (90 and up is verified).
     pub confidence: u8,
-    /// The run whose step was refused.
-    pub run: RunId,
-    /// The pipeline.
+    /// The run whose step was refused; `None` for a refused link.
+    pub run: Option<RunId>,
+    /// The pipeline (empty for a refused link, or the pipeline a link
+    /// defined).
     pub pipeline: String,
-    /// The step.
+    /// The step (empty for a refused link).
     pub step: String,
-    /// The host as the step's URL names it.
+    /// The host as the step's URL names it, or the address of a refused
+    /// link.
     pub host: String,
-    /// The port.
+    /// The port, or the port of a refused link.
     pub port: u16,
     /// The refused address, when one address was the reason.
     pub addr: Option<IpAddr>,
+    /// The id of the link key involved, when one is.
+    pub key_id: Option<u32>,
+    /// The name of the engine's key with that id, when it holds one.
+    pub key_name: Option<String>,
     /// Why, in words.
     pub reason: String,
 }
 
 /// The id of [`SecuritySignal`]s for a refused HTTP destination.
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
 pub const SIGNAL_EGRESS_REFUSED: u32 = 1;
 
 /// A [`SecuritySink`] that keeps signals in memory: for tests, and for an
@@ -184,12 +197,14 @@ mod tests {
             path: "egress.destination.refused",
             severity: 70,
             confidence: 95,
-            run: RunId::from_bytes([1; 16]),
+            run: Some(RunId::from_bytes([1; 16])),
             pipeline: "p".into(),
             step: "s".into(),
             host: "h".into(),
             port: n,
             addr: None,
+            key_id: None,
+            key_name: None,
             reason: "r".into(),
         }
     }

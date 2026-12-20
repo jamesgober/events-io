@@ -1,6 +1,7 @@
 //! Arbitrary bytes as the frames read before authentication (a hello and
-//! its reply): decoding never panics, and whatever decodes encodes back to
-//! the same bytes.
+//! its reply): decoding never panics, whatever decodes encodes back to the
+//! same bytes, and a hello with any public key runs the listener's half of
+//! the handshake without panicking.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

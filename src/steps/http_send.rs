@@ -403,17 +403,19 @@ fn refused(ctx: &Ctx<'_>, sink: &Arc<dyn SecuritySink>, spec: &HttpSpec, r: &Ref
         path: "egress.destination.refused",
         severity: 70,
         confidence: 95,
-        run: ctx.run_id(),
+        run: Some(ctx.run_id()),
         pipeline: ctx.pipeline().to_owned(),
         step: ctx.step().to_owned(),
         host: spec.target.host.to_string(),
         port: spec.target.port,
         addr: r.addr(),
+        key_id: None,
+        key_name: None,
         reason: r.reason(),
     };
     sink.report(&signal);
     ctx.publish(|| MonitorEvent::SecurityRefusal {
-        run: signal.run,
+        run: ctx.run_id(),
         pipeline: signal.pipeline.clone(),
         step: signal.step.clone(),
         host: signal.host.clone(),

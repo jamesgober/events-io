@@ -1098,9 +1098,11 @@ fn check_msg(data: &[u8]) -> Result<(), String> {
 }
 
 /// The `hello` fuzz check: the frames read before authentication decode
-/// without panicking and encode back to the same bytes.
+/// without panicking and encode back to the same bytes, and a hello runs
+/// the listener's half of the handshake without panicking.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn fuzz_hello(data: &[u8]) -> Result<(), String> {
+    super::channel::fuzz_accept(data)?;
     if let Ok(h) = Hello::decode(data) {
         let mut again = Vec::new();
         h.encode(&mut again);
