@@ -30,10 +30,18 @@
   - The remote crash suite, remote emits with network faults in the model test, attack tests, and a loom model of the reply queue.
   - Benchmarks R-2 and R-5 over loopback: a remote emit's round trip takes 36.5 us against 1.1 us for a local one, and a new link with one emit 574 us. Single-node speed is unchanged against 0.5.0.
 
+- The engine's state and operations over a link (D-070):
+  - A link may query the engine (a snapshot, a run, the tasks, the dead letters) and watch its monitor events with the `MONITOR` right, and cancel, replay or discard runs with `OPERATE`.
+  - A connection's watch drops events it has no room for (more than 4,096 or 8 MiB unsent), and says how many in a `Dropped` event, so a slow link never holds up the engine.
+  - An operation resent after a lost connection is done once, and every copy gets the first one's answer.
+  - Errors keep their fields across a link. `EmitError`, `DefineError`, `CancelError` and `DeadLetterError` have three new variants for remote mode: `Unavailable`, `NotAllowed` and `Remote`.
+  - The remote crash suite and the model test drive cancel, replay and discard over cut links; a loom model covers the event queue.
+
 ### Changed
 
 - The ledger's record format is 2, for the entry that says which key defined a pipeline. Records in format 1 still read (D-069).
 - Defining a pipeline again while its first definition waits on a sync now waits for that sync too, so a repeat after a failed sync fails as the first did.
+- Cancelling a run that is already ending now waits until what ended it is durable, so a cancel repeated after a failed sync fails as the first did (D-070).
 - `SecuritySignal::run` is now `Option<RunId>`, `None` for a refused link, and the signal has two new fields, `key_id` and `key_name`. `SecuritySink`, `SecuritySignal` and `SecurityLog` are exported with feature `remote` as well as `http` (D-068).
 - Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).
 
