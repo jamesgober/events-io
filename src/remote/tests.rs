@@ -516,13 +516,16 @@ fn test_repeated_failed_handshakes_ban_the_source_at_the_door() -> R {
 /// emit's round trip against a local emit (B-3 per event: memory ledger, no
 /// pipeline, one emitter, a fresh key each time), and a new connection
 /// (dial, handshake, the proving ping, the welcome) with one emit on it.
+/// The door lets an address open 20 connections a second with a burst of
+/// 40 (bouncer-io's default budget), so each round of R-5 opens 20 links
+/// after a two-second pause that refills the bucket, outside the timing.
 /// Nine rounds alternating; medians. Release build, pinned:
 /// `cargo test --release --features remote --lib bench_r2 -- --ignored --nocapture`.
 #[test]
 #[ignore = "a benchmark: run it in release, pinned"]
 fn bench_r2_remote_emit_round_trip() -> R {
     const N: u32 = 20_000;
-    const LINKS: u32 = 200;
+    const LINKS: u32 = 20;
     let engine = Engine::builder()
         .listen("127.0.0.1:0")
         .peer_key(web(Rights::EMIT))
@@ -538,6 +541,9 @@ fn bench_r2_remote_emit_round_trip() -> R {
     };
     for round in 0..9 {
         let mut timed = |which: u8| -> Result<(), Box<dyn std::error::Error>> {
+            if which == 2 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
             let start = std::time::Instant::now();
             match which {
                 0 => {

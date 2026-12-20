@@ -28,6 +28,7 @@
   - A connection that does not finish its hello in 10 seconds is reported as `remote.hello.slow`. A connection may have 1,024 requests in flight.
   - A remote emitter's resends after a lost connection are answered as duplicates, with or without an application key.
   - The remote crash suite, remote emits with network faults in the model test, attack tests, and a loom model of the reply queue.
+  - Benchmarks R-2 and R-5 over loopback: a remote emit's round trip takes 36.5 us against 1.1 us for a local one, and a new link with one emit 574 us. Single-node speed is unchanged against 0.5.0.
 
 ### Changed
 
