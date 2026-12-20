@@ -1889,6 +1889,7 @@ mod remote {
             keys::{PeerKey, Rights},
             listen::{Config, Hosted},
             sim::{Fault, Script, Sim},
+            wire::Operation,
         },
     };
 
@@ -1901,6 +1902,10 @@ mod remote {
         Emit(Vec<u8>, Vec<u8>, RunId),
         /// The define returned this version.
         Define(u32),
+        /// A cancel, replay or discard of this run was answered done.
+        Cancelled(RunId),
+        Replayed(RunId),
+        Discarded(RunId),
     }
 
     fn open(dir: &Path) -> Result<Engine, String> {
@@ -1914,11 +1919,17 @@ mod remote {
             .handler("pack", |_| Ok(()))
             .map_err(|e| e.to_string())?;
         engine
+            .handler("fail", |_| Err(crate::StepError::permanent("no stock")))
+            .map_err(|e| e.to_string())?;
+        engine
             .pipeline(
                 Pipeline::new("orders")
                     .on("order.placed")
                     .step(Step::new("pack")),
             )
+            .map_err(|e| e.to_string())?;
+        engine
+            .pipeline(Pipeline::new("jobs").on("job.bad").step(Step::new("fail")))
             .map_err(|e| e.to_string())?;
         Ok(engine)
     }
@@ -1975,6 +1986,14 @@ mod remote {
     fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
         let engine = open(dir)?;
         let host = host(&engine);
+        // Two dead letters for the operations at the end, made first: the
+        // runs the emits start must stay live for the check.
+        let mut dead = Vec::new();
+        for i in 0..2u8 {
+            let e = engine.emit("job.bad", &[i]).map_err(|e| e.to_string())?;
+            dead.extend(e.runs);
+        }
+        engine.run_until_idle().map_err(|e| e.to_string())?;
         for i in 0..EMITS {
             let c = client(&host, fault(i))?;
             let key = if i % 2 == 0 {
@@ -2005,6 +2024,30 @@ mod remote {
         match reply {
             Ok(Reply::Defined { version, .. }) => acks.push(Ack::Define(version)),
             other => return Err(format!("define: {other:?}")),
+        }
+        // Operations over cut links (D-070): one done with its reply lost,
+        // one cut before it arrived, one cut on the way back.
+        let live = engine
+            .emit("order.placed", b"live")
+            .map_err(|e| e.to_string())?
+            .runs[0];
+        let ops = [
+            (Operation::Cancel, live, Fault::CutUp(3)),
+            (Operation::Replay, dead[0], Fault::CutUp(2)),
+            (Operation::Discard, dead[1], Fault::CutDown(4)),
+        ];
+        for (op, run, fault) in ops {
+            let c = client(&host, fault)?;
+            let reply = c.operate(op, run);
+            c.close();
+            match reply {
+                Ok(Reply::Done) => acks.push(match op {
+                    Operation::Cancel => Ack::Cancelled(run),
+                    Operation::Replay => Ack::Replayed(run),
+                    Operation::Discard => Ack::Discarded(run),
+                }),
+                other => return Err(format!("{op:?}: {other:?}")),
+            }
         }
         engine
             .shutdown(Duration::from_secs(1))
@@ -2046,6 +2089,26 @@ mod remote {
                     let by = engine.inner().defined_by("remote", *version);
                     if by.as_ref().map(|(id, n)| (*id, &**n)) != Some((1, "web")) {
                         return Err(format!("the acknowledged define is {by:?}"));
+                    }
+                }
+                Ack::Cancelled(run) => {
+                    let status = engine.monitor().run(*run).map(|d| d.status);
+                    if status != Some(crate::RunStatus::Cancelled) {
+                        return Err(format!("the acknowledged cancel left {status:?}"));
+                    }
+                }
+                Ack::Replayed(run) => {
+                    let status = engine.monitor().run(*run).map(|d| d.status);
+                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    if dead || status != Some(crate::RunStatus::Running) {
+                        return Err(format!("the acknowledged replay left {status:?}"));
+                    }
+                }
+                Ack::Discarded(run) => {
+                    let found = engine.monitor().run(*run).is_some();
+                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    if dead || found {
+                        return Err("the acknowledged discard left the run".into());
                     }
                 }
             }
