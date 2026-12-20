@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Feature `remote` (0.6.0, being built). So far it holds the `EIO/1` wire format: capped length-prefixed frames, the hello read before authentication, and one message for each call between the engine and a remote emitter or worker. Every count and length is checked before anything is allocated, and two new fuzz targets, `wire_decode` and `hello`, cover it (D-067).
+
 ### Changed
 
 - Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).

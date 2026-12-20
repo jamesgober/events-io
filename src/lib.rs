@@ -38,6 +38,8 @@ mod error;
 mod id;
 mod ledger;
 mod pipeline;
+#[cfg(feature = "remote")]
+mod remote;
 mod seal;
 mod steps;
 mod topic;
@@ -132,6 +134,22 @@ pub mod fuzzing {
     #[cfg(feature = "http")]
     pub fn http_response(data: &[u8]) -> Result<(), String> {
         crate::steps::http_send::fuzz_response(data)
+    }
+
+    /// Decodes `data` as `EIO/1` messages, alone and as a stream of frames:
+    /// never panics, frames keep to the cap, and whatever decodes encodes
+    /// back to the same bytes.
+    #[cfg(feature = "remote")]
+    pub fn wire_decode(data: &[u8]) -> Result<(), String> {
+        crate::remote::wire::fuzz_check(data)
+    }
+
+    /// Decodes `data` as the frames read before authentication (a hello and
+    /// its reply): never panics, and whatever decodes encodes back to the
+    /// same bytes.
+    #[cfg(feature = "remote")]
+    pub fn hello(data: &[u8]) -> Result<(), String> {
+        crate::remote::wire::fuzz_hello(data)
     }
 
     /// Opens `data` as sealed bytes and as a ledger record with seal keys:
