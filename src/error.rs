@@ -345,7 +345,7 @@ pub enum DefineError {
     /// ([`Engine::load`](crate::Engine::load)).
     File(FileError),
     /// Over a link (feature `remote`): no reply from the engine within
-    /// the connected engine's `remote_timeout`. Whether the request took
+    /// the connected engine's timeout. Whether the request took
     /// effect is not known; a resend with the same key is safe.
     Unavailable {
         /// How long the call waited.
@@ -635,7 +635,7 @@ pub enum EmitError {
     /// The event could not be recorded.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
-    /// the connected engine's `remote_timeout`. Whether the request took
+    /// the connected engine's timeout. Whether the request took
     /// effect is not known; a resend with the same key is safe.
     Unavailable {
         /// How long the call waited.
@@ -807,7 +807,7 @@ pub enum DeadLetterError {
     /// The operation could not be recorded.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
-    /// the connected engine's `remote_timeout`. Whether the request took
+    /// the connected engine's timeout. Whether the request took
     /// effect is not known; a resend with the same key is safe.
     Unavailable {
         /// How long the call waited.
@@ -891,7 +891,7 @@ pub enum CancelError {
     /// The cancel could not be recorded.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
-    /// the connected engine's `remote_timeout`. Whether the request took
+    /// the connected engine's timeout. Whether the request took
     /// effect is not known; a resend with the same key is safe.
     Unavailable {
         /// How long the call waited.

@@ -51,10 +51,12 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 | `remote/wire.rs` | feature `remote`: the `EIO/1` wire format: length-prefixed frames under a cap, the hello and its reply read before authentication, and one message for each link call (D-067; fuzzed) |
 | `remote/channel.rs` | the secure channel, sans-IO: crypt-io's X25519 and pre-shared-key handshake bound to `EIO/1`, the key id and the role; frames sealed with AES-256-GCM-SIV, one key per direction, the never-sent frame counter as the nonce and the length header as associated data; used up after 2^32 frames or 24 hours (D-068) |
 | `remote/keys.rs` | `PeerKey`, `RemoteKey` and `Rights`, and the check of every message from a link against its key's rights (D-068) |
-| `remote/host.rs` | what a connection asks of the engine: the jobs a request becomes, the error codes that carry `EmitError` and `DefineError` across a link, and the `Host` trait the engine implements (D-069) |
-| `remote/line.rs` | one connection, sans-IO: the hello and handshake, sealed frames in both directions, the check of every message against its key, the in-flight limit, and the reply queue the job pool fills (D-069; loom-checked) |
-| `remote/listen.rs` | the listener: net-io's server behind the door, the session that drives a `Line`, the job pool, and the engine as a `Host` (D-069) |
-| `remote/client.rs` | the connected side of a link: dial, handshake, the proving ping, request numbers, heartbeats, and resending unanswered requests after a lost connection; generated dedupe keys (D-069) |
+| `remote/host.rs` | what a connection asks of the engine: the jobs a request becomes, the error reply, and the `Host` trait the engine implements (D-069, D-070) |
+| `remote/errors.rs` | errors across a link: a code, a number, a subject and a reason for every `EmitError`, `DefineError`, `CancelError` and `DeadLetterError` kind, and the local error rebuilt from them (D-070) |
+| `remote/view.rs` | the engine's state on a link: snapshots, runs, task lists, dead letters and monitor events in one canonical encoding, decoded as hostile bytes (D-070; fuzzed) |
+| `remote/line.rs` | one connection, sans-IO: the hello and handshake, sealed frames in both directions, the check of every message against its key, the in-flight limit, the reply queue the job pool fills, and the connection's watch with its bounded event queue (D-069, D-070; loom-checked) |
+| `remote/listen.rs` | the listener: net-io's server behind the door, the session that drives a `Line`, the job pool, the engine as a `Host`, and the table that does every copy of an operation once (D-069, D-070) |
+| `remote/client.rs` | the connected side of a link: dial, handshake, the proving ping, request numbers, heartbeats, and resending unanswered requests after a lost connection; generated dedupe keys, operation keys, and the standing watch (D-069, D-070) |
 | `remote/sim.rs` | tests only: the simulated network, which cuts, holds or refuses a connection at a chosen frame |
 | `engine/remote.rs` | the engine's side of a link request: emit and define as the core runs them for a link (D-069) |
 | `remote/door.rs` | the door: bouncer-io as net-io's gate, the link's offences turned into strikes and bans, and every refusal as a security signal and a monitor event (D-068) |
