@@ -469,11 +469,15 @@ impl OnLink<'_> {
             .task_request(|req, out| encode(req, task).encode(out))
     }
 
-    /// A result: sent until the engine answers it, or until the task is
-    /// fenced here (its lease lapsed); then dropped either way.
+    /// A result: sent until the engine answers it (`Recorded`, `Already` or
+    /// `Refused`), or until the task is fenced here (its lease lapsed);
+    /// then dropped either way. An engine that could not answer (its
+    /// ledger failed, or it is stopping) is asked again after a pause: the
+    /// one that replaces it answers.
     fn report(&self, slot: &WorkerSlot, msg: &dyn Fn(u64, TaskRef, &mut Vec<u8>) -> EncodeResult) {
         let token = self.task.token.get();
         let task = self.task;
+        let mut pause = Duration::from_millis(10);
         loop {
             if !slot.holds(token) {
                 return;
@@ -483,6 +487,10 @@ impl OnLink<'_> {
                 .client
                 .task_request(|req, out| msg(req, task, out))
             {
+                Ok(Reply::Error(_)) => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(ROUND_MAX);
+                }
                 Ok(_) | Err(ClientError::Closed | ClientError::Invalid(_)) => return,
                 Err(ClientError::Unavailable { .. }) => {}
             }
