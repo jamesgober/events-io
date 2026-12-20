@@ -233,9 +233,16 @@ impl Connected {
         let policy = self.client.policy().map_err(DefineError::of)?;
         // Handlers and conditions are the engine's to know.
         let spec = pipeline.resolve(&policy, &|_| true, &|_| true)?;
-        let name = spec.name.to_string();
-        match self.client.define(&name, &spec.encode()) {
-            Ok(Reply::Defined { version, new }) => Ok(PipelineVersion { name, version, new }),
+        self.define_encoded(&spec.name, &spec.encode())
+    }
+
+    fn define_encoded(&self, name: &str, spec: &[u8]) -> Result<PipelineVersion, DefineError> {
+        match self.client.define(name, spec) {
+            Ok(Reply::Defined { version, new }) => Ok(PipelineVersion {
+                name: name.to_owned(),
+                version,
+                new,
+            }),
             Ok(Reply::Error(w)) => Err(errors::define(&w)),
             Ok(other) => Err(DefineError::unexpected(&other)),
             Err(e) => Err(DefineError::of(e)),
@@ -243,13 +250,28 @@ impl Connected {
     }
 
     /// Defines every pipeline in a pipeline file, after resolving them all.
+    /// Every pipeline is checked by the engine before any is defined, so
+    /// a file with one bad pipeline defines none, as a local `load` does.
     pub(crate) fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
         let loaded = crate::pipeline::file::read(text)?;
         let policy = self.client.policy().map_err(DefineError::of)?;
+        let mut specs = Vec::with_capacity(loaded.pipelines.len());
         for p in &loaded.pipelines {
-            let _ = p.resolve(&policy, &|_| true, &|_| true)?;
+            let spec = p.resolve(&policy, &|_| true, &|_| true)?;
+            specs.push((spec.name.to_string(), spec.encode()));
         }
-        loaded.pipelines.iter().map(|p| self.define(p)).collect()
+        for (name, spec) in &specs {
+            match self.client.check(name, spec) {
+                Ok(Reply::Done) => {}
+                Ok(Reply::Error(w)) => return Err(errors::define(&w)),
+                Ok(other) => return Err(DefineError::unexpected(&other)),
+                Err(e) => return Err(DefineError::of(e)),
+            }
+        }
+        specs
+            .iter()
+            .map(|(name, spec)| self.define_encoded(name, spec))
+            .collect()
     }
 
     fn operate(&self, op: Operation, run: RunId) -> Result<(), WireOutcome> {

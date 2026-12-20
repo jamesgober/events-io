@@ -59,6 +59,27 @@ impl Inner {
         self.define_spec(spec, false, Some((key_id, key_name)))
     }
 
+    /// A link's check of a definition (D-071): what `link_define` would
+    /// refuse it for, before anything is recorded. A connected engine's
+    /// `load` checks every pipeline this way before it defines any, as a
+    /// local `load` does.
+    pub(crate) fn link_check(&self, spec: &Spec) -> Result<(), DefineError> {
+        if !self.running() {
+            return Err(DefineError::ShuttingDown);
+        }
+        {
+            let h = lock(&self.handlers);
+            spec.check_here(&|name| h.map.contains_key(name), &|name| {
+                h.conds.contains_key(name)
+            })?;
+        }
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_sealing(spec, &reg, false)
+    }
+
     /// The ledger epoch this engine writes under.
     pub(crate) fn ledger_epoch(&self) -> u32 {
         self.ledger.epoch()

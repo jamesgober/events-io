@@ -307,7 +307,12 @@ impl Host for Hosted {
                 }
                 Err(e) => error_reply(req, &errors::of_emit(&e), out),
             },
-            Job::Define { req, name, spec } => {
+            Job::Define {
+                req,
+                name,
+                spec,
+                check,
+            } => {
                 let spec = match Spec::decode(&name, &spec) {
                     Ok(s) => s,
                     Err(e) => {
@@ -319,6 +324,15 @@ impl Host for Hosted {
                         return;
                     }
                 };
+                if check {
+                    match inner.link_check(&spec) {
+                        Ok(()) => {
+                            let _ = Msg::Done { req }.encode(out);
+                        }
+                        Err(e) => error_reply(req, &errors::of_define(&e), out),
+                    }
+                    return;
+                }
                 match inner.link_define(spec, key.id(), key.name()) {
                     Ok(v) => {
                         self.defined(&inner, key, peer, &v.name, v.version, v.new);

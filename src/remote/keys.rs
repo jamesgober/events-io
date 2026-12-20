@@ -357,7 +357,7 @@ pub(crate) fn allows(key: &PeerKey, msg: &Msg<'_>, remote_define: bool) -> Resul
     };
     match msg {
         Msg::Emit { .. } => need(Rights::EMIT, "emit"),
-        Msg::Define { .. } => {
+        Msg::Define { .. } | Msg::Check { .. } => {
             need(Rights::DEFINE, "define pipelines")?;
             if remote_define {
                 Ok(())

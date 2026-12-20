@@ -1220,3 +1220,65 @@ fn test_a_connected_engine_gets_the_owners_refusals_for_its_rights() -> R {
     assert!(paths(&log).iter().all(|p| *p == "remote.rights.exceeded"));
     Ok(())
 }
+
+#[test]
+fn test_a_connected_load_with_one_bad_pipeline_defines_none() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = operated(&log, Rights::ALL)?;
+    let addr = owner.listening()[0].to_string();
+    let engine = connected(&addr)?;
+    // The second names a condition the engine does not have: only the
+    // engine can tell (a plain handler may be a remote worker's, D-069).
+    let bad = "[pipeline.q]\non = \"q.q\"\n[[pipeline.q.step]]\nname = \"pack\"\n[pipeline.r]\non = \"r.r\"\n[[pipeline.r.step]]\nname = \"pack\"\nwhen = \"nope\"\n";
+    let got = engine.load_str(bad);
+    assert!(
+        matches!(&got, Err(crate::DefineError::UnknownCondition { name }) if name == "nope"),
+        "{got:?}"
+    );
+    assert!(owner.emit("q.q", b"")?.runs.is_empty(), "q was not defined");
+    assert!(
+        !paths(&log).contains(&"remote.define"),
+        "a check records nothing: {:?}",
+        paths(&log)
+    );
+    // A good file defines every pipeline in it.
+    let good = "[pipeline.q]\non = \"q.q\"\n[[pipeline.q.step]]\nname = \"pack\"\n[pipeline.r]\non = \"r.r\"\n[[pipeline.r.step]]\nname = \"pack\"\n";
+    let v = engine.load_str(good)?;
+    assert_eq!(
+        v.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+        ["q", "r"]
+    );
+    assert_eq!(owner.emit("q.q", b"")?.runs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_a_check_needs_the_define_right_and_the_hosts_switch() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = operated(&log, Rights::EMIT)?;
+    let addr = owner.listening()[0].to_string();
+    let engine = connected(&addr)?;
+    let file = "[pipeline.q]\non = \"q.q\"\n[[pipeline.q.step]]\nname = \"pack\"\n";
+    assert!(matches!(
+        engine.load_str(file),
+        Err(crate::DefineError::NotAllowed { .. })
+    ));
+    assert_eq!(paths(&log), ["remote.rights.exceeded"]);
+
+    // A key with every right, on an engine that takes no definitions.
+    let log = Arc::new(SecurityLog::new());
+    let closed = Engine::builder()
+        .inline()
+        .listen("127.0.0.1:0")
+        .peer_key(web(Rights::ALL))
+        .security_sink(log.clone())
+        .remote_define(false)
+        .build()?;
+    failing(&closed)?;
+    let engine = connected(&closed.listening()[0].to_string())?;
+    assert!(matches!(
+        engine.load_str(file),
+        Err(crate::DefineError::NotAllowed { reason }) if reason.contains("no definitions")
+    ));
+    Ok(())
+}

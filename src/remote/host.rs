@@ -31,10 +31,12 @@ pub(crate) enum Job {
         payload: Vec<u8>,
         strict: bool,
     },
+    /// A define, or with `check` a check that records nothing.
     Define {
         req: u64,
         name: String,
         spec: Vec<u8>,
+        check: bool,
     },
     Query {
         req: u64,
@@ -87,6 +89,13 @@ impl Job {
                 req: *req,
                 name: (*name).to_owned(),
                 spec: spec.to_vec(),
+                check: false,
+            },
+            Msg::Check { req, name, spec } => Self::Define {
+                req: *req,
+                name: (*name).to_owned(),
+                spec: spec.to_vec(),
+                check: true,
             },
             Msg::Query { req, query } => Self::Query {
                 req: *req,

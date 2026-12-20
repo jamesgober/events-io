@@ -229,6 +229,13 @@ pub(crate) enum Msg<'a> {
         name: &'a str,
         spec: &'a [u8],
     },
+    /// A pipeline definition to check as a define would, recording
+    /// nothing; answered `Done` or with the define's error (D-071).
+    Check {
+        req: u64,
+        name: &'a str,
+        spec: &'a [u8],
+    },
     /// A define's result: the pipeline's version, and whether the define
     /// made it (`false` when the definition was already the latest).
     Defined {
@@ -397,6 +404,7 @@ const T_DONE: u8 = 31;
 const T_WATCH: u8 = 32;
 const T_UNWATCH: u8 = 33;
 const T_EVENT: u8 = 34;
+const T_CHECK: u8 = 35;
 
 // ---------------------------------------------------------------- framing
 
@@ -719,8 +727,12 @@ impl Msg<'_> {
                 put_u64(out, *req);
                 put_bytes(out, body, MAX_EVENT, "event over its limit")?;
             }
-            Self::Define { req, name, spec } => {
-                out.push(T_DEFINE);
+            Self::Define { req, name, spec } | Self::Check { req, name, spec } => {
+                out.push(if matches!(self, Self::Define { .. }) {
+                    T_DEFINE
+                } else {
+                    T_CHECK
+                });
                 put_u64(out, *req);
                 put_bytes(
                     out,
@@ -1126,6 +1138,11 @@ impl<'a> Msg<'a> {
                 name: r.str(NAME_MAX, "pipeline name over its limit")?,
                 spec: r.bytes(MAX_SPEC, "definition over its limit")?,
             },
+            T_CHECK => Self::Check {
+                req: u64_of(r)?,
+                name: r.str(NAME_MAX, "pipeline name over its limit")?,
+                spec: r.bytes(MAX_SPEC, "definition over its limit")?,
+            },
             T_DEFINED => Self::Defined {
                 req: u64_of(r)?,
                 version: r.u32()?,
@@ -1354,7 +1371,7 @@ fn check_msg(data: &[u8]) -> Result<(), String> {
     }
     // A definition from a link is decoded and validated as hostile bytes
     // (D-069): whatever passes encodes to a form that decodes to itself.
-    if let Msg::Define { name, spec, .. } = &msg
+    if let Msg::Define { name, spec, .. } | Msg::Check { name, spec, .. } = &msg
         && let Ok(s) = crate::pipeline::Spec::decode(name, spec)
     {
         let once = s.encode();
@@ -1464,6 +1481,11 @@ mod tests {
             },
             Msg::Define {
                 req: 3,
+                name: "orders",
+                spec: b"\x01spec",
+            },
+            Msg::Check {
+                req: 4,
                 name: "orders",
                 spec: b"\x01spec",
             },
@@ -1702,7 +1724,7 @@ mod tests {
         }
         tags.sort_unstable();
         tags.dedup();
-        assert_eq!(tags, (T_WELCOME..=T_EVENT).collect::<Vec<_>>());
+        assert_eq!(tags, (T_WELCOME..=T_CHECK).collect::<Vec<_>>());
         Ok(())
     }
 
@@ -1989,6 +2011,12 @@ mod tests {
                 spec: &spec,
             };
             std::fs::write(wire.join("define-spec"), enc(&define)?)?;
+            let check = Msg::Check {
+                req: 2,
+                name: "orders",
+                spec: &spec,
+            };
+            std::fs::write(wire.join("check-spec"), enc(&check)?)?;
             // Answers and events with real views in them.
             let views = crate::remote::view::tests::snapshot();
             let body = crate::remote::view::encode_snapshot(&views).map_err(|e| e.reason)?;

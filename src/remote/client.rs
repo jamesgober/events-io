@@ -384,6 +384,12 @@ impl Client {
         })
     }
 
+    /// Checks a pipeline from its resolved, encoded form as a define would,
+    /// recording nothing (D-071).
+    pub(crate) fn check(&self, name: &str, spec: &[u8]) -> Result<Reply, ClientError> {
+        self.request(|req, out| Msg::Check { req, name, spec }.encode(out))
+    }
+
     /// Defines a pipeline from its resolved, encoded form.
     pub(crate) fn define(&self, name: &str, spec: &[u8]) -> Result<Reply, ClientError> {
         self.request(|req, out| Msg::Define { req, name, spec }.encode(out))
