@@ -31,6 +31,7 @@ use super::{
     monitor::{
         ComponentHealth, Health, LedgerInfo, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo,
     },
+    watches::{LinkWatch, Watches},
 };
 use crate::{
     CancelError, DeadLetterError, DefineError, EmitError, RunId,
@@ -59,22 +60,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The sinks of a connected engine's watches.
-#[derive(Default)]
-struct Sinks {
-    list: Vec<(u64, Box<dyn MonitorSink>)>,
-    next: u64,
-}
+/// A connected engine's watches.
+type Sinks = Watches<Box<dyn MonitorSink>>;
 
 /// An engine reached over a link.
 pub(crate) struct Connected {
     client: Client,
-    sinks: Arc<Mutex<Sinks>>,
+    sinks: Arc<Sinks>,
     /// Where the link's watch sends its events; `None` once closed.
     events: Mutex<Option<SyncSender<MonitorEvent>>>,
-    /// Whether the link's watch is on.
-    watching: Mutex<bool>,
     delivery: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The one watch a connected engine keeps on its link.
+struct OnLink<'a> {
+    client: &'a Client,
+    events: &'a Mutex<Option<SyncSender<MonitorEvent>>>,
+}
+
+impl LinkWatch for OnLink<'_> {
+    fn start(&self) -> Result<(), String> {
+        let Some(tx) = lock(self.events).clone() else {
+            return Err("the engine is closed".to_owned());
+        };
+        match self.client.watch(tx) {
+            Ok(Reply::Done) => Ok(()),
+            Ok(Reply::Error(w)) => Err(w.reason),
+            Ok(other) => Err(format!("an unexpected reply from the engine: {other:?}")),
+            Err(e) => Err(no_answer(e)),
+        }
+    }
+
+    fn stop(&self) {
+        self.client.unwatch();
+    }
+}
+
+/// Why a request got no answer, in words.
+fn no_answer(e: ClientError) -> String {
+    match e {
+        ClientError::Unavailable { after } => {
+            format!("no reply from the engine within {} ms", after.as_millis())
+        }
+        ClientError::Closed => "the engine is closed".to_owned(),
+        ClientError::Invalid(r) => r.to_owned(),
+    }
 }
 
 /// What a request's failure to get a reply becomes in each error type.
@@ -147,7 +177,7 @@ impl Connected {
             dialer,
         )?;
         let (tx, rx) = mpsc::sync_channel(EVENTS);
-        let sinks = Arc::new(Mutex::new(Sinks::default()));
+        let sinks = Arc::new(Sinks::new());
         let to = Arc::clone(&sinks);
         let delivery = std::thread::Builder::new()
             .name("events-io-watch".to_owned())
@@ -156,7 +186,6 @@ impl Connected {
             client,
             sinks,
             events: Mutex::new(Some(tx)),
-            watching: Mutex::new(false),
             delivery: Mutex::new(Some(delivery)),
         }))
     }
@@ -262,12 +291,7 @@ impl Connected {
             Ok(Reply::Answer(body)) => Ok(body),
             Ok(Reply::Error(w)) => Err(w.reason),
             Ok(other) => Err(format!("an unexpected reply from the engine: {other:?}")),
-            Err(ClientError::Unavailable { after }) => Err(format!(
-                "no reply from the engine within {} ms",
-                after.as_millis()
-            )),
-            Err(ClientError::Closed) => Err("the engine is closed".to_owned()),
-            Err(ClientError::Invalid(r)) => Err(r.to_owned()),
+            Err(e) => Err(no_answer(e)),
         }
     }
 
@@ -309,54 +333,33 @@ impl Connected {
             .unwrap_or_default()
     }
 
-    /// Adds a sink, starting the link's watch for the first one; the id to
-    /// remove it by.
-    pub(crate) fn watch(&self, sink: Box<dyn MonitorSink>) -> u64 {
-        let id = {
-            let mut s = lock(&self.sinks);
-            let id = s.next;
-            s.next += 1;
-            s.list.push((id, sink));
-            id
-        };
-        let mut on = lock(&self.watching);
-        if !*on && let Some(tx) = lock(&self.events).clone() {
-            match self.client.watch(tx) {
-                Ok(Reply::Done) => *on = true,
-                other => {
-                    // Said to the sinks, as a lost link is.
-                    let detail = match other {
-                        Ok(Reply::Error(w)) => w.reason,
-                        other => format!("{other:?}"),
-                    };
-                    let event = MonitorEvent::Health {
-                        component: "link",
-                        health: Health::Down,
-                        detail: format!("the engine did not start the watch: {detail}"),
-                    };
-                    for (_, sink) in &mut lock(&self.sinks).list {
-                        sink.event(&event);
-                    }
-                }
-            }
+    fn link(&self) -> OnLink<'_> {
+        OnLink {
+            client: &self.client,
+            events: &self.events,
         }
-        id
+    }
+
+    /// Adds a sink, starting the link's watch for the first one; the id to
+    /// remove it by. A watch the engine will not start is said to the
+    /// sinks, as a lost link is.
+    pub(crate) fn watch(&self, sink: Box<dyn MonitorSink>) -> u64 {
+        self.sinks.add(sink, &self.link(), |sinks, reason| {
+            let event = MonitorEvent::Health {
+                component: "link",
+                health: Health::Down,
+                detail: format!("the engine did not start the watch: {reason}"),
+            };
+            for (_, sink) in sinks {
+                sink.event(&event);
+            }
+        })
     }
 
     /// Removes a sink, stopping the link's watch with the last one.
     pub(crate) fn unwatch(&self, id: u64) {
-        // Lock order: `watching`, then `sinks`. Checked under `watching`, so
-        // a watch added meanwhile is never left without the link's watch.
-        let mut on = lock(&self.watching);
-        let empty = {
-            let mut s = lock(&self.sinks);
-            s.list.retain(|(i, _)| *i != id);
-            s.list.is_empty()
-        };
-        if empty && *on {
-            self.client.unwatch();
-            *on = false;
-        }
+        // Dropped here, with no lock held.
+        drop(self.sinks.remove(id, &self.link()));
     }
 
     /// Closes the link; calls made after fail as shutting down.
@@ -366,6 +369,7 @@ impl Connected {
         // The client holds the other sender while watching: with both
         // gone the thread ends.
         self.client.unwatch();
+        self.sinks.closed();
         if let Some(t) = lock(&self.delivery).take() {
             // Closed from a sink (its handle on the engine dropped there):
             // the thread ends by itself once this call returns.
@@ -389,11 +393,9 @@ enum WireOutcome {
 }
 
 /// Hands each event to every sink until both senders are gone.
-fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Mutex<Sinks>) {
+fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Sinks) {
     while let Ok(event) = rx.recv() {
-        for (_, sink) in &mut lock(sinks).list {
-            sink.event(&event);
-        }
+        sinks.each(|sink| sink.event(&event));
     }
 }
 

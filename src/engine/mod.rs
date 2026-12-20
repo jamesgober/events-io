@@ -19,6 +19,8 @@ mod queue;
 mod quota;
 #[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "remote")]
+mod watches;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
