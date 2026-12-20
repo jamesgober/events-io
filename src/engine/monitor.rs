@@ -365,9 +365,18 @@ impl Inner {
         if failed_on.is_empty() || worker.id == 0 {
             return;
         }
+        self.note_failures(worker.id, failed_on);
+    }
+
+    /// The workers a step failed on before it succeeded on `worker`: each
+    /// becomes more suspect. Out of line and cold, so the success path above
+    /// stays as small as it was before remote workers.
+    #[cold]
+    #[inline(never)]
+    fn note_failures(&self, worker: u32, failed_on: &[u32]) {
         let mut seen: Vec<u32> = Vec::new();
         for w in failed_on {
-            if *w == worker.id || seen.contains(w) {
+            if *w == worker || seen.contains(w) {
                 continue;
             }
             seen.push(*w);
