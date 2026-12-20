@@ -494,7 +494,7 @@ fn test_a_fail_carries_its_kind() -> R {
 
 use super::{
     door::DoorConfig,
-    host::Host,
+    host::{Host, Job, OwnedAsk},
     listen::{Config, Hosted},
     sim::{Fault, Script, Sim},
 };
@@ -673,6 +673,116 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
     Ok(())
 }
 
+/// A host that holds every `EffectStarted` until `late` after the first
+/// one arrived (resends after a reconnect included): by then the engine
+/// has judged the tasks that asked lost.
+struct LateMark {
+    host: Arc<dyn Host>,
+    late: Duration,
+    until: Mutex<Option<Instant>>,
+}
+
+impl Host for LateMark {
+    fn welcome(&self) -> (u32, u32, crate::pipeline::Policy) {
+        self.host.welcome()
+    }
+    fn keys(&self) -> &std::collections::HashMap<u32, Arc<PeerKey>> {
+        self.host.keys()
+    }
+    fn remote_define(&self) -> bool {
+        self.host.remote_define()
+    }
+    fn report(&self, refusal: &super::door::LinkRefusal) {
+        self.host.report(refusal);
+    }
+    fn run(&self, job: Job, key: &PeerKey, peer: Option<std::net::SocketAddr>, out: &mut Vec<u8>) {
+        if matches!(
+            job,
+            Job::Task {
+                ask: OwnedAsk::EffectStarted,
+                ..
+            }
+        ) {
+            let until = *self
+                .until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| Instant::now() + self.late);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        self.host.run(job, key, peer, out);
+    }
+    fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send> {
+        self.host.watch(sink)
+    }
+    fn serve(
+        &self,
+        key: &PeerKey,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn crate::engine::serving::TaskSink>,
+    ) -> Option<(u64, Box<dyn Send>)> {
+        self.host.serve(key, capacity, handlers, sink)
+    }
+    fn heartbeat(
+        &self,
+        from: u64,
+        task: &TaskRef,
+        key: &PeerKey,
+        peer: Option<std::net::SocketAddr>,
+    ) {
+        self.host.heartbeat(from, task, key, peer);
+    }
+}
+
+/// An at-most-once handler waits for its start to be recorded: when the
+/// engine refuses the mark (it arrives after the task was judged lost),
+/// the handler does not run, and the task sent again runs it once. The
+/// copies sent while the marks are held are judged lost too.
+#[test]
+fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let (owner, recorded) = sim_owner(&log, Duration::from_millis(150))?;
+    let host: Arc<dyn Host> = Arc::new(LateMark {
+        host: sim_host(&owner, &log),
+        // Past the 150 ms heartbeat window, well short of four of them (a
+        // task replaced four times is poison).
+        late: Duration::from_millis(250),
+        until: Mutex::new(None),
+    });
+    let sim = Arc::new(Sim::new(host, Script::default()));
+    let w = sim_worker(&sim)?;
+    let runs = Arc::new(Mutex::new(0u32));
+    let r = Arc::clone(&runs);
+    w.handler("pack", move |ctx| {
+        *r.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        ctx.set_output(b"once")?;
+        Ok(())
+    })?;
+    let run = owner.emit("once.in", b"")?.runs[0];
+    let end = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    let verdicts = &d.steps[0].verdicts;
+    assert!(
+        !verdicts.is_empty() && verdicts.iter().all(|v| *v == crate::Verdict::Lost),
+        "{d:?}"
+    );
+    // Every refused mark has been answered by now.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        *runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        1,
+        "the handler ran without its mark"
+    );
+    assert_eq!(seen(&recorded, run), vec![b"once".to_vec()]);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 // --------------------------------------------- an engine restart
 
 /// A durable owner in `dir`, listening, with a `p` pipeline for `h`.
@@ -814,5 +924,135 @@ fn test_a_worker_keeps_its_result_across_an_engine_restart_and_drops_it_when_ref
     assert!(log.signals().is_empty(), "{:?}", log.signals());
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// R-3 (D-072), over loopback TCP: a one-step run on a remote worker, from
+/// the emit to the run finishing at the engine (dispatch, the task pushed,
+/// the handler, `Complete` recorded and answered), against the same run on
+/// one of the engine's own workers. Memory ledger, an empty handler, one
+/// run at a time (latency) and 8 workers with 20,000 runs in flight
+/// (throughput). B-4 is the inline run with no worker hand-off at all.
+/// Nine rounds alternating; medians. Release build, pinned:
+/// `cargo test --release --features remote --lib bench_r3 -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: run it in release, pinned"]
+fn bench_r3_one_step_run_on_a_remote_worker() -> R {
+    use std::sync::mpsc;
+
+    const ONE: u32 = 2_000;
+    const MANY: u32 = 20_000;
+    let log = Arc::new(SecurityLog::new());
+    // Remote: the engine serves "r" to a connected engine.
+    let far = Engine::builder()
+        .memory()
+        .workers(1)
+        .listen("127.0.0.1:0")
+        .peer_key(worker_key())
+        .security_sink(log.clone())
+        .build()?;
+    far.pipeline(
+        Pipeline::new("r")
+            .on("bench.r")
+            .step(Step::new("a").run("r")),
+    )?;
+    let w = worker(&far, 8)?;
+    w.handler("r", |_| Ok(()))?;
+    // Local: the same run on the engine's own workers.
+    let near = Engine::builder().memory().workers(8).build()?;
+    near.handler("r", |_| Ok(()))?;
+    near.pipeline(
+        Pipeline::new("r")
+            .on("bench.r")
+            .step(Step::new("a").run("r")),
+    )?;
+    let finished = |engine: &Engine| {
+        let (tx, rx) = mpsc::channel();
+        let h = engine.monitor().watch(move |e: &crate::MonitorEvent| {
+            if matches!(e, crate::MonitorEvent::RunFinished { .. }) {
+                let _ = tx.send(());
+            }
+        });
+        (h, rx)
+    };
+    let (_fh, far_done) = finished(&far);
+    let (_nh, near_done) = finished(&near);
+    // Warm both up.
+    for (e, rx) in [(&far, &far_done), (&near, &near_done)] {
+        for i in 0..100u64 {
+            e.emit("bench.r", &i.to_le_bytes())?;
+        }
+        for _ in 0..100 {
+            rx.recv_timeout(Duration::from_secs(10))?;
+        }
+    }
+    let mut res: [Vec<f64>; 4] = Default::default();
+    for round in 0..9 {
+        let order: [usize; 4] = if round % 2 == 0 {
+            [0, 1, 2, 3]
+        } else {
+            [3, 2, 1, 0]
+        };
+        for which in order {
+            let (e, rx) = if which % 2 == 0 {
+                (&near, &near_done)
+            } else {
+                (&far, &far_done)
+            };
+            let start = Instant::now();
+            let n = if which < 2 {
+                for i in 0..ONE {
+                    e.emit("bench.r", &i.to_le_bytes())?;
+                    rx.recv_timeout(Duration::from_secs(10))?;
+                }
+                ONE
+            } else {
+                for i in 0..MANY {
+                    e.emit("bench.r", &i.to_le_bytes())?;
+                }
+                for _ in 0..MANY {
+                    rx.recv_timeout(Duration::from_secs(30))?;
+                }
+                MANY
+            };
+            res[which].push(start.elapsed().as_nanos() as f64 / f64::from(n));
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[0], v[v.len() - 1])
+    };
+    let [mut a, mut b, mut c, mut d] = res;
+    let (a, b, c, d) = (
+        median(&mut a),
+        median(&mut b),
+        median(&mut c),
+        median(&mut d),
+    );
+    println!(
+        "R-3 one run at a time, local worker:  {:>9.0} ns/run ({:.0} to {:.0})",
+        a.0, a.1, a.2
+    );
+    println!(
+        "R-3 one run at a time, remote worker: {:>9.0} ns/run ({:.0} to {:.0}), {:.1}x local",
+        b.0,
+        b.1,
+        b.2,
+        b.0 / a.0
+    );
+    println!(
+        "R-3 8 workers, {MANY} in flight, local:  {:>9.0} ns/run ({:.0} to {:.0})",
+        c.0, c.1, c.2
+    );
+    println!(
+        "R-3 8 workers, {MANY} in flight, remote: {:>9.0} ns/run ({:.0} to {:.0}), {:.1}x local",
+        d.0,
+        d.1,
+        d.2,
+        d.0 / c.0
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    far.shutdown(Duration::from_secs(1))?;
+    near.shutdown(Duration::from_secs(1))?;
     Ok(())
 }

@@ -1199,4 +1199,61 @@ mod loom_tests {
             assert_eq!(got, vec![vec![0], vec![1]]);
         });
     }
+
+    /// A task and a reply pushed while the connection takes: both are
+    /// sent, since tasks share the wake (D-072).
+    #[test]
+    fn loom_a_task_and_a_reply_share_the_wake() {
+        loom::model(|| {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let w = Arc::clone(&wakes);
+            let replies = Arc::new(Replies::new(Box::new(move || {
+                w.fetch_add(1, Ordering::AcqRel);
+                true
+            })));
+            let r = Arc::clone(&replies);
+            let reply = thread::spawn(move || r.push(vec![0]));
+            let r = Arc::clone(&replies);
+            let task = thread::spawn(move || assert!(r.task(vec![1])));
+            let mut got = Vec::new();
+            if wakes.load(Ordering::Acquire) > 0 {
+                replies.take(&mut got);
+                replies.take_tasks(&mut got);
+            }
+            let _ = reply.join();
+            let _ = task.join();
+            if replies.woken.load(Ordering::Acquire) {
+                replies.take(&mut got);
+                replies.take_tasks(&mut got);
+            }
+            got.sort();
+            assert_eq!(got, vec![vec![0], vec![1]]);
+        });
+    }
+
+    /// A task pushed while the connection ends is refused, sent by the
+    /// last take, or left queued on the closed connection, where its lease
+    /// lapses (the engine then judges it lost); a push that starts after
+    /// the close is always refused.
+    #[test]
+    fn loom_a_task_pushed_as_the_connection_ends_is_never_lost_silently() {
+        loom::model(|| {
+            let replies = Arc::new(Replies::new(Box::new(|| true)));
+            let r = Arc::clone(&replies);
+            let task = thread::spawn(move || r.task(vec![1]));
+            replies.close();
+            let mut got = Vec::new();
+            replies.take(&mut got);
+            replies.take_tasks(&mut got);
+            let accepted = task.join().unwrap_or(false);
+            let mut left = Vec::new();
+            replies.take_tasks(&mut left);
+            if accepted {
+                assert_eq!(got.len() + left.len(), 1);
+            } else {
+                assert!(got.is_empty() && left.is_empty());
+            }
+            assert!(!replies.task(vec![2]));
+        });
+    }
 }
