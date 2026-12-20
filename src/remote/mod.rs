@@ -20,4 +20,5 @@ pub(crate) mod listen;
 pub(crate) mod sim;
 #[cfg(test)]
 mod tests;
+pub(crate) mod view;
 pub(crate) mod wire;

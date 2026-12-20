@@ -1332,6 +1332,11 @@ fn check_msg(data: &[u8]) -> Result<(), String> {
     if again != data {
         return Err("a decoded message encodes to different bytes".to_owned());
     }
+    // What a query's answer or a watch's event holds is decoded by the
+    // connected side as hostile bytes too (D-070).
+    if let Msg::Answer { body, .. } | Msg::Event { body, .. } = &msg {
+        super::view::fuzz_check(body)?;
+    }
     // A definition from a link is decoded and validated as hostile bytes
     // (D-069): whatever passes encodes to a form that decodes to itself.
     if let Msg::Define { name, spec, .. } = &msg
@@ -1963,6 +1968,37 @@ mod tests {
                 spec: &spec,
             };
             std::fs::write(wire.join("define-spec"), enc(&define)?)?;
+            // Answers and events with real views in them.
+            let views = crate::remote::view::tests::snapshot();
+            let body = crate::remote::view::encode_snapshot(&views).map_err(|e| e.reason)?;
+            let answer = Msg::Answer {
+                req: 1,
+                body: &body,
+            };
+            std::fs::write(wire.join("answer-snapshot"), enc(&answer)?)?;
+            let run = crate::remote::view::tests::detail();
+            let body = crate::remote::view::encode_run(Some(&run)).map_err(|e| e.reason)?;
+            let answer = Msg::Answer {
+                req: 2,
+                body: &body,
+            };
+            std::fs::write(wire.join("answer-run"), enc(&answer)?)?;
+            let body =
+                crate::remote::view::encode_dead_letters(&[crate::remote::view::tests::dead()])
+                    .map_err(|e| e.reason)?;
+            let answer = Msg::Answer {
+                req: 3,
+                body: &body,
+            };
+            std::fs::write(wire.join("answer-dead"), enc(&answer)?)?;
+            for (i, e) in crate::remote::view::tests::every_event().iter().enumerate() {
+                let body = crate::remote::view::encode_event(e).map_err(|e| e.reason)?;
+                let event = Msg::Event {
+                    req: 4,
+                    body: &body,
+                };
+                std::fs::write(wire.join(format!("event-{i:02}")), enc(&event)?)?;
+            }
             let mut h = Vec::new();
             Hello {
                 version: VERSION,
