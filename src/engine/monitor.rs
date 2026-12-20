@@ -18,6 +18,10 @@
 //! on its own) and a new worker starts; the step is dispatched again and
 //! resumes from its last checkpoint, with its finished sub-tasks kept.
 
+// Without feature `remote` an engine has one side, so the matches on it
+// that return early for a connected engine have a single arm.
+#![cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, io,
@@ -1233,7 +1237,7 @@ impl Watchers {
 /// ```
 #[derive(Clone)]
 pub struct Monitor {
-    pub(crate) inner: Arc<Inner>,
+    pub(crate) side: super::Side,
 }
 
 impl fmt::Debug for Monitor {
@@ -1243,6 +1247,14 @@ impl fmt::Debug for Monitor {
 }
 
 impl Monitor {
+    /// The monitor of an engine whose core is `inner`.
+    #[cfg(feature = "remote")]
+    pub(crate) fn local(inner: Arc<Inner>) -> Self {
+        Self {
+            side: super::Side::Local(inner),
+        }
+    }
+
     /// Everything at once: runs in flight by pipeline, the tasks workers
     /// hold, stuck tasks with their verdicts, workers, dead letters, the
     /// ledger, the health of the engine's parts and per-step latency.
@@ -1260,7 +1272,11 @@ impl Monitor {
     /// ```
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let inner = &self.inner;
+        let inner = match &self.side {
+            super::Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => return c.snapshot(),
+        };
         let now = inner.mono();
         inner.watchdog(now);
         let mut pipelines: HashMap<Arc<str>, PipelineRuns> = HashMap::new();
@@ -1398,7 +1414,12 @@ impl Monitor {
     /// ```
     #[must_use]
     pub fn run(&self, id: RunId) -> Option<RunDetail> {
-        let sh = self.inner.shard(&id);
+        let inner = match &self.side {
+            super::Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => return c.run(id),
+        };
+        let sh = inner.shard(&id);
         let r = sh.find(&id)?;
         let status = match &r.end {
             None if r.ending.is_some() => RunStatus::Compensating,
@@ -1479,7 +1500,11 @@ impl Monitor {
     /// ```
     #[must_use]
     pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo> {
-        let inner = &self.inner;
+        let inner = match &self.side {
+            super::Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => return c.tasks(filter),
+        };
         let now = inner.mono();
         let mut out = Vec::new();
         for w in lock(&inner.mon.workers).iter() {
@@ -1539,7 +1564,17 @@ impl Monitor {
     /// # Ok(()) }
     /// ```
     pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle {
-        let w = &self.inner.mon.watchers;
+        let inner = match &self.side {
+            super::Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            super::Side::Connected(c) => {
+                return WatchHandle {
+                    id: c.watch(Box::new(sink)),
+                    from: WatchFrom::Connected(Arc::downgrade(c)),
+                };
+            }
+        };
+        let w = &inner.mon.watchers;
         let id = w.next.fetch_add(1, Ordering::AcqRel);
         {
             let mut sinks = lock(&w.sinks);
@@ -1548,7 +1583,7 @@ impl Monitor {
         }
         let mut t = lock(&w.thread);
         if t.is_none() && !lock(&w.queue).stopped {
-            let me = Arc::downgrade(&self.inner);
+            let me = Arc::downgrade(inner);
             *t = std::thread::Builder::new()
                 .name("events-io-watch".into())
                 .spawn(move || {
@@ -1560,7 +1595,7 @@ impl Monitor {
         }
         WatchHandle {
             id,
-            inner: Arc::downgrade(&self.inner),
+            from: WatchFrom::Local(Arc::downgrade(inner)),
         }
     }
 }
@@ -1585,10 +1620,23 @@ impl MonitorSink for Sender<MonitorEvent> {
 }
 
 /// Stops a watch when dropped.
-#[derive(Debug)]
 pub struct WatchHandle {
     id: u64,
-    inner: Weak<Inner>,
+    from: WatchFrom,
+}
+
+enum WatchFrom {
+    Local(Weak<Inner>),
+    #[cfg(feature = "remote")]
+    Connected(Weak<super::connected::Connected>),
+}
+
+impl fmt::Debug for WatchHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchHandle")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WatchHandle {
@@ -1600,11 +1648,21 @@ impl WatchHandle {
 
 impl Drop for WatchHandle {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            let w = &inner.mon.watchers;
-            let mut sinks = lock(&w.sinks);
-            sinks.retain(|(id, _)| *id != self.id);
-            w.count.store(sinks.len(), Ordering::Release);
+        match &self.from {
+            WatchFrom::Local(inner) => {
+                if let Some(inner) = inner.upgrade() {
+                    let w = &inner.mon.watchers;
+                    let mut sinks = lock(&w.sinks);
+                    sinks.retain(|(id, _)| *id != self.id);
+                    w.count.store(sinks.len(), Ordering::Release);
+                }
+            }
+            #[cfg(feature = "remote")]
+            WatchFrom::Connected(c) => {
+                if let Some(c) = c.upgrade() {
+                    c.unwatch(self.id);
+                }
+            }
         }
     }
 }
@@ -1950,8 +2008,8 @@ pub struct TaskInfo {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskFilter {
-    pipeline: Option<String>,
-    older_than_ms: u64,
+    pub(crate) pipeline: Option<String>,
+    pub(crate) older_than_ms: u64,
 }
 
 impl TaskFilter {

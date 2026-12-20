@@ -9,6 +9,8 @@
 //! the order of the changes, and a snapshot that restates that state under
 //! the same lock sees each change either before it or after it.
 
+#[cfg(feature = "remote")]
+mod connected;
 mod ctx;
 mod lease;
 mod link;
@@ -343,6 +345,16 @@ pub struct Builder {
     /// How long generated dedupe keys are kept.
     #[cfg(feature = "remote")]
     resend_window: Duration,
+    /// The engine to connect to instead of owning a ledger (D-071).
+    #[cfg(feature = "remote")]
+    connect: Option<(Vec<String>, crate::remote::keys::RemoteKey)>,
+    /// How long a connected engine's call waits for its reply.
+    #[cfg(feature = "remote")]
+    remote_timeout: Duration,
+    /// The calls made that belong to the engine that owns the ledger, which
+    /// a connected engine refuses.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    owned: Vec<&'static str>,
 }
 
 impl fmt::Debug for Builder {
@@ -400,6 +412,11 @@ impl Default for Builder {
             remote_define: true,
             #[cfg(feature = "remote")]
             resend_window: Duration::from_secs(15 * 60),
+            #[cfg(feature = "remote")]
+            connect: None,
+            #[cfg(feature = "remote")]
+            remote_timeout: connected::REMOTE_TIMEOUT,
+            owned: Vec::new(),
         }
     }
 }
@@ -416,6 +433,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.owned.push("dir");
         self.backend = Backend::Dir(dir.as_ref().to_path_buf());
         self
     }
@@ -430,6 +448,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn memory(mut self) -> Self {
+        self.owned.push("memory");
         self.backend = Backend::Memory;
         self
     }
@@ -463,6 +482,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn workers(mut self, n: usize) -> Self {
+        self.owned.push("workers");
         self.workers = Some(n.max(1));
         self
     }
@@ -479,6 +499,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn inline(mut self) -> Self {
+        self.owned.push("inline");
         self.inline = true;
         self
     }
@@ -494,6 +515,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn max_in_flight(mut self, n: usize) -> Self {
+        self.owned.push("max_in_flight");
         self.max_in_flight = n.max(1);
         self
     }
@@ -523,6 +545,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn tenant_quota(mut self, n: usize) -> Self {
+        self.owned.push("tenant_quota");
         self.tenant_quota = Some(n.max(1));
         self
     }
@@ -549,6 +572,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn tenant_quota_for(mut self, name: &str, n: usize) -> Self {
+        self.owned.push("tenant_quota_for");
         self.tenant_quotas.push((name.to_owned(), n.max(1)));
         self
     }
@@ -563,6 +587,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn dedupe_window(mut self, window: Duration) -> Self {
+        self.owned.push("dedupe_window");
         self.dedupe_window = window;
         self
     }
@@ -579,6 +604,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn compact_after(mut self, bytes: u64) -> Self {
+        self.owned.push("compact_after");
         self.compact_after = bytes.max(4096);
         self
     }
@@ -595,6 +621,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
+        self.owned.push("policy");
         self.policy = policy.over(&self.policy);
         self
     }
@@ -609,6 +636,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn step_timeout(mut self, d: Duration) -> Self {
+        self.owned.push("step_timeout");
         self.policy = self.policy.timeout(d);
         self
     }
@@ -624,6 +652,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn heartbeat_timeout(mut self, d: Duration) -> Self {
+        self.owned.push("heartbeat_timeout");
         self.policy = self.policy.heartbeat_timeout(d);
         self
     }
@@ -639,6 +668,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn stall_timeout(mut self, d: Duration) -> Self {
+        self.owned.push("stall_timeout");
         self.policy = self.policy.stall_timeout(d);
         self
     }
@@ -654,6 +684,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn max_replacements(mut self, n: u32) -> Self {
+        self.owned.push("max_replacements");
         self.policy = self.policy.max_replacements(n);
         self
     }
@@ -671,6 +702,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn health_every(mut self, d: Duration) -> Self {
+        self.owned.push("health_every");
         self.health_every = d.max(Duration::from_millis(10));
         self
     }
@@ -689,6 +721,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn zombie_cap(mut self, n: usize) -> Self {
+        self.owned.push("zombie_cap");
         self.zombie_cap = n;
         self
     }
@@ -706,6 +739,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn retention(mut self, d: Duration) -> Self {
+        self.owned.push("retention");
         self.retention = d;
         self
     }
@@ -721,6 +755,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn history(mut self, runs: usize) -> Self {
+        self.owned.push("history");
         self.history = runs;
         self
     }
@@ -729,6 +764,7 @@ impl Builder {
     /// segment boundaries and drops whole segments at compaction.
     #[cfg(all(test, outage))]
     pub(crate) fn segment_size(mut self, bytes: u64) -> Self {
+        self.owned.push("segment_size");
         self.ledger.segment_size = bytes;
         self
     }
@@ -745,6 +781,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn database(mut self, db: impl crate::Database) -> Self {
+        self.owned.push("database");
         self.database = Some(Arc::new(db));
         self
     }
@@ -769,6 +806,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn notifier(mut self, notifier: impl crate::Notifier) -> Self {
+        self.owned.push("notifier");
         self.notify = Some(crate::steps::notify::Target::Notifier(Arc::new(notifier)));
         self
     }
@@ -792,6 +830,7 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn notify_topic(mut self, topic: &str) -> Self {
+        self.owned.push("notify_topic");
         self.notify = Some(crate::steps::notify::Target::Topic(topic.into()));
         self
     }
@@ -827,6 +866,7 @@ impl Builder {
     #[cfg(feature = "email")]
     #[must_use]
     pub fn smtp(mut self, server: smtp_net::Server, message_id_domain: &str) -> Self {
+        self.owned.push("smtp");
         self.smtp = Some((server, message_id_domain.into()));
         self
     }
@@ -856,6 +896,7 @@ impl Builder {
     #[cfg(any(feature = "email", feature = "http"))]
     #[must_use]
     pub fn wire_key(mut self, key: &[u8; crate::steps::wire::WIRE_KEY_LEN]) -> Self {
+        self.owned.push("wire_key");
         self.wire_key = Some(crate::steps::wire::WireKey::new(key));
         self
     }
@@ -887,6 +928,7 @@ impl Builder {
     #[cfg(feature = "seal")]
     #[must_use]
     pub fn seal_key(mut self, id: u32, key: &[u8; crate::seal::SEAL_KEY_LEN]) -> Self {
+        self.owned.push("seal_key");
         self.seal_keys.push((id, crypt_io::Zeroizing::new(*key)));
         self
     }
@@ -918,6 +960,7 @@ impl Builder {
     #[cfg(feature = "http")]
     #[must_use]
     pub fn http(mut self, config: crate::steps::http_send::HttpConfig) -> Self {
+        self.owned.push("http");
         self.http = Some(config);
         self
     }
@@ -941,6 +984,7 @@ impl Builder {
     #[cfg(any(feature = "http", feature = "remote"))]
     #[must_use]
     pub fn security_sink(mut self, sink: Arc<dyn crate::steps::security::SecuritySink>) -> Self {
+        self.owned.push("security_sink");
         self.security = Some(sink);
         self
     }
@@ -970,6 +1014,7 @@ impl Builder {
     #[cfg(feature = "remote")]
     #[must_use]
     pub fn listen(mut self, addr: &str) -> Self {
+        self.owned.push("listen");
         self.listen = Some(addr.to_owned());
         self
     }
@@ -988,6 +1033,7 @@ impl Builder {
     #[cfg(feature = "remote")]
     #[must_use]
     pub fn peer_key(mut self, key: crate::remote::keys::PeerKey) -> Self {
+        self.owned.push("peer_key");
         self.peer_keys.push(Arc::new(key));
         self
     }
@@ -1007,6 +1053,7 @@ impl Builder {
     #[cfg(feature = "remote")]
     #[must_use]
     pub fn remote_define(mut self, on: bool) -> Self {
+        self.owned.push("remote_define");
         self.remote_define = on;
         self
     }
@@ -1028,6 +1075,7 @@ impl Builder {
     #[cfg(feature = "remote")]
     #[must_use]
     pub fn remote_resend_window(mut self, window: Duration) -> Self {
+        self.owned.push("remote_resend_window");
         self.resend_window = window;
         self
     }
@@ -1071,6 +1119,30 @@ impl Builder {
         Ok(Some((config, sink)))
     }
 
+    /// Connects to the engine at `addrs` (tried in turn) with `key`,
+    /// instead of owning a ledger (feature `remote`, D-071). The engine built
+    /// is the same type, and every call goes over the link: emits, pipeline
+    /// definitions, the monitor, cancels and dead letters. Calls that belong
+    /// to the engine that owns the ledger are refused: at build for the
+    /// builder's (`InvalidConfig { what: "connect" }`), and at the call for
+    /// the engine's (`NotOwner`).
+    #[cfg(feature = "remote")]
+    #[allow(dead_code)]
+    pub(crate) fn connect(mut self, addrs: &[&str], key: crate::remote::keys::RemoteKey) -> Self {
+        self.connect = Some((addrs.iter().map(|a| (*a).to_owned()).collect(), key));
+        self
+    }
+
+    /// How long a connected engine's call waits for its reply, reconnects
+    /// included; past it the call fails as unavailable. The default is 30
+    /// seconds.
+    #[cfg(feature = "remote")]
+    #[allow(dead_code)]
+    pub(crate) fn remote_timeout(mut self, timeout: Duration) -> Self {
+        self.remote_timeout = timeout;
+        self
+    }
+
     /// Opens the ledger, recovers every run that was in flight, and starts
     /// the engine.
     ///
@@ -1090,21 +1162,48 @@ impl Builder {
     /// ```
     pub fn build(self) -> Result<Engine, OpenError> {
         #[cfg(feature = "remote")]
+        if let Some((addrs, key)) = &self.connect {
+            if !self.owned.is_empty() {
+                return Err(OpenError::InvalidConfig {
+                    what: "connect",
+                    reason: format!(
+                        "{} belong to the engine that owns the ledger, not a connected process",
+                        self.owned.join(", ")
+                    ),
+                });
+            }
+            if addrs.is_empty() {
+                return Err(OpenError::InvalidConfig {
+                    what: "connect",
+                    reason: "connect needs at least one address".to_owned(),
+                });
+            }
+            let c = connected::Connected::start(addrs.clone(), key, self.remote_timeout).map_err(
+                |source| OpenError::Io {
+                    context: "start the connected engine's link",
+                    source,
+                },
+            )?;
+            return Ok(Engine {
+                side: Side::Connected(c),
+            });
+        }
+        #[cfg(feature = "remote")]
         let link = self.link()?;
-        let engine = Inner::open(self).map(|inner| Engine { inner })?;
+        let inner = Inner::open(self)?;
+        let engine = Engine {
+            side: Side::Local(Arc::clone(&inner)),
+        };
         #[cfg(feature = "remote")]
         if let Some((config, sink)) = link {
             // On failure the engine is dropped, which shuts it down.
-            let listening = crate::remote::listen::Listening::start(
-                Arc::downgrade(&engine.inner),
-                &config,
-                sink,
-            )
-            .map_err(|reason| OpenError::InvalidConfig {
-                what: "listen",
-                reason,
-            })?;
-            *lock(&engine.inner.listening) = Some(listening);
+            let listening =
+                crate::remote::listen::Listening::start(Arc::downgrade(&inner), &config, sink)
+                    .map_err(|reason| OpenError::InvalidConfig {
+                        what: "listen",
+                        reason,
+                    })?;
+            *lock(&inner.listening) = Some(listening);
         }
         Ok(engine)
     }
@@ -1237,16 +1336,33 @@ struct CronSlot {
 /// # Ok(()) }
 /// ```
 pub struct Engine {
-    inner: Arc<Inner>,
+    side: Side,
+}
+
+/// Where an engine's core is: in this process, which owns the ledger, or
+/// in another one reached over a link (D-071).
+#[derive(Clone)]
+pub(crate) enum Side {
+    Local(Arc<Inner>),
+    #[cfg(feature = "remote")]
+    Connected(Arc<connected::Connected>),
 }
 
 impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Engine")
-            .field("inline", &self.inner.inline)
-            .field("live_runs", &self.inner.live.load(Ordering::Relaxed))
-            .field("dead_letters", &self.inner.dead.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
+        match &self.side {
+            Side::Local(inner) => f
+                .debug_struct("Engine")
+                .field("inline", &inner.inline)
+                .field("live_runs", &inner.live.load(Ordering::Relaxed))
+                .field("dead_letters", &inner.dead.load(Ordering::Relaxed))
+                .finish_non_exhaustive(),
+            #[cfg(feature = "remote")]
+            Side::Connected(_) => f
+                .debug_struct("Engine")
+                .field("connected", &true)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -1331,12 +1447,15 @@ impl Engine {
             pattern: pattern.to_owned(),
             reason: f.describe(),
         })?;
+        let inner = self
+            .owner("on")
+            .map_err(|call| DefineError::NotOwner { call })?;
         let name = format!("on:{pattern}");
         self.handler(&name, handler)?;
         let p = Pipeline::new(&name)
             .on(pattern)
             .step(Step::new("run").run(&name));
-        self.inner.define(&p, false).map(|_| ())
+        inner.define(&p, false).map(|_| ())
     }
 
     /// Registers a handler under `name`, for pipeline steps to run. Register
@@ -1363,7 +1482,9 @@ impl Engine {
     where
         F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
     {
-        self.inner.register(name, Arc::new(handler))
+        self.owner("handler")
+            .map_err(|call| DefineError::NotOwner { call })?
+            .register(name, Arc::new(handler))
     }
 
     /// Registers the condition predicate `name`, for steps defined with
@@ -1401,7 +1522,9 @@ impl Engine {
     where
         F: Fn(&Check<'_>) -> bool + Send + Sync + 'static,
     {
-        self.inner.register_condition(name, Arc::new(predicate))
+        self.owner("condition")
+            .map_err(|call| DefineError::NotOwner { call })?
+            .register_condition(name, Arc::new(predicate))
     }
 
     /// Defines a pipeline, or a new version of one. An identical definition
@@ -1432,7 +1555,11 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn pipeline(&self, pipeline: Pipeline) -> Result<PipelineVersion, DefineError> {
-        self.inner.define(&pipeline, false)
+        match &self.side {
+            Side::Local(inner) => inner.define(&pipeline, false),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.define(&pipeline),
+        }
     }
 
     /// Redefines a sealed pipeline as unsealed, which
@@ -1467,8 +1594,11 @@ impl Engine {
                 reason: "unseal takes the pipeline as it is to be defined: unsealed",
             });
         }
-        let v = self.inner.define(&pipeline, true)?;
-        self.inner.compact().map_err(DefineError::Ledger)?;
+        let inner = self
+            .owner("unseal")
+            .map_err(|call| DefineError::NotOwner { call })?;
+        let v = inner.define(&pipeline, true)?;
+        inner.compact().map_err(DefineError::Ledger)?;
         Ok(v)
     }
 
@@ -1496,7 +1626,7 @@ impl Engine {
     /// ```
     pub fn load(&self, path: impl AsRef<Path>) -> Result<Vec<PipelineVersion>, DefineError> {
         let text = crate::pipeline::file::read_path(path.as_ref())?;
-        self.inner.load(&text)
+        self.load_str(&text)
     }
 
     /// [`load`](Self::load) from text instead of a file.
@@ -1522,7 +1652,11 @@ impl Engine {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load_str(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
-        self.inner.load(text)
+        match &self.side {
+            Side::Local(inner) => inner.load(text),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.load(text),
+        }
     }
 
     /// Records the event and starts every pipeline whose trigger matches its
@@ -1616,7 +1750,11 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn cancel(&self, run: RunId) -> Result<(), CancelError> {
-        self.inner.cancel(run)
+        match &self.side {
+            Side::Local(inner) => inner.cancel(run),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.cancel(run),
+        }
     }
 
     /// The task monitor's view of this engine: a snapshot, one run in
@@ -1633,7 +1771,7 @@ impl Engine {
     #[must_use]
     pub fn monitor(&self) -> Monitor {
         Monitor {
-            inner: Arc::clone(&self.inner),
+            side: self.side.clone(),
         }
     }
 
@@ -1658,10 +1796,13 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn run_until_idle(&self) -> Result<usize, RunError> {
-        if !self.inner.inline {
+        let inner = self
+            .owner("run_until_idle")
+            .map_err(|call| RunError::NotOwner { call })?;
+        if !inner.inline {
             return Err(RunError::NotInline);
         }
-        self.inner.run_until_idle()
+        inner.run_until_idle()
     }
 
     /// Stops taking events, waits up to `deadline` for running steps, and
@@ -1681,12 +1822,52 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn shutdown(self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
-        self.inner.shutdown(deadline)
+        match &self.side {
+            Side::Local(inner) => inner.shutdown(deadline),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => {
+                c.close();
+                Ok(ShutdownReport {
+                    busy_workers: 0,
+                    abandoned_workers: 0,
+                })
+            }
+        }
     }
 
+    /// The core, when this process owns it; otherwise the call's name, for
+    /// its `NotOwner` error.
+    fn owner(&self, call: &'static str) -> Result<&Arc<Inner>, &'static str> {
+        #[cfg(not(feature = "remote"))]
+        let _ = call;
+        match &self.side {
+            Side::Local(inner) => Ok(inner),
+            #[cfg(feature = "remote")]
+            Side::Connected(_) => Err(call),
+        }
+    }
+
+    /// A connected engine over `dialer` (the simulated network), in tests.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn connected_over(
+        dialer: Arc<dyn crate::remote::client::Dialer>,
+        key: &crate::remote::keys::RemoteKey,
+        timeout: Duration,
+    ) -> std::io::Result<Self> {
+        let c = connected::Connected::start_with(vec!["engine".to_owned()], key, timeout, dialer)?;
+        Ok(Self {
+            side: Side::Connected(c),
+        })
+    }
+
+    /// The core, in tests of an engine that owns it.
     #[cfg(test)]
+    #[allow(clippy::panic)]
     pub(crate) fn inner(&self) -> &Arc<Inner> {
-        &self.inner
+        match self.owner("inner") {
+            Ok(inner) => inner,
+            Err(_) => panic!("a connected engine has no core in this process"),
+        }
     }
 
     /// The addresses the engine listens for links on (feature `remote`):
@@ -1703,10 +1884,13 @@ impl Engine {
     #[cfg(feature = "remote")]
     #[must_use]
     pub fn listening(&self) -> Vec<std::net::SocketAddr> {
-        lock(&self.inner.listening)
-            .as_ref()
-            .map(crate::remote::listen::Listening::addrs)
-            .unwrap_or_default()
+        match &self.side {
+            Side::Local(inner) => lock(&inner.listening)
+                .as_ref()
+                .map(crate::remote::listen::Listening::addrs)
+                .unwrap_or_default(),
+            Side::Connected(_) => Vec::new(),
+        }
     }
 }
 
@@ -1714,7 +1898,13 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Dropped without `shutdown`: stop at once. Running steps resume at
         // the next open.
-        let _ = self.inner.shutdown(Duration::ZERO);
+        match &self.side {
+            Side::Local(inner) => {
+                let _ = inner.shutdown(Duration::ZERO);
+            }
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.close(),
+        }
     }
 }
 
@@ -1805,6 +1995,7 @@ impl<'a> EmitBuilder<'a> {
     /// assert!(!e.duplicate);
     /// # Ok(()) }
     /// ```
+    #[cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
     pub fn send(self) -> Result<Emitted, EmitError> {
         check_emit(self.payload, self.key, &self.headers)?;
         let headers: Vec<Header<'_>> = self
@@ -1812,8 +2003,16 @@ impl<'a> EmitBuilder<'a> {
             .iter()
             .map(|(name, value)| Header { name, value })
             .collect();
+        let inner = match &self.engine.side {
+            Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => {
+                let headers: Vec<(&str, &[u8])> = self.headers.clone();
+                return c.emit(self.topic, self.payload, self.key, &headers, self.strict);
+            }
+        };
         // Through the link, as from any peer (D-066).
-        let core: &dyn ToCore = &*self.engine.inner;
+        let core: &dyn ToCore = &**inner;
         core.emit(&Accept {
             topic: self.topic,
             payload: self.payload,
@@ -1913,7 +2112,11 @@ impl DeadLetters<'_> {
     /// ```
     #[must_use]
     pub fn list(&self) -> Vec<DeadLetter> {
-        self.engine.inner.dead_list()
+        match &self.engine.side {
+            Side::Local(inner) => inner.dead_list(),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.dead_list(),
+        }
     }
 
     /// Restarts a dead-lettered run from its failed steps, with a new series
@@ -1934,7 +2137,11 @@ impl DeadLetters<'_> {
     /// # Ok(()) }
     /// ```
     pub fn replay(&self, run: RunId) -> Result<(), DeadLetterError> {
-        self.engine.inner.dead_replay(run)
+        match &self.engine.side {
+            Side::Local(inner) => inner.dead_replay(run),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.dead_replay(run),
+        }
     }
 
     /// Removes a dead-lettered run for good; the removal is recorded.
@@ -1954,7 +2161,11 @@ impl DeadLetters<'_> {
     /// # Ok(()) }
     /// ```
     pub fn discard(&self, run: RunId) -> Result<(), DeadLetterError> {
-        self.engine.inner.dead_discard(run)
+        match &self.engine.side {
+            Side::Local(inner) => inner.dead_discard(run),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.dead_discard(run),
+        }
     }
 }
 

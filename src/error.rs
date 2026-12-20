@@ -365,6 +365,13 @@ pub enum DefineError {
         /// The engine's reason.
         reason: String,
     },
+    /// In a connected process (feature `remote`): the call belongs to the
+    /// engine that owns the ledger (`unseal`), or to a process that serves
+    /// handlers (`on`, `handler`, `condition`).
+    NotOwner {
+        /// The call.
+        call: &'static str,
+    },
 }
 
 impl fmt::Display for DefineError {
@@ -447,6 +454,10 @@ impl fmt::Display for DefineError {
             Self::Remote { code, reason } => {
                 write!(f, "refused by the engine (code {code}): {reason}")
             }
+            Self::NotOwner { call } => write!(
+                f,
+                "`{call}` is for the engine that owns the ledger, not a connected process"
+            ),
         }
     }
 }
@@ -961,6 +972,12 @@ pub enum RunError {
     NotInline,
     /// The ledger failed; the engine has stopped. Restart the process.
     Ledger(LedgerError),
+    /// In a connected process (feature `remote`): the call belongs to the
+    /// engine that owns the ledger.
+    NotOwner {
+        /// The call.
+        call: &'static str,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -970,6 +987,10 @@ impl fmt::Display for RunError {
                 "`run_until_idle` drives an engine built with `Builder::inline`; this one has its own workers",
             ),
             Self::Ledger(e) => write!(f, "the engine stopped: {e}"),
+            Self::NotOwner { call } => write!(
+                f,
+                "`{call}` is for the engine that owns the ledger, not a connected process"
+            ),
         }
     }
 }
@@ -978,7 +999,7 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ledger(e) => Some(e),
-            Self::NotInline => None,
+            Self::NotInline | Self::NotOwner { .. } => None,
         }
     }
 }

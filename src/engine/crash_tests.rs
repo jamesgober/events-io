@@ -1969,6 +1969,16 @@ mod remote {
         .map_err(|e| e.to_string())
     }
 
+    /// A connected engine whose first connection has `fault`.
+    fn connected(host: &Arc<dyn Host>, fault: Fault) -> Result<Engine, String> {
+        Engine::connected_over(
+            Arc::new(Sim::new(Arc::clone(host), Script::new([fault]))),
+            &crate::RemoteKey::new(1, &SECRET),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// The cut of emit `i`. Client frames: hello, proving ping, request;
     /// engine frames: hello reply, welcome, pong, reply.
     fn fault(i: u8) -> Fault {
@@ -2010,21 +2020,18 @@ mod remote {
                 other => return Err(format!("emit {i}: {other:?}")),
             }
         }
-        // A remote define whose reply is lost: the resend finds it made.
-        let c = client(&host, Fault::CutUp(3))?;
-        let policy = c.policy().map_err(|e| format!("{e:?}"))?;
-        let spec = Pipeline::new("remote")
-            .on("remote.in")
-            .step(Step::new("pack"))
-            .resolve(&policy, &|_| true, &|_| true)
-            .map_err(|e| e.to_string())?
-            .encode();
-        let reply = c.define("remote", &spec);
-        c.close();
-        match reply {
-            Ok(Reply::Defined { version, .. }) => acks.push(Ack::Define(version)),
-            other => return Err(format!("define: {other:?}")),
-        }
+        // A define from a connected engine whose reply is lost: the
+        // resend finds it made.
+        let c = connected(&host, Fault::CutUp(3))?;
+        let v = c
+            .pipeline(
+                Pipeline::new("remote")
+                    .on("remote.in")
+                    .step(Step::new("pack")),
+            )
+            .map_err(|e| format!("define: {e}"))?;
+        let _ = c.shutdown(Duration::from_secs(1));
+        acks.push(Ack::Define(v.version));
         // Operations over cut links (D-070): one done with its reply lost,
         // one cut before it arrived, one cut on the way back.
         let live = engine
@@ -2036,18 +2043,27 @@ mod remote {
             (Operation::Replay, dead[0], Fault::CutUp(2)),
             (Operation::Discard, dead[1], Fault::CutDown(4)),
         ];
+        // Each through a connected engine (D-071).
         for (op, run, fault) in ops {
-            let c = client(&host, fault)?;
-            let reply = c.operate(op, run);
-            c.close();
-            match reply {
-                Ok(Reply::Done) => acks.push(match op {
-                    Operation::Cancel => Ack::Cancelled(run),
-                    Operation::Replay => Ack::Replayed(run),
-                    Operation::Discard => Ack::Discarded(run),
-                }),
-                other => return Err(format!("{op:?}: {other:?}")),
-            }
+            let c = connected(&host, fault)?;
+            let done = match op {
+                Operation::Cancel => c
+                    .cancel(run)
+                    .map(|()| Ack::Cancelled(run))
+                    .map_err(|e| e.to_string()),
+                Operation::Replay => c
+                    .dead_letters()
+                    .replay(run)
+                    .map(|()| Ack::Replayed(run))
+                    .map_err(|e| e.to_string()),
+                Operation::Discard => c
+                    .dead_letters()
+                    .discard(run)
+                    .map(|()| Ack::Discarded(run))
+                    .map_err(|e| e.to_string()),
+            };
+            let _ = c.shutdown(Duration::from_secs(1));
+            acks.push(done.map_err(|e| format!("{op:?}: {e}"))?);
         }
         engine
             .shutdown(Duration::from_secs(1))

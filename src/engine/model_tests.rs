@@ -407,18 +407,14 @@ const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
 /// An emit over a link on the simulated network, with fault `fault`; the
 /// answer, and whether the engine may have seen the request before the
 /// connection that answered it.
-/// A client over the simulated network to `engine`, whose first
-/// connection has fault `fault`; and whether that fault lets the request
-/// reach the engine before the cut (so its resend is a copy).
+/// A connected engine over the simulated network to `engine`, whose first
+/// connection has fault `fault` (D-071); and whether that fault lets the
+/// request reach the engine before the cut (so its resend is a copy).
 #[cfg(feature = "remote")]
-fn linked(
-    engine: &Engine,
-    fault: u8,
-) -> Result<(crate::remote::client::Client, bool), TestCaseError> {
+fn linked(engine: &Engine, fault: u8) -> Result<(Engine, bool), TestCaseError> {
     use crate::remote::{
-        client::{Client, ClientConfig},
         door::DoorConfig,
-        keys::{PeerKey, Rights},
+        keys::{PeerKey, RemoteKey, Rights},
         listen::{Config, Hosted},
         sim::{Fault, Script, Sim},
     };
@@ -450,18 +446,13 @@ fn linked(
         &config,
         Arc::new(crate::SecurityLog::new()),
     ));
-    let client = Client::start(
-        ClientConfig {
-            addrs: vec!["engine".to_owned()],
-            key_id: 1,
-            secret: crypt_io::Zeroizing::new(SECRET),
-            timeout: Duration::from_secs(10),
-            connect_timeout: Duration::from_secs(1),
-        },
+    let connected = Engine::connected_over(
         Arc::new(Sim::new(host, Script::new(faults))),
+        &RemoteKey::new(1, &SECRET),
+        Duration::from_secs(10),
     )
     .map_err(|e| TestCaseError::fail(e.to_string()))?;
-    Ok((client, resent))
+    Ok((connected, resent))
 }
 
 #[cfg(feature = "remote")]
@@ -473,34 +464,19 @@ fn remote_emit(
     tenant: Option<&[u8]>,
     fault: u8,
 ) -> Result<(super::Emitted, bool), TestCaseError> {
-    use crate::remote::client::Reply;
-    let (client, resent) = linked(engine, fault)?;
-    let generated;
-    let key = match key {
-        Some(k) => k,
-        None => {
-            generated = client.generate_key();
-            &generated
-        }
-    };
-    let headers: Vec<(&str, &[u8])> = tenant.map(|t| ("tenant", t)).into_iter().collect();
-    let reply = client.emit(topic, payload, key, &headers, false);
-    client.close();
-    match reply {
-        Ok(Reply::Emitted {
-            event,
-            runs,
-            duplicate,
-        }) => Ok((
-            super::Emitted {
-                event,
-                runs,
-                duplicate,
-            },
-            resent,
-        )),
-        other => Err(TestCaseError::fail(format!("remote emit: {other:?}"))),
+    let (connected, resent) = linked(engine, fault)?;
+    let mut b = connected.emit_with(topic, payload);
+    if let Some(k) = key {
+        b = b.key(k);
     }
+    if let Some(t) = tenant {
+        b = b.header("tenant", t);
+    }
+    let sent = b
+        .send()
+        .map_err(|e| TestCaseError::fail(format!("remote emit: {e}")));
+    let _ = connected.shutdown(Duration::from_secs(1));
+    Ok((sent?, resent))
 }
 
 /// What the model operates on a run with.
@@ -512,33 +488,31 @@ enum Operating {
 }
 
 /// Operates on `run`: locally when `via` is below 128, otherwise (with
-/// feature `remote`) over a link with fault `via` (D-070).
+/// feature `remote`) through a connected engine over a link with fault
+/// `via` (D-070, D-071).
 fn operate(engine: &Engine, what: Operating, run: RunId, via: u8) -> Result<(), TestCaseError> {
     #[cfg(feature = "remote")]
-    if via >= 128 {
-        use crate::remote::{client::Reply, wire::Operation};
-        let (client, _) = linked(engine, via)?;
-        let op = match what {
-            Operating::Cancel => Operation::Cancel,
-            Operating::Replay => Operation::Replay,
-            Operating::Discard => Operation::Discard,
-        };
-        let reply = client.operate(op, run);
-        client.close();
-        return match reply {
-            Ok(Reply::Done) => Ok(()),
-            other => Err(TestCaseError::fail(format!("remote {what:?}: {other:?}"))),
-        };
-    }
-    let _ = via;
-    let fail = |e: String| TestCaseError::fail(e);
+    let linked_engine;
+    #[cfg(feature = "remote")]
+    let on = if via >= 128 {
+        linked_engine = linked(engine, via)?.0;
+        &linked_engine
+    } else {
+        engine
+    };
+    #[cfg(not(feature = "remote"))]
+    let on = {
+        let _ = via;
+        engine
+    };
+    let fail = |e: String| TestCaseError::fail(format!("{what:?}: {e}"));
     match what {
-        Operating::Cancel => engine.cancel(run).map_err(|e| fail(e.to_string())),
-        Operating::Replay => engine
+        Operating::Cancel => on.cancel(run).map_err(|e| fail(e.to_string())),
+        Operating::Replay => on
             .dead_letters()
             .replay(run)
             .map_err(|e| fail(e.to_string())),
-        Operating::Discard => engine
+        Operating::Discard => on
             .dead_letters()
             .discard(run)
             .map_err(|e| fail(e.to_string())),

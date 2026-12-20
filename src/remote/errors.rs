@@ -240,6 +240,9 @@ pub(crate) fn of_define(e: &DefineError) -> WireError {
         .with(ledger_kind(l), &l.to_string()),
         DefineError::NotAllowed { reason } => WireError::new(code::NOT_ALLOWED, reason.clone()),
         DefineError::Remote { code, reason } => WireError::new(*code, reason.clone()),
+        // Raised in a connected process only, never by the engine; carried
+        // as a refusal with its text.
+        DefineError::NotOwner { .. } => WireError::new(code::DEFINE_REFUSED, e.to_string()),
         _ => w,
     }
 }

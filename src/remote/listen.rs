@@ -272,7 +272,7 @@ impl Host for Hosted {
 
     fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send> {
         match self.inner.upgrade() {
-            Some(inner) => Box::new(crate::Monitor { inner }.watch(sink)),
+            Some(inner) => Box::new(crate::Monitor::local(inner).watch(sink)),
             // Shutting down: nothing more will happen to watch.
             None => Box::new(()),
         }
@@ -333,9 +333,7 @@ impl Host for Hosted {
                 }
             }
             Job::Query { req, query } => {
-                let monitor = crate::Monitor {
-                    inner: Arc::clone(&inner),
-                };
+                let monitor = crate::Monitor::local(Arc::clone(&inner));
                 let body = match query {
                     OwnedQuery::Snapshot => view::encode_snapshot(&monitor.snapshot()),
                     OwnedQuery::Run(run) => view::encode_run(monitor.run(run).as_ref()),
@@ -677,11 +675,9 @@ fn operate(
     let restarted = first_epoch != 0 && first_epoch != inner.ledger_epoch();
     ops.once(key, || {
         let status = || {
-            crate::Monitor {
-                inner: Arc::clone(inner),
-            }
-            .run(run)
-            .map(|d| d.status)
+            crate::Monitor::local(Arc::clone(inner))
+                .run(run)
+                .map(|d| d.status)
         };
         match op {
             Operation::Cancel => match inner.cancel(run) {

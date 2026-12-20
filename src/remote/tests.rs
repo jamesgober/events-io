@@ -981,3 +981,242 @@ fn bench_r2_remote_emit_round_trip() -> R {
     engine.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
+
+// ------------------------------------------------- the connected engine
+
+/// An engine that connects to `addr` with key 1.
+fn connected(addr: &str) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(Engine::builder()
+        .connect(&[addr], crate::RemoteKey::new(1, &SECRET))
+        .remote_timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+#[test]
+fn test_a_connected_engine_does_what_a_local_one_does() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = operated(&log, Rights::ALL)?;
+    let addr = owner.listening()[0].to_string();
+    let engine = connected(&addr)?;
+
+    // Pipelines: defined over the link, recorded by the owner.
+    let v = engine.pipeline(
+        Pipeline::new("remote")
+            .on("remote.in")
+            .step(Step::new("pack")),
+    )?;
+    assert_eq!((v.name.as_str(), v.version, v.new), ("remote", 1, true));
+    let again = engine.pipeline(
+        Pipeline::new("remote")
+            .on("remote.in")
+            .step(Step::new("pack")),
+    )?;
+    assert!(!again.new);
+    let file = "[pipeline.filed]\non = \"filed.in\"\n[[pipeline.filed.step]]\nname = \"pack\"\n";
+    assert_eq!(engine.load_str(file)?[0].name, "filed");
+
+    // Emits, with keys, duplicates and the owner's refusals.
+    let sent = engine.emit("order.placed", b"1")?;
+    assert_eq!(sent.runs.len(), 1);
+    let keyed = engine.emit_with("order.placed", b"2").key(b"k-1").send()?;
+    let dup = engine.emit_with("order.placed", b"2").key(b"k-1").send()?;
+    assert!(dup.duplicate && dup.runs == keyed.runs);
+    assert!(matches!(
+        engine.emit("bad topic!", b""),
+        Err(crate::EmitError::InvalidTopic { .. })
+    ));
+    assert!(matches!(
+        engine.emit_with("no.match", b"").strict().send(),
+        Err(crate::EmitError::NoPipeline { .. })
+    ));
+    assert_eq!(owner.emit("remote.in", b"")?.runs.len(), 1);
+
+    // The monitor answers as the owner's.
+    let run = sent.runs[0];
+    assert_eq!(
+        format!("{:?}", engine.monitor().run(run)),
+        format!("{:?}", owner.monitor().run(run))
+    );
+    assert_eq!(
+        engine.monitor().snapshot().live_runs,
+        owner.monitor().snapshot().live_runs
+    );
+    let all = crate::TaskFilter::new();
+    assert_eq!(
+        engine.monitor().tasks(&all).len(),
+        owner.monitor().tasks(&all).len()
+    );
+
+    // Cancels and dead letters.
+    engine.cancel(run)?;
+    assert!(matches!(
+        engine.cancel(run),
+        Err(crate::CancelError::Finished { run: r }) if r == run
+    ));
+    let dead = engine.emit("job.bad", b"3")?.runs[0];
+    owner.run_until_idle()?;
+    let list = engine.dead_letters().list();
+    assert_eq!(
+        format!("{list:?}"),
+        format!("{:?}", owner.dead_letters().list())
+    );
+    engine.dead_letters().replay(dead)?;
+    owner.run_until_idle()?;
+    engine.dead_letters().discard(dead)?;
+    assert!(matches!(
+        engine.dead_letters().discard(dead),
+        Err(crate::DeadLetterError::UnknownRun { run: r }) if r == dead
+    ));
+
+    // Calls that are the owner's are refused here.
+    assert!(matches!(
+        engine.handler("x", |_| Ok(())),
+        Err(crate::DefineError::NotOwner { call: "handler" })
+    ));
+    assert!(matches!(
+        engine.run_until_idle(),
+        Err(crate::RunError::NotOwner {
+            call: "run_until_idle"
+        })
+    ));
+    assert!(engine.listening().is_empty());
+    engine.shutdown(Duration::from_secs(1))?;
+    // The owner goes on.
+    assert_eq!(owner.emit("order.placed", b"4")?.runs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_a_connected_engines_watches_share_one_link_watch() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = operated(&log, Rights::ALL)?;
+    let addr = owner.listening()[0].to_string();
+    let engine = connected(&addr)?;
+    let (tx, rx) = mpsc::channel();
+    let (tx2, rx2) = mpsc::channel();
+    let a = engine.monitor().watch(move |e: &MonitorEvent| {
+        let _ = tx.send(e.clone());
+    });
+    let b = engine.monitor().watch(move |e: &MonitorEvent| {
+        let _ = tx2.send(e.clone());
+    });
+    let run = engine.emit("order.placed", b"w")?.runs[0];
+    owner.run_until_idle()?;
+    for rx in [&rx, &rx2] {
+        loop {
+            if let MonitorEvent::RunFinished { run: r, .. } =
+                rx.recv_timeout(Duration::from_secs(5))?
+                && r == run
+            {
+                break;
+            }
+        }
+    }
+    // One handle gone: the other still receives.
+    drop(a);
+    let run = engine.emit("order.placed", b"w2")?.runs[0];
+    owner.run_until_idle()?;
+    loop {
+        if let MonitorEvent::RunFinished { run: r, .. } =
+            rx2.recv_timeout(Duration::from_secs(5))?
+            && r == run
+        {
+            break;
+        }
+    }
+    // Both gone: the link's watch stops.
+    b.stop();
+    std::thread::sleep(Duration::from_millis(100));
+    while rx2.try_recv().is_ok() {}
+    let _ = engine.emit("order.placed", b"w3")?;
+    owner.run_until_idle()?;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rx2.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn test_a_connected_builder_refuses_the_owners_calls() -> R {
+    let dir = TempDir::new("connect-refuses");
+    let err = Engine::builder()
+        .dir(dir.path())
+        .workers(2)
+        .connect(&["127.0.0.1:1"], crate::RemoteKey::new(1, &SECRET))
+        .build();
+    match err {
+        Err(crate::OpenError::InvalidConfig {
+            what: "connect",
+            reason,
+        }) => {
+            assert!(reason.contains("dir, workers"), "{reason}");
+        }
+        other => return Err(format!("{other:?}").into()),
+    }
+    let none = Engine::builder()
+        .connect(&[], crate::RemoteKey::new(1, &SECRET))
+        .build();
+    assert!(matches!(
+        none,
+        Err(crate::OpenError::InvalidConfig {
+            what: "connect",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
+    // A port nothing listens on.
+    let free = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let engine = Engine::builder()
+        .connect(&[&free.to_string()], crate::RemoteKey::new(1, &SECRET))
+        .remote_timeout(Duration::from_millis(300))
+        .build()?;
+    assert!(matches!(
+        engine.emit("order.placed", b""),
+        Err(crate::EmitError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("a"))),
+        Err(crate::DefineError::Unavailable { .. })
+    ));
+    let snap = engine.monitor().snapshot();
+    assert!(
+        snap.health
+            .iter()
+            .any(|h| h.component == "link" && h.health == crate::Health::Down),
+        "{:?}",
+        snap.health
+    );
+    assert!(
+        engine
+            .monitor()
+            .run(crate::RunId::from_bytes([1; 16]))
+            .is_none()
+    );
+    assert!(engine.dead_letters().list().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_a_connected_engine_gets_the_owners_refusals_for_its_rights() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = operated(&log, Rights::EMIT)?;
+    let addr = owner.listening()[0].to_string();
+    let engine = connected(&addr)?;
+    assert_eq!(engine.emit("order.placed", b"")?.runs.len(), 1);
+    let run = crate::RunId::from_bytes([2; 16]);
+    assert!(matches!(
+        engine.cancel(run),
+        Err(crate::CancelError::NotAllowed { .. })
+    ));
+    assert!(matches!(
+        engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("pack"))),
+        Err(crate::DefineError::NotAllowed { .. })
+    ));
+    let snap = engine.monitor().snapshot();
+    assert!(snap.health.iter().any(|h| h.component == "link"));
+    assert!(paths(&log).iter().all(|p| *p == "remote.rights.exceeded"));
+    Ok(())
+}
