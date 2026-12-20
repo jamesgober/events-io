@@ -1,0 +1,708 @@
+//! The worker side of a connected engine (D-072, feature `remote`): the
+//! handlers a connected process registers are served to the engine that
+//! owns the ledger, which pushes their tasks over the link.
+//!
+//! A pushed task is rebuilt here as the same [`Task`] a local worker takes,
+//! with this process's handler, and run by the same `execute` through a
+//! [`ToCore`] that is the link: each call is one request, answered once the
+//! engine has made it durable. The step's condition was checked by the
+//! engine before it sent the task (conditions are the engine's), so the
+//! definitions kept here have none.
+//!
+//! Leases (PLAN-0.6 section 5.2): a task's lease belongs to its token and
+//! secret, not to a connection. While the handler heartbeats, a timer sends
+//! the engine a `Heartbeat` for it each round, then a `Ping`; the `Pong`
+//! proves the heartbeats arrived, and renews the lease here from when the
+//! ping went out. A task whose lease could not be renewed for its length (a
+//! split, or a handler that stopped heartbeating) is fenced here, as the
+//! engine fences it there: `Ctx::is_fenced` turns true and its result is
+//! dropped. A result is sent again on each new connection until the engine
+//! answers it, or until the task is fenced here.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use super::{
+    Accept, MonitorEvent,
+    ctx::{ErrorKind, FollowUp, HandlerFn, Task},
+    link::{ToCore, execute},
+    monitor::WorkerSlot,
+    queue::Queue,
+};
+use crate::{
+    Emitted, IdempotencyKey, StepError,
+    core::Event,
+    error::{CtxError, EmitError},
+    id::EventId,
+    pipeline::Spec,
+    remote::{
+        client::{Client, ClientError, Reply, Served, WORKER_PING},
+        wire::{FailKind, Msg, Status, TaskRef},
+    },
+};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The longest wait between two rounds of the heartbeat timer.
+const ROUND_MAX: Duration = Duration::from_secs(1);
+
+/// The shortest.
+const ROUND_MIN: Duration = Duration::from_millis(10);
+
+/// Definitions by pipeline and version.
+type Specs = HashMap<(Box<str>, u32), Arc<Spec>>;
+
+/// A task as the engine pushed it, with its definition looked up.
+struct Pushed {
+    task: TaskRef,
+    attempt: u32,
+    key_step: u16,
+    version: u32,
+    /// `None` when this process has no definition of the version (the
+    /// engine sends it with the first task of each version).
+    spec: Option<Arc<Spec>>,
+    event: EventId,
+    topic: Box<str>,
+    headers: Vec<(Box<str>, Box<[u8]>)>,
+    payload: Arc<[u8]>,
+    outputs: Vec<(u16, Arc<[u8]>)>,
+    resume: Option<(u64, Arc<[u8]>)>,
+    subtasks: Vec<(Box<str>, Arc<[u8]>)>,
+    lease_ms: u64,
+}
+
+/// A task running here, as the heartbeat timer sees it.
+struct Running {
+    task: TaskRef,
+    slot: Arc<WorkerSlot>,
+    lease_ms: u64,
+    /// When the lease was last renewed (the engine heard from the task).
+    renewed: u64,
+    /// The handler's last heartbeat that was sent to the engine.
+    beat_sent: u64,
+}
+
+/// The pings in flight, and the tasks whose heartbeats each one covers.
+struct Ping {
+    nonce: u64,
+    at: u64,
+    tokens: Vec<u64>,
+}
+
+/// What the timer thread sleeps on.
+struct Timer {
+    stopped: bool,
+}
+
+/// A connected engine's worker.
+pub(crate) struct Worker {
+    client: Arc<Client>,
+    capacity: u32,
+    handlers: Mutex<HashMap<Arc<str>, HandlerFn>>,
+    /// The definitions the engine sent, by pipeline and version.
+    specs: Mutex<Specs>,
+    queue: Queue<Pushed>,
+    running: Mutex<HashMap<u64, Running>>,
+    pings: Mutex<VecDeque<Ping>>,
+    next_ping: AtomicU64,
+    timer: Mutex<Timer>,
+    tick: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    started: AtomicBool,
+    epoch: Instant,
+}
+
+/// Where the client hands the worker its tasks and pongs.
+struct ToWorker(std::sync::Weak<Worker>);
+
+impl Served for ToWorker {
+    fn task(&self, msg: &Msg<'_>) {
+        if let Some(w) = self.0.upgrade() {
+            w.pushed(msg);
+        }
+    }
+
+    fn pong(&self, nonce: u64) {
+        if let Some(w) = self.0.upgrade() {
+            w.pong(nonce);
+        }
+    }
+}
+
+impl Worker {
+    pub(crate) fn new(client: Arc<Client>, capacity: u32) -> Arc<Self> {
+        Arc::new(Self {
+            client,
+            capacity: capacity.max(1),
+            handlers: Mutex::new(HashMap::new()),
+            specs: Mutex::new(HashMap::new()),
+            queue: Queue::new(),
+            running: Mutex::new(HashMap::new()),
+            pings: Mutex::new(VecDeque::new()),
+            next_ping: AtomicU64::new(0),
+            timer: Mutex::new(Timer { stopped: false }),
+            tick: Condvar::new(),
+            threads: Mutex::new(Vec::new()),
+            started: AtomicBool::new(false),
+            epoch: Instant::now(),
+        })
+    }
+
+    /// Monotonic milliseconds since the worker was made.
+    fn mono(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Serves `name` with `f` from now on. The first handler starts the
+    /// worker's threads; each one restates to the engine what is served.
+    /// `false` if the name is taken.
+    pub(crate) fn add(self: &Arc<Self>, name: &str, f: HandlerFn) -> std::io::Result<bool> {
+        let names = {
+            let mut h = lock(&self.handlers);
+            if h.contains_key(name) {
+                return Ok(false);
+            }
+            h.insert(name.into(), f);
+            let mut names: Vec<String> = h.keys().map(|k| k.to_string()).collect();
+            names.sort();
+            names
+        };
+        if !self.started.swap(true, Ordering::AcqRel) {
+            self.start()?;
+        }
+        let to: Arc<dyn Served> = Arc::new(ToWorker(Arc::downgrade(self)));
+        self.client.serve(self.capacity, names, to);
+        Ok(true)
+    }
+
+    fn start(self: &Arc<Self>) -> std::io::Result<()> {
+        let mut threads = lock(&self.threads);
+        for n in 0..self.capacity {
+            let w = Arc::clone(self);
+            let slot = Arc::new(WorkerSlot::new(n + 1));
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("events-io-remote-worker-{n}"))
+                    .spawn(move || {
+                        while let Some(p) = w.queue.pop() {
+                            w.run(p, &slot);
+                            w.queue.done();
+                        }
+                    })?,
+            );
+        }
+        let w = Arc::clone(self);
+        threads.push(
+            std::thread::Builder::new()
+                .name("events-io-remote-heartbeat".to_owned())
+                .spawn(move || w.beat_loop())?,
+        );
+        Ok(())
+    }
+
+    /// A task the engine pushed: its definition kept (it comes once per
+    /// connection and version, ahead of the tasks that need it), and the
+    /// task queued for a worker thread.
+    fn pushed(&self, msg: &Msg<'_>) {
+        let Msg::Task {
+            task,
+            attempt,
+            key_step,
+            pipeline,
+            version,
+            spec,
+            event,
+            topic,
+            headers,
+            payload,
+            outputs,
+            resume,
+            subtasks,
+            lease_ms,
+        } = msg
+        else {
+            return;
+        };
+        let spec = {
+            let mut specs = lock(&self.specs);
+            if let Some(bytes) = spec
+                && let Ok(mut s) = Spec::decode(pipeline, bytes)
+            {
+                // The engine checked every condition before sending.
+                for step in &mut s.steps {
+                    step.when = None;
+                }
+                specs.insert(((*pipeline).into(), *version), Arc::new(s));
+            }
+            specs.get(&(Box::from(*pipeline), *version)).cloned()
+        };
+        self.queue.push(Pushed {
+            task: *task,
+            attempt: *attempt,
+            key_step: *key_step,
+            version: *version,
+            spec,
+            event: *event,
+            topic: (*topic).into(),
+            headers: headers
+                .iter()
+                .map(|(n, v)| (Box::from(*n), Box::from(*v)))
+                .collect(),
+            payload: Arc::from(*payload),
+            outputs: outputs.iter().map(|(i, o)| (*i, Arc::from(*o))).collect(),
+            resume: resume.map(|(s, b)| (s, Arc::from(b))),
+            subtasks: subtasks
+                .iter()
+                .map(|(n, o)| (Box::from(*n), Arc::from(*o)))
+                .collect(),
+            lease_ms: u64::from(*lease_ms),
+        });
+    }
+
+    /// Runs one pushed task on a worker thread.
+    fn run(&self, p: Pushed, slot: &Arc<WorkerSlot>) {
+        let link = OnLink {
+            worker: self,
+            task: p.task,
+        };
+        let Some(spec) = p.spec.clone() else {
+            link.refuse(&StepError::retry(format!(
+                "the worker has no definition of version {} of the pipeline",
+                p.version
+            )));
+            return;
+        };
+        let Some(step) = spec.steps.get(usize::from(p.task.step)) else {
+            link.refuse(&StepError::permanent(
+                "the task's step is not in its pipeline",
+            ));
+            return;
+        };
+        let Some(handler) = lock(&self.handlers).get(&*step.handler).cloned() else {
+            link.refuse(&StepError::permanent(format!(
+                "handler {:?} is not served by this worker",
+                step.handler
+            )));
+            return;
+        };
+        let input = match step.input {
+            Some(src) => p
+                .outputs
+                .iter()
+                .find(|(i, _)| *i == src)
+                .map_or_else(|| Arc::from(&[][..]), |(_, o)| Arc::clone(o)),
+            None => Arc::clone(&p.payload),
+        };
+        let task = Task {
+            run: p.task.run,
+            step: p.task.step,
+            token: p.task.token,
+            attempt: p.attempt,
+            spec,
+            version: p.version,
+            event: Arc::new(Event {
+                id: p.event,
+                at_ms: 0,
+                topic: p.topic,
+                key: None,
+                headers: p.headers.into_boxed_slice(),
+                payload: p.payload,
+            }),
+            input,
+            outputs: p.outputs,
+            key: IdempotencyKey::new(p.task.run, p.key_step),
+            handler,
+            check: None,
+            resume: p.resume,
+            subtasks: p.subtasks,
+        };
+        let token = p.task.token.get();
+        let now = self.mono();
+        slot.take_bare(token, now, task.resume.as_ref().map_or(0, |(s, _)| *s));
+        lock(&self.running).insert(
+            token,
+            Running {
+                task: p.task,
+                slot: Arc::clone(slot),
+                lease_ms: p.lease_ms,
+                renewed: now,
+                beat_sent: now,
+            },
+        );
+        self.tick.notify_all();
+        execute(&link, &task, slot);
+        lock(&self.running).remove(&token);
+        slot.release(token);
+    }
+
+    /// The heartbeat timer: each round, a `Heartbeat` for every task whose
+    /// handler beat since the last one, then a `Ping`; and every task whose
+    /// lease lapsed is fenced.
+    fn beat_loop(&self) {
+        loop {
+            let round = {
+                let now = self.mono();
+                let mut covered = Vec::new();
+                let mut beats = Vec::new();
+                let mut round = ROUND_MAX;
+                {
+                    let mut running = lock(&self.running);
+                    for (token, r) in running.iter_mut() {
+                        let (beat, progress, _) = r.slot.beats();
+                        if now.saturating_sub(r.renewed) > r.lease_ms {
+                            // The engine has not heard from the task for a
+                            // whole lease: it fences it there too.
+                            r.slot.fence(*token);
+                            continue;
+                        }
+                        if beat > r.beat_sent && r.slot.holds(*token) {
+                            r.beat_sent = beat;
+                            covered.push(*token);
+                            beats.push((r.task, (progress > 0).then_some(progress)));
+                        }
+                        round = round.min(Duration::from_millis(r.lease_ms / 3));
+                    }
+                }
+                for (task, progress) in beats {
+                    let _ = self.client.send_now(&Msg::Heartbeat { task, progress });
+                }
+                if !covered.is_empty() {
+                    let nonce = WORKER_PING | self.next_ping.fetch_add(1, Ordering::Relaxed);
+                    let mut pings = lock(&self.pings);
+                    pings.push_back(Ping {
+                        nonce,
+                        at: now,
+                        tokens: covered,
+                    });
+                    // A ping whose pong never came (the link dropped) is
+                    // dropped once later ones are out.
+                    while pings.len() > 64 {
+                        pings.pop_front();
+                    }
+                    drop(pings);
+                    let _ = self.client.send_now(&Msg::Ping { nonce });
+                }
+                round.max(ROUND_MIN)
+            };
+            let t = lock(&self.timer);
+            if t.stopped {
+                return;
+            }
+            let (t, _) = self
+                .tick
+                .wait_timeout(t, round)
+                .unwrap_or_else(PoisonError::into_inner);
+            if t.stopped {
+                return;
+            }
+        }
+    }
+
+    /// A pong: the heartbeats sent before its ping reached the engine.
+    fn pong(&self, nonce: u64) {
+        let ping = {
+            let mut pings = lock(&self.pings);
+            let Some(i) = pings.iter().position(|p| p.nonce == nonce) else {
+                return;
+            };
+            // Earlier pings were answered or lost; frames are in order.
+            pings.drain(..=i).next_back()
+        };
+        let Some(ping) = ping else { return };
+        self.renew(&ping.tokens, ping.at);
+    }
+
+    /// The engine heard from these tasks at `at` (or later).
+    fn renew(&self, tokens: &[u64], at: u64) {
+        let mut running = lock(&self.running);
+        for t in tokens {
+            if let Some(r) = running.get_mut(t) {
+                r.renewed = r.renewed.max(at);
+            }
+        }
+    }
+
+    /// Stops taking tasks and waits up to `deadline` for the running ones
+    /// to report; the number still running.
+    pub(crate) fn stop(&self, deadline: Duration) -> usize {
+        if !self.started.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.queue.stop();
+        let _ = self.queue.wait_empty(deadline);
+        lock(&self.timer).stopped = true;
+        self.tick.notify_all();
+        let busy = lock(&self.running).len();
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for t in threads {
+            // A thread still in a handler past the deadline is left to end
+            // by itself; its result is refused (the client is closing).
+            if t.is_finished() || busy == 0 {
+                let _ = t.join();
+            }
+        }
+        busy
+    }
+}
+
+/// The link, as the core a task's `execute` reports to.
+struct OnLink<'a> {
+    worker: &'a Worker,
+    task: TaskRef,
+}
+
+impl OnLink<'_> {
+    /// A request about the task; `None` when it got no answer.
+    fn ask(&self, encode: impl Fn(u64, TaskRef) -> Msg<'static>) -> Result<Reply, ClientError> {
+        let task = self.task;
+        self.worker
+            .client
+            .task_request(|req, out| encode(req, task).encode(out))
+    }
+
+    /// A result: sent until the engine answers it, or until the task is
+    /// fenced here (its lease lapsed); then dropped either way.
+    fn report(&self, slot: &WorkerSlot, msg: &dyn Fn(u64, TaskRef, &mut Vec<u8>) -> EncodeResult) {
+        let token = self.task.token.get();
+        let task = self.task;
+        loop {
+            if !slot.holds(token) {
+                return;
+            }
+            match self
+                .worker
+                .client
+                .task_request(|req, out| msg(req, task, out))
+            {
+                Ok(_) | Err(ClientError::Closed | ClientError::Invalid(_)) => return,
+                Err(ClientError::Unavailable { .. }) => {}
+            }
+        }
+    }
+
+    /// A task this worker cannot run: reported as failed.
+    fn refuse(&self, err: &StepError) {
+        let (kind, reason) = fail_kind(err);
+        let task = self.task;
+        let _ = self.worker.client.task_request(|req, out| {
+            Msg::Fail {
+                req,
+                task,
+                kind,
+                reason: &reason,
+            }
+            .encode(out)
+        });
+    }
+
+    /// A data request's failure, as the handler sees it.
+    fn ctx_error(&self, e: Result<Reply, ClientError>) -> CtxError {
+        match e {
+            Ok(Reply::Ack {
+                status: Status::Refused,
+                ..
+            }) => CtxError::Fenced,
+            Ok(Reply::Error(w)) => CtxError::Ledger { reason: w.reason },
+            Ok(other) => CtxError::Ledger {
+                reason: format!("an unexpected reply from the engine: {other:?}"),
+            },
+            Err(ClientError::Unavailable { after }) => CtxError::Ledger {
+                reason: format!("no reply from the engine within {} ms", after.as_millis()),
+            },
+            Err(ClientError::Closed) => CtxError::Ledger {
+                reason: "the engine is closed".to_owned(),
+            },
+            Err(ClientError::Invalid(r)) => CtxError::Ledger {
+                reason: r.to_owned(),
+            },
+        }
+    }
+}
+
+type EncodeResult = Result<(), crate::ledger::codec::EncodeError>;
+
+/// A step error as the wire carries it.
+fn fail_kind(err: &StepError) -> (FailKind, String) {
+    let kind = match err.kind {
+        ErrorKind::Retry => FailKind::Retry,
+        ErrorKind::RetryAfter(d) => {
+            FailKind::RetryAfter(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        }
+        ErrorKind::Permanent => FailKind::Permanent,
+        ErrorKind::Unknown => FailKind::Unknown,
+    };
+    (kind, err.reason().to_owned())
+}
+
+impl ToCore for OnLink<'_> {
+    fn emit(&self, _: &Accept<'_>) -> Result<Emitted, EmitError> {
+        // A step's follow-ups go with its result; nothing else emits here.
+        Err(EmitError::Remote {
+            code: 0,
+            reason: "a remote task does not emit directly".to_owned(),
+        })
+    }
+
+    fn hold(&self, _: &Task) -> (bool, bool) {
+        let at = self.worker.mono();
+        match self.ask(|req, task| Msg::Hold { req, task }) {
+            Ok(Reply::Held { holds, live }) => {
+                if holds {
+                    self.worker.renew(&[self.task.token.get()], at);
+                }
+                (holds, live)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn effect_started(&self, _: &Task) -> bool {
+        matches!(
+            self.ask(|req, task| Msg::EffectStarted { req, task }),
+            Ok(Reply::Ack {
+                status: Status::Recorded,
+                ..
+            })
+        )
+    }
+
+    fn checkpoint(&self, task: &Task, slot: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError> {
+        if !slot.holds(task.token.get()) {
+            return Err(CtxError::Fenced);
+        }
+        let at = self.worker.mono();
+        let t = self.task;
+        let r = self.worker.client.task_request(|req, out| {
+            Msg::Checkpoint {
+                req,
+                task: t,
+                state,
+            }
+            .encode(out)
+        });
+        match r {
+            Ok(Reply::Ack {
+                status: Status::Recorded,
+                seq: Some(seq),
+                ..
+            }) => {
+                self.worker.renew(&[t.token.get()], at);
+                Ok(seq)
+            }
+            other => Err(self.ctx_error(other)),
+        }
+    }
+
+    fn subtask_recorded(&self, _: &Task, name: &str) -> Result<Option<Arc<[u8]>>, CtxError> {
+        let at = self.worker.mono();
+        let t = self.task;
+        let r = self
+            .worker
+            .client
+            .task_request(|req, out| Msg::SubtaskRecorded { req, task: t, name }.encode(out));
+        match r {
+            Ok(Reply::Ack {
+                status: Status::Recorded,
+                value,
+                ..
+            }) => {
+                self.worker.renew(&[t.token.get()], at);
+                Ok(value.map(Arc::from))
+            }
+            other => Err(self.ctx_error(other)),
+        }
+    }
+
+    fn subtask_done(&self, _: &Task, name: &str, output: Vec<u8>) -> Result<Arc<[u8]>, CtxError> {
+        let at = self.worker.mono();
+        let t = self.task;
+        let r = self.worker.client.task_request(|req, out| {
+            Msg::SubtaskDone {
+                req,
+                task: t,
+                name,
+                output: &output,
+            }
+            .encode(out)
+        });
+        match r {
+            Ok(Reply::Ack {
+                status: Status::Recorded,
+                value: Some(v),
+                ..
+            }) => {
+                self.worker.renew(&[t.token.get()], at);
+                Ok(Arc::from(v))
+            }
+            other => Err(self.ctx_error(other)),
+        }
+    }
+
+    fn complete(
+        &self,
+        _: &Task,
+        slot: &WorkerSlot,
+        output: Option<&[u8]>,
+        emits: &[FollowUp],
+        micros: u64,
+    ) {
+        self.report(slot, &|req, task, out| {
+            Msg::Complete {
+                req,
+                task,
+                output,
+                emits: emits
+                    .iter()
+                    .map(|f| (f.topic.as_str(), f.payload.as_slice()))
+                    .collect(),
+                micros,
+            }
+            .encode(out)
+        });
+    }
+
+    fn compensated(&self, _: &Task, slot: &WorkerSlot, micros: u64) {
+        self.report(slot, &|req, task, out| {
+            Msg::Compensated { req, task, micros }.encode(out)
+        });
+    }
+
+    fn fail(&self, _: &Task, slot: &WorkerSlot, err: &StepError) {
+        let (kind, reason) = fail_kind(err);
+        self.report(slot, &|req, task, out| {
+            Msg::Fail {
+                req,
+                task,
+                kind,
+                reason: &reason,
+            }
+            .encode(out)
+        });
+    }
+
+    fn skip(&self, _: &Task) {
+        // The engine checks conditions before sending; a worker never skips.
+        let t = self.task;
+        let _ = self
+            .worker
+            .client
+            .task_request(|req, out| Msg::Skip { req, task: t }.encode(out));
+    }
+
+    fn event(&self, _: MonitorEvent) {
+        // Only built-in steps raise events, and they run on the engine.
+    }
+
+    fn mono(&self) -> u64 {
+        self.worker.mono()
+    }
+}

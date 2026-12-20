@@ -425,6 +425,47 @@ impl TaskSink for Gone {
     }
 }
 
+/// The handlers the engine's link keys may serve.
+#[derive(Debug)]
+pub(crate) enum Servable {
+    /// No key may serve (or the engine does not listen).
+    None,
+    /// A key may serve any handler.
+    Any,
+    /// Only these.
+    Only(HashSet<Box<str>>),
+}
+
+impl Servable {
+    /// What the keys of an engine that listens (if it does) may serve.
+    pub(crate) fn of(listens: bool, keys: &[Arc<crate::remote::keys::PeerKey>]) -> Self {
+        use crate::remote::keys::Rights;
+        if !listens {
+            return Self::None;
+        }
+        let mut only = HashSet::new();
+        for k in keys.iter().filter(|k| k.allowed().contains(Rights::SERVE)) {
+            match k.handlers() {
+                None => return Self::Any,
+                Some(names) => only.extend(names.iter().cloned()),
+            }
+        }
+        if only.is_empty() {
+            Self::None
+        } else {
+            Self::Only(only)
+        }
+    }
+
+    pub(crate) fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Only(names) => names.contains(name),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

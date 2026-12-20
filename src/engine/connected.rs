@@ -10,6 +10,10 @@
 //! own; the engine checks everything again. The engine's refusals come back
 //! as the same error kinds with their fields (D-070).
 //!
+//! Handlers registered here are served to the engine (D-072): its tasks
+//! come over the link and run on this process's worker threads, as many as
+//! the builder's `workers` (see `engine::worker`).
+//!
 //! The monitor's events reach the process through one watch on the link,
 //! started by the first `Monitor::watch` and stopped when the last handle
 //! drops; a thread of their own hands them to every sink, so a slow sink
@@ -19,7 +23,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         mpsc::{self, Receiver, SyncSender},
     },
     thread::JoinHandle,
@@ -28,8 +32,10 @@ use std::{
 
 use super::{
     DeadLetter, Emitted, MonitorEvent, PipelineVersion,
+    ctx::HandlerFn,
     monitor::{Health, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo},
     watches::{LinkWatch, Watches},
+    worker::Worker,
 };
 use crate::{
     CancelError, DeadLetterError, DefineError, EmitError, MonitorError, RunId,
@@ -63,7 +69,11 @@ type Sinks = Watches<Box<dyn MonitorSink>>;
 
 /// An engine reached over a link.
 pub(crate) struct Connected {
-    client: Client,
+    client: Arc<Client>,
+    /// How many tasks the worker runs at once.
+    capacity: u32,
+    /// The worker, once a handler is registered.
+    worker: OnceLock<Arc<Worker>>,
     sinks: Arc<Sinks>,
     /// Where the link's watch sends its events; `None` once closed.
     events: Mutex<Option<SyncSender<MonitorEvent>>>,
@@ -153,8 +163,9 @@ impl Connected {
         addrs: Vec<String>,
         key: &RemoteKey,
         timeout: Duration,
+        capacity: u32,
     ) -> std::io::Result<Arc<Self>> {
-        Self::start_with(addrs, key, timeout, Arc::new(Tcp))
+        Self::start_with(addrs, key, timeout, capacity, Arc::new(Tcp))
     }
 
     /// As [`Connected::start`], dialing with `dialer` (the simulated
@@ -163,6 +174,7 @@ impl Connected {
         addrs: Vec<String>,
         key: &RemoteKey,
         timeout: Duration,
+        capacity: u32,
         dialer: Arc<dyn Dialer>,
     ) -> std::io::Result<Arc<Self>> {
         let client = Client::start(
@@ -182,7 +194,9 @@ impl Connected {
             .name("events-io-watch".to_owned())
             .spawn(move || deliver(&rx, &to))?;
         Ok(Arc::new(Self {
-            client,
+            client: Arc::new(client),
+            capacity: capacity.max(1),
+            worker: OnceLock::new(),
             sinks,
             events: Mutex::new(Some(tx)),
             delivery: Mutex::new(Some(delivery)),
@@ -223,6 +237,23 @@ impl Connected {
             Ok(Reply::Error(w)) => Err(errors::emit(&w)),
             Ok(other) => Err(EmitError::unexpected(&other)),
             Err(e) => Err(EmitError::of(e)),
+        }
+    }
+
+    /// Serves handler `name` to the engine: its tasks run here.
+    pub(crate) fn handler(&self, name: &str, f: HandlerFn) -> Result<(), DefineError> {
+        let worker = self
+            .worker
+            .get_or_init(|| Worker::new(Arc::clone(&self.client), self.capacity));
+        match worker.add(name, f) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DefineError::DuplicateHandler {
+                name: name.to_owned(),
+            }),
+            Err(e) => Err(DefineError::Remote {
+                code: 0,
+                reason: format!("could not start the worker threads: {e}"),
+            }),
         }
     }
 
@@ -371,6 +402,13 @@ impl Connected {
 
     /// Closes the link; calls made after fail as shutting down.
     pub(crate) fn close(&self) {
+        let _ = self.shutdown(Duration::ZERO);
+    }
+
+    /// Stops the worker, waiting up to `deadline` for its running tasks to
+    /// report, then closes the link; the tasks still running.
+    pub(crate) fn shutdown(&self, deadline: Duration) -> usize {
+        let busy = self.worker.get().map_or(0, |w| w.stop(deadline));
         self.client.close();
         lock(&self.events).take();
         // The client holds the other sender while watching: with both
@@ -384,6 +422,7 @@ impl Connected {
                 let _ = t.join();
             }
         }
+        busy
     }
 }
 

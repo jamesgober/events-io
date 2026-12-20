@@ -25,6 +25,8 @@ pub(crate) use remote::TaskAnswer;
 pub(crate) mod serving;
 #[cfg(feature = "remote")]
 mod watches;
+#[cfg(feature = "remote")]
+mod worker;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -478,7 +480,8 @@ impl Builder {
     }
 
     /// The number of worker threads (default: available parallelism, at
-    /// least 2).
+    /// least 2). For a connected engine (feature `remote`), how many of its
+    /// handlers' tasks it runs at once.
     ///
     /// # Examples
     ///
@@ -488,7 +491,6 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn workers(mut self, n: usize) -> Self {
-        self.owned.push("workers");
         self.workers = Some(n.max(1));
         self
     }
@@ -1184,12 +1186,13 @@ impl Builder {
                     reason: "connect needs at least one address".to_owned(),
                 });
             }
-            let c = connected::Connected::start(addrs.clone(), key, self.remote_timeout).map_err(
-                |source| OpenError::Io {
+            let capacity = self.workers.unwrap_or_else(default_workers);
+            let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+            let c = connected::Connected::start(addrs.clone(), key, self.remote_timeout, capacity)
+                .map_err(|source| OpenError::Io {
                     context: "start the connected engine's link",
                     source,
-                },
-            )?;
+                })?;
             return Ok(Engine {
                 side: Side::Connected(c),
             });
@@ -1282,6 +1285,10 @@ pub(crate) struct Inner {
     /// The handler of a task served on a link: never called here.
     #[cfg(feature = "remote")]
     served: HandlerFn,
+    /// The handlers a link key may serve, which a pipeline may name before
+    /// any worker serves them (D-072).
+    #[cfg(feature = "remote")]
+    servable: serving::Servable,
     queue: Queue<Task>,
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
@@ -1349,6 +1356,12 @@ struct CronSlot {
 /// ```
 pub struct Engine {
     side: Side,
+}
+
+/// The worker threads an engine runs when the builder does not say:
+/// available parallelism, at least 2.
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().max(2))
 }
 
 /// Where an engine's core is: in this process, which owns the ledger, or
@@ -1459,15 +1472,16 @@ impl Engine {
             pattern: pattern.to_owned(),
             reason: f.describe(),
         })?;
-        let inner = self
-            .owner("on")
-            .map_err(|call| DefineError::NotOwner { call })?;
         let name = format!("on:{pattern}");
         self.handler(&name, handler)?;
         let p = Pipeline::new(&name)
             .on(pattern)
             .step(Step::new("run").run(&name));
-        inner.define(&p, false).map(|_| ())
+        match &self.side {
+            Side::Local(inner) => inner.define(&p, false).map(|_| ()),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.define(&p).map(|_| ()),
+        }
     }
 
     /// Registers a handler under `name`, for pipeline steps to run. Register
@@ -1494,9 +1508,18 @@ impl Engine {
     where
         F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
     {
-        self.owner("handler")
-            .map_err(|call| DefineError::NotOwner { call })?
-            .register(name, Arc::new(handler))
+        match &self.side {
+            Side::Local(inner) => inner.register(name, Arc::new(handler)),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => {
+                if !name_ok(name) {
+                    return Err(DefineError::InvalidName {
+                        name: name.to_owned(),
+                    });
+                }
+                c.handler(name, Arc::new(handler))
+            }
+        }
     }
 
     /// Registers the condition predicate `name`, for steps defined with
@@ -1838,10 +1861,10 @@ impl Engine {
             Side::Local(inner) => inner.shutdown(deadline),
             #[cfg(feature = "remote")]
             Side::Connected(c) => {
-                c.close();
+                let busy = c.shutdown(deadline);
                 Ok(ShutdownReport {
-                    busy_workers: 0,
-                    abandoned_workers: 0,
+                    busy_workers: busy,
+                    abandoned_workers: busy,
                 })
             }
         }
@@ -1866,7 +1889,8 @@ impl Engine {
         key: &crate::remote::keys::RemoteKey,
         timeout: Duration,
     ) -> std::io::Result<Self> {
-        let c = connected::Connected::start_with(vec!["engine".to_owned()], key, timeout, dialer)?;
+        let c =
+            connected::Connected::start_with(vec!["engine".to_owned()], key, timeout, 2, dialer)?;
         Ok(Self {
             side: Side::Connected(c),
         })
@@ -2247,6 +2271,8 @@ impl Inner {
             });
         }
         let builtins = Handlers::builtin(&mut b)?;
+        #[cfg(feature = "remote")]
+        let servable = serving::Servable::of(b.listen.is_some(), &b.peer_keys);
         let keep = Keep {
             runs: b.history.div_ceil(SHARDS),
             retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),
@@ -2364,6 +2390,8 @@ impl Inner {
             serving: serving::Serving::default(),
             #[cfg(feature = "remote")]
             served: Arc::new(|_| Err(StepError::permanent("this step is served on a link"))),
+            #[cfg(feature = "remote")]
+            servable,
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
@@ -2392,9 +2420,7 @@ impl Inner {
             listening: Mutex::new(None),
         });
         if !b.inline {
-            let workers = b.workers.unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(2, |n| n.get().max(2))
-            });
+            let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
         }
         inner.resume();
@@ -2557,7 +2583,7 @@ impl Inner {
         {
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
-                let spec = p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                let spec = p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                     h.conds.contains_key(name)
                 })?;
                 let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
@@ -2606,13 +2632,23 @@ impl Inner {
         self.any_sealed.load(Ordering::Acquire) && lock(&self.sealed).contains(pipeline)
     }
 
+    /// Whether a pipeline may name handler `name`: registered here, or one
+    /// a link key may serve.
+    fn known(&self, h: &Handlers, name: &str) -> bool {
+        #[cfg(feature = "remote")]
+        if !crate::steps::builtin(name) && self.servable.allows(name) {
+            return true;
+        }
+        h.map.contains_key(name)
+    }
+
     fn define(&self, p: &Pipeline, unseal: bool) -> Result<PipelineVersion, DefineError> {
         if !self.running() {
             return Err(DefineError::ShuttingDown);
         }
         let spec = {
             let h = lock(&self.handlers);
-            p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+            p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                 h.conds.contains_key(name)
             })?
         };

@@ -22,3 +22,5 @@ pub(crate) mod sim;
 mod tests;
 pub(crate) mod view;
 pub(crate) mod wire;
+#[cfg(test)]
+mod worker_tests;
