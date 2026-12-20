@@ -35,6 +35,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
+      # Remote mode without the other features, so code it shares with them
+      # is not left gated on one of theirs.
+      - name: Clippy (remote only)
+        run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
       - name: Test (default features)
         run: cargo test
       - name: Test (all features)
@@ -114,12 +118,13 @@ jobs:
       # The ready queue and the retry timers on loom's model checker: every
       # interleaving of the hand-offs, with a forgotten wake-up showing as a
       # deadlock. A cfg of its own, since `--cfg loom` would change wal-db.
+      # With `remote`, for the reply queue of a link's connection.
       - name: Clippy (loom)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features remote -- -D warnings
         env:
           RUSTFLAGS: "-D warnings --cfg events_io_loom"
       - name: Loom models
-        run: cargo test --release --lib loom
+        run: cargo test --release --features remote --lib loom
         env:
           RUSTFLAGS: "-D warnings --cfg events_io_loom"
 
