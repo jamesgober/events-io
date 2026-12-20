@@ -94,6 +94,8 @@ pub(crate) mod signal {
     pub(crate) const RIGHTS_EXCEEDED: u32 = 8;
     pub(crate) const SOURCE_REFUSED: u32 = 9;
     pub(crate) const SOURCE_BANNED: u32 = 10;
+    /// 11 is `remote.define`, an audit signal, not a refusal.
+    pub(crate) const HELLO_SLOW: u32 = 12;
 }
 
 /// The link a refusal is about: its address, and the key it named once it
@@ -231,6 +233,22 @@ impl LinkRefusal {
         };
         r.severity = 70;
         (r, Offence::Rights)
+    }
+
+    /// A link that did not finish its hello in time (a slow or silent
+    /// peer holding a connection open).
+    pub(crate) fn hello_slow(peer: Option<SocketAddr>, within: std::time::Duration) -> Self {
+        Self {
+            id: signal::HELLO_SLOW,
+            path: "remote.hello.slow",
+            category: "abuse",
+            severity: 50,
+            confidence: 80,
+            peer,
+            key_id: None,
+            key_name: None,
+            reason: format!("no complete hello within {} ms", within.as_millis()),
+        }
     }
 
     /// A refusal at the door: the source is banned (or over a door budget).

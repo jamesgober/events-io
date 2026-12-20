@@ -783,6 +783,35 @@ A replayed run keeps its completed steps and its history; its failed steps start
 
 ---
 
+## Remote mode: the engine's side
+
+Delivered in 0.6.0 (D-069), with feature `remote`. The engine listens; connected processes emit and define pipelines over sealed links (D-068).
+
+```rust
+impl Builder {
+    pub fn listen(self, addr: &str) -> Builder;
+    pub fn peer_key(self, key: PeerKey) -> Builder;             // one per connecting service
+    pub fn remote_define(self, on: bool) -> Builder;            // default true
+    pub fn remote_resend_window(self, window: Duration) -> Builder; // default 15 min
+    pub fn security_sink(self, sink: Arc<dyn SecuritySink>) -> Builder; // required with listen
+}
+impl Engine { pub fn listening(&self) -> Vec<SocketAddr>; }
+```
+
+```rust
+let engine = Engine::builder()
+    .dir("/var/lib/orders")
+    .listen("0.0.0.0:7400")
+    .peer_key(PeerKey::new("web", 1, &web_secret).rights(Rights::EMIT))
+    .security_sink(Arc::new(SecurityLog::new()))
+    .build()?;
+```
+
+- A request is answered once its record is durable. A connected process resends unanswered requests after a lost connection, and the engine answers a resend as a duplicate: with the application's key, or with a key generated for an emit without one, kept for `remote_resend_window`.
+- A request beyond its key's rights, or a define with `remote_define(false)`, is answered with `NOT_ALLOWED` and reported as `rights.exceeded`; the connection stays. A failed handshake, a frame that does not open or a message only the engine sends closes the link and counts against the source at the door.
+- A remote define is checked here: each built-in step must be configured on this engine and each named condition registered on it. It is a `remote.define` security signal and a `MonitorEvent::RemoteDefine` naming the key, and the ledger records which key made each new version.
+- Limits: 1,024 requests in flight per connection; a hello must finish within 10 seconds (`remote.hello.slow` otherwise); a connection silent for four heartbeats (4 s) is closed.
+
 ## Remote workers
 
 Delivered in 0.6.0. A worker process dials the engine (so it works behind NAT), authenticates with its service key, says which handlers it serves, and receives tasks over that connection.

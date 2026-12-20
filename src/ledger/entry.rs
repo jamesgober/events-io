@@ -18,6 +18,14 @@ pub(crate) enum Entry<'a> {
         version: u32,
         spec: &'a [u8],
     },
+    /// Who defined a pipeline version over a link: written in the same unit
+    /// as its `PipelineDefined`, and only for a remote define (D-069).
+    PipelineDefinedBy {
+        name: &'a str,
+        version: u32,
+        key_id: u32,
+        key_name: &'a str,
+    },
     /// An event was accepted.
     EventAccepted {
         id: EventId,

@@ -1,0 +1,272 @@
+//! The simulated network (D-069, PLAN-0.6 section 7): the client's code
+//! over memory to a [`Line`] driven by a pump thread, with a fault script
+//! that says what happens to each connection: cut after so many frames in
+//! either direction, hold traffic one way (a split), or refuse the dial.
+//! Requests run inline on the pump thread, so a run is deterministic.
+
+use std::{
+    collections::VecDeque,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{
+    client::{Dialer, Halves, ReadHalf, WriteHalf},
+    host::Host,
+    line::{Line, Next, Replies, Spawn},
+};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What happens to one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// Nothing.
+    None,
+    /// Cut once this many frames from the client reached the engine.
+    CutUp(usize),
+    /// Cut once this many frames from the engine reached the client.
+    CutDown(usize),
+    /// Stop delivering the engine's frames after this many, without
+    /// closing: the client must notice the silence.
+    HoldDown(usize),
+    /// The dial fails.
+    Refuse,
+}
+
+/// The faults of the connections to come, one per dial in order; once
+/// they run out, connections are clean.
+#[derive(Clone, Default)]
+pub(crate) struct Script(Arc<Mutex<VecDeque<Fault>>>);
+
+impl Script {
+    pub(crate) fn new(faults: impl IntoIterator<Item = Fault>) -> Self {
+        Self(Arc::new(Mutex::new(faults.into_iter().collect())))
+    }
+
+    fn next(&self) -> Fault {
+        lock(&self.0).pop_front().unwrap_or(Fault::None)
+    }
+}
+
+/// Runs requests where they are made.
+pub(crate) struct Inline;
+
+impl Spawn for Inline {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        job();
+    }
+}
+
+#[derive(Default)]
+struct PipeState {
+    bytes: VecDeque<u8>,
+    closed: bool,
+}
+
+/// One direction of a connection.
+#[derive(Default)]
+struct Pipe {
+    state: Mutex<PipeState>,
+    ready: Condvar,
+}
+
+impl Pipe {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut st = lock(&self.state);
+        if st.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        st.bytes.extend(bytes);
+        drop(st);
+        self.ready.notify_all();
+        Ok(())
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.ready.notify_all();
+    }
+
+    fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.state);
+        loop {
+            if !st.bytes.is_empty() {
+                let n = buf.len().min(st.bytes.len());
+                for (b, v) in buf.iter_mut().zip(st.bytes.drain(..n)) {
+                    *b = v;
+                }
+                return Ok(n);
+            }
+            if st.closed {
+                return Ok(0);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            st = self
+                .ready
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+struct ClientRead(Arc<Pipe>);
+
+impl ReadHalf for ClientRead {
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.0.read(buf, timeout)
+    }
+}
+
+struct ClientWrite {
+    up: Arc<Pipe>,
+    down: Arc<Pipe>,
+}
+
+impl WriteHalf for ClientWrite {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.up.write(bytes)
+    }
+
+    fn close(&mut self) {
+        self.up.close();
+        self.down.close();
+    }
+}
+
+/// Splits whole frames off the front of a byte stream.
+fn frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while buf.len() >= 4 {
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if buf.len() < 4 + len {
+            break;
+        }
+        out.push(buf.drain(..4 + len).collect());
+    }
+    out
+}
+
+/// The simulated network's dialer: every dial makes a connection to a new
+/// [`Line`] on `host`.
+pub(crate) struct Sim {
+    host: Arc<dyn Host>,
+    script: Script,
+    /// The address the engine sees connections from.
+    peer: SocketAddr,
+}
+
+impl Sim {
+    pub(crate) fn new(host: Arc<dyn Host>, script: Script) -> Self {
+        Self {
+            host,
+            script,
+            peer: SocketAddr::from(([10, 0, 0, 9], 40_000)),
+        }
+    }
+}
+
+impl Dialer for Sim {
+    fn dial(&self, _addr: &str, _timeout: Duration) -> io::Result<Halves> {
+        let fault = self.script.next();
+        if fault == Fault::Refuse {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        let up = Arc::new(Pipe::default());
+        let down = Arc::new(Pipe::default());
+        let woken = Arc::new(AtomicBool::new(false));
+        let w = Arc::clone(&woken);
+        let wake_up = Arc::clone(&up);
+        let replies = Arc::new(Replies::new(Box::new(move || {
+            w.store(true, Ordering::Release);
+            // Nudge the pump, which waits on the client's pipe.
+            wake_up.ready.notify_all();
+            true
+        })));
+        let line = Line::new(
+            Arc::clone(&self.host),
+            Arc::new(Inline),
+            replies,
+            Some(self.peer),
+        );
+        let (u, d) = (Arc::clone(&up), Arc::clone(&down));
+        std::thread::Builder::new()
+            .name("events-io-sim".to_owned())
+            .spawn(move || pump(line, &u, &d, &woken, fault))?;
+        Ok((
+            Box::new(ClientRead(Arc::clone(&down))),
+            Box::new(ClientWrite { up, down }),
+        ))
+    }
+}
+
+/// Carries one connection: the client's frames into the line, the line's
+/// out to the client, with the connection's fault.
+fn pump(mut line: Line, up: &Pipe, down: &Pipe, woken: &AtomicBool, fault: Fault) {
+    let (mut sent_up, mut sent_down) = (0usize, 0usize);
+    let mut inbound = Vec::new();
+    let mut outbound = Vec::new();
+    let cut = || {
+        up.close();
+        down.close();
+    };
+    loop {
+        // Wait for bytes from the client, a wake, or the end.
+        let (bytes, closed) = {
+            let mut st = lock(&up.state);
+            while st.bytes.is_empty() && !st.closed && !woken.load(Ordering::Acquire) {
+                st = up
+                    .ready
+                    .wait_timeout(st, Duration::from_millis(50))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            (st.bytes.drain(..).collect::<Vec<u8>>(), st.closed)
+        };
+        inbound.extend_from_slice(&bytes);
+        let mut next = Next::Go;
+        for f in frames(&mut inbound) {
+            next = line.input(&f);
+            sent_up += 1;
+            if next != Next::Go {
+                break;
+            }
+            if fault == Fault::CutUp(sent_up) {
+                return cut();
+            }
+        }
+        if next == Next::Go && woken.swap(false, Ordering::AcqRel) {
+            next = line.wake();
+        }
+        outbound.append(line.output());
+        for f in frames(&mut outbound) {
+            if let Fault::HoldDown(n) = fault
+                && sent_down >= n
+            {
+                continue;
+            }
+            if down.write(&f).is_err() {
+                return cut();
+            }
+            sent_down += 1;
+            if fault == Fault::CutDown(sent_down) {
+                return cut();
+            }
+        }
+        if next != Next::Go || (closed && lock(&up.state).bytes.is_empty()) {
+            return cut();
+        }
+    }
+}
