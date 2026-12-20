@@ -92,6 +92,7 @@ pub struct SecuritySignal {
 }
 
 /// The id of [`SecuritySignal`]s for a refused HTTP destination.
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
 pub const SIGNAL_EGRESS_REFUSED: u32 = 1;
 
 /// A [`SecuritySink`] that keeps signals in memory: for tests, and for an

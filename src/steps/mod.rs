@@ -13,7 +13,7 @@ pub(crate) mod http;
 #[cfg(feature = "http")]
 pub(crate) mod http_send;
 pub(crate) mod notify;
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "remote"))]
 pub(crate) mod security;
 #[cfg(any(feature = "email", feature = "http"))]
 pub(crate) mod wire;
