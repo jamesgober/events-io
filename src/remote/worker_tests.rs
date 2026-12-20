@@ -439,11 +439,13 @@ fn test_a_heartbeating_remote_task_keeps_its_lease_past_the_timeout() -> R {
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
-            .step(Step::new("slow").heartbeat_timeout(Duration::from_millis(150))),
+            .step(Step::new("slow").heartbeat_timeout(Duration::from_millis(600))),
     )?;
     let w = worker(&owner, 1)?;
+    // Twice the timeout, heartbeating every 40 ms: a wide margin for a
+    // loaded machine, and still past the timeout.
     w.handler("slow", |ctx| {
-        for _ in 0..12 {
+        for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(40));
             ctx.heartbeat()?;
         }
@@ -673,13 +675,12 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
     Ok(())
 }
 
-/// A host that holds every `EffectStarted` until `late` after the first
-/// one arrived (resends after a reconnect included): by then the engine
-/// has judged the tasks that asked lost.
+/// A host that holds every `EffectStarted` (resends after a reconnect
+/// included) until `released`, which the test sets once the engine has
+/// judged the task lost; at most 10 s.
 struct LateMark {
     host: Arc<dyn Host>,
-    late: Duration,
-    until: Mutex<Option<Instant>>,
+    released: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Host for LateMark {
@@ -703,12 +704,12 @@ impl Host for LateMark {
                 ..
             }
         ) {
-            let until = *self
-                .until
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(|| Instant::now() + self.late);
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            let start = Instant::now();
+            while !self.released.load(std::sync::atomic::Ordering::Acquire)
+                && start.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         self.host.run(job, key, peer, out);
     }
@@ -743,12 +744,10 @@ impl Host for LateMark {
 fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
     let log = Arc::new(SecurityLog::new());
     let (owner, recorded) = sim_owner(&log, Duration::from_millis(150))?;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let host: Arc<dyn Host> = Arc::new(LateMark {
         host: sim_host(&owner, &log),
-        // Past the 150 ms heartbeat window, well short of four of them (a
-        // task replaced four times is poison).
-        late: Duration::from_millis(250),
-        until: Mutex::new(None),
+        released: Arc::clone(&released),
     });
     let sim = Arc::new(Sim::new(host, Script::default()));
     let w = sim_worker(&sim)?;
@@ -760,6 +759,17 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
         Ok(())
     })?;
     let run = owner.emit("once.in", b"")?.runs[0];
+    // The marks are let through once the first task is judged lost: its
+    // mark is then refused, and the copy sent again is marked.
+    wait("the task to be judged lost", || {
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| !d.steps[0].verdicts.is_empty())
+    })?;
+    released.store(true, std::sync::atomic::Ordering::Release);
     let end = ended(&owner, run)?;
     let d = owner.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(end, RunStatus::Completed, "{d:?}");

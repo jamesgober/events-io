@@ -1580,7 +1580,11 @@ mod far {
     /// Serves "far" on a clean connection until every running step's task
     /// has been pushed: a serve dispatches the steps waiting for it and
     /// hands out the tasks waiting for room, and a query after it on the
-    /// same connection is answered only once that is done.
+    /// same connection is answered only once that is done. A task given to
+    /// a connection as it closed never reaches a worker and keeps its lease
+    /// until it lapses; the model engine has no monitor, so it judges such a
+    /// task lost itself, as the monitor would, and the copy sent again
+    /// comes here.
     fn collect(engine: &Engine, far: &Far) -> Result<Vec<Pushed>, TestCaseError> {
         let c = client(engine, Fault::None)?;
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
@@ -1589,11 +1593,19 @@ mod far {
             other => return Err(fail(format!("barrier: {other:?}"))),
         }
         let start = Instant::now();
+        let mut judged = std::collections::HashSet::new();
         let out = loop {
             let want = running(engine);
             let got: Vec<Pushed> = want.iter().filter_map(|(_, t)| far.pushed(*t)).collect();
             if got.len() == want.len() {
                 break got;
+            }
+            if start.elapsed() > Duration::from_millis(300) {
+                for (_, token) in &want {
+                    if far.pushed(*token).is_none() && judged.insert(*token) {
+                        lapse(engine, *token)?;
+                    }
+                }
             }
             if start.elapsed() > Duration::from_secs(5) {
                 return Err(fail(format!(
@@ -1708,10 +1720,10 @@ mod far {
         Ok(())
     }
 
-    /// The monitor judges `p` lost; its result is then refused.
-    fn lose(engine: &Engine, p: &Pushed, fault: Fault) -> Result<(), TestCaseError> {
+    /// Judges the task out under `token` lost, as the monitor does when its
+    /// lease lapses.
+    fn lapse(engine: &Engine, token: u64) -> Result<(), TestCaseError> {
         let inner = engine.inner();
-        let token = p.task.token.get();
         let Some(task) = inner.serving.task(token) else {
             return Err(fail("a running task has no lease"));
         };
@@ -1720,6 +1732,12 @@ mod far {
             let _ = inner.ledger.wait(t);
         }
         inner.remote_fenced(token);
+        Ok(())
+    }
+
+    /// The monitor judges `p` lost; its result is then refused.
+    fn lose(engine: &Engine, p: &Pushed, fault: Fault) -> Result<(), TestCaseError> {
+        lapse(engine, p.task.token.get())?;
         let c = client(engine, fault)?;
         let r = complete(&c, p.task, &p.payload)?;
         c.close();
