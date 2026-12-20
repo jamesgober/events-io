@@ -50,6 +50,14 @@
 //! checkpoints, sub-task outputs, step outputs and follow-ups), so every
 //! recovery at every prefix also opens what was sealed, and must match.
 //!
+//! With feature `remote`, some emits go over a link on the simulated
+//! network, each with a fault: the connection cut before the request
+//! reaches the engine, after it does (the reply lost), after the reply, the
+//! engine falling silent until the client gives up on it, or the first dial
+//! refused. The reference treats them as local emits: an application key
+//! answers its first runs, and an emit without one (a generated key over
+//! the link) starts its runs once, however often the client resends it.
+//!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
 
 use std::{
@@ -123,6 +131,9 @@ enum Op {
         topic: u8,
         payload: Vec<u8>,
         key: Option<u8>,
+        /// Below [`LOCAL`] a local emit; otherwise, with feature `remote`,
+        /// an emit over a link with fault `via - LOCAL`.
+        via: u8,
     },
     Step,
     Idle,
@@ -146,8 +157,8 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0u8..11, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3))
-            .prop_map(|(topic, payload, key)| Op::Emit { topic, payload, key }),
+        4 => (0u8..11, proptest::collection::vec(any::<u8>(), 1..4), proptest::option::of(0u8..3), 0u8..LOCAL + 6)
+            .prop_map(|(topic, payload, key, via)| Op::Emit { topic, payload, key, via }),
         4 => Just(Op::Step),
         1 => Just(Op::Idle),
         1 => Just(Op::Compact),
@@ -160,6 +171,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<u8>().prop_map(Op::Mark),
     ]
 }
+
+/// The share of emits that stay local: [`LOCAL`] in `LOCAL + 6`.
+const LOCAL: u8 = 10;
 
 const TOPICS: [&str; 11] = [
     "t.dag", "t.one", "f.x", "none", "t.saga", "t.wait", "t.once", "t.db", "t.tell", "t.mail",
@@ -389,6 +403,114 @@ const VERDICTS: [Verdict; 6] = [
 
 #[cfg(feature = "seal")]
 const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
+
+/// An emit over a link on the simulated network, with fault `fault`; the
+/// answer, and whether the engine may have seen the request before the
+/// connection that answered it.
+#[cfg(feature = "remote")]
+fn remote_emit(
+    engine: &Engine,
+    topic: &str,
+    payload: &[u8],
+    key: Option<&[u8]>,
+    tenant: Option<&[u8]>,
+    fault: u8,
+) -> Result<(super::Emitted, bool), TestCaseError> {
+    use crate::remote::{
+        client::{Client, ClientConfig, Reply},
+        door::DoorConfig,
+        keys::{PeerKey, Rights},
+        listen::{Config, Hosted},
+        sim::{Fault, Script, Sim},
+    };
+    const SECRET: [u8; 32] = [3; 32];
+    // Client frames: hello, proving ping, request; engine frames: hello
+    // reply, welcome, pong, reply.
+    let (faults, resent) = match fault {
+        0 => (vec![Fault::None], false),
+        1 => (vec![Fault::CutUp(2)], false),
+        2 => (vec![Fault::CutUp(3)], true),
+        3 => (vec![Fault::CutDown(4)], false),
+        4 => (vec![Fault::HoldDown(3)], true),
+        _ => (vec![Fault::Refuse], false),
+    };
+    let config = Config {
+        addr: String::new(),
+        keys: vec![Arc::new(
+            PeerKey::new("model", 1, &SECRET).rights(Rights::ALL),
+        )],
+        define: true,
+        heartbeat: Duration::from_millis(10),
+        door: DoorConfig::default(),
+        jobs: 1,
+        hello_timeout: Duration::from_secs(1),
+    };
+    let host: Arc<dyn crate::remote::host::Host> = Arc::new(Hosted::new(
+        Arc::downgrade(engine.inner()),
+        &config,
+        Arc::new(crate::SecurityLog::new()),
+    ));
+    let client = Client::start(
+        ClientConfig {
+            addrs: vec!["engine".to_owned()],
+            key_id: 1,
+            secret: crypt_io::Zeroizing::new(SECRET),
+            timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(1),
+        },
+        Arc::new(Sim::new(host, Script::new(faults))),
+    )
+    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+    let generated;
+    let key = match key {
+        Some(k) => k,
+        None => {
+            generated = client.generate_key();
+            &generated
+        }
+    };
+    let headers: Vec<(&str, &[u8])> = tenant.map(|t| ("tenant", t)).into_iter().collect();
+    let reply = client.emit(topic, payload, key, &headers, false);
+    client.close();
+    match reply {
+        Ok(Reply::Emitted {
+            event,
+            runs,
+            duplicate,
+        }) => Ok((
+            super::Emitted {
+                event,
+                runs,
+                duplicate,
+            },
+            resent,
+        )),
+        other => Err(TestCaseError::fail(format!("remote emit: {other:?}"))),
+    }
+}
+
+/// Without feature `remote` every emit is local.
+#[cfg(not(feature = "remote"))]
+fn remote_emit(
+    engine: &Engine,
+    topic: &str,
+    payload: &[u8],
+    key: Option<&[u8]>,
+    tenant: Option<&[u8]>,
+    _fault: u8,
+) -> Result<(super::Emitted, bool), TestCaseError> {
+    let mut b = engine.emit_with(topic, payload);
+    if let Some(k) = key {
+        b = b.key(k);
+    }
+    if let Some(t) = tenant {
+        b = b.header("tenant", t);
+    }
+    Ok((
+        b.send().map_err(|e| TestCaseError::fail(e.to_string()))?,
+        false,
+    ))
+}
 
 fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     let mut builder = Engine::builder();
@@ -903,27 +1025,50 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 topic,
                 payload,
                 key,
+                via,
             } => {
                 let topic = TOPICS[usize::from(*topic)];
                 let k = key.map(|k| [k]);
-                let mut b = engine.emit_with(topic, payload);
-                if let Some(k) = &k {
-                    b = b.key(k);
-                }
                 // A tenant, or none, chosen by the payload.
                 let tenant = payload.first().map_or(3, |p| p % 4);
                 let name = [b'a' + tenant];
-                if tenant < 3 {
-                    b = b.header("tenant", &name);
-                }
-                let em = b.send().map_err(|e| fail(e.to_string()))?;
+                let tenant = (tenant < 3).then_some(&name[..]);
+                // Whether the engine may have seen the request before the
+                // reply that came back: a resend of a generated key then
+                // answers as a duplicate.
+                let (em, resent) = if *via < LOCAL {
+                    let mut b = engine.emit_with(topic, payload);
+                    if let Some(k) = &k {
+                        b = b.key(k);
+                    }
+                    if let Some(t) = tenant {
+                        b = b.header("tenant", t);
+                    }
+                    (b.send().map_err(|e| fail(e.to_string()))?, false)
+                } else {
+                    remote_emit(
+                        &engine,
+                        topic,
+                        payload,
+                        k.as_ref().map(|k| &k[..]),
+                        tenant,
+                        *via - LOCAL,
+                    )?
+                };
                 match key.and_then(|k| keys.get(&k)) {
                     Some(first) => {
                         prop_assert!(em.duplicate, "a repeated key started new runs");
                         prop_assert_eq!(&em.runs, first);
                     }
                     None => {
-                        prop_assert!(!em.duplicate);
+                        prop_assert!(
+                            !em.duplicate || resent,
+                            "a first emit answered as a duplicate"
+                        );
+                        prop_assert!(
+                            em.runs.iter().all(|r| !expect.contains_key(r)),
+                            "a first emit answered with runs already started"
+                        );
                         let names = pipelines(topic);
                         prop_assert_eq!(em.runs.len(), names.len());
                         for (run, name) in em.runs.iter().zip(names) {
@@ -967,7 +1112,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             Op::Reopen => {
                 engine
                     .shutdown(Duration::from_secs(1))
-                    .map_err(|e| fail(e.to_string()))?;
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
                 engine = open(&store, Some(&done)).map_err(fail)?;
             }
             Op::Fence(v) => {
@@ -1040,7 +1185,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                         } else {
                             engine
                                 .shutdown(Duration::from_secs(1))
-                                .map_err(|e| fail(e.to_string()))?;
+                                .map_err(|e| TestCaseError::fail(e.to_string()))?;
                             engine = open(&store, Some(&done)).map_err(fail)?;
                         }
                     }
@@ -1065,7 +1210,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                         discarded.push(run);
                         engine.dead_letters().discard(run)
                     }
-                    .map_err(|e| fail(e.to_string()))?;
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
                 }
             }
         }

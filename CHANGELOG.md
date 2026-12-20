@@ -21,9 +21,19 @@
   - Every refusal is a `SecuritySignal` and a `MonitorEvent::LinkRefusal`.
   - `remote` adds net-io and bouncer-io (and through them better-bucket, clock-lib and rate-net), all first party.
   - Benchmark R-6 compares the frame cipher with ChaCha20-Poly1305: AES-256-GCM-SIV is 2.3 times faster at 256 bytes and 7% faster at 4 KiB, and 9% slower at 64 KiB.
+- An engine that listens for remote emitters (D-069):
+  - `Builder::listen`, `peer_key`, `remote_define` and `remote_resend_window`, and `Engine::listening`. An engine that listens needs a `security_sink`.
+  - Remote emits and pipeline definitions, each answered only once durable. Errors keep their kind across the link, and a request beyond its key's rights is refused without closing the connection.
+  - A remote define is a `remote.define` security signal and a `MonitorEvent::RemoteDefine` naming its key, and the ledger records which key made each new version. `remote_define(false)` turns remote defines off.
+  - A connection that does not finish its hello in 10 seconds is reported as `remote.hello.slow`. A connection may have 1,024 requests in flight.
+  - A remote emitter's resends after a lost connection are answered as duplicates, with or without an application key.
+  - The remote crash suite, remote emits with network faults in the model test, attack tests, and a loom model of the reply queue.
+  - Benchmarks R-2 and R-5 over loopback: a remote emit's round trip takes 36.5 us against 1.1 us for a local one, and a new link with one emit 574 us. Single-node speed is unchanged against 0.5.0.
 
 ### Changed
 
+- The ledger's record format is 2, for the entry that says which key defined a pipeline. Records in format 1 still read (D-069).
+- Defining a pipeline again while its first definition waits on a sync now waits for that sync too, so a repeat after a failed sync fails as the first did.
 - `SecuritySignal::run` is now `Option<RunId>`, `None` for a refused link, and the signal has two new fields, `key_id` and `key_name`. `SecuritySink`, `SecuritySignal` and `SecurityLog` are exported with feature `remote` as well as `http` (D-068).
 - Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).
 

@@ -1,0 +1,765 @@
+//! One listening connection, sans-IO (D-069): bytes in, bytes out, no
+//! sockets. The net-io session and the simulated network both drive it.
+//!
+//! A connection reads the hello (one frame at its exact size), answers it,
+//! sends the sealed welcome, then opens one sealed frame at a time. Every
+//! message is checked against the key's rights before anything acts on it.
+//! A request (an emit, a define) runs on the job pool, since it waits for
+//! its record to be durable; its reply comes back through [`Replies`],
+//! which wakes the connection to seal and send it. Pings are answered at
+//! once. A refusal is reported to the security sink and the monitor before
+//! the connection is closed.
+
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc};
+
+// loom is a dev-dependency: only the test build of the models uses it.
+#[cfg(all(test, events_io_loom))]
+use loom::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(not(all(test, events_io_loom)))]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use crypt_io::Zeroizing;
+
+use super::{
+    channel::{self, Channel, ChannelError},
+    door::{LinkRefusal, Offence, Who},
+    host::{Host, Job, MAX_REQUESTS, code, error_reply},
+    keys::{PeerKey, allows},
+    wire::{self, MAX_FRAME, Msg},
+};
+
+/// A hello's frame: magic, version, role, key id and public key.
+pub(crate) const HELLO_LEN: usize = 4 + 1 + 1 + 4 + wire::PUBLIC_LEN;
+
+/// Runs a job off the network thread.
+pub(crate) trait Spawn: Send + Sync + 'static {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send>);
+}
+
+/// The replies waiting for one connection, with merged wakes: a reply
+/// wakes the connection only if no wake is already pending, and the
+/// connection clears the flag before it takes, so no reply is left behind
+/// without a wake after it.
+/// The wake returns `false` when it could not be delivered; the flag is
+/// then cleared, so the next reply tries again (and the connection's next
+/// read takes what is waiting).
+pub(crate) struct Replies {
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    woken: AtomicBool,
+    wake: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Replies {
+    pub(crate) fn new(wake: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            woken: AtomicBool::new(false),
+            wake,
+        }
+    }
+
+    /// Queues an encoded reply and wakes the connection if no wake is
+    /// pending.
+    pub(crate) fn push(&self, reply: Vec<u8>) {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(reply);
+        if !self.woken.swap(true, Ordering::AcqRel) && !(self.wake)() {
+            self.woken.store(false, Ordering::Release);
+        }
+    }
+
+    /// Takes every queued reply into `out`.
+    pub(crate) fn take(&self, out: &mut Vec<Vec<u8>>) {
+        // Cleared before taking: a reply pushed after this wakes again.
+        self.woken.store(false, Ordering::Release);
+        out.extend(
+            self.queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..),
+        );
+    }
+}
+
+/// What the driver does after a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Send what is in [`Line::output`] and keep reading.
+    Go,
+    /// Send what is in [`Line::output`], then close.
+    Close,
+    /// Kill the connection for the peer's offence; nothing more is sent.
+    Kill(Offence),
+}
+
+enum State {
+    Hello,
+    Open {
+        // Boxed: a channel holds two ciphers' key schedules.
+        channel: Box<Channel>,
+        key: Arc<PeerKey>,
+        /// Whether a frame from the peer has opened.
+        proved: bool,
+    },
+    Done,
+}
+
+/// One listening connection.
+pub(crate) struct Line {
+    host: Arc<dyn Host>,
+    pool: Arc<dyn Spawn>,
+    replies: Arc<Replies>,
+    peer: Option<SocketAddr>,
+    max_frame: usize,
+    state: State,
+    input: Vec<u8>,
+    /// Where unread input starts.
+    at: usize,
+    output: Vec<u8>,
+    /// Requests sent to the pool whose replies are not sealed yet.
+    in_flight: usize,
+    /// The last opened message (wiped when dropped).
+    opened: Zeroizing<Vec<u8>>,
+    taken: Vec<Vec<u8>>,
+}
+
+impl Line {
+    pub(crate) fn new(
+        host: Arc<dyn Host>,
+        pool: Arc<dyn Spawn>,
+        replies: Arc<Replies>,
+        peer: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            host,
+            pool,
+            replies,
+            peer,
+            max_frame: MAX_FRAME,
+            state: State::Hello,
+            input: Vec::new(),
+            at: 0,
+            output: Vec::new(),
+            in_flight: 0,
+            opened: Zeroizing::new(Vec::new()),
+            taken: Vec::new(),
+        }
+    }
+
+    /// The bytes waiting to be sent. The driver takes from the front.
+    pub(crate) fn output(&mut self) -> &mut Vec<u8> {
+        &mut self.output
+    }
+
+    /// Whether the handshake is done and the connection is open.
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self.state, State::Open { .. })
+    }
+
+    /// The requests in flight.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    fn who(&self) -> Who<'_> {
+        match &self.state {
+            State::Open { key, .. } => Who {
+                peer: self.peer,
+                key_id: Some(key.id()),
+                key: Some(key),
+            },
+            _ => Who {
+                peer: self.peer,
+                key_id: None,
+                key: None,
+            },
+        }
+    }
+
+    /// Reports a refusal and ends the connection with its offence.
+    fn refuse(&mut self, refusal: &LinkRefusal, offence: Offence) -> Next {
+        self.host.report(refusal);
+        self.state = State::Done;
+        Next::Kill(offence)
+    }
+
+    fn channel_error(&mut self, err: &ChannelError, proved: bool) -> Next {
+        match LinkRefusal::channel(self.who(), err, proved) {
+            Some((refusal, offence)) => self.refuse(&refusal, offence),
+            None => {
+                self.state = State::Done;
+                Next::Close
+            }
+        }
+    }
+
+    /// Takes bytes read from the peer.
+    pub(crate) fn input(&mut self, data: &[u8]) -> Next {
+        self.input.extend_from_slice(data);
+        let next = self.read();
+        // Keep the unread tail at the front.
+        self.input.drain(..self.at);
+        self.at = 0;
+        next
+    }
+
+    fn read(&mut self) -> Next {
+        loop {
+            let unread = &self.input[self.at..];
+            match &mut self.state {
+                State::Done => return Next::Close,
+                State::Hello => {
+                    let body = match wire::split(unread, HELLO_LEN) {
+                        Ok(Some((body, _))) => body,
+                        Ok(None) => return Next::Go,
+                        Err(e) => {
+                            return self
+                                .channel_error(&ChannelError::Malformed(e.describe()), false);
+                        }
+                    };
+                    let keys = self.host.keys();
+                    let accepted = channel::accept(body, |id| keys.get(&id).map(|k| k.secret()));
+                    self.at += 4 + body.len();
+                    let accepted = match accepted {
+                        Ok(a) => a,
+                        Err(e) => return self.channel_error(&e, false),
+                    };
+                    let Some(key) = keys.get(&accepted.key_id).cloned() else {
+                        return self
+                            .channel_error(&ChannelError::UnknownKey(accepted.key_id), false);
+                    };
+                    if wire::frame(&accepted.reply, &mut self.output).is_err() {
+                        self.state = State::Done;
+                        return Next::Close;
+                    }
+                    self.state = State::Open {
+                        channel: Box::new(accepted.channel),
+                        key,
+                        proved: false,
+                    };
+                    let (epoch, heartbeat_ms, policy) = self.host.welcome();
+                    let welcome = Msg::Welcome {
+                        epoch,
+                        heartbeat_ms,
+                        policy,
+                    };
+                    if let Some(next) = self.send(&welcome) {
+                        return next;
+                    }
+                }
+                State::Open {
+                    channel, proved, ..
+                } => {
+                    let (header, body) = match wire::split(unread, self.max_frame) {
+                        Ok(Some((body, _))) => {
+                            let mut h = [0u8; 4];
+                            h.copy_from_slice(&unread[..4]);
+                            (h, body)
+                        }
+                        Ok(None) => return Next::Go,
+                        Err(_) => {
+                            let len =
+                                u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]])
+                                    as usize;
+                            let was = *proved;
+                            return self.channel_error(&ChannelError::Oversize(len), was);
+                        }
+                    };
+                    let opened = channel.opener.open_into(header, body, &mut self.opened);
+                    self.at += 4 + body.len();
+                    if let Err(e) = opened {
+                        let was = *proved;
+                        return self.channel_error(&e, was);
+                    }
+                    *proved = true;
+                    let message = std::mem::take(&mut *self.opened);
+                    let next = self.message(&message);
+                    *self.opened = message;
+                    if let Some(next) = next {
+                        return next;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acts on one opened message; `Some` ends the read.
+    fn message(&mut self, bytes: &[u8]) -> Option<Next> {
+        let msg = match Msg::decode(bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                let (refusal, offence) = LinkRefusal::undecodable(self.who(), &e.describe());
+                return Some(self.refuse(&refusal, offence));
+            }
+        };
+        let State::Open { key, .. } = &self.state else {
+            return Some(Next::Close);
+        };
+        let key = Arc::clone(key);
+        if let Err(denied) = allows(&key, &msg, self.host.remote_define()) {
+            let (refusal, offence) = LinkRefusal::denied(self.who(), &denied);
+            return match Job::of(&msg) {
+                // A request the key may not make is answered and reported;
+                // the connection stays, since its other requests are fine.
+                Some(job) => {
+                    self.host.report(&refusal);
+                    let mut reply = Vec::new();
+                    error_reply(job.req(), code::NOT_ALLOWED, &refusal.reason, &mut reply);
+                    self.send_encoded(&reply)
+                }
+                None => Some(self.refuse(&refusal, offence)),
+            };
+        }
+        match msg {
+            Msg::Ping { nonce } => self.send(&Msg::Pong { nonce }),
+            Msg::Bye { .. } => {
+                self.state = State::Done;
+                Some(Next::Close)
+            }
+            other => match Job::of(&other) {
+                Some(job) => {
+                    if self.in_flight >= MAX_REQUESTS {
+                        let mut reply = Vec::new();
+                        error_reply(
+                            job.req(),
+                            code::TOO_MANY_REQUESTS,
+                            "the connection has as many requests in flight as it may",
+                            &mut reply,
+                        );
+                        return self.send_encoded(&reply);
+                    }
+                    self.in_flight += 1;
+                    let host = Arc::clone(&self.host);
+                    let replies = Arc::clone(&self.replies);
+                    let peer = self.peer;
+                    self.pool.spawn(Box::new(move || {
+                        let mut reply = Vec::new();
+                        host.run(job, &key, peer, &mut reply);
+                        replies.push(reply);
+                    }));
+                    None
+                }
+                // Remote workers come in item 5.
+                None => {
+                    let bye = Msg::Bye {
+                        reason: "this engine does not run remote workers",
+                    };
+                    let _ = self.send(&bye);
+                    self.state = State::Done;
+                    Some(Next::Close)
+                }
+            },
+        }
+    }
+
+    fn send(&mut self, msg: &Msg<'_>) -> Option<Next> {
+        let mut bytes = Vec::new();
+        if msg.encode(&mut bytes).is_err() {
+            self.state = State::Done;
+            return Some(Next::Close);
+        }
+        self.send_encoded(&bytes)
+    }
+
+    /// Seals an encoded message into the output; `Some` when the
+    /// connection must end (its keys are used up).
+    fn send_encoded(&mut self, bytes: &[u8]) -> Option<Next> {
+        let State::Open { channel, .. } = &mut self.state else {
+            return Some(Next::Close);
+        };
+        match channel.sealer.seal(bytes, &mut self.output) {
+            Ok(()) => None,
+            Err(_) => {
+                // A new connection makes new keys.
+                self.state = State::Done;
+                Some(Next::Close)
+            }
+        }
+    }
+
+    /// Seals the replies the pool finished. Called on a wake.
+    pub(crate) fn wake(&mut self) -> Next {
+        let mut taken = std::mem::take(&mut self.taken);
+        self.replies.take(&mut taken);
+        let mut next = Next::Go;
+        for reply in taken.drain(..) {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            if next == Next::Go
+                && let Some(n) = self.send_encoded(&reply)
+            {
+                next = n;
+            }
+        }
+        self.taken = taken;
+        if matches!(self.state, State::Done) && next == Next::Go {
+            return Next::Close;
+        }
+        next
+    }
+}
+
+#[cfg(all(test, not(events_io_loom)))]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::{
+        id::EventId,
+        pipeline::Policy,
+        remote::{
+            channel::{Channel, Dialing},
+            keys::Rights,
+        },
+    };
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    const SECRET: [u8; 32] = [7; 32];
+
+    /// A host that answers every emit and records refusals.
+    struct TestHost {
+        keys: HashMap<u32, Arc<PeerKey>>,
+        seen: Mutex<Vec<LinkRefusal>>,
+    }
+
+    impl Host for TestHost {
+        fn welcome(&self) -> (u32, u32, Policy) {
+            (1, 1000, Policy::new())
+        }
+        fn keys(&self) -> &HashMap<u32, Arc<PeerKey>> {
+            &self.keys
+        }
+        fn remote_define(&self) -> bool {
+            true
+        }
+        fn report(&self, refusal: &LinkRefusal) {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(refusal.clone());
+        }
+        fn run(&self, job: Job, _key: &PeerKey, _peer: Option<SocketAddr>, out: &mut Vec<u8>) {
+            let _ = Msg::Emitted {
+                req: job.req(),
+                event: EventId::from_bytes([1; 16]),
+                runs: Vec::new(),
+                duplicate: false,
+            }
+            .encode(out);
+        }
+    }
+
+    /// Runs jobs at once, or holds them.
+    struct Jobs {
+        hold: bool,
+        held: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Spawn for Jobs {
+        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+            if self.hold {
+                self.held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(job);
+            } else {
+                job();
+            }
+        }
+    }
+
+    fn new_line(rights: Rights, hold: bool) -> (Line, Arc<TestHost>) {
+        let key = Arc::new(PeerKey::new("web", 1, &SECRET).rights(rights));
+        let host = Arc::new(TestHost {
+            keys: HashMap::from([(1, key)]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let replies = Arc::new(Replies::new(Box::new(|| true)));
+        let jobs = Arc::new(Jobs {
+            hold,
+            held: Mutex::new(Vec::new()),
+        });
+        let peer = Some(SocketAddr::from(([10, 0, 0, 1], 5000)));
+        (Line::new(host.clone(), jobs, replies, peer), host)
+    }
+
+    fn paths(host: &TestHost) -> Vec<&'static str> {
+        host.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|r| r.path)
+            .collect()
+    }
+
+    /// The client's half of a handshake with `line`: the channel, after
+    /// the welcome was read.
+    fn handshake(
+        line: &mut Line,
+        secret: &[u8; 32],
+    ) -> Result<Channel, Box<dyn std::error::Error>> {
+        let (dialing, hello) = Dialing::start(1)?;
+        let mut f = Vec::new();
+        wire::frame(&hello, &mut f).map_err(|e| e.reason)?;
+        assert_eq!(line.input(&f), Next::Go);
+        let out = std::mem::take(line.output());
+        let (reply, rest) = wire::split(&out, 64)
+            .map_err(|e| e.describe())?
+            .ok_or("no hello reply")?;
+        let mut channel = dialing.finish(reply, secret)?;
+        let (body, _) = wire::split(rest, MAX_FRAME)
+            .map_err(|e| e.describe())?
+            .ok_or("no welcome")?;
+        let mut h = [0u8; 4];
+        h.copy_from_slice(&rest[..4]);
+        let opened = channel.opener.open(h, body)?;
+        assert!(matches!(
+            Msg::decode(&opened),
+            Ok(Msg::Welcome { epoch: 1, .. })
+        ));
+        Ok(channel)
+    }
+
+    fn sealed(channel: &mut Channel, msg: &Msg<'_>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut m = Vec::new();
+        msg.encode(&mut m).map_err(|e| e.reason)?;
+        let mut out = Vec::new();
+        channel.sealer.seal(&m, &mut out)?;
+        Ok(out)
+    }
+
+    /// Opens every frame in the line's output.
+    fn replies(
+        line: &mut Line,
+        channel: &mut Channel,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let out = std::mem::take(line.output());
+        let mut rest = &out[..];
+        let mut got = Vec::new();
+        while let Some((body, next)) = wire::split(rest, MAX_FRAME).map_err(|e| e.describe())? {
+            let mut h = [0u8; 4];
+            h.copy_from_slice(&rest[..4]);
+            let opened = channel.opener.open(h, body)?;
+            got.push(format!(
+                "{:?}",
+                Msg::decode(&opened).map_err(|e| e.describe())?
+            ));
+            rest = next;
+        }
+        Ok(got)
+    }
+
+    fn ping(n: u64) -> Msg<'static> {
+        Msg::Ping { nonce: n }
+    }
+
+    #[test]
+    fn test_a_ping_is_answered_and_an_emit_runs_and_replies() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(line.input(&sealed(&mut ch, &ping(5))?), Next::Go);
+        assert_eq!(replies(&mut line, &mut ch)?, ["Pong { nonce: 5 }"]);
+        let emit = Msg::Emit {
+            req: 9,
+            topic: "t",
+            key: Some(b"k"),
+            headers: Vec::new(),
+            payload: b"",
+            strict: false,
+        };
+        assert_eq!(line.input(&sealed(&mut ch, &emit)?), Next::Go);
+        assert_eq!(line.in_flight(), 1);
+        assert_eq!(line.wake(), Next::Go);
+        assert_eq!(line.in_flight(), 0);
+        let got = replies(&mut line, &mut ch)?;
+        assert!(got[0].starts_with("Emitted { req: 9"), "{got:?}");
+        assert!(paths(&host).is_empty());
+        // Bytes may come in any pieces.
+        let f = sealed(&mut ch, &ping(6))?;
+        for b in &f {
+            assert_eq!(line.input(std::slice::from_ref(b)), Next::Go);
+        }
+        assert_eq!(replies(&mut line, &mut ch)?, ["Pong { nonce: 6 }"]);
+        assert_eq!(
+            line.input(&sealed(&mut ch, &Msg::Bye { reason: "" })?),
+            Next::Close
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_replayed_frame_is_refused_and_reported() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        let f = sealed(&mut ch, &ping(1))?;
+        assert_eq!(line.input(&f), Next::Go);
+        assert_eq!(line.input(&f), Next::Kill(Offence::Malformed));
+        assert_eq!(paths(&host), ["remote.frame.refused"]);
+        // Nothing more is read from a refused link.
+        assert_eq!(line.input(&f), Next::Close);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reordered_frames_are_refused_and_reported() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(line.input(&sealed(&mut ch, &ping(1))?), Next::Go);
+        let first = sealed(&mut ch, &ping(2))?;
+        let second = sealed(&mut ch, &ping(3))?;
+        drop(first);
+        assert_eq!(line.input(&second), Next::Kill(Offence::Malformed));
+        assert_eq!(paths(&host), ["remote.frame.refused"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_frame_spliced_from_another_link_is_refused_and_reported() -> R {
+        let (mut a, _) = new_line(Rights::EMIT, false);
+        let (mut b, host) = new_line(Rights::EMIT, false);
+        let mut ca = handshake(&mut a, &SECRET)?;
+        let mut cb = handshake(&mut b, &SECRET)?;
+        assert_eq!(b.input(&sealed(&mut cb, &ping(1))?), Next::Go);
+        // Same key, same counter, other link: other keys.
+        let _ = sealed(&mut ca, &ping(1))?;
+        let from_a = sealed(&mut ca, &ping(2))?;
+        assert_eq!(b.input(&from_a), Next::Kill(Offence::Malformed));
+        assert_eq!(paths(&host), ["remote.frame.refused"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_flipped_bit_is_refused_and_reported() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        let mut f = sealed(&mut ch, &ping(1))?;
+        let last = f.len() - 1;
+        f[last] ^= 1;
+        // The peer had not proved its key yet: a failed handshake.
+        assert_eq!(line.input(&f), Next::Kill(Offence::Handshake));
+        assert_eq!(paths(&host), ["remote.handshake.failed"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_oversize_frame_is_refused_from_its_header_and_reported() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        assert_eq!(line.input(&sealed(&mut ch, &ping(1))?), Next::Go);
+        let header = u32::try_from(MAX_FRAME + 1)?.to_be_bytes();
+        assert_eq!(line.input(&header), Next::Kill(Offence::Malformed));
+        assert_eq!(paths(&host), ["remote.frame.oversize"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_bad_hello_is_refused_and_reported() -> R {
+        // Over a hello's size, from the header alone.
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        assert_eq!(line.input(&[0, 0, 1, 0]), Next::Kill(Offence::Handshake));
+        assert_eq!(paths(&host), ["remote.hello.malformed"]);
+        // Its size, but not a hello.
+        let (mut line, host) = new_line(Rights::EMIT, false);
+        let mut f = Vec::new();
+        wire::frame(&[0u8; HELLO_LEN], &mut f).map_err(|e| e.reason)?;
+        assert_eq!(line.input(&f), Next::Kill(Offence::Handshake));
+        assert_eq!(paths(&host), ["remote.hello.malformed"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_message_only_the_engine_sends_is_refused_and_reported() -> R {
+        let (mut line, host) = new_line(Rights::ALL, false);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        let welcome = Msg::Welcome {
+            epoch: 1,
+            heartbeat_ms: 1,
+            policy: Policy::new(),
+        };
+        assert_eq!(
+            line.input(&sealed(&mut ch, &welcome)?),
+            Next::Kill(Offence::Rights)
+        );
+        assert_eq!(paths(&host), ["remote.message.refused"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_requests_past_the_in_flight_limit_are_answered_at_once() -> R {
+        let (mut line, host) = new_line(Rights::EMIT, true);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        for req in 0..=u64::try_from(MAX_REQUESTS)? {
+            let emit = Msg::Emit {
+                req,
+                topic: "t",
+                key: None,
+                headers: Vec::new(),
+                payload: b"",
+                strict: false,
+            };
+            assert_eq!(line.input(&sealed(&mut ch, &emit)?), Next::Go);
+        }
+        assert_eq!(line.in_flight(), MAX_REQUESTS);
+        let got = replies(&mut line, &mut ch)?;
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("code: 12"), "{got:?}");
+        assert!(paths(&host).is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, events_io_loom))]
+mod loom_tests {
+    //! Run with `RUSTFLAGS="--cfg events_io_loom" cargo test --release
+    //! --features remote --lib loom`.
+
+    use loom::{sync::Arc, sync::atomic::AtomicUsize, thread};
+
+    use super::*;
+
+    /// Two pool threads push while the connection takes on each wake:
+    /// every reply is taken, and every take follows a wake.
+    #[test]
+    fn loom_every_reply_is_taken_after_a_wake() {
+        loom::model(|| {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let w = Arc::clone(&wakes);
+            let replies = Arc::new(Replies::new(Box::new(move || {
+                w.fetch_add(1, Ordering::AcqRel);
+                true
+            })));
+            let pushers: Vec<_> = (0..2u8)
+                .map(|i| {
+                    let r = Arc::clone(&replies);
+                    thread::spawn(move || r.push(vec![i]))
+                })
+                .collect();
+            let mut got = Vec::new();
+            // The connection handles one wake while the pushes run.
+            if wakes.load(Ordering::Acquire) > 0 {
+                replies.take(&mut got);
+            }
+            for p in pushers {
+                let _ = p.join();
+            }
+            // Then the wakes that are due: a pending wake means a take.
+            if replies.woken.load(Ordering::Acquire) {
+                replies.take(&mut got);
+            }
+            got.sort();
+            assert_eq!(got, vec![vec![0], vec![1]]);
+        });
+    }
+}

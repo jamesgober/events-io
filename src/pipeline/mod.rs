@@ -208,6 +208,78 @@ pub struct Policy {
     replacements: Option<u32>,
 }
 
+/// The parts of a policy as a link's welcome carries the engine's
+/// (D-069): a flags byte for the settings present, then each one in
+/// milliseconds or as a count.
+#[cfg(feature = "remote")]
+impl Policy {
+    const RETRIES: u8 = 1;
+    const TIMEOUT: u8 = 1 << 1;
+    const HEARTBEAT: u8 = 1 << 2;
+    const STALL: u8 = 1 << 3;
+    const REPLACEMENTS: u8 = 1 << 4;
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let mut flags = 0;
+        for (set, bit) in [
+            (self.retries.is_some(), Self::RETRIES),
+            (self.timeout.is_some(), Self::TIMEOUT),
+            (self.heartbeat.is_some(), Self::HEARTBEAT),
+            (self.stall.is_some(), Self::STALL),
+            (self.replacements.is_some(), Self::REPLACEMENTS),
+        ] {
+            if set {
+                flags |= bit;
+            }
+        }
+        out.push(flags);
+        if let Some(r) = self.retries {
+            put_varint(out, u64::from(r.attempts));
+            put_varint(out, ms(r.min));
+            put_varint(out, ms(r.max));
+        }
+        for d in [self.timeout, self.heartbeat, self.stall]
+            .into_iter()
+            .flatten()
+        {
+            put_varint(out, ms(d));
+        }
+        if let Some(n) = self.replacements {
+            put_varint(out, u64::from(n));
+        }
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let flags = r.u8()?;
+        if flags & !0b1_1111 != 0 {
+            return r.err("unknown policy setting");
+        }
+        let ms = |r: &mut Reader<'_>| r.varint().map(Duration::from_millis);
+        let mut p = Self::default();
+        if flags & Self::RETRIES != 0 {
+            p.retries = Some(Retry {
+                attempts: r.u32()?,
+                min: ms(r)?,
+                max: ms(r)?,
+            });
+        }
+        if flags & Self::TIMEOUT != 0 {
+            p.timeout = Some(ms(r)?);
+        }
+        if flags & Self::HEARTBEAT != 0 {
+            p.heartbeat = Some(ms(r)?);
+        }
+        if flags & Self::STALL != 0 {
+            p.stall = Some(ms(r)?);
+        }
+        if flags & Self::REPLACEMENTS != 0 {
+            p.replacements = Some(r.u32()?);
+        }
+        Ok(p)
+    }
+}
+
 impl Policy {
     /// A policy that sets nothing, so every setting comes from the next level
     /// out.
@@ -1853,6 +1925,34 @@ impl Spec {
             let _ = put_bytes(&mut out, c.as_str().as_bytes(), cron::CRON_MAX, "");
         }
         out
+    }
+
+    /// Checks a spec that came over a link against this engine (D-069): a
+    /// built-in step needs its seam configured here, and a named condition
+    /// must be registered here, since both run inside the engine. Other
+    /// handlers may be served by a remote worker, so they are not checked.
+    #[cfg(feature = "remote")]
+    pub(crate) fn check_here(
+        &self,
+        has_handler: &dyn Fn(&str) -> bool,
+        has_condition: &dyn Fn(&str) -> bool,
+    ) -> Result<(), DefineError> {
+        for s in &self.steps[..self.forward] {
+            if crate::steps::builtin(&s.handler) && !has_handler(&s.handler) {
+                return Err(DefineError::NotConfigured {
+                    step: s.name.to_string(),
+                    needs: crate::steps::needs(&s.handler),
+                });
+            }
+            if let Some(CondSpec::Named(name)) = &s.when
+                && !has_condition(name)
+            {
+                return Err(DefineError::UnknownCondition {
+                    name: name.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Decodes and validates a spec read from the ledger. Every byte is

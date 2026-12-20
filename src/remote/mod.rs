@@ -2,12 +2,21 @@
 //! workers in different processes, over an authenticated, sealed link.
 //!
 //! So far: the `EIO/1` wire format, the secure channel over it, link keys
-//! and their rights, and the door. The network link that uses them comes in
-//! the next items, so until then only their tests and fuzz targets do (a
-//! fuzz build uses only part of them).
+//! and their rights, the door, and the listening engine (emits and
+//! defines from links). Connected processes and remote workers come in the
+//! next items, so parts are used only by their tests and fuzz targets for
+//! now (a fuzz build uses only part of them).
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod channel;
+pub(crate) mod client;
 pub(crate) mod door;
+pub(crate) mod host;
 pub(crate) mod keys;
+pub(crate) mod line;
+pub(crate) mod listen;
+#[cfg(test)]
+pub(crate) mod sim;
+#[cfg(test)]
+mod tests;
 pub(crate) mod wire;

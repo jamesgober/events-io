@@ -392,7 +392,8 @@ pub(crate) fn allows(key: &PeerKey, msg: &Msg<'_>, remote_define: bool) -> Resul
         | Msg::Fail { .. }
         | Msg::Skip { .. }
         | Msg::ProbeReply { .. } => need(Rights::SERVE, "run tasks"),
-        Msg::Bye { .. } => Ok(()),
+        Msg::Bye { .. } | Msg::Ping { .. } => Ok(()),
+        Msg::Pong { .. } => Err(Denied::NotFromPeer("pong")),
         Msg::Welcome { .. } => Err(Denied::NotFromPeer("welcome")),
         Msg::Emitted { .. } => Err(Denied::NotFromPeer("emitted")),
         Msg::Error { .. } => Err(Denied::NotFromPeer("error")),
@@ -439,7 +440,14 @@ mod tests {
         let t = task();
         let cases: Vec<(Msg<'_>, Rights)> = vec![
             (emit(), Rights::EMIT),
-            (Msg::Define { req: 1, spec: b"x" }, Rights::DEFINE),
+            (
+                Msg::Define {
+                    req: 1,
+                    name: "p",
+                    spec: b"x",
+                },
+                Rights::DEFINE,
+            ),
             (
                 Msg::Serve {
                     capacity: 1,
@@ -499,7 +507,9 @@ mod tests {
             Msg::Welcome {
                 epoch: 1,
                 heartbeat_ms: 1,
+                policy: crate::Policy::new(),
             },
+            Msg::Pong { nonce: 1 },
             Msg::Cancel { task: task() },
             Msg::Probe { nonce: 1 },
             Msg::NotOwner { hint: None },
@@ -520,7 +530,11 @@ mod tests {
     #[test]
     fn test_remote_define_can_be_turned_off() {
         let key = PeerKey::new("web", 1, &[0; 32]).rights(Rights::DEFINE);
-        let define = Msg::Define { req: 1, spec: b"x" };
+        let define = Msg::Define {
+            req: 1,
+            name: "p",
+            spec: b"x",
+        };
         assert_eq!(allows(&key, &define, true), Ok(()));
         assert!(matches!(
             allows(&key, &define, false),

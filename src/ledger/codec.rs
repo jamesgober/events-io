@@ -16,8 +16,12 @@ use super::entry::{Entry, Header, Outbox, OutboxKind, RunEnd, Verdict};
 use crate::id::{EventId, RunId, Token};
 use crate::seal::{OVERHEAD, OpenFailure, Place, Sealer};
 
-/// The record format this version writes and reads.
-pub(crate) const FORMAT: u8 = 1;
+/// The record format this version writes (D-069). It reads this and
+/// [`FORMAT_1`].
+pub(crate) const FORMAT: u8 = 2;
+
+/// The format 0.5 and earlier wrote: every entry but `PipelineDefinedBy`.
+pub(crate) const FORMAT_1: u8 = 1;
 
 /// Longest topic, pipeline, header or sub-task name, in bytes.
 pub(crate) const NAME_MAX: usize = 128;
@@ -58,6 +62,7 @@ const TAG_DEAD_LETTER_DISCARDED: u8 = 19;
 const TAG_SNAPSHOT_BEGIN: u8 = 20;
 const TAG_SNAPSHOT_END: u8 = 21;
 const TAG_DEDUPE_KEPT: u8 = 22;
+const TAG_PIPELINE_DEFINED_BY: u8 = 23;
 /// Set on the tag of an entry whose payload fields are sealed envelopes
 /// (D-062). Only the five entries with payload fields take it.
 const SEALED: u8 = 0x80;
@@ -241,6 +246,18 @@ pub(crate) fn encode(
             put_bytes(out, name.as_bytes(), NAME_MAX, "pipeline name too long")?;
             put_varint(out, u64::from(*version));
             put_bytes(out, spec, BYTES_MAX, "pipeline spec too large")?;
+        }
+        Entry::PipelineDefinedBy {
+            name,
+            version,
+            key_id,
+            key_name,
+        } => {
+            out.push(TAG_PIPELINE_DEFINED_BY);
+            put_bytes(out, name.as_bytes(), NAME_MAX, "pipeline name too long")?;
+            put_varint(out, u64::from(*version));
+            put_varint(out, u64::from(*key_id));
+            put_bytes(out, key_name.as_bytes(), NAME_MAX, "key name too long")?;
         }
         Entry::EventAccepted {
             id,
@@ -737,6 +754,8 @@ impl<'a> Reader<'a> {
 pub(crate) struct Decoder<'a> {
     r: Reader<'a>,
     failed: bool,
+    /// The record's format byte.
+    version: u8,
 }
 
 impl<'a> Decoder<'a> {
@@ -744,10 +763,14 @@ impl<'a> Decoder<'a> {
     pub(crate) fn new(record: &'a [u8]) -> Result<Self, DecodeError> {
         let mut r = Reader { buf: record, at: 0 };
         let version = r.u8()?;
-        if version != FORMAT {
+        if version != FORMAT && version != FORMAT_1 {
             return Err(DecodeError::Unsupported { version });
         }
-        Ok(Self { r, failed: false })
+        Ok(Self {
+            r,
+            failed: false,
+            version,
+        })
     }
 
     fn entry(&mut self) -> Result<Entry<'a>, DecodeError> {
@@ -775,6 +798,15 @@ impl<'a> Decoder<'a> {
                 name: r.str(NAME_MAX, "pipeline name too long")?,
                 version: r.u32()?,
                 spec: r.bytes(BYTES_MAX, "pipeline spec too large")?,
+            },
+            TAG_PIPELINE_DEFINED_BY if self.version == FORMAT_1 => {
+                return r.err("an entry format 1 does not have");
+            }
+            TAG_PIPELINE_DEFINED_BY => Entry::PipelineDefinedBy {
+                name: r.str(NAME_MAX, "pipeline name too long")?,
+                version: r.u32()?,
+                key_id: r.u32()?,
+                key_name: r.str(NAME_MAX, "key name too long")?,
             },
             TAG_EVENT_ACCEPTED => {
                 let id = EventId::from_bytes(r.fixed16()?);
@@ -1212,7 +1244,9 @@ pub(crate) fn open_entry(
 }
 
 /// The fuzz target's body: decoding never panics, and whatever decodes
-/// encodes back to the same bytes (the format has one form per value).
+/// encodes back to the same bytes (the format has one form per value). A
+/// format 1 record is written again in the current format: the same
+/// entries, byte for byte, after the format byte.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     let Ok(entries) = decode_all(data) else {
@@ -1220,7 +1254,11 @@ pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     };
     let again = encode_record(&entries)
         .map_err(|e| format!("decoded entries do not encode: {}", e.reason))?;
-    if again != data {
+    let same = match data.split_first() {
+        Some((&FORMAT_1, rest)) => again.get(1..) == Some(rest),
+        _ => again == data,
+    };
+    if !same {
         return Err("decode then encode changed the bytes".into());
     }
     Ok(())
@@ -1309,6 +1347,14 @@ pub(crate) mod tests {
             ),
             (name(), any::<u64>())
                 .prop_map(|(pipeline, tick_ms)| Entry::CronTick { pipeline, tick_ms }),
+            (name(), any::<u32>(), any::<u32>(), name()).prop_map(
+                |(name, version, key_id, key_name)| Entry::PipelineDefinedBy {
+                    name,
+                    version,
+                    key_id,
+                    key_name,
+                }
+            ),
             (
                 run(),
                 any::<u16>(),
@@ -1779,6 +1825,39 @@ pub(crate) mod tests {
                 sealed,
             },
         ]
+    }
+
+    #[test]
+    fn test_format_1_records_read_and_refuse_a_define_key() {
+        let defined = Entry::PipelineDefined {
+            name: "p",
+            version: 1,
+            spec: b"s",
+        };
+        let by = Entry::PipelineDefinedBy {
+            name: "p",
+            version: 1,
+            key_id: 7,
+            key_name: "ops",
+        };
+        let mut old = vec![FORMAT_1];
+        encode(&defined, &mut old, Sealing::Off).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(decode_all(&old), Ok(vec![defined.clone()]));
+        // The fuzz check takes it, written again in the current format.
+        assert_eq!(fuzz_check(&old), Ok(()));
+        let mut current = vec![FORMAT];
+        for e in [&defined, &by] {
+            encode(e, &mut current, Sealing::Off).unwrap_or_else(|e| panic!("{}", e.reason));
+        }
+        assert_eq!(decode_all(&current), Ok(vec![defined, by]));
+        // The same entries under format 1 are refused, never read as
+        // something else.
+        current[0] = FORMAT_1;
+        assert!(decode_all(&current).is_err());
+        assert!(matches!(
+            decode_all(&[3]),
+            Err(DecodeError::Unsupported { version: 3 })
+        ));
     }
 
     #[test]

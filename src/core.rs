@@ -1129,6 +1129,12 @@ pub(crate) struct Version {
     pub(crate) version: u32,
     pub(crate) spec: Arc<Spec>,
     pub(crate) encoded: Arc<[u8]>,
+    /// The link key that defined it (id and name), for a remote define.
+    pub(crate) by: Option<(u32, Arc<str>)>,
+    /// The ledger ticket its record waits on while it may not be durable
+    /// yet: a repeat of the same definition waits on it before answering,
+    /// as a repeated dedupe key does.
+    pub(crate) ticket: Option<crate::ledger::Ticket>,
 }
 
 /// Every pipeline version, and the trigger index of the latest ones.
@@ -1178,6 +1184,8 @@ impl Registry {
                     version,
                     spec: Arc::clone(&spec),
                     encoded,
+                    by: None,
+                    ticket: None,
                 });
                 versions.sort_by_key(|v| v.version);
             }
@@ -1193,6 +1201,33 @@ impl Registry {
                     self.index.insert(t.clone(), Arc::clone(n));
                 }
             }
+        }
+    }
+
+    /// Records the ticket a version's record waits on.
+    pub(crate) fn set_ticket(&mut self, name: &str, version: u32, ticket: crate::ledger::Ticket) {
+        if let Some(v) = self
+            .pipelines
+            .get_mut(name)
+            .and_then(|vs| vs.iter_mut().find(|v| v.version == version))
+        {
+            v.ticket = Some(ticket);
+        }
+    }
+
+    /// Records which link key defined a version; `false` when the version
+    /// is not defined.
+    pub(crate) fn set_by(&mut self, name: &str, version: u32, key_id: u32, key_name: &str) -> bool {
+        let v = self
+            .pipelines
+            .get_mut(name)
+            .and_then(|vs| vs.iter_mut().find(|v| v.version == version));
+        match v {
+            Some(v) => {
+                v.by = Some((key_id, Arc::from(key_name)));
+                true
+            }
+            None => false,
         }
     }
 
@@ -1242,49 +1277,95 @@ pub(crate) struct Kept {
     pub(crate) ticket: Option<crate::ledger::Ticket>,
 }
 
-/// The dedupe keys of the window, oldest first.
+/// The start of a key a connected process generated for an emit that had
+/// none (D-069): such keys are kept for the resend window only.
+pub(crate) const GENERATED_KEY: &[u8] = b"\xffeio";
+
+/// Whether `key` is one a connected process generated.
+pub(crate) fn is_generated(key: &[u8]) -> bool {
+    key.starts_with(GENERATED_KEY)
+}
+
+/// The dedupe keys of the window, oldest first. Generated keys have a
+/// window and a queue of their own, so unkeyed remote emits neither fill
+/// the table for the whole window nor push application keys out.
 #[derive(Debug)]
 pub(crate) struct Dedupe {
     window_ms: u64,
+    /// The window of generated keys.
+    short_ms: u64,
     limit: usize,
     keys: HashMap<Box<[u8]>, Kept>,
     order: VecDeque<(u64, Box<[u8]>)>,
+    short: VecDeque<(u64, Box<[u8]>)>,
 }
 
 impl Dedupe {
     pub(crate) fn new(window_ms: u64, limit: usize) -> Self {
         Self {
             window_ms,
+            short_ms: window_ms,
             limit: limit.max(1),
             keys: HashMap::new(),
             order: VecDeque::new(),
+            short: VecDeque::new(),
         }
     }
 
-    /// Drops keys older than the window, and the oldest keys past the limit.
+    /// Sets the window of generated keys (at most the main window).
+    #[must_use]
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub(crate) fn generated_window(mut self, ms: u64) -> Self {
+        self.short_ms = ms.min(self.window_ms);
+        self
+    }
+
+    fn window_of(&self, key: &[u8]) -> u64 {
+        if is_generated(key) {
+            self.short_ms
+        } else {
+            self.window_ms
+        }
+    }
+
+    /// Drops keys older than their window, and the oldest keys past the
+    /// limit (of each queue).
     pub(crate) fn prune(&mut self, now_ms: u64) {
-        while let Some((at, key)) = self.order.front() {
-            let expired = now_ms.saturating_sub(*at) > self.window_ms;
-            if !expired && self.order.len() <= self.limit {
-                break;
+        for generated in [false, true] {
+            let (window, queue) = if generated {
+                (self.short_ms, &mut self.short)
+            } else {
+                (self.window_ms, &mut self.order)
+            };
+            while let Some((at, key)) = queue.front() {
+                let expired = now_ms.saturating_sub(*at) > window;
+                if !expired && queue.len() <= self.limit {
+                    break;
+                }
+                // A key re-inserted later has a newer `at`; only drop the
+                // entry this queue slot belongs to.
+                if self.keys.get(key).is_some_and(|k| k.at_ms == *at) {
+                    self.keys.remove(key);
+                }
+                queue.pop_front();
             }
-            // A key re-inserted later has a newer `at`; only drop the entry
-            // this queue slot belongs to.
-            if self.keys.get(key).is_some_and(|k| k.at_ms == *at) {
-                self.keys.remove(key);
-            }
-            self.order.pop_front();
         }
     }
 
     pub(crate) fn get(&self, key: &[u8], now_ms: u64) -> Option<&Kept> {
+        let window = self.window_of(key);
         self.keys
             .get(key)
-            .filter(|k| now_ms.saturating_sub(k.at_ms) <= self.window_ms)
+            .filter(|k| now_ms.saturating_sub(k.at_ms) <= window)
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], kept: Kept) {
-        self.order.push_back((kept.at_ms, key.into()));
+        let queue = if is_generated(key) {
+            &mut self.short
+        } else {
+            &mut self.order
+        };
+        queue.push_back((kept.at_ms, key.into()));
         self.keys.insert(key.into(), kept);
     }
 
@@ -1749,6 +1830,36 @@ mod tests {
         assert!(d.get(b"x", 150).is_some());
         d.settle(b"x", EventId::from_bytes([90; 16]));
         assert_eq!(d.keys().count(), 1);
+    }
+
+    #[test]
+    fn test_generated_keys_keep_their_own_window_and_limit() {
+        let mut d = Dedupe::new(1000, 2).generated_window(100);
+        let k = |at| Kept {
+            event: EventId::from_bytes([at as u8; 16]),
+            at_ms: at,
+            runs: vec![],
+            ticket: None,
+        };
+        let generated = |n: u8| [GENERATED_KEY, &[n; 16]].concat();
+        d.insert(b"app", k(0));
+        d.insert(&generated(1), k(0));
+        // Past the generated window, inside the main one.
+        assert!(d.get(&generated(1), 101).is_none());
+        assert!(d.get(b"app", 101).is_some());
+        d.prune(101);
+        assert_eq!(d.len(), 1);
+        // Generated keys past the limit push out only generated keys.
+        for n in 2..6 {
+            d.insert(&generated(n), k(200));
+        }
+        d.prune(200);
+        assert!(d.get(b"app", 200).is_some());
+        assert_eq!(d.len(), 3);
+        assert!(is_generated(&generated(9)));
+        assert!(!is_generated(b"\xffei"));
+        // The generated window is never longer than the main one.
+        assert_eq!(Dedupe::new(10, 1).generated_window(99).short_ms, 10);
     }
 
     #[test]

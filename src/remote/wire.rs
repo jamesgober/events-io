@@ -22,7 +22,7 @@ use crate::{
         DecodeError, EncodeError, KEY_MAX, NAME_MAX, REASON_MAX, RUNS_MAX, Reader, TARGET_MAX,
         put_bytes, put_varint,
     },
-    pipeline::MAX_STEPS,
+    pipeline::{MAX_STEPS, Policy},
     topic::TOPIC_MAX,
 };
 
@@ -111,9 +111,12 @@ pub(crate) enum FailKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Msg<'a> {
     /// The listener's first sealed frame: the handshake worked.
+    /// It carries the engine's default step policy, so a connected
+    /// process resolves a pipeline as the engine would (D-069).
     Welcome {
         epoch: u32,
         heartbeat_ms: u32,
+        policy: Policy,
     },
     /// An event to record.
     Emit {
@@ -137,15 +140,19 @@ pub(crate) enum Msg<'a> {
         code: u16,
         reason: &'a str,
     },
-    /// A pipeline definition to define.
+    /// A pipeline definition to define: its name and its resolved, encoded
+    /// form.
     Define {
         req: u64,
+        name: &'a str,
         spec: &'a [u8],
     },
-    /// A define's result: the pipeline's version.
+    /// A define's result: the pipeline's version, and whether the define
+    /// made it (`false` when the definition was already the latest).
     Defined {
         req: u64,
         version: u32,
+        new: bool,
     },
     /// The handlers this connection runs, and how many tasks at once.
     Serve {
@@ -262,6 +269,15 @@ pub(crate) enum Msg<'a> {
     Bye {
         reason: &'a str,
     },
+    /// Are you there? Sent by a connected process at least once a heartbeat
+    /// interval when it has nothing else to send (D-069).
+    Ping {
+        nonce: u64,
+    },
+    /// The answer to a `Ping`.
+    Pong {
+        nonce: u64,
+    },
 }
 
 // Message tags, one byte, first in a message.
@@ -290,6 +306,8 @@ const T_PROBE_REPLY: u8 = 22;
 const T_CANCEL: u8 = 23;
 const T_NOT_OWNER: u8 = 24;
 const T_BYE: u8 = 25;
+const T_PING: u8 = 26;
+const T_PONG: u8 = 27;
 
 // ---------------------------------------------------------------- framing
 
@@ -489,10 +507,12 @@ impl Msg<'_> {
             Self::Welcome {
                 epoch,
                 heartbeat_ms,
+                policy,
             } => {
                 out.push(T_WELCOME);
                 put_varint(out, u64::from(*epoch));
                 put_varint(out, u64::from(*heartbeat_ms));
+                policy.encode(out);
             }
             Self::Emit {
                 req,
@@ -536,15 +556,22 @@ impl Msg<'_> {
                 put_varint(out, u64::from(*code));
                 put_bytes(out, reason.as_bytes(), REASON_MAX, "reason over its limit")?;
             }
-            Self::Define { req, spec } => {
+            Self::Define { req, name, spec } => {
                 out.push(T_DEFINE);
                 put_u64(out, *req);
+                put_bytes(
+                    out,
+                    name.as_bytes(),
+                    NAME_MAX,
+                    "pipeline name over its limit",
+                )?;
                 put_bytes(out, spec, MAX_SPEC, "definition over its limit")?;
             }
-            Self::Defined { req, version } => {
+            Self::Defined { req, version, new } => {
                 out.push(T_DEFINED);
                 put_u64(out, *req);
                 put_varint(out, u64::from(*version));
+                put_bool(out, *new);
             }
             Self::Serve { capacity, handlers } => {
                 out.push(T_SERVE);
@@ -770,6 +797,14 @@ impl Msg<'_> {
                 out.push(T_BYE);
                 put_bytes(out, reason.as_bytes(), REASON_MAX, "reason over its limit")?;
             }
+            Self::Ping { nonce } => {
+                out.push(T_PING);
+                put_u64(out, *nonce);
+            }
+            Self::Pong { nonce } => {
+                out.push(T_PONG);
+                put_u64(out, *nonce);
+            }
         }
         Ok(())
     }
@@ -839,6 +874,7 @@ impl<'a> Msg<'a> {
             T_WELCOME => Self::Welcome {
                 epoch: r.u32()?,
                 heartbeat_ms: r.u32()?,
+                policy: Policy::decode(r)?,
             },
             T_EMIT => Self::Emit {
                 req: u64_of(r)?,
@@ -874,11 +910,13 @@ impl<'a> Msg<'a> {
             },
             T_DEFINE => Self::Define {
                 req: u64_of(r)?,
+                name: r.str(NAME_MAX, "pipeline name over its limit")?,
                 spec: r.bytes(MAX_SPEC, "definition over its limit")?,
             },
             T_DEFINED => Self::Defined {
                 req: u64_of(r)?,
                 version: r.u32()?,
+                new: bool_of(r)?,
             },
             T_SERVE => {
                 let capacity = r.u32()?;
@@ -1055,6 +1093,8 @@ impl<'a> Msg<'a> {
             T_BYE => Self::Bye {
                 reason: r.str(REASON_MAX, "reason over its limit")?,
             },
+            T_PING => Self::Ping { nonce: u64_of(r)? },
+            T_PONG => Self::Pong { nonce: u64_of(r)? },
             _ => return r.err("unknown message"),
         };
         if !r.is_empty() {
@@ -1094,6 +1134,22 @@ fn check_msg(data: &[u8]) -> Result<(), String> {
     if again != data {
         return Err("a decoded message encodes to different bytes".to_owned());
     }
+    // A definition from a link is decoded and validated as hostile bytes
+    // (D-069): whatever passes encodes to a form that decodes to itself.
+    if let Msg::Define { name, spec, .. } = &msg
+        && let Ok(s) = crate::pipeline::Spec::decode(name, spec)
+    {
+        let once = s.encode();
+        let back = crate::pipeline::Spec::decode(name, &once).map_err(|e| {
+            format!(
+                "a valid definition re-encodes to one that fails: {}",
+                e.describe()
+            )
+        })?;
+        if back.encode() != once {
+            return Err("a definition is not stable through its encoding".to_owned());
+        }
+    }
     Ok(())
 }
 
@@ -1123,6 +1179,8 @@ pub(crate) fn fuzz_hello(data: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::Retry;
+    use std::time::Duration;
 
     type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -1142,6 +1200,20 @@ mod tests {
             Msg::Welcome {
                 epoch: 5,
                 heartbeat_ms: 1000,
+                policy: Policy::new(),
+            },
+            Msg::Welcome {
+                epoch: u32::MAX,
+                heartbeat_ms: 1,
+                policy: Policy::new()
+                    .retries(
+                        Retry::attempts(7)
+                            .backoff(Duration::from_millis(5), Duration::from_secs(60)),
+                    )
+                    .timeout(Duration::from_secs(30))
+                    .heartbeat_timeout(Duration::from_secs(9))
+                    .stall_timeout(Duration::from_secs(600))
+                    .max_replacements(3),
             },
             Msg::Emit {
                 req: 1,
@@ -1172,9 +1244,19 @@ mod tests {
             },
             Msg::Define {
                 req: 3,
+                name: "orders",
                 spec: b"\x01spec",
             },
-            Msg::Defined { req: 3, version: 2 },
+            Msg::Defined {
+                req: 3,
+                version: 2,
+                new: true,
+            },
+            Msg::Defined {
+                req: 4,
+                version: 2,
+                new: false,
+            },
             Msg::Serve {
                 capacity: 8,
                 handlers: vec!["charge", "ship"],
@@ -1317,6 +1399,8 @@ mod tests {
             Msg::Bye {
                 reason: "shutting down",
             },
+            Msg::Ping { nonce: 9 },
+            Msg::Pong { nonce: u64::MAX },
         ]
     }
 
@@ -1340,7 +1424,7 @@ mod tests {
         }
         tags.sort_unstable();
         tags.dedup();
-        assert_eq!(tags, (T_WELCOME..=T_BYE).collect::<Vec<_>>());
+        assert_eq!(tags, (T_WELCOME..=T_PONG).collect::<Vec<_>>());
         Ok(())
     }
 
@@ -1611,6 +1695,22 @@ mod tests {
                 frame(&bytes, &mut stream).map_err(|e| e.reason)?;
             }
             std::fs::write(wire.join("stream"), &stream)?;
+            // A define with a real definition, so the fuzzer reaches the
+            // definition's decoder.
+            let p = crate::Pipeline::new("orders")
+                .on("order.*")
+                .step(crate::Step::new("pack"))
+                .step(crate::Step::new("ship").after(["pack"]));
+            let spec = p
+                .resolve(&crate::Policy::new(), &|_| true, &|_| true)
+                .map_err(|e| e.to_string())?
+                .encode();
+            let define = Msg::Define {
+                req: 1,
+                name: "orders",
+                spec: &spec,
+            };
+            std::fs::write(wire.join("define-spec"), enc(&define)?)?;
             let mut h = Vec::new();
             Hello {
                 version: VERSION,

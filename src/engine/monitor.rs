@@ -1770,6 +1770,24 @@ pub enum MonitorEvent {
         /// Why, in words.
         reason: String,
     },
+    /// A pipeline was defined over a link (remote mode, D-069). The same
+    /// event goes to the security sink as a `remote.define` signal, and a
+    /// new version is recorded in the ledger with the key that defined it.
+    RemoteDefine {
+        /// The pipeline.
+        pipeline: String,
+        /// Its version after the define.
+        version: u32,
+        /// Whether the define made that version (`false` when the
+        /// definition was already the latest).
+        new: bool,
+        /// The link's address, when it has one.
+        peer: Option<std::net::SocketAddr>,
+        /// The key that defined it.
+        key_id: u32,
+        /// That key's name.
+        key_name: String,
+    },
 }
 
 /// How a run stands.

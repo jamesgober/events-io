@@ -15,6 +15,8 @@ mod link;
 mod monitor;
 mod queue;
 mod quota;
+#[cfg(feature = "remote")]
+mod remote;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -327,8 +329,20 @@ pub struct Builder {
     #[cfg(feature = "http")]
     http: Option<crate::steps::http_send::HttpConfig>,
     /// Where security events go.
-    #[cfg(feature = "http")]
+    #[cfg(any(feature = "http", feature = "remote"))]
     security: Option<Arc<dyn crate::steps::security::SecuritySink>>,
+    /// The address to listen for links on (remote mode, D-069).
+    #[cfg(feature = "remote")]
+    listen: Option<String>,
+    /// The keys links may use.
+    #[cfg(feature = "remote")]
+    peer_keys: Vec<Arc<crate::remote::keys::PeerKey>>,
+    /// Whether links may define pipelines.
+    #[cfg(feature = "remote")]
+    remote_define: bool,
+    /// How long generated dedupe keys are kept.
+    #[cfg(feature = "remote")]
+    resend_window: Duration,
 }
 
 impl fmt::Debug for Builder {
@@ -376,8 +390,16 @@ impl Default for Builder {
             seal_keys: Vec::new(),
             #[cfg(feature = "http")]
             http: None,
-            #[cfg(feature = "http")]
+            #[cfg(any(feature = "http", feature = "remote"))]
             security: None,
+            #[cfg(feature = "remote")]
+            listen: None,
+            #[cfg(feature = "remote")]
+            peer_keys: Vec::new(),
+            #[cfg(feature = "remote")]
+            remote_define: true,
+            #[cfg(feature = "remote")]
+            resend_window: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -900,11 +922,13 @@ impl Builder {
         self
     }
 
-    /// Sets where security events go (feature `http`): each destination an
-    /// HTTP step refuses is reported here as a
+    /// Sets where security events go (feature `http` or `remote`): each
+    /// destination an HTTP step refuses, each link refused, and each
+    /// pipeline a link defines is reported here as a
     /// [`SecuritySignal`](crate::SecuritySignal), as well as to the
-    /// monitor. HTTP steps cannot be defined without one, so a refusal is
-    /// never only a local record (PLAN-0.5 D-h).
+    /// monitor. HTTP steps cannot be defined, and an engine cannot listen,
+    /// without one, so a refusal is never only a local record (PLAN-0.5
+    /// D-h).
     ///
     /// # Examples
     ///
@@ -914,11 +938,136 @@ impl Builder {
     /// let builder = events_io::Engine::builder().security_sink(log.clone());
     /// # let _ = builder;
     /// ```
-    #[cfg(feature = "http")]
+    #[cfg(any(feature = "http", feature = "remote"))]
     #[must_use]
     pub fn security_sink(mut self, sink: Arc<dyn crate::steps::security::SecuritySink>) -> Self {
         self.security = Some(sink);
         self
+    }
+
+    /// Listens for links on `addr` (feature `remote`): processes holding
+    /// one of the [`peer_key`](Self::peer_key)s connect, prove their key,
+    /// and emit or define over a sealed link, within the key's rights. It
+    /// needs at least one peer key and a
+    /// [`security_sink`](Self::security_sink), since every refused link is
+    /// reported there. The listener starts once the engine has recovered,
+    /// and stops first when it shuts down.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use events_io::{Engine, PeerKey, Rights, SecurityLog};
+    /// let secret = [7u8; 32];
+    /// let engine = Engine::builder()
+    ///     .listen("127.0.0.1:0")
+    ///     .peer_key(PeerKey::new("web", 1, &secret).rights(Rights::EMIT))
+    ///     .security_sink(Arc::new(SecurityLog::new()))
+    ///     .build()?;
+    /// assert_eq!(engine.listening().len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn listen(mut self, addr: &str) -> Self {
+        self.listen = Some(addr.to_owned());
+        self
+    }
+
+    /// Adds a key links may connect with (feature `remote`); its rights say
+    /// what a link holding it may do. Key ids are unique.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use events_io::{Engine, PeerKey, Rights};
+    /// let b = Engine::builder()
+    ///     .peer_key(PeerKey::new("web", 1, &[7u8; 32]).rights(Rights::EMIT | Rights::DEFINE));
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn peer_key(mut self, key: crate::remote::keys::PeerKey) -> Self {
+        self.peer_keys.push(Arc::new(key));
+        self
+    }
+
+    /// Whether links may define pipelines (feature `remote`; default
+    /// `true`). A key needs [`Rights::DEFINE`](crate::Rights::DEFINE) as
+    /// well, and every define from a link is recorded with its key and
+    /// reported as a `remote.define` security signal. With `false`, a
+    /// define from a link is refused and reported.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().remote_define(false);
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_define(mut self, on: bool) -> Self {
+        self.remote_define = on;
+        self
+    }
+
+    /// How long the dedupe keys a connected process generates for unkeyed
+    /// emits are kept (feature `remote`; default 15 minutes, never longer
+    /// than [`dedupe_window`](Self::dedupe_window)). A resend after a lost
+    /// reply must arrive inside it to be recognized; the keys have a window
+    /// of their own so unkeyed remote emits do not fill the dedupe table for
+    /// the whole dedupe window.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder()
+    ///     .remote_resend_window(std::time::Duration::from_secs(300));
+    /// # let _ = b;
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_resend_window(mut self, window: Duration) -> Self {
+        self.resend_window = window;
+        self
+    }
+
+    /// The link settings, checked before the ledger opens.
+    #[cfg(feature = "remote")]
+    #[allow(clippy::type_complexity)]
+    fn link(
+        &self,
+    ) -> Result<
+        Option<(
+            crate::remote::listen::Config,
+            Arc<dyn crate::steps::security::SecuritySink>,
+        )>,
+        OpenError,
+    > {
+        let Some(addr) = &self.listen else {
+            return Ok(None);
+        };
+        let invalid = |reason: String| OpenError::InvalidConfig {
+            what: "listen",
+            reason,
+        };
+        let Some(sink) = self.security.clone() else {
+            return Err(invalid(
+                "an engine that listens needs a security sink: refused links are reported there"
+                    .to_owned(),
+            ));
+        };
+        let config = crate::remote::listen::Config {
+            addr: addr.clone(),
+            keys: self.peer_keys.clone(),
+            define: self.remote_define,
+            heartbeat: crate::remote::listen::HEARTBEAT,
+            door: crate::remote::door::DoorConfig::default(),
+            jobs: crate::remote::listen::JOBS,
+            hello_timeout: crate::remote::listen::HELLO_TIMEOUT,
+        };
+        config.check().map_err(invalid)?;
+        Ok(Some((config, sink)))
     }
 
     /// Opens the ledger, recovers every run that was in flight, and starts
@@ -939,7 +1088,24 @@ impl Builder {
     /// # Ok(()) }
     /// ```
     pub fn build(self) -> Result<Engine, OpenError> {
-        Inner::open(self).map(|inner| Engine { inner })
+        #[cfg(feature = "remote")]
+        let link = self.link()?;
+        let engine = Inner::open(self).map(|inner| Engine { inner })?;
+        #[cfg(feature = "remote")]
+        if let Some((config, sink)) = link {
+            // On failure the engine is dropped, which shuts it down.
+            let listening = crate::remote::listen::Listening::start(
+                Arc::downgrade(&engine.inner),
+                &config,
+                sink,
+            )
+            .map_err(|reason| OpenError::InvalidConfig {
+                what: "listen",
+                reason,
+            })?;
+            *lock(&engine.inner.listening) = Some(listening);
+        }
+        Ok(engine)
     }
 }
 
@@ -961,7 +1127,7 @@ impl Handlers {
         let mut h = Self::default();
         #[cfg(feature = "http")]
         if let (Some(config), Some(sink), Some(wire)) =
-            (b.http.take(), b.security.take(), b.wire_key.clone())
+            (b.http.take(), b.security.clone(), b.wire_key.clone())
         {
             let client = crate::steps::http_send::open(config, sink)?;
             h.map.insert(
@@ -1035,6 +1201,9 @@ pub(crate) struct Inner {
     /// nothing.
     any_sealed: AtomicBool,
     mon: Monitoring,
+    /// The link listener, while the engine listens (D-069).
+    #[cfg(feature = "remote")]
+    listening: Mutex<Option<crate::remote::listen::Listening>>,
 }
 
 /// Where a cron-triggered pipeline stands.
@@ -1518,6 +1687,26 @@ impl Engine {
     pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.inner
     }
+
+    /// The addresses the engine listens for links on (feature `remote`):
+    /// empty when it does not listen. With port 0 in
+    /// [`Builder::listen`], this is how to learn the port.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let engine = events_io::Engine::memory()?;
+    /// assert!(engine.listening().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn listening(&self) -> Vec<std::net::SocketAddr> {
+        lock(&self.inner.listening)
+            .as_ref()
+            .map(crate::remote::listen::Listening::addrs)
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for Engine {
@@ -1616,41 +1805,7 @@ impl<'a> EmitBuilder<'a> {
     /// # Ok(()) }
     /// ```
     pub fn send(self) -> Result<Emitted, EmitError> {
-        if self.payload.len() > MAX_PAYLOAD {
-            return Err(EmitError::TooLarge {
-                what: "payload",
-                size: self.payload.len(),
-                limit: MAX_PAYLOAD,
-            });
-        }
-        if let Some(k) = self.key
-            && k.len() > MAX_KEY
-        {
-            return Err(EmitError::TooLarge {
-                what: "dedupe key",
-                size: k.len(),
-                limit: MAX_KEY,
-            });
-        }
-        if self.headers.len() > MAX_HEADERS {
-            return Err(EmitError::InvalidHeader {
-                reason: "more than 64 headers",
-            });
-        }
-        for (name, value) in &self.headers {
-            if !header_name_ok(name) {
-                return Err(EmitError::InvalidHeader {
-                    reason: "a name must be 1 to 128 bytes of ASCII letters, digits and _ . -",
-                });
-            }
-            if value.len() > MAX_HEADER_VALUE {
-                return Err(EmitError::TooLarge {
-                    what: "header value",
-                    size: value.len(),
-                    limit: MAX_HEADER_VALUE,
-                });
-            }
-        }
+        check_emit(self.payload, self.key, &self.headers)?;
         let headers: Vec<Header<'_>> = self
             .headers
             .iter()
@@ -1668,6 +1823,51 @@ impl<'a> EmitBuilder<'a> {
             cron: None,
         })
     }
+}
+
+/// The limits an emit is checked against before it reaches the core, from
+/// this process or from a link.
+fn check_emit(
+    payload: &[u8],
+    key: Option<&[u8]>,
+    headers: &[(&str, &[u8])],
+) -> Result<(), EmitError> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(EmitError::TooLarge {
+            what: "payload",
+            size: payload.len(),
+            limit: MAX_PAYLOAD,
+        });
+    }
+    if let Some(k) = key
+        && k.len() > MAX_KEY
+    {
+        return Err(EmitError::TooLarge {
+            what: "dedupe key",
+            size: k.len(),
+            limit: MAX_KEY,
+        });
+    }
+    if headers.len() > MAX_HEADERS {
+        return Err(EmitError::InvalidHeader {
+            reason: "more than 64 headers",
+        });
+    }
+    for (name, value) in headers {
+        if !header_name_ok(name) {
+            return Err(EmitError::InvalidHeader {
+                reason: "a name must be 1 to 128 bytes of ASCII letters, digits and _ . -",
+            });
+        }
+        if value.len() > MAX_HEADER_VALUE {
+            return Err(EmitError::TooLarge {
+                what: "header value",
+                size: value.len(),
+                limit: MAX_HEADER_VALUE,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The dead-letter queue, from [`Engine::dead_letters`].
@@ -1815,6 +2015,11 @@ impl Inner {
         let mut registry = Registry::default();
         let window_ms = u64::try_from(b.dedupe_window.as_millis()).unwrap_or(u64::MAX);
         let mut dedupe = Dedupe::new(window_ms, DEDUPE_LIMIT);
+        #[cfg(feature = "remote")]
+        {
+            dedupe = dedupe
+                .generated_window(u64::try_from(b.resend_window.as_millis()).unwrap_or(u64::MAX));
+        }
         let mut last: Option<Arc<Event>> = None;
         let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
@@ -1939,6 +2144,8 @@ impl Inner {
                 u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
                 SHARDS,
             ),
+            #[cfg(feature = "remote")]
+            listening: Mutex::new(None),
         });
         if !b.inline {
             let workers = b.workers.unwrap_or_else(|| {
@@ -2165,6 +2372,20 @@ impl Inner {
                 h.conds.contains_key(name)
             })?
         };
+        self.define_spec(spec, unseal, None)
+    }
+
+    /// Defines a resolved spec. `by` is the link key (id and name) of a
+    /// remote define, recorded with the version (D-069).
+    fn define_spec(
+        &self,
+        spec: Spec,
+        unseal: bool,
+        by: Option<(u32, &str)>,
+    ) -> Result<PipelineVersion, DefineError> {
+        if !self.running() {
+            return Err(DefineError::ShuttingDown);
+        }
         let encoded = spec.encode();
         let mut reg = self
             .registry
@@ -2173,17 +2394,25 @@ impl Inner {
         self.check_sealing(&spec, &reg, unseal)?;
         let latest = reg
             .latest(&spec.name)
-            .map(|v| (v.version, Arc::clone(&v.encoded)));
-        if let Some((version, enc)) = &latest
+            .map(|v| (v.version, Arc::clone(&v.encoded), v.ticket));
+        if let Some((version, enc, ticket)) = &latest
             && **enc == *encoded
         {
+            let (version, ticket) = (*version, *ticket);
+            drop(reg);
+            // The same definition again: answered only once its record is
+            // durable, so a repeat after a failed sync is not taken for a
+            // success.
+            if let Some(t) = ticket {
+                self.ledger.wait(t).map_err(DefineError::Ledger)?;
+            }
             return Ok(PipelineVersion {
                 name: spec.name.to_string(),
-                version: *version,
+                version,
                 new: false,
             });
         }
-        let version = latest.map_or(1, |(v, _)| v.saturating_add(1));
+        let version = latest.map_or(1, |(v, _, _)| v.saturating_add(1));
         // A pipeline that gains a cron trigger starts counting ticks now:
         // none before its definition starts a run (D-052).
         let gains_cron =
@@ -2198,6 +2427,14 @@ impl Inner {
             entries.push(Entry::CronTick {
                 pipeline: &spec.name,
                 tick_ms: now,
+            });
+        }
+        if let Some((key_id, key_name)) = by {
+            entries.push(Entry::PipelineDefinedBy {
+                name: &spec.name,
+                version,
+                key_id,
+                key_name,
             });
         }
         let ticket = self.ledger.submit(&entries).map_err(DefineError::Ledger)?;
@@ -2223,6 +2460,10 @@ impl Inner {
             self.any_sealed.store(!sealed.is_empty(), Ordering::Release);
         }
         reg.define(version, Arc::new(spec), encoded.into());
+        reg.set_ticket(&name, version, ticket);
+        if let Some((key_id, key_name)) = by {
+            reg.set_by(&name, version, key_id, key_name);
+        }
         drop(reg);
         self.ledger.wait(ticket).map_err(DefineError::Ledger)?;
         if has_cron {
@@ -3736,11 +3977,20 @@ impl Inner {
         {
             let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
             for v in reg.versions() {
-                self.ledger.submit(&[Entry::PipelineDefined {
+                let mut unit = vec![Entry::PipelineDefined {
                     name: &v.spec.name,
                     version: v.version,
                     spec: &v.encoded,
-                }])?;
+                }];
+                if let Some((key_id, key_name)) = &v.by {
+                    unit.push(Entry::PipelineDefinedBy {
+                        name: &v.spec.name,
+                        version: v.version,
+                        key_id: *key_id,
+                        key_name,
+                    });
+                }
+                self.ledger.submit(&unit)?;
             }
             for (name, slot) in lock(&self.crons).iter() {
                 self.ledger.submit(&[Entry::CronTick {
@@ -3894,6 +4144,12 @@ impl Inner {
                 abandoned_workers: 0,
             });
         }
+        // No link brings anything new: the listener stops first, and the
+        // requests it holds see the engine stopping.
+        #[cfg(feature = "remote")]
+        if let Some(mut listening) = lock(&self.listening).take() {
+            listening.stop(deadline);
+        }
         // Workers finish the task in hand; queued tasks stay recorded as
         // started and resume at the next open. The monitor stops first: a
         // task fenced now could not be dispatched again anyway.
@@ -3962,6 +4218,18 @@ fn replay_entry(
                 ))
             })?;
             registry.define(*version, Arc::new(s), (*spec).into());
+        }
+        Entry::PipelineDefinedBy {
+            name,
+            version,
+            key_id,
+            key_name,
+        } => {
+            if !registry.set_by(name, *version, *key_id, key_name) {
+                return Err(corrupt(
+                    "a define's key names a pipeline version the ledger does not define",
+                ));
+            }
         }
         Entry::EventAccepted { .. } => {
             let ev = Event::from_entry(e).map(Arc::new);

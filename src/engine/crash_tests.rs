@@ -929,6 +929,48 @@ fn test_crash_engine_failed_sync_is_never_acknowledged() {
     );
 }
 
+/// A definition whose sync failed is not reported as made when it is
+/// defined again: the repeat waits on the first one's record (found by
+/// the remote crash suite, where a client resends a define whose reply was
+/// lost).
+#[test]
+fn test_crash_engine_a_repeated_define_after_a_failed_sync_fails_too() {
+    let _serial = serial();
+    let outcome = std::cell::RefCell::new(Vec::new());
+    let _ = Outage::new().model(model()).budget(Budget::new(1, 1)).run(
+        |dir, _acks: &mut Acks<Ack>| -> Result<(), String> {
+            let engine = Engine::builder()
+                .inline()
+                .dir(dir)
+                .segment_size(SEGMENT)
+                .build()
+                .map_err(|e| e.to_string())?;
+            engine.handler("a", |_| Ok(())).map_err(|e| e.to_string())?;
+            let p = || Pipeline::new("p").on("p.in").step(Step::new("a"));
+            let mut scope = failpoint::global_scope();
+            scope.arm(
+                "outage.fs.sync",
+                When::Nth(1),
+                Action::Error(std::io::ErrorKind::Other),
+            );
+            let first = engine.pipeline(p()).map(|v| v.version);
+            let again = engine.pipeline(p()).map(|v| v.version);
+            outcome
+                .borrow_mut()
+                .extend([format!("{first:?}"), format!("{again:?}")]);
+            Ok(())
+        },
+        |_dir, _acks: &[Ack]| Ok::<(), String>(()),
+    );
+    let got = outcome.borrow();
+    assert!(got.len() >= 2, "{got:?}");
+    assert!(got[0].starts_with("Err"), "{got:?}");
+    assert!(
+        got[1].starts_with("Err"),
+        "the repeat reported success: {got:?}"
+    );
+}
+
 /// The email step through a power cut at every operation (D-058).
 ///
 /// The mail server is a small fake that stores each message as a synced
@@ -1748,6 +1790,285 @@ mod seal {
         match Outage::new()
             .model(model())
             .seed(23)
+            .budget(Budget::new(4, 200))
+            .recovery(Budget::new(4, 1_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Remote emits and defines over the simulated network (D-069): the engine
+/// on the outage kit's disk, a client per request on the simulated network,
+/// each exchange cut at one of its frame boundaries (before the request
+/// reaches the engine, after it does with the reply lost, or after the
+/// reply), and a power cut at every operation. What is checked on every
+/// crash state:
+/// - every acknowledged emit is recorded exactly once, and its key (the
+///   application's or a generated one) still answers with its run;
+/// - an emit that was not acknowledged is recorded at most once;
+/// - an acknowledged define is there, with the key that made it.
+#[cfg(feature = "remote")]
+mod remote {
+    use std::{path::Path, sync::Arc, time::Duration};
+
+    use crypt_io::Zeroizing;
+    use outage::{
+        Acks, Budget, Outage,
+        failpoint::{self, Action, When},
+    };
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        Engine, Pipeline, RunId, SecurityLog, Step,
+        remote::{
+            client::{Client, ClientConfig, Reply},
+            door::DoorConfig,
+            host::Host,
+            keys::{PeerKey, Rights},
+            listen::{Config, Hosted},
+            sim::{Fault, Script, Sim},
+        },
+    };
+
+    const SECRET: [u8; 32] = [5; 32];
+    const EMITS: u8 = 6;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Ack {
+        /// An emit with this payload and key returned this run.
+        Emit(Vec<u8>, Vec<u8>, RunId),
+        /// The define returned this version.
+        Define(u32),
+    }
+
+    fn open(dir: &Path) -> Result<Engine, String> {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .build()
+            .map_err(|e| format!("open: {e}"))?;
+        engine
+            .handler("pack", |_| Ok(()))
+            .map_err(|e| e.to_string())?;
+        engine
+            .pipeline(
+                Pipeline::new("orders")
+                    .on("order.placed")
+                    .step(Step::new("pack")),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(engine)
+    }
+
+    fn host(engine: &Engine) -> Arc<dyn Host> {
+        let config = Config {
+            addr: String::new(),
+            keys: vec![Arc::new(
+                PeerKey::new("web", 1, &SECRET).rights(Rights::ALL),
+            )],
+            define: true,
+            heartbeat: Duration::from_millis(50),
+            door: DoorConfig::default(),
+            jobs: 1,
+            hello_timeout: Duration::from_secs(1),
+        };
+        Arc::new(Hosted::new(
+            Arc::downgrade(engine.inner()),
+            &config,
+            Arc::new(SecurityLog::new()),
+        ))
+    }
+
+    /// A client whose first connection has `fault`.
+    fn client(host: &Arc<dyn Host>, fault: Fault) -> Result<Client, String> {
+        Client::start(
+            ClientConfig {
+                addrs: vec!["engine".to_owned()],
+                key_id: 1,
+                secret: Zeroizing::new(SECRET),
+                timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(1),
+            },
+            Arc::new(Sim::new(Arc::clone(host), Script::new([fault]))),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// The cut of emit `i`. Client frames: hello, proving ping, request;
+    /// engine frames: hello reply, welcome, pong, reply.
+    fn fault(i: u8) -> Fault {
+        match i % 3 {
+            0 => Fault::CutUp(2),
+            1 => Fault::CutUp(3),
+            _ => Fault::CutDown(4),
+        }
+    }
+
+    fn payload(i: u8) -> Vec<u8> {
+        format!("remote-{i}").into_bytes()
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let engine = open(dir)?;
+        let host = host(&engine);
+        for i in 0..EMITS {
+            let c = client(&host, fault(i))?;
+            let key = if i % 2 == 0 {
+                c.generate_key()
+            } else {
+                format!("order-{i}").into_bytes()
+            };
+            let reply = c.emit("order.placed", &payload(i), &key, &[], true);
+            c.close();
+            match reply {
+                Ok(Reply::Emitted { runs, .. }) if runs.len() == 1 => {
+                    acks.push(Ack::Emit(payload(i), key, runs[0]));
+                }
+                other => return Err(format!("emit {i}: {other:?}")),
+            }
+        }
+        // A remote define whose reply is lost: the resend finds it made.
+        let c = client(&host, Fault::CutUp(3))?;
+        let policy = c.policy().map_err(|e| format!("{e:?}"))?;
+        let spec = Pipeline::new("remote")
+            .on("remote.in")
+            .step(Step::new("pack"))
+            .resolve(&policy, &|_| true, &|_| true)
+            .map_err(|e| e.to_string())?
+            .encode();
+        let reply = c.define("remote", &spec);
+        c.close();
+        match reply {
+            Ok(Reply::Defined { version, .. }) => acks.push(Ack::Define(version)),
+            other => return Err(format!("define: {other:?}")),
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        let engine = open(dir)?;
+        for i in 0..EMITS {
+            let n = engine.inner().runs_with_payload(&payload(i));
+            if n > 1 {
+                return Err(format!("emit {i} was recorded {n} times"));
+            }
+        }
+        for a in acked {
+            match a {
+                Ack::Emit(p, key, run) => {
+                    let n = engine.inner().runs_with_payload(p);
+                    if n != 1 {
+                        return Err(format!(
+                            "acknowledged emit {} recorded {n} times",
+                            String::from_utf8_lossy(p)
+                        ));
+                    }
+                    let again = engine
+                        .emit_with("order.placed", b"")
+                        .key(key)
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    if !again.duplicate || again.runs != [*run] {
+                        return Err(format!(
+                            "the key of {} no longer answers with its run",
+                            String::from_utf8_lossy(p)
+                        ));
+                    }
+                }
+                Ack::Define(version) => {
+                    let by = engine.inner().defined_by("remote", *version);
+                    if by.as_ref().map(|(id, n)| (*id, &**n)) != Some((1, "web")) {
+                        return Err(format!("the acknowledged define is {by:?}"));
+                    }
+                }
+            }
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_remote_every_acknowledged_emit_is_recorded_once_per_key() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A sync that fails is never acknowledged over the link: no emit is
+    /// answered before its record is durable.
+    #[test]
+    fn test_crash_remote_failed_sync_is_never_acknowledged() {
+        let _serial = serial();
+        let count = std::cell::Cell::new(0u64);
+        let _ = Outage::new().model(model()).budget(Budget::new(1, 1)).run(
+            |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                let mut scope = failpoint::global_scope();
+                scope.arm(
+                    "outage.fs.sync",
+                    When::Nth(u64::MAX),
+                    Action::Error(std::io::ErrorKind::Other),
+                );
+                let r = workload(dir, acks);
+                count.set(scope.hits("outage.fs.sync"));
+                r
+            },
+            |_dir, _acks: &[Ack]| Ok::<(), String>(()),
+        );
+        let total = count.get();
+        assert!(total > 0, "the workload made no sync");
+        let (mut checked, mut tried) = (0u64, 0u64);
+        for nth in 1..=total {
+            tried += 1;
+            let fired = std::cell::Cell::new(false);
+            let report = Outage::new().model(model()).run(
+                |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                    let mut scope = failpoint::global_scope();
+                    scope.arm(
+                        "outage.fs.sync",
+                        When::Nth(nth),
+                        Action::Error(std::io::ErrorKind::Other),
+                    );
+                    let _ = workload(dir, acks);
+                    fired.set(scope.hits("outage.fs.sync") >= nth);
+                    Ok(())
+                },
+                check,
+            );
+            if !fired.get() {
+                continue;
+            }
+            match report {
+                Ok(_) => checked += 1,
+                Err(outage::Error::NoAcknowledgement) if checked == 0 => {}
+                Err(e) => panic!("sync {nth} of {total} failing: {e}"),
+            }
+        }
+        assert!(
+            checked * 2 >= tried,
+            "only {checked} of {tried} failed syncs were reached and had anything to check"
+        );
+    }
+
+    #[test]
+    fn test_crash_remote_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(29)
             .budget(Budget::new(4, 200))
             .recovery(Budget::new(4, 1_000))
             .run(workload, check)
