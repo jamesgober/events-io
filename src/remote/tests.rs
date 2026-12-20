@@ -676,7 +676,8 @@ fn test_a_watch_over_tcp_streams_the_engines_events() -> R {
     let addr = engine.listening()[0].to_string();
     let c = client(Arc::new(Tcp), &addr, 1, &SECRET)?;
     let (tx, rx) = mpsc::sync_channel(1024);
-    assert!(matches!(c.watch(tx), Ok(Reply::Done)));
+    let started = c.watch(tx);
+    assert!(matches!(started, Ok(Reply::Done)), "{started:?}");
     let (runs, _) = emitted(c.emit("order.placed", b"w", b"w-1", &[], true))?;
     engine.run_until_idle()?;
     let mut seen = Vec::new();
@@ -732,6 +733,30 @@ fn test_a_watch_reports_a_lost_link_and_starts_again_on_the_next() -> R {
     assert_eq!(health(&rx)?, crate::Health::Ok);
     // The watch is on again: events flow on the new link.
     let _ = engine.emit("order.placed", b"again")?;
+    loop {
+        if let MonitorEvent::RunStarted { .. } = rx.recv_timeout(Duration::from_secs(5))? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_watch_asked_before_the_link_is_up_is_sent_once() -> R {
+    let (engine, _) = cut_engine()?;
+    let log = Arc::new(SecurityLog::new());
+    let cfg = config(vec![web(Rights::MONITOR)], true);
+    // The first connection is refused, so the watch is still waiting for
+    // its answer when the second one comes up.
+    let sim = Arc::new(Sim::new(
+        host(&engine, &cfg, &log),
+        Script::new([Fault::Refuse]),
+    ));
+    let c = client(sim, "engine", 1, &SECRET)?;
+    let (tx, rx) = mpsc::sync_channel(64);
+    let started = c.watch(tx);
+    assert!(matches!(started, Ok(Reply::Done)), "{started:?}");
+    let _ = engine.emit("order.placed", b"once")?;
     loop {
         if let MonitorEvent::RunStarted { .. } = rx.recv_timeout(Duration::from_secs(5))? {
             break;

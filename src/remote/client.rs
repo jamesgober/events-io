@@ -177,6 +177,16 @@ struct Pending {
 }
 
 impl Pending {
+    /// Takes `reply` as the answer unless one is already waiting: the
+    /// first answer to a request is its answer. A copy of a request (sent
+    /// again on a new connection) can be answered twice, and the second
+    /// answer must not replace the first before the caller has taken it.
+    fn answer(&mut self, reply: Reply) {
+        if self.reply.is_none() {
+            self.reply = Some(reply);
+        }
+    }
+
     /// An operation's bytes, for request `req`, on a connection welcomed
     /// with `epoch`; `None` for any other request, sent as it was encoded.
     fn bytes(&mut self, req: u64, epoch: u32) -> Option<Vec<u8>> {
@@ -720,9 +730,14 @@ impl Shared {
                     return Err(e);
                 }
             }
-            // The watch again; its Done is for no pending request.
+            // The watch again, once it was answered; its Done is for no
+            // pending request. A watch still waiting for its first answer
+            // was just resent with the pending requests, and a second copy
+            // on one connection would be refused as a second watch.
             let again = st.connections > 0;
-            if let Some(watching) = st.watch.as_mut() {
+            let unanswered = |req: u64| st.pending.get(&req).is_some_and(|p| p.reply.is_none());
+            let resend = st.watch.as_ref().is_some_and(|w| !unanswered(w.req));
+            if let Some(watching) = st.watch.as_mut().filter(|_| resend) {
                 let mut msg = Vec::new();
                 let _ = Msg::Watch { req: watching.req }.encode(&mut msg);
                 if let Err(e) = writer.send(&msg) {
@@ -879,10 +894,33 @@ impl Shared {
         };
         let mut st = lock(&self.state);
         if let Some(p) = st.pending.get_mut(&req) {
-            p.reply = Some(reply);
+            p.answer(reply);
             drop(st);
             self.changed.notify_all();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pending, Reply, WireError};
+
+    #[test]
+    fn test_the_first_answer_to_a_request_is_its_answer() {
+        let mut p = Pending {
+            request: Vec::new(),
+            op: None,
+            reply: None,
+        };
+        p.answer(Reply::Done);
+        p.answer(Reply::Error(WireError::new(
+            12,
+            "a connection holds one watch",
+        )));
+        assert!(matches!(p.reply.take(), Some(Reply::Done)));
+        // Taken: the next answer is waited for again.
+        p.answer(Reply::Done);
+        assert!(p.reply.is_some());
     }
 }
