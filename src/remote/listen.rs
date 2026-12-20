@@ -18,18 +18,18 @@ use net_io::{
 };
 
 use super::{
-    door::{Door, DoorConfig, LinkRefusal, Report},
+    door::{Door, DoorConfig, LinkRefusal, Report, Who},
     errors::{self, WireError},
     host::{Host, Job, OwnedQuery, code, error_reply},
     keys::PeerKey,
     line::{Line, Next, Replies, Spawn},
     view,
     wire::Msg,
-    wire::Operation,
+    wire::{Operation, TaskRef},
 };
 use crate::{
     CancelError, DeadLetterError, RunId,
-    engine::{Inner, Monitor, MonitorEvent},
+    engine::{Inner, Monitor, MonitorEvent, TaskAnswer, serving::TaskSink},
     pipeline::{Policy, Spec},
     steps::security::{SecuritySignal, SecuritySink},
 };
@@ -243,7 +243,60 @@ impl Hosted {
     }
 }
 
+/// Ends a connection's serving when the connection goes.
+struct Unserve {
+    inner: Weak<Inner>,
+    id: u64,
+}
+
+impl Drop for Unserve {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.serve_close(self.id);
+        }
+    }
+}
+
+impl Hosted {
+    /// Reports a message about a task whose secret is not the task's.
+    fn forged(&self, inner: &Inner, key: &PeerKey, peer: Option<SocketAddr>, task: &TaskRef) {
+        let who = Who {
+            peer,
+            key_id: Some(key.id()),
+            key: Some(key),
+        };
+        let refusal = LinkRefusal::task_forged(who, task.run, task.step);
+        self.sink.report(&refusal.signal());
+        inner.publish(|| refusal.event());
+    }
+}
+
 impl Host for Hosted {
+    fn serve(
+        &self,
+        key: &PeerKey,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn TaskSink>,
+    ) -> Option<(u64, Box<dyn Send>)> {
+        let inner = self.inner.upgrade()?;
+        let id = inner.serve_open(key.id(), capacity, handlers, sink);
+        let guard = Unserve {
+            inner: Arc::downgrade(&inner),
+            id,
+        };
+        Some((id, Box::new(guard)))
+    }
+
+    fn heartbeat(&self, from: u64, task: &TaskRef, key: &PeerKey, peer: Option<SocketAddr>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        if inner.link_heartbeat(from, task).is_some() {
+            self.forged(&inner, key, peer, task);
+        }
+    }
+
     fn welcome(&self) -> (u32, u32, Policy) {
         match self.inner.upgrade() {
             Some(inner) => (
@@ -386,6 +439,37 @@ impl Host for Hosted {
                         let _ = Msg::Done { req }.encode(out);
                     }
                     Err(e) => error_reply(req, &e, out),
+                }
+            }
+            Job::Task {
+                req,
+                from,
+                task,
+                ask,
+            } => {
+                let (answer, forged) = inner.link_task(from, &task, &ask);
+                if forged.is_some() {
+                    self.forged(&inner, key, peer, &task);
+                }
+                match answer {
+                    TaskAnswer::Held { holds, live } => {
+                        let _ = Msg::Held { req, holds, live }.encode(out);
+                    }
+                    TaskAnswer::Ack { status, seq, value } => {
+                        let msg = Msg::Ack {
+                            req,
+                            status,
+                            seq,
+                            value: value.as_deref(),
+                        };
+                        if let Err(e) = msg.encode(out) {
+                            out.clear();
+                            error_reply(req, &WireError::new(code::TOO_LARGE, e.reason), out);
+                        }
+                    }
+                    TaskAnswer::Failed(reason) => {
+                        error_reply(req, &WireError::new(code::LEDGER, reason), out);
+                    }
                 }
             }
         }

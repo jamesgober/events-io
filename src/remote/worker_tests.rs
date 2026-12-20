@@ -1,0 +1,1068 @@
+//! Remote workers end to end (D-072): a connected engine serving handlers
+//! to an engine over TCP, and raw serving clients for the refusals and the
+//! leases.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use crypt_io::Zeroizing;
+
+use super::{
+    client::{Client, ClientConfig, Reply, Served, Tcp},
+    keys::{PeerKey, Rights},
+    wire::{FailKind, Msg, Status, TaskRef},
+};
+use crate::{
+    Engine, Pipeline, RunId, RunStatus, SecurityLog, Step, StepError,
+    pipeline::{Effect, Retry},
+};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+const SECRET: [u8; 32] = [7; 32];
+
+/// An engine listening on the loopback, with one key of `rights`, its
+/// health checked often.
+fn owner(log: &Arc<SecurityLog>, key: PeerKey) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(Engine::builder()
+        .memory()
+        .workers(2)
+        .health_every(Duration::from_millis(20))
+        .listen("127.0.0.1:0")
+        .peer_key(key)
+        .security_sink(log.clone())
+        .build()?)
+}
+
+fn worker_key() -> PeerKey {
+    PeerKey::new("worker", 1, &SECRET).rights(Rights::ALL)
+}
+
+/// A connected engine to `owner` with `workers` threads.
+fn worker(owner: &Engine, workers: usize) -> Result<Engine, Box<dyn std::error::Error>> {
+    let addr = owner.listening()[0].to_string();
+    Ok(Engine::builder()
+        .connect(&[&addr], crate::RemoteKey::new(1, &SECRET))
+        .workers(workers)
+        .remote_timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+/// Waits up to 10 s for `run` to end; its status then.
+fn ended(engine: &Engine, run: RunId) -> Result<RunStatus, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    loop {
+        let d = engine.monitor().run(run)?.ok_or("no such run")?;
+        if !matches!(d.status, RunStatus::Running | RunStatus::Compensating) {
+            return Ok(d.status);
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("run still {:?}: {d:?}", d.status).into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits for a signal with `path` in the log.
+fn signal(log: &SecurityLog, path: &str) -> Option<crate::SecuritySignal> {
+    for _ in 0..500 {
+        if let Some(s) = log.signals().into_iter().find(|s| s.path == path) {
+            return Some(s);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn wait(what: &str, f: impl Fn() -> bool) -> R {
+    let start = Instant::now();
+    while !f() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_remote_worker_runs_a_step_with_checkpoints_sub_tasks_and_follow_ups() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    // The pipeline names a handler only a worker serves: the key may serve
+    // any handler, so the engine takes it before any worker connects.
+    owner.pipeline(
+        Pipeline::new("orders")
+            .on("order.placed")
+            .step(Step::new("pack"))
+            .step(Step::new("ship").input("pack")),
+    )?;
+    let shipped = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&shipped);
+    owner.handler("ship", move |ctx| {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ctx.input().to_vec());
+        Ok(())
+    })?;
+    owner.handler("count", |_| Ok(()))?;
+    owner.pipeline(
+        Pipeline::new("packed")
+            .on("order.packed")
+            .step(Step::new("count")),
+    )?;
+    // A run before any worker serves "pack" parks, then runs when one does.
+    let early = owner.emit("order.placed", b"early")?.runs[0];
+
+    let w = worker(&owner, 2)?;
+    w.handler("pack", |ctx| {
+        assert_eq!(ctx.topic(), "order.placed");
+        ctx.heartbeat()?;
+        // The first attempt checkpoints and records a sub-task, then fails;
+        // the second resumes from both, as the engine kept them.
+        if ctx.attempt() == 1 {
+            assert_eq!(ctx.resume(), None);
+            ctx.checkpoint(b"half")?;
+            let label = ctx.subtask("label", |key| Ok(key.to_string().into_bytes()))?;
+            assert!(!label.is_empty());
+            return Err(StepError::retry_after(Duration::from_millis(1), "again"));
+        }
+        assert_eq!(ctx.resume(), Some(&b"half"[..]));
+        let label = ctx.subtask("label", |_| Err(StepError::permanent("ran twice")))?;
+        assert!(!label.is_empty());
+        let input = ctx.input().to_vec();
+        ctx.emit("order.packed", &input)?;
+        let mut out = b"packed:".to_vec();
+        out.extend_from_slice(ctx.input());
+        ctx.set_output(&out)?;
+        Ok(())
+    })?;
+    assert_eq!(ended(&owner, early)?, RunStatus::Completed);
+    let run = owner.emit("order.placed", b"1")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].attempts, 2);
+    let got = shipped
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(got.contains(&b"packed:1".to_vec()), "{got:?}");
+    assert!(got.contains(&b"packed:early".to_vec()), "{got:?}");
+    // The follow-ups started their runs.
+    wait("the follow-ups", || {
+        owner
+            .monitor()
+            .snapshot()
+            .map(|s| s.live_runs == 0)
+            .unwrap_or(false)
+    })?;
+    assert!(log.signals().is_empty(), "{:?}", log.signals());
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_remote_failure_is_retried_and_a_permanent_one_dead_letters() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("flaky")
+            .on("flaky.in")
+            .step(Step::new("flaky").retries(Retry::attempts(3))),
+    )?;
+    owner.pipeline(Pipeline::new("bad").on("bad.in").step(Step::new("bad")))?;
+    owner.pipeline(
+        Pipeline::new("panics")
+            .on("panics.in")
+            .step(Step::new("panics").retries(Retry::attempts(2))),
+    )?;
+    let w = worker(&owner, 2)?;
+    w.handler("flaky", |ctx| {
+        if ctx.attempt() == 1 {
+            return Err(StepError::retry_after(
+                Duration::from_millis(1),
+                "try again",
+            ));
+        }
+        Ok(())
+    })?;
+    w.handler("bad", |_| Err(StepError::permanent("no stock")))?;
+    w.handler("panics", |ctx| {
+        assert!(ctx.attempt() > 1, "the first attempt panics");
+        Ok(())
+    })?;
+
+    let run = owner.emit("flaky.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].attempts, 2);
+    assert_eq!(d.steps[0].failures[0].reason, "try again");
+
+    let bad = owner.emit("bad.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, bad)?, RunStatus::DeadLettered);
+    let d = owner.monitor().run(bad)?.ok_or("no run")?;
+    let reason = d.reason.unwrap_or_default();
+    assert!(reason.ends_with(": no stock"), "{reason}");
+
+    let p = owner.emit("panics.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, p)?, RunStatus::Completed);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_remote_compensation_runs_on_the_worker() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("trip")
+            .on("trip.booked")
+            .step(Step::new("hotel").compensate("cancel_hotel"))
+            .step(Step::new("flight")),
+    )?;
+    let undone = Arc::new(Mutex::new(0u32));
+    let count = Arc::clone(&undone);
+    let w = worker(&owner, 2)?;
+    w.handler("hotel", |_| Ok(()))?;
+    w.handler("flight", |_| Err(StepError::permanent("sold out")))?;
+    w.handler("cancel_hotel", move |_| {
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        Ok(())
+    })?;
+    let run = owner.emit("trip.booked", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Compensated);
+    assert_eq!(
+        *undone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        1
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_an_at_most_once_step_runs_after_its_effect_is_recorded() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("charge")
+            .on("charge.in")
+            .step(Step::new("charge").effect(Effect::AtMostOnce)),
+    )?;
+    let w = worker(&owner, 1)?;
+    w.handler("charge", |_| Ok(()))?;
+    let run = owner.emit("charge.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+// ------------------------------------------------ raw serving clients
+
+/// A serving client that keeps the tasks pushed to it.
+#[derive(Default)]
+struct Catch {
+    tasks: Mutex<Vec<TaskRef>>,
+}
+
+impl Served for Catch {
+    fn task(&self, msg: &Msg<'_>) {
+        if let Msg::Task { task, .. } = msg {
+            self.tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*task);
+        }
+    }
+    fn pong(&self, _: u64) {}
+}
+
+impl Catch {
+    fn got(&self) -> Vec<TaskRef> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn raw(owner: &Engine, id: u32) -> std::io::Result<Client> {
+    Client::start(
+        ClientConfig {
+            addrs: vec![owner.listening()[0].to_string()],
+            key_id: id,
+            secret: Zeroizing::new(SECRET),
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(2),
+        },
+        Arc::new(Tcp),
+    )
+}
+
+fn complete(c: &Client, task: TaskRef) -> Result<Reply, super::client::ClientError> {
+    c.task_request(|req, out| {
+        Msg::Complete {
+            req,
+            task,
+            output: None,
+            emits: Vec::new(),
+            micros: 1,
+        }
+        .encode(out)
+    })
+}
+
+fn status(r: Result<Reply, super::client::ClientError>) -> Result<Status, String> {
+    match r {
+        Ok(Reply::Ack { status, .. }) => Ok(status),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn test_a_result_with_another_secret_is_refused_and_reported() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+
+    let forged = TaskRef {
+        secret: t.secret ^ 1,
+        ..t
+    };
+    assert_eq!(status(complete(&c, forged))?, Status::Refused);
+    let s = signal(&log, "remote.task.forged").ok_or("no signal")?;
+    assert_eq!(s.id, 13);
+    assert_eq!(s.key_name.as_deref(), Some("worker"));
+
+    // The real secret completes it once; a resend is told it was recorded.
+    assert_eq!(status(complete(&c, t))?, Status::Recorded);
+    assert_eq!(status(complete(&c, t))?, Status::Already);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_task_messages_need_the_serve_right_and_the_keys_handlers() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let key = PeerKey::new("web", 1, &SECRET).rights(Rights::EMIT);
+    let first = owner(&log, key)?;
+    let c = raw(&first, 1)?;
+    let task = TaskRef {
+        run: RunId::from_bytes([1; 16]),
+        step: 0,
+        token: crate::id::Token::from_u64(1),
+        secret: 9,
+    };
+    let r = complete(&c, task);
+    assert!(matches!(r, Ok(Reply::Error(_))), "{r:?}");
+    assert!(signal(&log, "remote.rights.exceeded").is_some());
+    c.close();
+    first.shutdown(Duration::from_secs(1))?;
+
+    // A key limited to some handlers may not serve another.
+    let log = Arc::new(SecurityLog::new());
+    let key = PeerKey::new("mail", 1, &SECRET)
+        .rights(Rights::SERVE)
+        .serve_only(["send_email"]);
+    let owner = owner(&log, key)?;
+    let c = raw(&owner, 1)?;
+    c.serve(
+        1,
+        vec!["charge_card".to_owned()],
+        Arc::new(Catch::default()),
+    );
+    let s = signal(&log, "remote.rights.exceeded").ok_or("no signal")?;
+    assert!(s.reason.contains("charge_card"), "{}", s.reason);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_silent_remote_task_is_lost_and_its_late_result_refused() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100))),
+    )?;
+    // A worker that takes the task and never heartbeats.
+    let silent = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    silent.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let old = catch.got()[0];
+    // The engine judges it lost and sends it again, with a new token.
+    wait("the second task", || catch.got().len() >= 2)?;
+    let new = catch.got()[1];
+    assert_ne!(old.token, new.token);
+    assert_ne!(old.secret, new.secret);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert!(
+        d.steps[0].verdicts.contains(&crate::Verdict::Lost),
+        "{:?}",
+        d.steps[0].verdicts
+    );
+    // The first attempt's result is refused by its token.
+    assert_eq!(status(complete(&silent, old))?, Status::Refused);
+    assert_eq!(status(complete(&silent, new))?, Status::Recorded);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    silent.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_heartbeating_remote_task_keeps_its_lease_past_the_timeout() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("slow").heartbeat_timeout(Duration::from_millis(600))),
+    )?;
+    let w = worker(&owner, 1)?;
+    // Twice the timeout, heartbeating every 40 ms: a wide margin for a
+    // loaded machine, and still past the timeout.
+    w.handler("slow", |ctx| {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(40));
+            ctx.heartbeat()?;
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    assert!(d.steps[0].verdicts.is_empty(), "{:?}", d.steps[0].verdicts);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_fail_carries_its_kind() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").retries(Retry::attempts(5))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+    let r = c.task_request(|req, out| {
+        Msg::Fail {
+            req,
+            task: t,
+            kind: FailKind::Permanent,
+            reason: "for good",
+        }
+        .encode(out)
+    });
+    assert_eq!(status(r)?, Status::Recorded);
+    assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+// ------------------------------------------- the simulated network
+
+use super::{
+    door::DoorConfig,
+    host::{Host, Job, OwnedAsk},
+    listen::{Config, Hosted},
+    sim::{Fault, Script, Sim},
+};
+
+/// The owner as a host on the simulated network, with a 50 ms heartbeat.
+fn sim_host(owner: &Engine, log: &Arc<SecurityLog>) -> Arc<dyn Host> {
+    let cfg = Config {
+        addr: "127.0.0.1:0".to_owned(),
+        keys: vec![Arc::new(worker_key())],
+        define: true,
+        heartbeat: Duration::from_millis(50),
+        door: DoorConfig::default(),
+        jobs: 4,
+        hello_timeout: Duration::from_millis(300),
+        resend: Duration::from_secs(60),
+    };
+    Arc::new(Hosted::new(
+        Arc::downgrade(owner.inner()),
+        &cfg,
+        Arc::clone(log) as Arc<dyn crate::SecuritySink>,
+    ))
+}
+
+/// A connected engine over `sim`.
+fn sim_worker(sim: &Arc<Sim>) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(Engine::connected_over(
+        Arc::clone(sim) as Arc<dyn super::client::Dialer>,
+        &crate::RemoteKey::new(1, &SECRET),
+        Duration::from_secs(10),
+    )?)
+}
+
+/// What the owner's last step saw as its input, by run.
+type Seen = Arc<Mutex<Vec<(RunId, Vec<u8>)>>>;
+
+/// An owner whose `work` pipeline runs `pack` on a worker (at least once,
+/// or at most once), then `record` here, which keeps `pack`'s output.
+fn sim_owner(
+    log: &Arc<SecurityLog>,
+    heartbeat: Duration,
+) -> Result<(Engine, Seen), Box<dyn std::error::Error>> {
+    let owner = owner(log, worker_key())?;
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    owner.handler("record", move |ctx| {
+        s.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((ctx.run_id(), ctx.input().to_vec()));
+        Ok(())
+    })?;
+    for (name, effect) in [("work", Effect::AtLeastOnce), ("once", Effect::AtMostOnce)] {
+        owner.pipeline(
+            Pipeline::new(name)
+                .on(&format!("{name}.in"))
+                .step(
+                    Step::new("pack")
+                        .effect(effect)
+                        .heartbeat_timeout(heartbeat),
+                )
+                .step(Step::new("record").input("pack")),
+        )?;
+    }
+    Ok((owner, seen))
+}
+
+fn seen(seen: &Seen, run: RunId) -> Vec<Vec<u8>> {
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(r, _)| *r == run)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+#[test]
+fn test_a_cut_at_every_frame_of_a_remote_task_records_its_step_once() -> R {
+    let faults = (1..=12)
+        .map(Fault::CutUp)
+        .chain((1..=12).map(Fault::CutDown))
+        .chain((2..=8).map(Fault::HoldDown));
+    for fault in faults {
+        for pipeline in ["work", "once"] {
+            let log = Arc::new(SecurityLog::new());
+            let (owner, recorded) = sim_owner(&log, Duration::from_millis(200))?;
+            let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::new([fault])));
+            let w = sim_worker(&sim)?;
+            let effects = Arc::new(Mutex::new(0u32));
+            let e = Arc::clone(&effects);
+            w.handler("pack", move |ctx| {
+                *e.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                let mut out = b"packed:".to_vec();
+                out.extend_from_slice(ctx.input());
+                ctx.set_output(&out)?;
+                Ok(())
+            })?;
+            let run = owner.emit(&format!("{pipeline}.in"), b"x")?.runs[0];
+            let end = ended(&owner, run)?;
+            let n = *effects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let what = format!("{fault:?} {pipeline}: {end:?}, {n} effects");
+            match (pipeline, end) {
+                (_, RunStatus::Completed) => {
+                    // Recorded once, with the output of an attempt that ran.
+                    assert_eq!(seen(&recorded, run), vec![b"packed:x".to_vec()], "{what}");
+                    assert!(n >= 1, "{what}");
+                }
+                // A lost at-most-once step whose effect may have happened.
+                ("once", RunStatus::DeadLettered) => {}
+                _ => return Err(what.into()),
+            }
+            if pipeline == "once" {
+                assert!(n <= 1, "{what}");
+            }
+            assert!(log.signals().is_empty(), "{what}: {:?}", log.signals());
+            w.shutdown(Duration::from_secs(1))?;
+            owner.shutdown(Duration::from_secs(1))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let (owner, recorded) = sim_owner(&log, Duration::from_millis(300))?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let started = Arc::new(Mutex::new(false));
+    let fenced = Arc::new(Mutex::new(false));
+    let (s, f) = (Arc::clone(&started), Arc::clone(&fenced));
+    w.handler("pack", move |ctx| {
+        // A lost task is sent again as the same attempt: count runs here.
+        {
+            let mut first = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *first {
+                drop(first);
+                ctx.set_output(b"fresh")?;
+                return Ok(());
+            }
+            *first = true;
+        }
+        let start = Instant::now();
+        while ctx.heartbeat().is_ok() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(StepError::permanent("never fenced"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ctx.is_fenced());
+        *f.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        // Its result is dropped: the attempt no longer holds the step.
+        ctx.set_output(b"stale")?;
+        Ok(())
+    })?;
+    let run = owner.emit("work.in", b"")?.runs[0];
+    wait("the first attempt", || {
+        *started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })?;
+    sim.split(true);
+    wait("the worker to fence its task", || {
+        *fenced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })?;
+    sim.split(false);
+    let end = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    assert_eq!(seen(&recorded, run), vec![b"fresh".to_vec()]);
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Lost], "{d:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// A host that holds every `EffectStarted` (resends after a reconnect
+/// included) until `released`, which the test sets once the engine has
+/// judged the task lost; at most 10 s.
+struct LateMark {
+    host: Arc<dyn Host>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Host for LateMark {
+    fn welcome(&self) -> (u32, u32, crate::pipeline::Policy) {
+        self.host.welcome()
+    }
+    fn keys(&self) -> &std::collections::HashMap<u32, Arc<PeerKey>> {
+        self.host.keys()
+    }
+    fn remote_define(&self) -> bool {
+        self.host.remote_define()
+    }
+    fn report(&self, refusal: &super::door::LinkRefusal) {
+        self.host.report(refusal);
+    }
+    fn run(&self, job: Job, key: &PeerKey, peer: Option<std::net::SocketAddr>, out: &mut Vec<u8>) {
+        if matches!(
+            job,
+            Job::Task {
+                ask: OwnedAsk::EffectStarted,
+                ..
+            }
+        ) {
+            let start = Instant::now();
+            while !self.released.load(std::sync::atomic::Ordering::Acquire)
+                && start.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.host.run(job, key, peer, out);
+    }
+    fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send> {
+        self.host.watch(sink)
+    }
+    fn serve(
+        &self,
+        key: &PeerKey,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn crate::engine::serving::TaskSink>,
+    ) -> Option<(u64, Box<dyn Send>)> {
+        self.host.serve(key, capacity, handlers, sink)
+    }
+    fn heartbeat(
+        &self,
+        from: u64,
+        task: &TaskRef,
+        key: &PeerKey,
+        peer: Option<std::net::SocketAddr>,
+    ) {
+        self.host.heartbeat(from, task, key, peer);
+    }
+}
+
+/// An at-most-once handler waits for its start to be recorded: when the
+/// engine refuses the mark (it arrives after the task was judged lost),
+/// the handler does not run, and the task sent again runs it once. The
+/// copies sent while the marks are held are judged lost too.
+#[test]
+fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let (owner, recorded) = sim_owner(&log, Duration::from_millis(150))?;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host: Arc<dyn Host> = Arc::new(LateMark {
+        host: sim_host(&owner, &log),
+        released: Arc::clone(&released),
+    });
+    let sim = Arc::new(Sim::new(host, Script::default()));
+    let w = sim_worker(&sim)?;
+    let runs = Arc::new(Mutex::new(0u32));
+    let r = Arc::clone(&runs);
+    w.handler("pack", move |ctx| {
+        *r.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        ctx.set_output(b"once")?;
+        Ok(())
+    })?;
+    let run = owner.emit("once.in", b"")?.runs[0];
+    // The marks are let through once the first task is judged lost: its
+    // mark is then refused, and the copy sent again is marked.
+    wait("the task to be judged lost", || {
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| !d.steps[0].verdicts.is_empty())
+    })?;
+    released.store(true, std::sync::atomic::Ordering::Release);
+    let end = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    let verdicts = &d.steps[0].verdicts;
+    assert!(
+        !verdicts.is_empty() && verdicts.iter().all(|v| *v == crate::Verdict::Lost),
+        "{d:?}"
+    );
+    // Every refused mark has been answered by now.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        *runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        1,
+        "the handler ran without its mark"
+    );
+    assert_eq!(seen(&recorded, run), vec![b"once".to_vec()]);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+// --------------------------------------------- an engine restart
+
+/// A durable owner in `dir`, listening, with a `p` pipeline for `h`.
+fn durable(
+    dir: &std::path::Path,
+    log: &Arc<SecurityLog>,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let owner = Engine::builder()
+        .dir(dir)
+        .workers(1)
+        .health_every(Duration::from_millis(20))
+        .listen("127.0.0.1:0")
+        .peer_key(worker_key())
+        .security_sink(log.clone())
+        .build()?;
+    owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
+    Ok(owner)
+}
+
+/// A raw client serving `h` to `owner`, and the tasks it is pushed.
+fn serving(owner: &Engine) -> Result<(Client, Arc<Catch>), Box<dyn std::error::Error>> {
+    let c = raw(owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    Ok((c, catch))
+}
+
+#[test]
+fn test_a_result_resent_after_an_engine_restart_is_already_once_recorded() -> R {
+    let dir = crate::ledger::tests::TempDir::new("worker-restart-already");
+    let log = Arc::new(SecurityLog::new());
+    let owner = durable(dir.path(), &log)?;
+    let (c, catch) = serving(&owner)?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+    assert_eq!(status(complete(&c, t))?, Status::Recorded);
+    c.close();
+    // The answer was lost, and the engine restarted: the resend reaches an
+    // engine that knows nothing of the lease, and is told it was recorded.
+    owner.shutdown(Duration::from_secs(1))?;
+    let owner = durable(dir.path(), &log)?;
+    let (c, _) = serving(&owner)?;
+    assert_eq!(status(complete(&c, t))?, Status::Already);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    assert!(log.signals().is_empty(), "{:?}", log.signals());
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_result_from_before_an_engine_restart_is_refused_and_the_step_runs_again() -> R {
+    let dir = crate::ledger::tests::TempDir::new("worker-restart-refused");
+    let log = Arc::new(SecurityLog::new());
+    let owner = durable(dir.path(), &log)?;
+    let (c, catch) = serving(&owner)?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let old = catch.got()[0];
+    c.close();
+    // The engine restarts before the result was recorded.
+    owner.shutdown(Duration::from_secs(1))?;
+    let owner = durable(dir.path(), &log)?;
+    let (c, catch) = serving(&owner)?;
+    wait("the task again", || !catch.got().is_empty())?;
+    let new = catch.got()[0];
+    assert_ne!(old.token, new.token);
+    assert_eq!(status(complete(&c, old))?, Status::Refused);
+    assert_eq!(status(complete(&c, new))?, Status::Recorded);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_worker_keeps_its_result_across_an_engine_restart_and_drops_it_when_refused() -> R {
+    let dir = crate::ledger::tests::TempDir::new("worker-restart-held");
+    let log = Arc::new(SecurityLog::new());
+    let owner = durable(dir.path(), &log)?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let runs = Arc::new(Mutex::new(0u32));
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (n, g) = (Arc::clone(&runs), Arc::clone(&gate));
+    w.handler("h", move |ctx| {
+        let first = {
+            let mut n = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *n += 1;
+            *n == 1
+        };
+        if first {
+            // Held until the engine has restarted.
+            let (open, cv) = &*g;
+            let mut o = open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*o {
+                o = cv
+                    .wait(o)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            ctx.set_output(b"before")?;
+        } else {
+            ctx.set_output(b"after")?;
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the first run", || {
+        *runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == 1
+    })?;
+    owner.shutdown(Duration::from_secs(1))?;
+    let owner = durable(dir.path(), &log)?;
+    sim.host(sim_host(&owner, &log));
+    // The worker reconnects and serves again; the recovered step comes to
+    // it with a new token. The first result then reaches the new engine,
+    // which refuses it.
+    wait("the second run", || {
+        *runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == 2
+    })?;
+    {
+        let (open, cv) = &*gate;
+        *open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].state, crate::StepStatus::Done, "{d:?}");
+    assert!(log.signals().is_empty(), "{:?}", log.signals());
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// R-3 (D-072), over loopback TCP: a one-step run on a remote worker, from
+/// the emit to the run finishing at the engine (dispatch, the task pushed,
+/// the handler, `Complete` recorded and answered), against the same run on
+/// one of the engine's own workers. Memory ledger, an empty handler, one
+/// run at a time (latency) and 8 workers with 20,000 runs in flight
+/// (throughput). B-4 is the inline run with no worker hand-off at all.
+/// Nine rounds alternating; medians. Release build, pinned:
+/// `cargo test --release --features remote --lib bench_r3 -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: run it in release, pinned"]
+fn bench_r3_one_step_run_on_a_remote_worker() -> R {
+    use std::sync::mpsc;
+
+    const ONE: u32 = 2_000;
+    const MANY: u32 = 20_000;
+    let log = Arc::new(SecurityLog::new());
+    // Remote: the engine serves "r" to a connected engine.
+    let far = Engine::builder()
+        .memory()
+        .workers(1)
+        .listen("127.0.0.1:0")
+        .peer_key(worker_key())
+        .security_sink(log.clone())
+        .build()?;
+    far.pipeline(
+        Pipeline::new("r")
+            .on("bench.r")
+            .step(Step::new("a").run("r")),
+    )?;
+    let w = worker(&far, 8)?;
+    w.handler("r", |_| Ok(()))?;
+    // Local: the same run on the engine's own workers.
+    let near = Engine::builder().memory().workers(8).build()?;
+    near.handler("r", |_| Ok(()))?;
+    near.pipeline(
+        Pipeline::new("r")
+            .on("bench.r")
+            .step(Step::new("a").run("r")),
+    )?;
+    let finished = |engine: &Engine| {
+        let (tx, rx) = mpsc::channel();
+        let h = engine.monitor().watch(move |e: &crate::MonitorEvent| {
+            if matches!(e, crate::MonitorEvent::RunFinished { .. }) {
+                let _ = tx.send(());
+            }
+        });
+        (h, rx)
+    };
+    let (_fh, far_done) = finished(&far);
+    let (_nh, near_done) = finished(&near);
+    // Warm both up.
+    for (e, rx) in [(&far, &far_done), (&near, &near_done)] {
+        for i in 0..100u64 {
+            e.emit("bench.r", &i.to_le_bytes())?;
+        }
+        for _ in 0..100 {
+            rx.recv_timeout(Duration::from_secs(10))?;
+        }
+    }
+    let mut res: [Vec<f64>; 4] = Default::default();
+    for round in 0..9 {
+        let order: [usize; 4] = if round % 2 == 0 {
+            [0, 1, 2, 3]
+        } else {
+            [3, 2, 1, 0]
+        };
+        for which in order {
+            let (e, rx) = if which % 2 == 0 {
+                (&near, &near_done)
+            } else {
+                (&far, &far_done)
+            };
+            let start = Instant::now();
+            let n = if which < 2 {
+                for i in 0..ONE {
+                    e.emit("bench.r", &i.to_le_bytes())?;
+                    rx.recv_timeout(Duration::from_secs(10))?;
+                }
+                ONE
+            } else {
+                for i in 0..MANY {
+                    e.emit("bench.r", &i.to_le_bytes())?;
+                }
+                for _ in 0..MANY {
+                    rx.recv_timeout(Duration::from_secs(30))?;
+                }
+                MANY
+            };
+            res[which].push(start.elapsed().as_nanos() as f64 / f64::from(n));
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[0], v[v.len() - 1])
+    };
+    let [mut a, mut b, mut c, mut d] = res;
+    let (a, b, c, d) = (
+        median(&mut a),
+        median(&mut b),
+        median(&mut c),
+        median(&mut d),
+    );
+    println!(
+        "R-3 one run at a time, local worker:  {:>9.0} ns/run ({:.0} to {:.0})",
+        a.0, a.1, a.2
+    );
+    println!(
+        "R-3 one run at a time, remote worker: {:>9.0} ns/run ({:.0} to {:.0}), {:.1}x local",
+        b.0,
+        b.1,
+        b.2,
+        b.0 / a.0
+    );
+    println!(
+        "R-3 8 workers, {MANY} in flight, local:  {:>9.0} ns/run ({:.0} to {:.0})",
+        c.0, c.1, c.2
+    );
+    println!(
+        "R-3 8 workers, {MANY} in flight, remote: {:>9.0} ns/run ({:.0} to {:.0}), {:.1}x local",
+        d.0,
+        d.1,
+        d.2,
+        d.0 / c.0
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    far.shutdown(Duration::from_secs(1))?;
+    near.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}

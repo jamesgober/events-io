@@ -2702,7 +2702,14 @@ mod http {
         define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
         let run = engine.emit("order.placed", b"x")?.runs[0];
         engine.run_until_idle()?;
-        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        // Seen dead-lettered once (dev/PLAN.md 11.4): say why if it is again.
+        assert_eq!(
+            status(&engine, run),
+            Some(RunStatus::Completed),
+            "{:?}, the server got {} requests",
+            engine.monitor().run(run)?.map(|d| d.steps),
+            server.got().len()
+        );
         let got = server.got();
         assert_eq!(got.len(), 3);
         let key = wire_id(run, "127.0.0.1");

@@ -3,6 +3,11 @@
 //! that says what happens to each connection: cut after so many frames in
 //! either direction, hold traffic one way (a split), or refuse the dial.
 //! Requests run inline on the pump thread, so a run is deterministic.
+//!
+//! A test can also split the network when it chooses ([`Sim::split`]: the
+//! engine's frames stop reaching any client and dials fail until it heals),
+//! and put a new engine behind it ([`Sim::host`], which cuts every open
+//! connection, as a restart does).
 
 use std::{
     collections::VecDeque,
@@ -162,18 +167,39 @@ fn frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
 /// The simulated network's dialer: every dial makes a connection to a new
 /// [`Line`] on `host`.
 pub(crate) struct Sim {
-    host: Arc<dyn Host>,
+    host: Mutex<Arc<dyn Host>>,
     script: Script,
     /// The address the engine sees connections from.
     peer: SocketAddr,
+    /// Split: the engine's frames are held and dials fail.
+    split: Arc<AtomicBool>,
+    /// The open connections' pipes, to cut on a restart.
+    open: Mutex<Vec<(Arc<Pipe>, Arc<Pipe>)>>,
 }
 
 impl Sim {
     pub(crate) fn new(host: Arc<dyn Host>, script: Script) -> Self {
         Self {
-            host,
+            host: Mutex::new(host),
             script,
             peer: SocketAddr::from(([10, 0, 0, 9], 40_000)),
+            split: Arc::new(AtomicBool::new(false)),
+            open: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Splits the network (`true`) or heals it.
+    pub(crate) fn split(&self, on: bool) {
+        self.split.store(on, Ordering::Release);
+    }
+
+    /// Puts `host` behind the network: every open connection is cut, and
+    /// the next dial reaches the new host.
+    pub(crate) fn host(&self, host: Arc<dyn Host>) {
+        *lock(&self.host) = host;
+        for (up, down) in lock(&self.open).drain(..) {
+            up.close();
+            down.close();
         }
     }
 }
@@ -181,7 +207,7 @@ impl Sim {
 impl Dialer for Sim {
     fn dial(&self, _addr: &str, _timeout: Duration) -> io::Result<Halves> {
         let fault = self.script.next();
-        if fault == Fault::Refuse {
+        if fault == Fault::Refuse || self.split.load(Ordering::Acquire) {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
         let up = Arc::new(Pipe::default());
@@ -196,15 +222,21 @@ impl Dialer for Sim {
             true
         })));
         let line = Line::new(
-            Arc::clone(&self.host),
+            Arc::clone(&lock(&self.host)),
             Arc::new(Inline),
             replies,
             Some(self.peer),
         );
+        {
+            let mut open = lock(&self.open);
+            open.retain(|(u, _)| !lock(&u.state).closed);
+            open.push((Arc::clone(&up), Arc::clone(&down)));
+        }
         let (u, d) = (Arc::clone(&up), Arc::clone(&down));
+        let split = Arc::clone(&self.split);
         std::thread::Builder::new()
             .name("events-io-sim".to_owned())
-            .spawn(move || pump(line, &u, &d, &woken, fault))?;
+            .spawn(move || pump(line, &u, &d, &woken, fault, &split))?;
         Ok((
             Box::new(ClientRead(Arc::clone(&down))),
             Box::new(ClientWrite { up, down }),
@@ -214,7 +246,14 @@ impl Dialer for Sim {
 
 /// Carries one connection: the client's frames into the line, the line's
 /// out to the client, with the connection's fault.
-fn pump(mut line: Line, up: &Pipe, down: &Pipe, woken: &AtomicBool, fault: Fault) {
+fn pump(
+    mut line: Line,
+    up: &Pipe,
+    down: &Pipe,
+    woken: &AtomicBool,
+    fault: Fault,
+    split: &AtomicBool,
+) {
     let (mut sent_up, mut sent_down) = (0usize, 0usize);
     let mut inbound = Vec::new();
     let mut outbound = Vec::new();
@@ -255,6 +294,9 @@ fn pump(mut line: Line, up: &Pipe, down: &Pipe, woken: &AtomicBool, fault: Fault
             if let Fault::HoldDown(n) = fault
                 && sent_down >= n
             {
+                continue;
+            }
+            if split.load(Ordering::Acquire) {
                 continue;
             }
             if down.write(&f).is_err() {

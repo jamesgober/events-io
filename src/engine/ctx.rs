@@ -36,6 +36,9 @@ pub(crate) struct Task {
     pub(crate) token: Token,
     pub(crate) attempt: u32,
     pub(crate) spec: Arc<Spec>,
+    /// The version of the pipeline the run follows.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub(crate) version: u32,
     pub(crate) event: Arc<Event>,
     pub(crate) input: Arc<[u8]>,
     /// The outputs of the run's completed steps when the task was dispatched.

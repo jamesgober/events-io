@@ -20,7 +20,13 @@ mod quota;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(feature = "remote")]
+pub(crate) use remote::TaskAnswer;
+#[cfg(feature = "remote")]
+pub(crate) mod serving;
+#[cfg(feature = "remote")]
 mod watches;
+#[cfg(feature = "remote")]
+mod worker;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -347,6 +353,10 @@ pub struct Builder {
     /// How long generated dedupe keys are kept.
     #[cfg(feature = "remote")]
     resend_window: Duration,
+    /// Tests: any handler may be named before a link serves it, without
+    /// listening.
+    #[cfg(all(test, feature = "remote"))]
+    serve_any: bool,
     /// The engine to connect to instead of owning a ledger (D-071).
     #[cfg(feature = "remote")]
     connect: Option<(Vec<String>, crate::remote::keys::RemoteKey)>,
@@ -414,6 +424,8 @@ impl Default for Builder {
             remote_define: true,
             #[cfg(feature = "remote")]
             resend_window: Duration::from_secs(15 * 60),
+            #[cfg(all(test, feature = "remote"))]
+            serve_any: false,
             #[cfg(feature = "remote")]
             connect: None,
             #[cfg(feature = "remote")]
@@ -474,7 +486,9 @@ impl Builder {
     }
 
     /// The number of worker threads (default: available parallelism, at
-    /// least 2).
+    /// least 2). For a connected engine (feature `remote`), how many tasks
+    /// of the handlers it serves it runs at once: the engine sends it no
+    /// more than that.
     ///
     /// # Examples
     ///
@@ -484,7 +498,6 @@ impl Builder {
     /// ```
     #[must_use]
     pub fn workers(mut self, n: usize) -> Self {
-        self.owned.push("workers");
         self.workers = Some(n.max(1));
         self
     }
@@ -1121,6 +1134,15 @@ impl Builder {
         Ok(Some((config, sink)))
     }
 
+    /// Tests: pipelines may name any handler for a link to serve, without
+    /// listening (the model test drives links on the simulated network).
+    #[cfg(all(test, feature = "remote"))]
+    #[must_use]
+    pub(crate) fn serve_any(mut self) -> Self {
+        self.serve_any = true;
+        self
+    }
+
     /// Connects to the engine at `addrs` (tried in turn) with `key`,
     /// instead of owning a ledger (feature `remote`, D-071). The engine built
     /// is the same type, and every call goes over the link: emits, pipeline
@@ -1180,12 +1202,13 @@ impl Builder {
                     reason: "connect needs at least one address".to_owned(),
                 });
             }
-            let c = connected::Connected::start(addrs.clone(), key, self.remote_timeout).map_err(
-                |source| OpenError::Io {
+            let capacity = self.workers.unwrap_or_else(default_workers);
+            let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+            let c = connected::Connected::start(addrs.clone(), key, self.remote_timeout, capacity)
+                .map_err(|source| OpenError::Io {
                     context: "start the connected engine's link",
                     source,
-                },
-            )?;
+                })?;
             return Ok(Engine {
                 side: Side::Connected(c),
             });
@@ -1272,6 +1295,16 @@ pub(crate) struct Inner {
     registry: RwLock<Registry>,
     dedupe: Mutex<Dedupe>,
     handlers: Mutex<Handlers>,
+    /// The connections serving handlers, and the tasks out on them (D-072).
+    #[cfg(feature = "remote")]
+    serving: serving::Serving,
+    /// The handler of a task served on a link: never called here.
+    #[cfg(feature = "remote")]
+    served: HandlerFn,
+    /// The handlers a link key may serve, which a pipeline may name before
+    /// any worker serves them (D-072).
+    #[cfg(feature = "remote")]
+    servable: serving::Servable,
     queue: Queue<Task>,
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
@@ -1339,6 +1372,12 @@ struct CronSlot {
 /// ```
 pub struct Engine {
     side: Side,
+}
+
+/// The worker threads an engine runs when the builder does not say:
+/// available parallelism, at least 2.
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().max(2))
 }
 
 /// Where an engine's core is: in this process, which owns the ledger, or
@@ -1423,7 +1462,9 @@ impl Engine {
     }
 
     /// Runs `handler` for every event whose topic matches `pattern`: a
-    /// one-step pipeline named `on:<pattern>`.
+    /// one-step pipeline named `on:<pattern>`. In a connected process
+    /// (feature `remote`), the pipeline is defined at the engine and the
+    /// handler served from here, as [`Engine::handler`] says.
     ///
     /// # Errors
     ///
@@ -1449,20 +1490,26 @@ impl Engine {
             pattern: pattern.to_owned(),
             reason: f.describe(),
         })?;
-        let inner = self
-            .owner("on")
-            .map_err(|call| DefineError::NotOwner { call })?;
         let name = format!("on:{pattern}");
         self.handler(&name, handler)?;
         let p = Pipeline::new(&name)
             .on(pattern)
             .step(Step::new("run").run(&name));
-        inner.define(&p, false).map(|_| ())
+        match &self.side {
+            Side::Local(inner) => inner.define(&p, false).map(|_| ()),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => c.define(&p).map(|_| ()),
+        }
     }
 
     /// Registers a handler under `name`, for pipeline steps to run. Register
     /// every handler at start, before defining the pipelines that use it:
     /// steps of recovered runs wait for their handler to be registered.
+    ///
+    /// In a connected process (feature `remote`), the handler is served to
+    /// the engine: its steps run here, up to [`Builder::workers`] at once,
+    /// and their results, checkpoints and sub-tasks are recorded there. A
+    /// handler the engine also has runs on the engine's own workers.
     ///
     /// # Errors
     ///
@@ -1484,9 +1531,18 @@ impl Engine {
     where
         F: Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static,
     {
-        self.owner("handler")
-            .map_err(|call| DefineError::NotOwner { call })?
-            .register(name, Arc::new(handler))
+        match &self.side {
+            Side::Local(inner) => inner.register(name, Arc::new(handler)),
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => {
+                if !name_ok(name) {
+                    return Err(DefineError::InvalidName {
+                        name: name.to_owned(),
+                    });
+                }
+                c.handler(name, Arc::new(handler))
+            }
+        }
     }
 
     /// Registers the condition predicate `name`, for steps defined with
@@ -1809,6 +1865,9 @@ impl Engine {
 
     /// Stops taking events, waits up to `deadline` for running steps, and
     /// closes the ledger. Steps that did not finish resume at the next open.
+    /// In a connected process (feature `remote`), stops taking tasks, waits
+    /// up to `deadline` for the running ones and closes the link; the
+    /// engine sends a task that did not finish again.
     ///
     /// # Errors
     ///
@@ -1828,9 +1887,10 @@ impl Engine {
             Side::Local(inner) => inner.shutdown(deadline),
             #[cfg(feature = "remote")]
             Side::Connected(c) => {
-                c.close();
+                // A task still running here is the engine's to send again
+                // once its lease lapses; nothing it returns now is sent.
                 Ok(ShutdownReport {
-                    busy_workers: 0,
+                    busy_workers: c.shutdown(deadline),
                     abandoned_workers: 0,
                 })
             }
@@ -1856,7 +1916,8 @@ impl Engine {
         key: &crate::remote::keys::RemoteKey,
         timeout: Duration,
     ) -> std::io::Result<Self> {
-        let c = connected::Connected::start_with(vec!["engine".to_owned()], key, timeout, dialer)?;
+        let c =
+            connected::Connected::start_with(vec!["engine".to_owned()], key, timeout, 2, dialer)?;
         Ok(Self {
             side: Side::Connected(c),
         })
@@ -2237,6 +2298,14 @@ impl Inner {
             });
         }
         let builtins = Handlers::builtin(&mut b)?;
+        #[cfg(feature = "remote")]
+        let servable = serving::Servable::of(b.listen.is_some(), &b.peer_keys);
+        #[cfg(all(test, feature = "remote"))]
+        let servable = if b.serve_any {
+            serving::Servable::Any
+        } else {
+            servable
+        };
         let keep = Keep {
             runs: b.history.div_ceil(SHARDS),
             retention_ms: u64::try_from(b.retention.as_millis()).unwrap_or(u64::MAX),
@@ -2350,6 +2419,12 @@ impl Inner {
             registry: RwLock::new(registry),
             dedupe: Mutex::new(dedupe),
             handlers: Mutex::new(builtins),
+            #[cfg(feature = "remote")]
+            serving: serving::Serving::default(),
+            #[cfg(feature = "remote")]
+            served: Arc::new(|_| Err(StepError::permanent("this step is served on a link"))),
+            #[cfg(feature = "remote")]
+            servable,
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
@@ -2378,9 +2453,7 @@ impl Inner {
             listening: Mutex::new(None),
         });
         if !b.inline {
-            let workers = b.workers.unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(2, |n| n.get().max(2))
-            });
+            let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
         }
         inner.resume();
@@ -2543,7 +2616,7 @@ impl Inner {
         {
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
-                let spec = p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+                let spec = p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                     h.conds.contains_key(name)
                 })?;
                 let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
@@ -2592,13 +2665,23 @@ impl Inner {
         self.any_sealed.load(Ordering::Acquire) && lock(&self.sealed).contains(pipeline)
     }
 
+    /// Whether a pipeline may name handler `name`: registered here, or one
+    /// a link key may serve.
+    fn known(&self, h: &Handlers, name: &str) -> bool {
+        #[cfg(feature = "remote")]
+        if !crate::steps::builtin(name) && self.servable.allows(name) {
+            return true;
+        }
+        h.map.contains_key(name)
+    }
+
     fn define(&self, p: &Pipeline, unseal: bool) -> Result<PipelineVersion, DefineError> {
         if !self.running() {
             return Err(DefineError::ShuttingDown);
         }
         let spec = {
             let h = lock(&self.handlers);
-            p.resolve(&self.policy, &|name| h.map.contains_key(name), &|name| {
+            p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                 h.conds.contains_key(name)
             })?
         };
@@ -3111,6 +3194,14 @@ impl Inner {
 
     // ------------------------------------------------------------ dispatch
 
+    /// Without feature `remote` no link serves a handler.
+    #[cfg(not(feature = "remote"))]
+    #[inline(always)]
+    #[allow(clippy::unused_self)]
+    fn link_served(&self, _: &str) -> Option<HandlerFn> {
+        None
+    }
+
     /// Gives each ready step of `run` to a worker: a fresh token, the
     /// `TaskStarted` record (not waited on, D-009), and the task on the
     /// queue. A step whose handler is not registered yet waits for it.
@@ -3231,7 +3322,14 @@ impl Inner {
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
                 let (handler, check) = {
                     let mut h = lock(&self.handlers);
-                    let Some(f) = h.map.get(&handler_name).map(Arc::clone) else {
+                    // A handler registered here runs here; one served on a
+                    // link runs there (D-072).
+                    let Some(f) = h
+                        .map
+                        .get(&handler_name)
+                        .map(Arc::clone)
+                        .or_else(|| self.link_served(&handler_name))
+                    else {
                         h.parked
                             .entry(handler_name)
                             .or_default()
@@ -3293,11 +3391,12 @@ impl Inner {
                 // A compensation carries the key of the step it undoes.
                 let key =
                     IdempotencyKey::new(run, spec.steps[usize::from(step)].undoes.unwrap_or(step));
-                tasks.push(Task {
+                let task = Task {
                     run,
                     step,
                     token,
                     attempt,
+                    version: r.version,
                     event: Arc::clone(&r.event),
                     spec,
                     input,
@@ -3307,11 +3406,18 @@ impl Inner {
                     check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
-                });
+                };
+                tasks.push(task);
             }
         }
-        // To the runner, through the link (D-066).
+        // To the runner, through the link (D-066), or to the connections
+        // that serve the task's handler (D-072).
         for t in tasks {
+            #[cfg(feature = "remote")]
+            if Arc::ptr_eq(&t.handler, &self.served) {
+                self.send_remote(t);
+                continue;
+            }
             self.queue.deliver(t);
         }
         // Armed once the deadline is durable, as a retry is.
@@ -3375,11 +3481,11 @@ impl Inner {
         output: Option<&[u8]>,
         emits: &[FollowUp],
         micros: u64,
-    ) {
+    ) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.run(&task.run) else { return };
+            let r = sh.run(&task.run)?;
             let current = r
                 .steps
                 .get(usize::from(task.step))
@@ -3387,14 +3493,14 @@ impl Inner {
             if !current {
                 // Fenced: the step was given to another attempt, or the run
                 // is gone. This result is not recorded.
-                return;
+                return None;
             }
             let failed_on = sh
                 .run_mut(&task.run)
                 .and_then(|r| r.step_mut(task.step))
                 .map(|s| std::mem::take(&mut s.failed_on))
                 .unwrap_or_default();
-            let Some(r) = sh.run(&task.run) else { return };
+            let r = sh.run(&task.run)?;
             let live = sh.live.contains_key(&task.run);
             let finished = live
                 && r.ending.is_none()
@@ -3428,7 +3534,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3465,25 +3571,22 @@ impl Inner {
             retry: None,
             compact: finished,
         });
+        Some(ticket)
     }
 
     /// Records a compensation's completion, if the task still holds its
     /// step, with the run's end when nothing else is left to it. The next
     /// compensation, if any, is dispatched once this is durable.
-    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) {
+    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.live.get(&task.run) else {
-                return;
-            };
+            let r = sh.live.get(&task.run)?;
             let holds = r
                 .steps
                 .get(usize::from(task.step))
                 .is_some_and(|s| s.state == StepState::Running { token: task.token });
-            let Some(ending) = r.ending.clone().filter(|_| holds) else {
-                return;
-            };
+            let ending = r.ending.clone().filter(|_| holds)?;
             // Compensations run one at a time, with no step of the pipeline
             // running: this one is the last thing the run waits for if it
             // is the last compensation and no follow-up is pending.
@@ -3508,7 +3611,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3544,23 +3647,22 @@ impl Inner {
             retry: None,
             compact: finished.is_some(),
         });
+        Some(ticket)
     }
 
     /// Records that a step's condition was false, if the task still holds
     /// its step. A skipped step satisfies the steps after it.
-    fn skip(&self, task: &Task) {
+    fn skip(&self, task: &Task) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.live.get(&task.run) else {
-                return;
-            };
+            let r = sh.live.get(&task.run)?;
             let holds = r
                 .steps
                 .get(usize::from(task.step))
                 .is_some_and(|s| s.state == StepState::Running { token: task.token });
             if !holds {
-                return;
+                return None;
             }
             let finished = r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
             let mut entries = vec![Entry::StepSkipped {
@@ -3576,7 +3678,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3609,12 +3711,13 @@ impl Inner {
             retry: None,
             compact: finished,
         });
+        Some(ticket)
     }
 
     /// Records a failure: a retry at a later time, or, for good, the run's
     /// compensation (when a completed step has one), its dead letter, or,
     /// in a run already ending, nothing more.
-    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
+    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) -> Option<Ticket> {
         /// What a failure for good does to its run.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Then {
@@ -3625,12 +3728,10 @@ impl Inner {
         let now = now_ms();
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.run(&task.run) else { return };
-            let Some(st) = r.steps.get(usize::from(task.step)) else {
-                return;
-            };
+            let r = sh.run(&task.run)?;
+            let st = r.steps.get(usize::from(task.step))?;
             if st.state != (StepState::Running { token: task.token }) {
-                return;
+                return None;
             }
             let live = sh.live.contains_key(&task.run);
             let compensation = r.is_compensation(task.step);
@@ -3713,7 +3814,7 @@ impl Inner {
                 }),
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3768,6 +3869,7 @@ impl Inner {
             retry: retry_at.map(|at| (at, task.step)),
             compact: matches!(then, Then::Dead(_)),
         });
+        Some(ticket)
     }
 
     /// Acts on a recorded completion or failure once it is durable. With
@@ -4394,6 +4496,8 @@ impl Inner {
         // started and resume at the next open. The monitor stops first: a
         // task fenced now could not be dispatched again anyway.
         self.queue.stop();
+        #[cfg(feature = "remote")]
+        self.remote_stop();
         self.timers.stop();
         self.stop_monitor();
         let until = std::time::Instant::now() + deadline;

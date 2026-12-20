@@ -2247,3 +2247,469 @@ mod remote {
         }
     }
 }
+
+/// Remote workers in the crash suite (D-072): the engine on the simulated
+/// disk, the workload acting as a worker over the simulated network (so
+/// every answer it gets is an acknowledgement it can name), each worker's
+/// first connection cut at a different frame. Checked in every state:
+/// - an acknowledged emit's run exists;
+/// - an acknowledged completion is recorded with the token it carried;
+/// - an acknowledged checkpoint or sub-task is kept, or its step is done;
+/// - an at-most-once step whose start was acknowledged ends completed or
+///   dead-lettered, and is never ready to run again;
+/// - a fenced attempt's refused result is never let in, and a live step
+///   carries the result of the attempt that completed it.
+#[cfg(feature = "remote")]
+mod remote_workers {
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use crypt_io::Zeroizing;
+    use outage::{
+        Acks, Budget, Outage,
+        failpoint::{self, Action, When},
+    };
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        Engine, Pipeline, RunId, SecurityLog, Step,
+        pipeline::Effect,
+        remote::{
+            client::{Client, ClientConfig, ClientError, Reply, Served},
+            door::DoorConfig,
+            host::Host,
+            keys::{PeerKey, Rights},
+            listen::{Config, Hosted},
+            sim::{Fault, Script, Sim},
+            wire::{Msg, Status, TaskRef},
+        },
+    };
+
+    const SECRET: [u8; 32] = [6; 32];
+    const TASKS: u8 = 6;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Ack {
+        Emit(RunId),
+        Effect(RunId),
+        Checkpoint(RunId, u64),
+        Subtask(RunId),
+        /// The completion carrying this token was answered recorded (or
+        /// already recorded).
+        Completed(RunId, u64),
+        /// The completion carrying this token, from a fenced attempt, was
+        /// refused.
+        Refused(RunId, u64),
+    }
+
+    fn key() -> PeerKey {
+        PeerKey::new("worker", 1, &SECRET).rights(Rights::ALL)
+    }
+
+    /// The engine; `serving` listens (so it may define steps for remote
+    /// handlers) and defines the pipelines. The check opens it without:
+    /// recovery restores the pipelines, and their steps wait.
+    fn open(dir: &Path, serving: bool) -> Result<Engine, String> {
+        let mut b = Engine::builder()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .workers(1)
+            .health_every(Duration::from_millis(20));
+        if serving {
+            b = b
+                .listen("127.0.0.1:0")
+                .peer_key(key())
+                .security_sink(Arc::new(SecurityLog::new()));
+        }
+        let engine = b.build().map_err(|e| format!("open: {e}"))?;
+        if serving {
+            let watch = |s: Step| s.heartbeat_timeout(Duration::from_millis(150));
+            engine
+                .pipeline(
+                    Pipeline::new("work")
+                        .on("work.in")
+                        .step(watch(Step::new("work"))),
+                )
+                .map_err(|e| e.to_string())?;
+            engine
+                .pipeline(
+                    Pipeline::new("charge")
+                        .on("charge.in")
+                        .step(watch(Step::new("charge").effect(Effect::AtMostOnce))),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(engine)
+    }
+
+    fn host(engine: &Engine) -> Arc<dyn Host> {
+        let config = Config {
+            addr: String::new(),
+            keys: vec![Arc::new(key())],
+            define: true,
+            heartbeat: Duration::from_millis(50),
+            door: DoorConfig::default(),
+            jobs: 1,
+            hello_timeout: Duration::from_secs(1),
+            resend: Duration::from_secs(60),
+        };
+        Arc::new(Hosted::new(
+            Arc::downgrade(engine.inner()),
+            &config,
+            Arc::new(SecurityLog::new()),
+        ))
+    }
+
+    /// The tasks a worker was pushed.
+    #[derive(Default)]
+    struct Catch(Mutex<Vec<TaskRef>>);
+
+    impl Served for Catch {
+        fn task(&self, msg: &Msg<'_>) {
+            if let Msg::Task { task, .. } = msg {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(*task);
+            }
+        }
+        fn pong(&self, _: u64) {}
+    }
+
+    impl Catch {
+        /// The `nth` task (from 0) pushed for `run`, waiting up to 5 s.
+        fn wait(&self, run: RunId, nth: usize) -> Result<TaskRef, String> {
+            let start = Instant::now();
+            loop {
+                let got: Vec<TaskRef> = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|t| t.run == run)
+                    .copied()
+                    .collect();
+                if let Some(t) = got.get(nth) {
+                    return Ok(*t);
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(format!("task {nth} of {run} never came"));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// A worker serving both handlers, its first connection with `fault`.
+    fn worker(host: &Arc<dyn Host>, fault: Fault) -> Result<(Client, Arc<Catch>), String> {
+        let c = Client::start(
+            ClientConfig {
+                addrs: vec!["engine".to_owned()],
+                key_id: 1,
+                secret: Zeroizing::new(SECRET),
+                timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(1),
+            },
+            Arc::new(Sim::new(Arc::clone(host), Script::new([fault]))),
+        )
+        .map_err(|e| e.to_string())?;
+        let catch = Arc::new(Catch::default());
+        c.serve(
+            2,
+            vec!["charge".to_owned(), "work".to_owned()],
+            catch.clone(),
+        );
+        Ok((c, catch))
+    }
+
+    /// The cut of task `i`'s worker. Worker frames: hello, proving ping,
+    /// serve, then its requests; engine frames: hello reply, welcome, pong,
+    /// the task, then the answers.
+    fn fault(i: u8) -> Fault {
+        match i % 6 {
+            0 => Fault::None,
+            1 => Fault::CutUp(4),
+            2 => Fault::CutUp(5),
+            3 => Fault::CutDown(5),
+            4 => Fault::CutUp(6),
+            _ => Fault::CutDown(6),
+        }
+    }
+
+    fn ask(
+        c: &Client,
+        encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
+    ) -> Result<Reply, String> {
+        c.task_request(encode)
+            .map_err(|e: ClientError| format!("{e:?}"))
+    }
+
+    fn complete(c: &Client, t: TaskRef) -> Result<Reply, String> {
+        let out = t.token.get().to_le_bytes();
+        ask(c, |req, o| {
+            Msg::Complete {
+                req,
+                task: t,
+                output: Some(&out),
+                emits: Vec::new(),
+                micros: 1,
+            }
+            .encode(o)
+        })
+    }
+
+    fn recorded(r: &Reply) -> bool {
+        matches!(
+            r,
+            Reply::Ack {
+                status: Status::Recorded | Status::Already,
+                ..
+            }
+        )
+    }
+
+    /// One task run by the workload as a worker: its records, then its
+    /// completion.
+    fn run_task(c: &Client, t: TaskRef, charge: bool, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let run = t.run;
+        if charge {
+            let r = ask(c, |req, o| Msg::EffectStarted { req, task: t }.encode(o))?;
+            if !recorded(&r) {
+                return Ok(());
+            }
+            acks.push(Ack::Effect(run));
+        } else {
+            let r = ask(c, |req, o| {
+                Msg::Checkpoint {
+                    req,
+                    task: t,
+                    state: b"cp",
+                }
+                .encode(o)
+            })?;
+            if let Reply::Ack {
+                status: Status::Recorded,
+                seq: Some(seq),
+                ..
+            } = r
+            {
+                acks.push(Ack::Checkpoint(run, seq));
+            }
+            let r = ask(c, |req, o| {
+                Msg::SubtaskDone {
+                    req,
+                    task: t,
+                    name: "label",
+                    output: b"L",
+                }
+                .encode(o)
+            })?;
+            if recorded(&r) {
+                acks.push(Ack::Subtask(run));
+            }
+        }
+        if recorded(&complete(c, t)?) {
+            acks.push(Ack::Completed(run, t.token.get()));
+        }
+        Ok(())
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let engine = open(dir, true)?;
+        let host = host(&engine);
+        for i in 0..TASKS {
+            let (c, catch) = worker(&host, fault(i))?;
+            let charge = i % 3 == 2;
+            let topic = if charge { "charge.in" } else { "work.in" };
+            let run = engine.emit(topic, &[i]).map_err(|e| e.to_string())?.runs[0];
+            acks.push(Ack::Emit(run));
+            let t = catch.wait(run, 0)?;
+            run_task(&c, t, charge, acks)?;
+            c.close();
+        }
+        // A worker that goes silent: the engine judges its task lost and
+        // sends it again; the first attempt's result is refused.
+        let (c, catch) = worker(&host, Fault::None)?;
+        let run = engine
+            .emit("work.in", b"lost")
+            .map_err(|e| e.to_string())?
+            .runs[0];
+        acks.push(Ack::Emit(run));
+        let old = catch.wait(run, 0)?;
+        let new = catch.wait(run, 1)?;
+        match complete(&c, old)? {
+            Reply::Ack {
+                status: Status::Refused,
+                ..
+            } => acks.push(Ack::Refused(run, old.token.get())),
+            other => return Err(format!("a fenced result was answered {other:?}")),
+        }
+        if recorded(&complete(&c, new)?) {
+            acks.push(Ack::Completed(run, new.token.get()));
+        }
+        c.close();
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        let engine = open(dir, false)?;
+        let inner = engine.inner();
+        let view = |run: RunId| inner.step_view(run, 0);
+        let status = |run: RunId| -> Result<Option<crate::RunStatus>, String> {
+            Ok(engine
+                .monitor()
+                .run(run)
+                .map_err(|e| e.to_string())?
+                .map(|d| d.status))
+        };
+        for a in acked {
+            match a {
+                Ack::Emit(run) => {
+                    if view(*run).is_none() {
+                        return Err(format!("the acknowledged emit of {run} is gone"));
+                    }
+                }
+                Ack::Effect(run) => {
+                    let s = status(*run)?;
+                    if !matches!(
+                        s,
+                        Some(crate::RunStatus::Completed | crate::RunStatus::DeadLettered)
+                    ) {
+                        return Err(format!(
+                            "an at-most-once step whose start was acknowledged is {s:?}"
+                        ));
+                    }
+                }
+                Ack::Checkpoint(run, seq) => {
+                    let (by, _, cp, _) = view(*run).ok_or("no run")?;
+                    if by.is_none() && cp.is_none_or(|c| c < *seq) {
+                        return Err(format!("checkpoint {seq} of {run} was lost: {cp:?}"));
+                    }
+                }
+                Ack::Subtask(run) => {
+                    let (by, _, _, subtasks) = view(*run).ok_or("no run")?;
+                    if by.is_none() && !subtasks.iter().any(|n| n == "label") {
+                        return Err(format!("the sub-task of {run} was lost"));
+                    }
+                }
+                Ack::Completed(run, token) => {
+                    let (by, _, _, _) = view(*run).ok_or("no run")?;
+                    if by != Some(*token) {
+                        return Err(format!(
+                            "the acknowledged completion of {run} by {token} is {by:?}"
+                        ));
+                    }
+                }
+                Ack::Refused(run, token) => {
+                    let (by, _, _, _) = view(*run).ok_or("no run")?;
+                    if by == Some(*token) {
+                        return Err(format!("{run} was completed by its refused attempt"));
+                    }
+                }
+            }
+        }
+        // Every completion carries its own token as its output: a step
+        // completed by one attempt with another's result would show here
+        // (while the run is live; a finished run's outputs are not kept).
+        for a in acked {
+            if let Ack::Emit(run) = a
+                && let Some((Some(by), Some(output), _, _)) = view(*run)
+                && output != by.to_le_bytes()
+            {
+                return Err(format!("{run} was completed by {by} with {output:?}"));
+            }
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_remote_workers_keep_every_acknowledged_result() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A sync that fails is never acknowledged to a worker: no answer is
+    /// `Recorded` before its record is durable.
+    #[test]
+    fn test_crash_remote_workers_failed_sync_is_never_acknowledged() {
+        let _serial = serial();
+        let count = std::cell::Cell::new(0u64);
+        let _ = Outage::new().model(model()).budget(Budget::new(1, 1)).run(
+            |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                let mut scope = failpoint::global_scope();
+                scope.arm(
+                    "outage.fs.sync",
+                    When::Nth(u64::MAX),
+                    Action::Error(std::io::ErrorKind::Other),
+                );
+                let r = workload(dir, acks);
+                count.set(scope.hits("outage.fs.sync"));
+                r
+            },
+            |_dir, _acks: &[Ack]| Ok::<(), String>(()),
+        );
+        let total = count.get();
+        assert!(total > 0, "the workload made no sync");
+        let (mut checked, mut tried) = (0u64, 0u64);
+        for nth in 1..=total {
+            tried += 1;
+            let fired = std::cell::Cell::new(false);
+            let report = Outage::new().model(model()).run(
+                |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                    let mut scope = failpoint::global_scope();
+                    scope.arm(
+                        "outage.fs.sync",
+                        When::Nth(nth),
+                        Action::Error(std::io::ErrorKind::Other),
+                    );
+                    let _ = workload(dir, acks);
+                    fired.set(scope.hits("outage.fs.sync") >= nth);
+                    Ok(())
+                },
+                check,
+            );
+            if !fired.get() {
+                continue;
+            }
+            match report {
+                Ok(_) => checked += 1,
+                Err(outage::Error::NoAcknowledgement) if checked == 0 => {}
+                Err(e) => panic!("sync {nth} of {total} failing: {e}"),
+            }
+        }
+        assert!(
+            checked * 2 >= tried,
+            "only {checked} of {tried} failed syncs were reached and had anything to check"
+        );
+    }
+
+    #[test]
+    fn test_crash_remote_workers_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(31)
+            .budget(Budget::new(4, 200))
+            .recovery(Budget::new(4, 1_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}

@@ -124,8 +124,9 @@ pub(crate) enum StepState {
     Running { token: Token },
     /// Failed; runs again at this wall-clock time.
     Retry { at_ms: u64 },
-    /// Completed.
-    Done,
+    /// Completed by the attempt holding this token (a result resent after
+    /// a lost reply is told it was recorded).
+    Done { by: Token },
     /// Its condition was false. Satisfies the steps after it, as `Done`
     /// does.
     Skipped,
@@ -136,7 +137,7 @@ pub(crate) enum StepState {
 impl StepState {
     /// Done or skipped: the steps after it may run.
     pub(crate) fn settled(self) -> bool {
-        matches!(self, Self::Done | Self::Skipped)
+        matches!(self, Self::Done { .. } | Self::Skipped)
     }
 }
 
@@ -192,6 +193,14 @@ pub(crate) struct StepRun {
 }
 
 impl StepRun {
+    /// The token of the attempt that completed it (0 if it is not done).
+    pub(crate) fn done_by(&self) -> Token {
+        match self.state {
+            StepState::Done { by } => by,
+            _ => Token::from_u64(0),
+        }
+    }
+
     fn new() -> Self {
         Self {
             state: StepState::Waiting,
@@ -365,7 +374,7 @@ impl Run {
         let mut done: Vec<(u16, u16)> = self.steps[..self.spec.forward]
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.state == StepState::Done)
+            .filter(|(_, s)| matches!(s.state, StepState::Done { .. }))
             .map(|(i, s)| (s.done_seq, u16::try_from(i).unwrap_or(u16::MAX)))
             .collect();
         done.sort_unstable();
@@ -375,7 +384,7 @@ impl Run {
     /// Compensations of the run not yet done.
     pub(crate) fn compensations_left(&self) -> usize {
         self.compensations()
-            .filter(|c| self.steps[usize::from(*c)].state != StepState::Done)
+            .filter(|c| !matches!(self.steps[usize::from(*c)].state, StepState::Done { .. }))
             .count()
     }
 
@@ -430,7 +439,7 @@ impl Run {
         }
         let next = self.compensations().find_map(|c| {
             match self.steps[usize::from(c)].state {
-                StepState::Done => None,
+                StepState::Done { .. } => None,
                 // The current one (waiting to start, ready, running, waiting
                 // for a retry, or failed for good): nothing to start.
                 StepState::Waiting => Some(Some(c)),
@@ -623,7 +632,9 @@ impl Run {
             out.push(Entry::StepCompleted {
                 run: self.id,
                 step,
-                token: Token::from_u64(0),
+                // The attempt that completed it, so a resend of its result
+                // is still told it was recorded (D-072).
+                token: s.done_by(),
                 at_ms: s.done_at_ms,
                 output: s.output.as_deref().unwrap_or(&[]),
                 outbox: s
@@ -657,11 +668,11 @@ impl Run {
             });
             for c in self.compensations() {
                 let s = &self.steps[usize::from(c)];
-                if s.state == StepState::Done {
+                if matches!(s.state, StepState::Done { .. }) {
                     out.push(Entry::CompensationDone {
                         run: self.id,
                         step: c,
-                        token: Token::from_u64(0),
+                        token: s.done_by(),
                         at_ms: s.done_at_ms,
                     });
                 }
@@ -824,6 +835,7 @@ impl Shard {
             Entry::StepCompleted {
                 run,
                 step,
+                token,
                 at_ms,
                 output,
                 outbox,
@@ -834,7 +846,7 @@ impl Shard {
                     && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
-                    s.state = StepState::Done;
+                    s.state = StepState::Done { by: *token };
                     s.output = Some((*output).into());
                     s.done_at_ms = *at_ms;
                     s.effect_started = false;
@@ -1064,14 +1076,17 @@ impl Shard {
                 }
             }
             Entry::CompensationDone {
-                run, step, at_ms, ..
+                run,
+                step,
+                token,
+                at_ms,
             } => {
                 if let Some(r) = self.run_mut(run)
                     && r.is_compensation(*step)
                     && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
-                    s.state = StepState::Done;
+                    s.state = StepState::Done { by: *token };
                     s.done_at_ms = *at_ms;
                     s.checkpoint = None;
                     s.subtasks = Vec::new();
@@ -1250,6 +1265,16 @@ impl Registry {
             .iter()
             .find(|v| v.version == version)
             .map(|v| Arc::clone(&v.spec))
+    }
+
+    /// A version's definition as encoded, for a link that runs its steps.
+    #[cfg(feature = "remote")]
+    pub(crate) fn encoded(&self, name: &str, version: u32) -> Option<Arc<[u8]>> {
+        self.pipelines
+            .get(name)?
+            .iter()
+            .find(|v| v.version == version)
+            .map(|v| Arc::clone(&v.encoded))
     }
 
     pub(crate) fn matching(&self, topic: &str, out: &mut Vec<Arc<str>>) {

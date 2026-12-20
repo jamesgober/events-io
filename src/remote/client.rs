@@ -16,6 +16,10 @@
 //! events go to a bounded channel, and the loss and return of the link
 //! reach it as health events for the `link` component, since events may be
 //! missed in between.
+//!
+//! Serving is standing too (D-072): `Serve` goes out first on every new
+//! connection, before the pending requests, and the tasks the engine pushes
+//! go to the worker as they arrive.
 
 use std::{
     collections::BTreeMap,
@@ -37,7 +41,7 @@ use super::{
     errors::WireError,
     host::MAX_REQUESTS,
     view,
-    wire::{self, MAX_FRAME, Msg, Operation, Query},
+    wire::{self, MAX_FRAME, Msg, Operation, Query, Status},
 };
 use crate::{
     MonitorEvent,
@@ -142,7 +146,52 @@ pub(crate) enum Reply {
     Answer(Vec<u8>),
     /// An operation that was done.
     Done,
+    /// A worker's hold: whether the task holds its step, and whether its
+    /// run is live.
+    Held {
+        holds: bool,
+        live: bool,
+    },
+    /// The answer to a worker's request about a task.
+    Ack {
+        status: Status,
+        seq: Option<u64>,
+        value: Option<Vec<u8>>,
+    },
     Error(WireError),
+}
+
+/// The high bit of a worker's ping nonces, so their pongs are told from
+/// the keep-alive's.
+pub(crate) const WORKER_PING: u64 = 1 << 63;
+
+/// Where a serving client hands what the engine sends its worker. Called
+/// on the reader thread: neither may wait.
+pub(crate) trait Served: Send + Sync {
+    /// A task the engine pushed (`Msg::Task`).
+    fn task(&self, task: &Msg<'_>);
+    /// The answer to a worker ping: every message sent before it reached
+    /// the engine.
+    fn pong(&self, nonce: u64);
+}
+
+/// What the client serves: sent on every new connection.
+struct Serving {
+    capacity: u32,
+    handlers: Vec<String>,
+    to: Arc<dyn Served>,
+}
+
+impl Serving {
+    fn message(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = Msg::Serve {
+            capacity: self.capacity,
+            handlers: self.handlers.iter().map(String::as_str).collect(),
+        }
+        .encode(&mut out);
+        out
+    }
 }
 
 /// Why a request got no reply.
@@ -253,6 +302,7 @@ struct State {
     next_req: u64,
     welcome: Option<(u32, u32, Policy)>,
     watch: Option<Watching>,
+    serving: Option<Serving>,
     stopped: bool,
     /// Connections made, for the tests.
     connections: u64,
@@ -313,6 +363,7 @@ impl Client {
                 next_req: 1,
                 welcome: None,
                 watch: None,
+                serving: None,
                 stopped: false,
                 connections: 0,
             }),
@@ -573,6 +624,54 @@ impl Client {
         result
     }
 
+    /// Serves `handlers`, up to `capacity` tasks at once, from now on and on
+    /// every new connection; the engine's tasks go to `to`. A second call
+    /// replaces the first.
+    pub(crate) fn serve(&self, capacity: u32, handlers: Vec<String>, to: Arc<dyn Served>) {
+        let mut w = lock(&self.shared.writer);
+        let mut st = lock(&self.shared.state);
+        let serving = Serving {
+            capacity,
+            handlers,
+            to,
+        };
+        if let Some(writer) = w.as_mut()
+            && writer.send(&serving.message()).is_err()
+        {
+            writer.half.close();
+            *w = None;
+        }
+        st.serving = Some(serving);
+    }
+
+    /// Sends a message that has no reply now, if the link is up; `false`
+    /// if it is not (nothing is kept to send later).
+    pub(crate) fn send_now(&self, msg: &Msg<'_>) -> bool {
+        let mut bytes = Vec::new();
+        if msg.encode(&mut bytes).is_err() {
+            return false;
+        }
+        let mut w = lock(&self.shared.writer);
+        let Some(writer) = w.as_mut() else {
+            return false;
+        };
+        if writer.send(&bytes).is_err() {
+            writer.half.close();
+            *w = None;
+            return false;
+        }
+        true
+    }
+
+    /// Sends a worker's request about a task and waits for its answer, as
+    /// any request: sent again on each new connection until answered.
+    pub(crate) fn task_request(
+        &self,
+        encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
+    ) -> Result<Reply, ClientError> {
+        self.request(encode)
+    }
+
     /// Closes the link and stops the reader; pending requests fail as
     /// closed.
     pub(crate) fn close(&self) {
@@ -727,6 +826,14 @@ impl Shared {
                 out: Vec::new(),
                 last: Instant::now(),
             };
+            // Serving first, so the results resent below arrive on a
+            // connection that serves (their leases move to it).
+            if let Some(serving) = &st.serving
+                && let Err(e) = writer.send(&serving.message())
+            {
+                writer.half.close();
+                return Err(e);
+            }
             for (req, p) in st.pending.iter_mut().filter(|(_, p)| p.reply.is_none()) {
                 let bytes = p.bytes(*req, epoch);
                 if let Err(e) = writer.send(bytes.as_deref().unwrap_or(&p.request)) {
@@ -881,6 +988,48 @@ impl Shared {
             ),
             Msg::Answer { req, body } => (*req, Reply::Answer(body.to_vec())),
             Msg::Done { req } => (*req, Reply::Done),
+            Msg::Held { req, holds, live } => (
+                *req,
+                Reply::Held {
+                    holds: *holds,
+                    live: *live,
+                },
+            ),
+            Msg::Ack {
+                req,
+                status,
+                seq,
+                value,
+            } => (
+                *req,
+                Reply::Ack {
+                    status: *status,
+                    seq: *seq,
+                    value: value.map(<[u8]>::to_vec),
+                },
+            ),
+            Msg::Task { .. } => {
+                // A task for a client that does not serve ends the link.
+                let to = lock(&self.state)
+                    .serving
+                    .as_ref()
+                    .map(|s| Arc::clone(&s.to));
+                let Some(to) = to else {
+                    return false;
+                };
+                to.task(msg);
+                return true;
+            }
+            Msg::Pong { nonce } if nonce & WORKER_PING != 0 => {
+                let to = lock(&self.state)
+                    .serving
+                    .as_ref()
+                    .map(|s| Arc::clone(&s.to));
+                if let Some(to) = to {
+                    to.pong(*nonce);
+                }
+                return true;
+            }
             Msg::Event { req, body } => {
                 // An event the engine cannot encode readably ends the link,
                 // as any malformed message does.

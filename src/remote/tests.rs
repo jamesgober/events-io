@@ -781,6 +781,24 @@ impl Host for LateWatch {
         }
         self.host.watch(sink)
     }
+    fn serve(
+        &self,
+        key: &PeerKey,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn crate::engine::serving::TaskSink>,
+    ) -> Option<(u64, Box<dyn Send>)> {
+        self.host.serve(key, capacity, handlers, sink)
+    }
+    fn heartbeat(
+        &self,
+        from: u64,
+        task: &super::wire::TaskRef,
+        key: &PeerKey,
+        peer: Option<std::net::SocketAddr>,
+    ) {
+        self.host.heartbeat(from, task, key, peer);
+    }
 }
 
 /// The link is reported back up only once the engine has the watch again:
@@ -1185,8 +1203,8 @@ fn test_a_connected_engine_does_what_a_local_one_does() -> R {
 
     // Calls that are the owner's are refused here.
     assert!(matches!(
-        engine.handler("x", |_| Ok(())),
-        Err(crate::DefineError::NotOwner { call: "handler" })
+        engine.condition("x", |_| true),
+        Err(crate::DefineError::NotOwner { call: "condition" })
     ));
     assert!(matches!(
         engine.run_until_idle(),
@@ -1255,7 +1273,7 @@ fn test_a_connected_builder_refuses_the_owners_calls() -> R {
     let dir = TempDir::new("connect-refuses");
     let err = Engine::builder()
         .dir(dir.path())
-        .workers(2)
+        .inline()
         .connect(&["127.0.0.1:1"], crate::RemoteKey::new(1, &SECRET))
         .build();
     match err {
@@ -1263,7 +1281,7 @@ fn test_a_connected_builder_refuses_the_owners_calls() -> R {
             what: "connect",
             reason,
         }) => {
-            assert!(reason.contains("dir, workers"), "{reason}");
+            assert!(reason.contains("dir, inline"), "{reason}");
         }
         other => return Err(format!("{other:?}").into()),
     }

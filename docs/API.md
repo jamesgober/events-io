@@ -107,7 +107,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
-| Remote mode | `Builder::listen`, `routes`; `worker::connect`; `Supervisor`; `Transport` | 0.6.0 |
+| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`; `Transport` | 0.6.0 |
 
 ---
 
@@ -814,18 +814,26 @@ let engine = Engine::builder()
 - Limits: 1,024 requests in flight per connection; a hello must finish within 10 seconds (`remote.hello.slow` otherwise); a connection silent for four heartbeats (4 s) is closed.
 - With `Rights::MONITOR` a link reads the engine's snapshot, a run, the tasks and the dead letters, and watches the monitor's events; with `Rights::OPERATE` it cancels runs and replays or discards dead letters (D-070). A connection holds one watch, and drops the events it has no room for (more than 4,096 or 8 MiB unsent), reporting how many in a `Dropped` event.
 - An operation resent after a lost connection is done once: every copy gets the first one's answer. A copy resent across an engine restart counts as done when the run already stands where the first copy would have put it.
-- Errors keep their fields across a link. Remote mode adds three variants to `EmitError`, `DefineError`, `CancelError` and `DeadLetterError`: `Unavailable { after }` (no reply in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly). A connected process refuses the calls that belong to the engine owning the ledger with `NotOwner { call }`: `DefineError::NotOwner` for `on`, `handler`, `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. `Monitor::snapshot`, `run` and `tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (`Unavailable`, `NotAllowed`, `ShuttingDown`, `Remote`; `#[non_exhaustive]`), so a caller can tell "nothing there" from "no answer". A local engine always answers `Ok`.
+- Errors keep their fields across a link. Remote mode adds three variants to `EmitError`, `DefineError`, `CancelError` and `DeadLetterError`: `Unavailable { after }` (no reply in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly). A connected process refuses the calls that belong to the engine owning the ledger with `NotOwner { call }`: `DefineError::NotOwner` for `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. Its `on` and `handler` serve the handler to the engine (see Remote workers). `Monitor::snapshot`, `run` and `tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (`Unavailable`, `NotAllowed`, `ShuttingDown`, `Remote`; `#[non_exhaustive]`), so a caller can tell "nothing there" from "no answer". A local engine always answers `Ok`.
 
 ## Remote workers
 
-Delivered in 0.6.0. A worker process dials the engine (so it works behind NAT), authenticates with its service key, says which handlers it serves, and receives tasks over that connection.
+Delivered in 0.6.0 (D-072), with feature `remote`. A worker is a connected engine (D-071) that registers handlers: it dials the engine (so it works behind NAT), authenticates with its key, says which handlers it serves, and runs their tasks with the same `execute` a local worker uses. The engine records every result, checkpoint and sub-task.
 
 ```rust
-events_io::worker::connect("engine.internal:7400", service_key)
-    .handler("media.thumbnails", make_thumbnails)
-    .capacity(4)
-    .serve()?;
+let worker = Engine::builder()
+    .connect(&["engine.internal:7400"], RemoteKey::new(2, &media_secret))
+    .workers(4)                       // tasks run here at once
+    .build()?;
+worker.handler("media.thumbnails", make_thumbnails)?;
 ```
+
+- The key needs `Rights::SERVE`, and `PeerKey::serve_only` limits which handlers it may serve. A handler the engine registered itself runs on the engine's workers; otherwise its tasks go to the connections serving it, each holding at most its `workers` count, to the one with the most room. A step whose handler nobody serves waits until someone does.
+- Named conditions run on the engine before a task is sent; a connected process cannot register one.
+- Each task carries a fresh random secret, and every message about it must carry it back. One that does not is refused and reported as a `remote.task.forged` security signal naming the key.
+- The handler heartbeats as locally. A remote task the engine stops hearing from for its heartbeat timeout is `Lost` and goes out again with a new token and the same attempt number; the step's timeout is `TimedOut`. A worker that cannot reach the engine for as long fences the task itself: `Ctx::is_fenced` turns true and its result is not sent.
+- A result is answered `Recorded` once durable, `Already` when the same attempt's result was recorded before (a resend after a lost answer or an engine restart), and `Refused` otherwise (a fenced attempt). The worker resends a result over each new connection until it is answered. An at-most-once handler runs only after its start is recorded.
+- `Engine::shutdown` on a worker stops taking tasks, waits up to the deadline for the running ones, and counts those still running in `ShutdownReport::busy_workers`; the engine sends them again once their leases lapse.
 
 `Supervisor::new(command).instances(n)` starts worker processes, restarts them when they exit, and kills them when the monitor retires them.
 

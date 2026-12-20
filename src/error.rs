@@ -366,8 +366,8 @@ pub enum DefineError {
         reason: String,
     },
     /// In a connected process (feature `remote`): the call belongs to the
-    /// engine that owns the ledger (`unseal`), or to a process that serves
-    /// handlers (`on`, `handler`, `condition`).
+    /// engine that owns the ledger (`unseal`, and `condition`, which the
+    /// engine evaluates before it sends a task).
     NotOwner {
         /// The call.
         call: &'static str,

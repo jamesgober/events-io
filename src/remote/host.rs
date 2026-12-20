@@ -10,9 +10,9 @@ use super::{
     door::LinkRefusal,
     errors::WireError,
     keys::PeerKey,
-    wire::{Msg, Operation, Query},
+    wire::{FailKind, Msg, Operation, Query, TaskRef},
 };
-use crate::{RunId, pipeline::Policy};
+use crate::{RunId, engine::serving::TaskSink, pipeline::Policy};
 
 /// The requests a connection may have in flight at once. A client keeps
 /// below it; one past it is answered `TOO_MANY_REQUESTS` at once, so the
@@ -49,6 +49,37 @@ pub(crate) enum Job {
         key: [u8; 16],
         first_epoch: u32,
     },
+    /// A worker's request about a task it was given (D-072). `from` is the
+    /// serving connection it arrived on, 0 before the connection serves.
+    Task {
+        req: u64,
+        from: u64,
+        task: TaskRef,
+        ask: OwnedAsk,
+    },
+}
+
+/// A worker's request about a task, with its own copy of what it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedAsk {
+    Hold,
+    EffectStarted,
+    Checkpoint(Vec<u8>),
+    SubtaskRecorded(String),
+    SubtaskDone(String, Vec<u8>),
+    Complete {
+        output: Option<Vec<u8>>,
+        emits: Vec<(String, Vec<u8>)>,
+        micros: u64,
+    },
+    Compensated {
+        micros: u64,
+    },
+    Fail {
+        kind: FailKind,
+        reason: String,
+    },
+    Skip,
 }
 
 /// A query with its own copy of what it carries.
@@ -125,8 +156,70 @@ impl Job {
                 key: *key,
                 first_epoch: *first_epoch,
             },
+            Msg::Hold { req, task } => Self::task(*req, *task, OwnedAsk::Hold),
+            Msg::EffectStarted { req, task } => Self::task(*req, *task, OwnedAsk::EffectStarted),
+            Msg::Checkpoint { req, task, state } => {
+                Self::task(*req, *task, OwnedAsk::Checkpoint(state.to_vec()))
+            }
+            Msg::SubtaskRecorded { req, task, name } => {
+                Self::task(*req, *task, OwnedAsk::SubtaskRecorded((*name).to_owned()))
+            }
+            Msg::SubtaskDone {
+                req,
+                task,
+                name,
+                output,
+            } => Self::task(
+                *req,
+                *task,
+                OwnedAsk::SubtaskDone((*name).to_owned(), output.to_vec()),
+            ),
+            Msg::Complete {
+                req,
+                task,
+                output,
+                emits,
+                micros,
+            } => Self::task(
+                *req,
+                *task,
+                OwnedAsk::Complete {
+                    output: output.map(<[u8]>::to_vec),
+                    emits: emits
+                        .iter()
+                        .map(|(t, p)| ((*t).to_owned(), p.to_vec()))
+                        .collect(),
+                    micros: *micros,
+                },
+            ),
+            Msg::Compensated { req, task, micros } => {
+                Self::task(*req, *task, OwnedAsk::Compensated { micros: *micros })
+            }
+            Msg::Fail {
+                req,
+                task,
+                kind,
+                reason,
+            } => Self::task(
+                *req,
+                *task,
+                OwnedAsk::Fail {
+                    kind: *kind,
+                    reason: (*reason).to_owned(),
+                },
+            ),
+            Msg::Skip { req, task } => Self::task(*req, *task, OwnedAsk::Skip),
             _ => return None,
         })
+    }
+
+    fn task(req: u64, task: TaskRef, ask: OwnedAsk) -> Self {
+        Self::Task {
+            req,
+            from: 0,
+            task,
+            ask,
+        }
     }
 
     pub(crate) fn req(&self) -> u64 {
@@ -134,7 +227,8 @@ impl Job {
             Self::Emit { req, .. }
             | Self::Define { req, .. }
             | Self::Query { req, .. }
-            | Self::Operate { req, .. } => *req,
+            | Self::Operate { req, .. }
+            | Self::Task { req, .. } => *req,
         }
     }
 }
@@ -161,6 +255,21 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Starts a watch of the engine's monitor events; the watch stops when
     /// the returned guard is dropped.
     fn watch(&self, sink: Box<dyn FnMut(&crate::MonitorEvent) + Send>) -> Box<dyn Send>;
+
+    /// The connection serves `handlers`, up to `capacity` tasks at once;
+    /// the engine queues their tasks on `sink`. Returns the connection's
+    /// serving id and a guard that ends the serving when dropped; `None`
+    /// when the engine is shutting down.
+    fn serve(
+        &self,
+        key: &PeerKey,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn TaskSink>,
+    ) -> Option<(u64, Box<dyn Send>)>;
+
+    /// A heartbeat for `task` from the serving connection `from`.
+    fn heartbeat(&self, from: u64, task: &TaskRef, key: &PeerKey, peer: Option<SocketAddr>);
 }
 
 /// Encodes an error reply. A subject or reason past the wire's limits is
