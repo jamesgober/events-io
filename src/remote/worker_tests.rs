@@ -1371,21 +1371,31 @@ fn test_a_remote_worker_whose_failures_succeed_elsewhere_is_quarantined() -> R {
     })?;
     let good = worker(&owner, 1)?;
     good.handler("h", |_| Ok(()))?;
-    let mut runs = Vec::new();
-    for i in 0..12u8 {
-        runs.push(owner.emit("p.in", &[i])?.runs[0]);
+    // Each worker's Serve reaches the engine in its own time, so runs go
+    // out one at a time until the quarantine shows: a fixed batch could all
+    // run on the good worker before the bad one is serving.
+    let quarantined = || {
+        owner.monitor().snapshot().is_ok_and(|s| {
+            s.retired.iter().any(|r| {
+                r.verdict == crate::Verdict::Misbehaving
+                    && r.worker & crate::engine::serving::REMOTE_WORKER != 0
+            })
+        })
+    };
+    let start = Instant::now();
+    let mut i = 0u8;
+    while !quarantined() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!(
+                "not quarantined after {i} runs: {:?}",
+                owner.monitor().snapshot()?.retired
+            )
+            .into());
+        }
+        let run = owner.emit("p.in", &[i])?.runs[0];
+        assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+        i = i.wrapping_add(1);
     }
-    for run in &runs {
-        assert_eq!(ended(&owner, *run)?, RunStatus::Completed);
-    }
-    let retired = owner.monitor().snapshot()?.retired;
-    assert!(
-        retired
-            .iter()
-            .any(|r| r.verdict == crate::Verdict::Misbehaving
-                && r.worker & crate::engine::serving::REMOTE_WORKER != 0),
-        "{retired:?}"
-    );
     // Quarantined for 10 minutes: no more tasks for the bad worker.
     let before = bad_runs.load(std::sync::atomic::Ordering::Relaxed);
     let more: Vec<RunId> = (0..6u8)
