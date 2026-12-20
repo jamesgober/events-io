@@ -56,8 +56,8 @@ use wal_db::WalStore;
 use crate::{
     core::{self, Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
-        CancelError, DeadLetterError, DefineError, EmitError, LedgerError, OpenError, RunError,
-        ShutdownError,
+        CancelError, DeadLetterError, DefineError, EmitError, LedgerError, MonitorError, OpenError,
+        RunError, ShutdownError,
     },
     id::{EventId, IdSource, IdempotencyKey, RunId, Token},
     ledger::{
@@ -181,7 +181,7 @@ pub struct PipelineVersion {
 /// engine.on("job", |_ctx| Err(StepError::permanent("bad input")))?;
 /// engine.emit("job", b"")?;
 /// engine.run_until_idle()?;
-/// let dead = engine.dead_letters().list();
+/// let dead = engine.dead_letters().list()?;
 /// assert_eq!(dead.len(), 1);
 /// assert!(dead[0].reason.contains("bad input"));
 /// # Ok(()) }
@@ -225,7 +225,7 @@ pub struct DeadLetter {
 /// )?;
 /// engine.emit("mail.send", b"")?;
 /// engine.run_until_idle()?;
-/// assert_eq!(engine.dead_letters().list()[0].kind, DeadLetterKind::EffectUnknown);
+/// assert_eq!(engine.dead_letters().list()?[0].kind, DeadLetterKind::EffectUnknown);
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1715,7 +1715,7 @@ impl Engine {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// assert!(engine.dead_letters().list().is_empty());
+    /// assert!(engine.dead_letters().list()?.is_empty());
     /// # Ok(()) }
     /// ```
     #[must_use]
@@ -1747,7 +1747,7 @@ impl Engine {
     /// let sent = engine.emit("a.b", b"")?;
     /// engine.cancel(sent.runs[0])?;
     /// engine.run_until_idle()?;
-    /// let run = engine.monitor().run(sent.runs[0]).ok_or("no run")?;
+    /// let run = engine.monitor().run(sent.runs[0])?.ok_or("no run")?;
     /// assert_eq!(run.status, events_io::RunStatus::Cancelled);
     /// # Ok(()) }
     /// ```
@@ -1767,7 +1767,7 @@ impl Engine {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// assert_eq!(engine.monitor().snapshot().dead_letters, 0);
+    /// assert_eq!(engine.monitor().snapshot()?.dead_letters, 0);
     /// # Ok(()) }
     /// ```
     #[must_use]
@@ -2000,24 +2000,16 @@ impl<'a> EmitBuilder<'a> {
     #[cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
     pub fn send(self) -> Result<Emitted, EmitError> {
         check_emit(self.payload, self.key, &self.headers)?;
+        let inner = match &self.engine.side {
+            Side::Local(inner) => inner,
+            #[cfg(feature = "remote")]
+            Side::Connected(c) => return self.send_connected(c),
+        };
         let headers: Vec<Header<'_>> = self
             .headers
             .iter()
             .map(|(name, value)| Header { name, value })
             .collect();
-        let inner = match &self.engine.side {
-            Side::Local(inner) => inner,
-            #[cfg(feature = "remote")]
-            Side::Connected(c) => {
-                return c.emit(
-                    self.topic,
-                    self.payload,
-                    self.key,
-                    &self.headers,
-                    self.strict,
-                );
-            }
-        };
         // Through the link, as from any peer (D-066).
         let core: &dyn ToCore = &**inner;
         core.emit(&Accept {
@@ -2029,6 +2021,21 @@ impl<'a> EmitBuilder<'a> {
             capacity: true,
             cron: None,
         })
+    }
+
+    /// The emit of a connected engine, kept out of line so the local path
+    /// stays as short as it was (D-071).
+    #[cfg(feature = "remote")]
+    #[cold]
+    #[inline(never)]
+    fn send_connected(self, c: &connected::Connected) -> Result<Emitted, EmitError> {
+        c.emit(
+            self.topic,
+            self.payload,
+            self.key,
+            &self.headers,
+            self.strict,
+        )
     }
 }
 
@@ -2094,11 +2101,11 @@ fn check_emit(
 /// })?;
 /// engine.emit("job", b"")?;
 /// engine.run_until_idle()?;
-/// let run = engine.dead_letters().list()[0].run;
+/// let run = engine.dead_letters().list()?[0].run;
 /// fixed.store(true, Ordering::Relaxed);
 /// engine.dead_letters().replay(run)?;
 /// engine.run_until_idle()?;
-/// assert!(engine.dead_letters().list().is_empty());
+/// assert!(engine.dead_letters().list()?.is_empty());
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -2114,13 +2121,17 @@ impl DeadLetters<'_> {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let engine = events_io::Engine::builder().inline().build()?;
-    /// assert!(engine.dead_letters().list().is_empty());
+    /// assert!(engine.dead_letters().list()?.is_empty());
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn list(&self) -> Vec<DeadLetter> {
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn list(&self) -> Result<Vec<DeadLetter>, MonitorError> {
         match &self.engine.side {
-            Side::Local(inner) => inner.dead_list(),
+            Side::Local(inner) => Ok(inner.dead_list()),
             #[cfg(feature = "remote")]
             Side::Connected(c) => c.dead_list(),
         }

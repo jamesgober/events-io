@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     CancelError, DeadLetterError, RunId,
-    engine::{Inner, MonitorEvent},
+    engine::{Inner, Monitor, MonitorEvent},
     pipeline::{Policy, Spec},
     steps::security::{SecuritySignal, SecuritySink},
 };
@@ -347,10 +347,9 @@ impl Host for Hosted {
                 }
             }
             Job::Query { req, query } => {
-                let monitor = crate::Monitor::local(Arc::clone(&inner));
                 let body = match query {
-                    OwnedQuery::Snapshot => view::encode_snapshot(&monitor.snapshot()),
-                    OwnedQuery::Run(run) => view::encode_run(monitor.run(run).as_ref()),
+                    OwnedQuery::Snapshot => view::encode_snapshot(&Monitor::snapshot_of(&inner)),
+                    OwnedQuery::Run(run) => view::encode_run(Monitor::run_of(&inner, run).as_ref()),
                     OwnedQuery::Tasks {
                         pipeline,
                         older_than_ms,
@@ -360,7 +359,7 @@ impl Host for Hosted {
                         if let Some(p) = &pipeline {
                             filter = filter.pipeline(p);
                         }
-                        view::encode_tasks(&monitor.tasks(&filter))
+                        view::encode_tasks(&Monitor::tasks_of(&inner, &filter))
                     }
                     OwnedQuery::DeadLetters => view::encode_dead_letters(&inner.dead_list()),
                 };
@@ -688,11 +687,7 @@ fn operate(
 ) -> Result<(), WireError> {
     let restarted = first_epoch != 0 && first_epoch != inner.ledger_epoch();
     ops.once(key, || {
-        let status = || {
-            crate::Monitor::local(Arc::clone(inner))
-                .run(run)
-                .map(|d| d.status)
-        };
+        let status = || Monitor::run_of(inner, run).map(|d| d.status);
         match op {
             Operation::Cancel => match inner.cancel(run) {
                 Err(CancelError::Finished { .. })

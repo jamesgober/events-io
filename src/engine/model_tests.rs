@@ -1222,7 +1222,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 }
             }
             Op::Replay(i) | Op::Discard(i) => {
-                let dead = engine.dead_letters().list();
+                let dead = engine.dead_letters().list()?;
                 if !dead.is_empty() {
                     let run = dead[usize::from(*i) % dead.len()].run;
                     // A replay settles a marked run: it runs again.
@@ -1250,7 +1250,12 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     prop_assert_eq!(engine.inner().counts().0, 0, "runs left unfinished");
     // Every run the reference knows is dead-lettered exactly when its plan
     // says so (unless discarded); every other one finished.
-    let dead: Vec<RunId> = engine.dead_letters().list().iter().map(|d| d.run).collect();
+    let dead: Vec<RunId> = engine
+        .dead_letters()
+        .list()?
+        .iter()
+        .map(|d| d.run)
+        .collect();
     for (run, must_die) in &expect {
         let is_dead = dead.contains(run);
         if discarded.contains(run) {
@@ -1337,7 +1342,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         let undone = seen.undone.get(run).cloned().unwrap_or_default();
         let mut want = seen.completed.get(run).cloned().unwrap_or_default();
         want.reverse();
-        let Some(d) = engine.monitor().run(*run) else {
+        let Some(d) = engine.monitor().run(*run)? else {
             // Discarded, or past the history kept.
             continue;
         };

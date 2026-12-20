@@ -36,8 +36,23 @@
   - An operation resent after a lost connection is done once, and every copy gets the first one's answer.
   - Errors keep their fields across a link. `EmitError`, `DefineError`, `CancelError` and `DeadLetterError` have three new variants for remote mode: `Unavailable`, `NotAllowed` and `Remote`.
   - The remote crash suite and the model test drive cancel, replay and discard over cut links; a loom model covers the event queue.
+- The connected engine (D-071, not yet public):
+  - The same `Engine` and `Monitor`, with every call going over a link to the engine that owns the ledger: emits, pipelines, the monitor, cancels and dead letters.
+  - Loading a pipeline file over a link defines none of its pipelines when one is refused, as a local load does. The engine checks each one first with a new `Check` request, which records nothing.
+  - Calls that belong to the owner fail with a new `NotOwner` variant: `DefineError::NotOwner` for `on`, `handler`, `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`.
+  - A connected process keeps one watch on its link however many it has, modeled under loom.
+  - A monitor call with no answer from the engine fails with the new `MonitorError` (see Changed).
 
 ### Changed
+
+- **Breaking:** `Monitor::snapshot`, `Monitor::run`, `Monitor::tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (D-071). A connected engine asks another process, which may not answer or may refuse, and an empty list must not stand for "unreachable". A local engine always answers `Ok`. `MonitorError` is `#[non_exhaustive]`: `Unavailable { after }`, `NotAllowed { reason }` (also a security signal at the engine), `ShuttingDown` and `Remote { code, reason }`. To migrate, add `?` (or handle the error):
+
+  ```rust
+  // 0.5
+  let snap = engine.monitor().snapshot();
+  // 0.6
+  let snap = engine.monitor().snapshot()?;
+  ```
 
 - The ledger's record format is 2, for the entry that says which key defined a pipeline. Records in format 1 still read (D-069).
 - Defining a pipeline again while its first definition waits on a sync now waits for that sync too, so a repeat after a failed sync fails as the first did.

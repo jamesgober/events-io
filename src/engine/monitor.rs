@@ -18,10 +18,6 @@
 //! on its own) and a new worker starts; the step is dispatched again and
 //! resumes from its last checkpoint, with its finished sub-tasks kept.
 
-// Without feature `remote` an engine has one side, so the matches on it
-// that return early for a connected engine have a single arm.
-#![cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, io,
@@ -41,7 +37,7 @@ use super::{
 };
 use crate::{
     core::StepState,
-    error::CtxError,
+    error::{CtxError, MonitorError},
     id::{RunId, Token},
     ledger::{
         Ticket,
@@ -1230,7 +1226,7 @@ impl Watchers {
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let engine = events_io::Engine::builder().inline().build()?;
 /// let monitor = engine.monitor();
-/// let snap = monitor.snapshot();
+/// let snap = monitor.snapshot()?;
 /// assert_eq!(snap.live_runs, 0);
 /// assert!(snap.stuck().is_empty());
 /// # Ok(()) }
@@ -1264,19 +1260,27 @@ impl Monitor {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// let snap = engine.monitor().snapshot();
+    /// let snap = engine.monitor().snapshot()?;
     /// let mut json = Vec::new();
     /// snap.write_json(&mut json)?;
     /// assert!(json.starts_with(b"{"));
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn snapshot(&self) -> Snapshot {
-        let inner = match &self.side {
-            super::Side::Local(inner) => inner,
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn snapshot(&self) -> Result<Snapshot, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::snapshot_of(inner)),
             #[cfg(feature = "remote")]
-            super::Side::Connected(c) => return c.snapshot(),
-        };
+            super::Side::Connected(c) => c.snapshot(),
+        }
+    }
+
+    /// The snapshot of an engine whose core is in this process.
+    pub(crate) fn snapshot_of(inner: &Arc<Inner>) -> Snapshot {
         let now = inner.mono();
         inner.watchdog(now);
         let mut pipelines: HashMap<Arc<str>, PipelineRuns> = HashMap::new();
@@ -1378,7 +1382,7 @@ impl Monitor {
             dead_letters,
             queued: inner.queue.len(),
             pipelines,
-            tasks: self.tasks(&TaskFilter::new()),
+            tasks: Self::tasks_of(inner, &TaskFilter::new()),
             stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
             workers,
             retired: lock(&inner.mon.retired).iter().cloned().collect(),
@@ -1408,17 +1412,25 @@ impl Monitor {
     /// engine.on("a.b", |_| Ok(()))?;
     /// let sent = engine.emit("a.b", b"")?;
     /// engine.run_until_idle()?;
-    /// let run = engine.monitor().run(sent.runs[0]).ok_or("no run")?;
+    /// let run = engine.monitor().run(sent.runs[0])?.ok_or("no run")?;
     /// assert_eq!(run.status, events_io::RunStatus::Completed);
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn run(&self, id: RunId) -> Option<RunDetail> {
-        let inner = match &self.side {
-            super::Side::Local(inner) => inner,
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn run(&self, id: RunId) -> Result<Option<RunDetail>, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::run_of(inner, id)),
             #[cfg(feature = "remote")]
-            super::Side::Connected(c) => return c.run(id),
-        };
+            super::Side::Connected(c) => c.run(id),
+        }
+    }
+
+    /// A run of an engine whose core is in this process.
+    pub(crate) fn run_of(inner: &Arc<Inner>, id: RunId) -> Option<RunDetail> {
         let sh = inner.shard(&id);
         let r = sh.find(&id)?;
         let status = match &r.end {
@@ -1494,17 +1506,25 @@ impl Monitor {
     /// use events_io::TaskFilter;
     ///
     /// let engine = events_io::Engine::builder().inline().build()?;
-    /// let slow = engine.monitor().tasks(&TaskFilter::new().older_than(Duration::from_secs(60)));
+    /// let slow = engine.monitor().tasks(&TaskFilter::new().older_than(Duration::from_secs(60)))?;
     /// assert!(slow.is_empty());
     /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo> {
-        let inner = match &self.side {
-            super::Side::Local(inner) => inner,
+    ///
+    /// # Errors
+    ///
+    /// Only for a connected engine (feature `remote`): [`MonitorError`] when
+    /// the engine that owns the ledger does not answer, or refuses.
+    pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskInfo>, MonitorError> {
+        match &self.side {
+            super::Side::Local(inner) => Ok(Self::tasks_of(inner, filter)),
             #[cfg(feature = "remote")]
-            super::Side::Connected(c) => return c.tasks(filter),
-        };
+            super::Side::Connected(c) => c.tasks(filter),
+        }
+    }
+
+    /// The tasks of an engine whose core is in this process.
+    pub(crate) fn tasks_of(inner: &Arc<Inner>, filter: &TaskFilter) -> Vec<TaskInfo> {
         let now = inner.mono();
         let mut out = Vec::new();
         for w in lock(&inner.mon.workers).iter() {
@@ -1563,6 +1583,7 @@ impl Monitor {
     /// assert!(matches!(first, events_io::MonitorEvent::RunStarted { .. }));
     /// # Ok(()) }
     /// ```
+    #[cfg_attr(not(feature = "remote"), allow(clippy::infallible_destructuring_match))]
     pub fn watch(&self, sink: impl MonitorSink) -> WatchHandle {
         let inner = match &self.side {
             super::Side::Local(inner) => inner,

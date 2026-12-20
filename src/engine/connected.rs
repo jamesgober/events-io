@@ -28,13 +28,11 @@ use std::{
 
 use super::{
     DeadLetter, Emitted, MonitorEvent, PipelineVersion,
-    monitor::{
-        ComponentHealth, Health, LedgerInfo, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo,
-    },
+    monitor::{Health, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo},
     watches::{LinkWatch, Watches},
 };
 use crate::{
-    CancelError, DeadLetterError, DefineError, EmitError, RunId,
+    CancelError, DeadLetterError, DefineError, EmitError, MonitorError, RunId,
     pipeline::Pipeline,
     remote::{
         client::{Client, ClientConfig, ClientError, Dialer, Reply, Tcp},
@@ -146,6 +144,7 @@ no_reply!(EmitError);
 no_reply!(DefineError);
 no_reply!(CancelError);
 no_reply!(DeadLetterError);
+no_reply!(MonitorError);
 
 impl Connected {
     /// Starts the client and the thread that hands events to sinks; the
@@ -307,52 +306,38 @@ impl Connected {
         })
     }
 
-    /// A query's answer, or why there is none.
-    fn query(&self, query: Query<'_>) -> Result<Vec<u8>, String> {
+    /// A query's answer.
+    fn query(&self, query: Query<'_>) -> Result<Vec<u8>, MonitorError> {
         match self.client.query(query) {
             Ok(Reply::Answer(body)) => Ok(body),
-            Ok(Reply::Error(w)) => Err(w.reason),
-            Ok(other) => Err(format!("an unexpected reply from the engine: {other:?}")),
-            Err(e) => Err(no_answer(e)),
+            Ok(Reply::Error(w)) => Err(errors::monitor(&w)),
+            Ok(other) => Err(MonitorError::unexpected(&other)),
+            Err(e) => Err(MonitorError::of(e)),
         }
     }
 
-    /// The engine's snapshot. Without one, a snapshot that says why in its
-    /// `link` health entry, with nothing else in it.
-    pub(crate) fn snapshot(&self) -> Snapshot {
-        let got = self
-            .query(Query::Snapshot)
-            .and_then(|b| view::decode_snapshot(&b).map_err(|e| e.describe()));
-        got.unwrap_or_else(blank)
+    /// The engine's snapshot.
+    pub(crate) fn snapshot(&self) -> Result<Snapshot, MonitorError> {
+        view::decode_snapshot(&self.query(Query::Snapshot)?).map_err(undecoded)
     }
 
-    /// A run of the engine's; `None` when it has none, or when no answer
-    /// came.
-    pub(crate) fn run(&self, run: RunId) -> Option<RunDetail> {
-        self.query(Query::Run(run))
-            .ok()
-            .and_then(|b| view::decode_run(&b).ok())
-            .flatten()
+    /// A run of the engine's; `None` when it has none.
+    pub(crate) fn run(&self, run: RunId) -> Result<Option<RunDetail>, MonitorError> {
+        view::decode_run(&self.query(Query::Run(run))?).map_err(undecoded)
     }
 
-    /// The engine's tasks under `filter`; empty when no answer came.
-    pub(crate) fn tasks(&self, filter: &TaskFilter) -> Vec<TaskInfo> {
+    /// The engine's tasks under `filter`.
+    pub(crate) fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskInfo>, MonitorError> {
         let q = Query::Tasks {
             pipeline: filter.pipeline.as_deref(),
             older_than_ms: filter.older_than_ms,
         };
-        self.query(q)
-            .ok()
-            .and_then(|b| view::decode_tasks(&b).ok())
-            .unwrap_or_default()
+        view::decode_tasks(&self.query(q)?).map_err(undecoded)
     }
 
-    /// The engine's dead letters; empty when no answer came.
-    pub(crate) fn dead_list(&self) -> Vec<DeadLetter> {
-        self.query(Query::DeadLetters)
-            .ok()
-            .and_then(|b| view::decode_dead_letters(&b).ok())
-            .unwrap_or_default()
+    /// The engine's dead letters.
+    pub(crate) fn dead_list(&self) -> Result<Vec<DeadLetter>, MonitorError> {
+        view::decode_dead_letters(&self.query(Query::DeadLetters)?).map_err(undecoded)
     }
 
     fn link(&self) -> OnLink<'_> {
@@ -421,32 +406,10 @@ fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Sinks) {
     }
 }
 
-/// A snapshot with nothing in it but the reason there is none.
-fn blank(reason: String) -> Snapshot {
-    Snapshot {
-        at_ms: super::now_ms(),
-        live_runs: 0,
-        dead_letters: 0,
-        queued: 0,
-        pipelines: Vec::new(),
-        tasks: Vec::new(),
-        stuck: Vec::new(),
-        workers: Vec::new(),
-        retired: Vec::new(),
-        zombies: 0,
-        ledger: LedgerInfo {
-            size: 0,
-            compacted_size: 0,
-            compaction_wanted: false,
-            failure: None,
-        },
-        health: vec![ComponentHealth {
-            component: "link",
-            health: Health::Down,
-            detail: reason,
-        }],
-        monitor_restarts: 0,
-        watch_dropped: 0,
-        latency: Vec::new(),
+/// An answer that did not decode.
+fn undecoded(e: crate::ledger::codec::DecodeError) -> MonitorError {
+    MonitorError::Remote {
+        code: 0,
+        reason: format!("the engine's answer did not decode: {}", e.describe()),
     }
 }

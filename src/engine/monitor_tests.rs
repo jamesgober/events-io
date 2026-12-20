@@ -55,13 +55,15 @@ fn run_of(e: &Emitted) -> Result<RunId, String> {
 }
 
 fn status(engine: &Engine, run: RunId) -> Option<RunStatus> {
-    engine.monitor().run(run).map(|r| r.status)
+    engine.monitor().run(run).ok().flatten().map(|r| r.status)
 }
 
 fn verdicts(engine: &Engine, run: RunId) -> Vec<Verdict> {
     engine
         .monitor()
         .run(run)
+        .ok()
+        .flatten()
         .map(|r| r.steps.iter().flat_map(|s| s.verdicts.clone()).collect())
         .unwrap_or_default()
 }
@@ -118,7 +120,7 @@ fn test_checkpoints_and_subtasks_carry_across_attempts() -> R {
     assert_eq!(runs_b.load(Ordering::SeqCst), 1, "sub-task b ran again");
     let r = resumed.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(r, vec![None, Some(b"after-b".to_vec())]);
-    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    let detail = engine.monitor().run(run)?.ok_or("no detail")?;
     assert_eq!(detail.status, RunStatus::Completed);
     assert_eq!(detail.steps[0].attempts, 2);
     assert_eq!(detail.steps[0].failures.len(), 1);
@@ -146,7 +148,7 @@ fn test_checkpoints_and_subtasks_survive_compaction_and_a_restart() -> R {
         run
     };
     let engine = Engine::builder().inline().dir(dir.path()).build()?;
-    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    let detail = engine.monitor().run(run)?.ok_or("no detail")?;
     assert_eq!(detail.steps[0].checkpoint, Some(1));
     assert_eq!(detail.steps[0].subtasks, vec!["charge".to_owned()]);
     assert!(matches!(detail.steps[0].state, StepStatus::Retrying { .. }));
@@ -197,7 +199,7 @@ fn test_a_frozen_worker_is_fenced_replaced_and_its_step_resumes() -> R {
     assert_eq!(verdicts(&engine, run), vec![Verdict::Frozen]);
     assert_eq!(charged.load(Ordering::SeqCst), 1, "the sub-task ran again");
     assert_eq!(completions.load(Ordering::SeqCst), 1);
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     assert_eq!(snap.zombies, 1);
     assert_eq!(snap.stuck().len(), 1);
     assert_eq!(snap.stuck()[0].verdict, Verdict::Frozen);
@@ -218,7 +220,7 @@ fn test_a_frozen_worker_is_fenced_replaced_and_its_step_resumes() -> R {
     // The frozen worker wakes up: everything it does is refused.
     gate.store(true, Ordering::Release);
     wait_for("the abandoned worker to end", || {
-        engine.monitor().snapshot().zombies == 0
+        engine.monitor().snapshot().is_ok_and(|s| s.zombies == 0)
     })?;
     let l = late.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(
@@ -258,7 +260,7 @@ fn test_a_stalled_task_is_fenced_and_returns_on_the_fence() -> R {
     assert_eq!(verdicts(&engine, run), vec![Verdict::Stalled]);
     // The stalled handler saw the fence and returned: no zombie stays.
     wait_for("the abandoned worker to end", || {
-        engine.monitor().snapshot().zombies == 0
+        engine.monitor().snapshot().is_ok_and(|s| s.zombies == 0)
     })?;
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     engine.shutdown(Duration::from_secs(5))?;
@@ -290,7 +292,7 @@ fn test_a_task_past_its_timeout_is_fenced_even_while_it_heartbeats() -> R {
         status(&engine, run) == Some(RunStatus::Completed)
     })?;
     assert_eq!(verdicts(&engine, run), vec![Verdict::TimedOut]);
-    let detail = engine.monitor().run(run).ok_or("no detail")?;
+    let detail = engine.monitor().run(run)?.ok_or("no detail")?;
     // A replacement is not an attempt.
     assert_eq!(detail.steps[0].attempts, 1);
     engine.shutdown(Duration::from_secs(5))?;
@@ -320,7 +322,9 @@ fn test_a_worker_that_crashes_outside_its_handler_is_replaced() -> R {
     assert_eq!(verdicts(&engine, run), vec![Verdict::Crashed]);
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     wait_for("the pool to be whole again", || {
-        let snap = engine.monitor().snapshot();
+        let Ok(snap) = engine.monitor().snapshot() else {
+            return false;
+        };
         snap.workers.len() == 2 && snap.retired.iter().any(|w| w.verdict == Verdict::Crashed)
     })?;
     engine.shutdown(Duration::from_secs(5))?;
@@ -349,7 +353,7 @@ fn test_a_task_no_worker_holds_is_found_lost_and_dispatched_again() -> R {
     })?;
     assert_eq!(verdicts(&engine, run), vec![Verdict::Lost]);
     assert_eq!(ran.load(Ordering::SeqCst), 1);
-    let stuck = engine.monitor().snapshot().stuck;
+    let stuck = engine.monitor().snapshot()?.stuck;
     assert_eq!(stuck.len(), 1);
     assert_eq!(stuck[0].worker, None);
     engine.shutdown(Duration::from_secs(5))?;
@@ -383,7 +387,7 @@ fn test_a_worker_whose_failures_succeed_elsewhere_is_retired_as_misbehaving() ->
         runs.iter()
             .all(|r| status(&engine, *r) == Some(RunStatus::Completed))
     })?;
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     let retired: Vec<&RetiredWorker> = snap
         .retired
         .iter()
@@ -425,7 +429,7 @@ fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
         verdicts(&engine, run),
         vec![Verdict::Frozen, Verdict::Frozen]
     );
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].step, "work");
     assert!(dead[0].reason.contains("poison task"), "{}", dead[0].reason);
@@ -434,12 +438,12 @@ fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
         "{}",
         dead[0].reason
     );
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     assert_eq!(snap.stuck().len(), 2);
     assert!(snap.stuck()[1].dead_lettered);
     gate.store(true, Ordering::Release);
     wait_for("the abandoned workers to end", || {
-        engine.monitor().snapshot().zombies == 0
+        engine.monitor().snapshot().is_ok_and(|s| s.zombies == 0)
     })?;
     assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
     // A replay starts a new series: its verdicts are kept, its count is not.
@@ -476,7 +480,7 @@ fn test_a_snapshot_never_shows_a_dead_letter_without_its_stuck_task() -> R {
     let run = run_of(&engine.emit("job.run", b"")?)?;
     reached.recv_timeout(Duration::from_secs(20))?;
     assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     let _ = release.send(());
     assert_eq!(snap.dead_letters, 1);
     assert_eq!(
@@ -487,7 +491,7 @@ fn test_a_snapshot_never_shows_a_dead_letter_without_its_stuck_task() -> R {
     assert!(snap.stuck()[0].dead_lettered);
     gate.store(true, Ordering::Release);
     wait_for("the abandoned worker to end", || {
-        engine.monitor().snapshot().zombies == 0
+        engine.monitor().snapshot().is_ok_and(|s| s.zombies == 0)
     })?;
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
@@ -512,12 +516,14 @@ fn test_past_the_zombie_cap_a_fenced_step_is_dead_lettered_not_replaced() -> R {
     wait_for("the run to be dead-lettered", || {
         status(&engine, run) == Some(RunStatus::DeadLettered)
     })?;
-    let dead = engine.dead_letters().list();
+    let dead = engine.dead_letters().list()?;
     assert!(dead[0].reason.contains("zombie cap"), "{}", dead[0].reason);
-    assert_eq!(engine.monitor().snapshot().zombies, 2);
+    assert_eq!(engine.monitor().snapshot()?.zombies, 2);
     gate.store(true, Ordering::Release);
     wait_for("the pool to be whole again", || {
-        let s = engine.monitor().snapshot();
+        let Ok(s) = engine.monitor().snapshot() else {
+            return false;
+        };
         s.zombies == 0
             && s.workers
                 .iter()
@@ -559,7 +565,7 @@ fn test_the_watchdog_restarts_a_failed_monitor() -> R {
     wait_for("the frozen task to be fenced", || {
         !verdicts(&engine, run).is_empty()
     })?;
-    assert_eq!(engine.monitor().snapshot().monitor_restarts, 1);
+    assert_eq!(engine.monitor().snapshot()?.monitor_restarts, 1);
     gate.store(true, Ordering::Release);
     wait_for("the run to complete", || {
         status(&engine, run) == Some(RunStatus::Completed)
@@ -643,10 +649,10 @@ fn test_snapshot_counts_latency_and_writes_json() -> R {
     engine.emit("bad", b"")?;
     engine.emit("ok", b"")?;
     // One left in flight.
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     assert_eq!(snap.live_runs, 12);
     engine.run_until_idle()?;
-    let snap = engine.monitor().snapshot();
+    let snap = engine.monitor().snapshot()?;
     assert_eq!(snap.live_runs, 0);
     assert_eq!(snap.dead_letters, 1);
     let ok = snap
@@ -709,12 +715,15 @@ fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
     let kept: Vec<RunId> = runs
         .iter()
         .copied()
-        .filter(|r| engine.monitor().run(*r).is_some())
+        .filter(|r| engine.monitor().run(*r).is_ok_and(|d| d.is_some()))
         .collect();
     assert!(!kept.is_empty() && kept.len() <= SHARDS, "{}", kept.len());
     // The newest run of each shard is kept.
     let last = *runs.last().ok_or("no runs")?;
-    let detail = engine.monitor().run(last).ok_or("the newest run is gone")?;
+    let detail = engine
+        .monitor()
+        .run(last)?
+        .ok_or("the newest run is gone")?;
     assert_eq!(detail.status, RunStatus::Completed);
     assert_eq!(detail.topic, "go");
     assert!(detail.steps[0].done_ms.is_some());
@@ -728,7 +737,7 @@ fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
         .build()?;
     std::thread::sleep(5 * MS);
     engine.inner().compact()?;
-    assert!(engine.monitor().run(last).is_none());
+    assert!(engine.monitor().run(last)?.is_none());
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }

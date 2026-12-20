@@ -55,7 +55,7 @@ pub use engine::{
 };
 pub use error::{
     CancelError, CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError,
-    OpenError, RunError, ShutdownError,
+    MonitorError, OpenError, RunError, ShutdownError,
 };
 pub use id::{EventId, IdempotencyKey, ParseIdError, RunId, Token};
 pub use pipeline::{

@@ -748,7 +748,7 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
             }
         }
     }
-    let letters = engine.dead_letters().list();
+    let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
     let dead: Vec<RunId> = letters.iter().map(|d| d.run).collect();
     let unknown = |run: &RunId| {
         letters
@@ -1281,7 +1281,7 @@ mod email {
         let engine = open(dir, &smtp)?;
         idle(&engine)?;
         let all = mails(dir)?;
-        let letters = engine.dead_letters().list();
+        let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
         let wire = WireKey::new(&KEY);
         for Sent(run, effect) in acked {
             let key = IdempotencyKey::new(*run, 1);
@@ -1299,7 +1299,11 @@ mod email {
                     return Err(format!("the run id {run} went out in an email"));
                 }
             }
-            let status = engine.monitor().run(*run).map(|d| d.status);
+            let status = engine
+                .monitor()
+                .run(*run)
+                .map_err(|e| e.to_string())?
+                .map(|d| d.status);
             match effect {
                 Effect::AtLeastOnce => {
                     if copies.is_empty() || status != Some(RunStatus::Completed) {
@@ -1561,7 +1565,7 @@ mod http {
         let engine = open(dir, target(dir)?)?;
         idle(&engine)?;
         let all = requests(dir)?;
-        let letters = engine.dead_letters().list();
+        let letters = engine.dead_letters().list().map_err(|e| e.to_string())?;
         let wire = WireKey::new(&KEY);
         for Sent(run, effect) in acked {
             // The send step is the pipeline's first: index 0.
@@ -1581,7 +1585,11 @@ mod http {
                     return Err(format!("the run id {run} went out in a request"));
                 }
             }
-            let status = engine.monitor().run(*run).map(|d| d.status);
+            let status = engine
+                .monitor()
+                .run(*run)
+                .map_err(|e| e.to_string())?
+                .map(|d| d.status);
             match effect {
                 Effect::AtLeastOnce => {
                     if copies.is_empty() || status != Some(RunStatus::Completed) {
@@ -1787,7 +1795,7 @@ mod seal {
         define(&engine)?;
         idle(&engine)?;
         for (i, run) in acked.iter().enumerate() {
-            let Some(detail) = engine.monitor().run(*run) else {
+            let Some(detail) = engine.monitor().run(*run).map_err(|e| e.to_string())? else {
                 return Err(format!("acknowledged run {run} is gone"));
             };
             if detail.status != RunStatus::Completed {
@@ -2108,21 +2116,43 @@ mod remote {
                     }
                 }
                 Ack::Cancelled(run) => {
-                    let status = engine.monitor().run(*run).map(|d| d.status);
+                    let status = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .map(|d| d.status);
                     if status != Some(crate::RunStatus::Cancelled) {
                         return Err(format!("the acknowledged cancel left {status:?}"));
                     }
                 }
                 Ack::Replayed(run) => {
-                    let status = engine.monitor().run(*run).map(|d| d.status);
-                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    let status = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .map(|d| d.status);
+                    let dead = engine
+                        .dead_letters()
+                        .list()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|d| d.run == *run);
                     if dead || status != Some(crate::RunStatus::Running) {
                         return Err(format!("the acknowledged replay left {status:?}"));
                     }
                 }
                 Ack::Discarded(run) => {
-                    let found = engine.monitor().run(*run).is_some();
-                    let dead = engine.dead_letters().list().iter().any(|d| d.run == *run);
+                    let found = engine
+                        .monitor()
+                        .run(*run)
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                    let dead = engine
+                        .dead_letters()
+                        .list()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|d| d.run == *run);
                     if dead || found {
                         return Err("the acknowledged discard left the run".into());
                     }

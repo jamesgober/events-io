@@ -143,7 +143,7 @@ fn test_remote_emit_over_tcp_records_once_and_a_resend_is_a_duplicate() -> R {
     let (again, dup) = emitted(c.emit("order.placed", b"{}", b"order-1", &[], true))?;
     assert_eq!((again, dup), (runs.clone(), true));
     engine.run_until_idle()?;
-    let detail = engine.monitor().run(runs[0]).ok_or("the run is gone")?;
+    let detail = engine.monitor().run(runs[0])?.ok_or("the run is gone")?;
     assert_eq!(detail.status, crate::RunStatus::Completed);
     // Errors keep their meaning across the link.
     match c.emit("bad topic!", b"", b"k", &[], false) {
@@ -417,7 +417,7 @@ fn test_queries_over_tcp_answer_as_the_engine_does_locally() -> R {
     let run = view::decode_run(&answer(c.query(Query::Run(live)))?).map_err(d)?;
     assert_eq!(
         format!("{run:?}"),
-        format!("{:?}", engine.monitor().run(live))
+        format!("{:?}", engine.monitor().run(live)?)
     );
     let none = view::decode_run(&answer(
         c.query(Query::Run(crate::RunId::from_bytes([9; 16]))),
@@ -427,11 +427,11 @@ fn test_queries_over_tcp_answer_as_the_engine_does_locally() -> R {
     let letters = view::decode_dead_letters(&answer(c.query(Query::DeadLetters))?).map_err(d)?;
     assert_eq!(
         format!("{letters:?}"),
-        format!("{:?}", engine.dead_letters().list())
+        format!("{:?}", engine.dead_letters().list()?)
     );
     assert_eq!(letters[0].run, dead);
     let snap = view::decode_snapshot(&answer(c.query(Query::Snapshot))?).map_err(d)?;
-    let here = engine.monitor().snapshot();
+    let here = engine.monitor().snapshot()?;
     assert_eq!(
         (
             snap.live_runs,
@@ -454,7 +454,7 @@ fn test_queries_over_tcp_answer_as_the_engine_does_locally() -> R {
     let filter = crate::TaskFilter::new().pipeline("orders");
     assert_eq!(
         format!("{tasks:?}"),
-        format!("{:?}", engine.monitor().tasks(&filter))
+        format!("{:?}", engine.monitor().tasks(&filter)?)
     );
     assert!(paths(&log).is_empty(), "{:?}", paths(&log));
 
@@ -485,12 +485,12 @@ fn test_operations_over_tcp_act_as_they_do_locally() -> R {
         Ok(Reply::Done)
     ));
     assert_eq!(
-        engine.monitor().run(live).map(|d| d.status),
+        engine.monitor().run(live)?.map(|d| d.status),
         Some(crate::RunStatus::Cancelled)
     );
     assert_eq!(refused(c.operate(Operation::Cancel, live))?, code::FINISHED);
     engine.run_until_idle()?;
-    assert_eq!(engine.dead_letters().list().len(), 2);
+    assert_eq!(engine.dead_letters().list()?.len(), 2);
     assert!(matches!(
         c.operate(Operation::Replay, dead),
         Ok(Reply::Done)
@@ -499,7 +499,12 @@ fn test_operations_over_tcp_act_as_they_do_locally() -> R {
         c.operate(Operation::Discard, gone),
         Ok(Reply::Done)
     ));
-    let left: Vec<_> = engine.dead_letters().list().iter().map(|d| d.run).collect();
+    let left: Vec<_> = engine
+        .dead_letters()
+        .list()?
+        .iter()
+        .map(|d| d.run)
+        .collect();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(
         refused(c.operate(Operation::Discard, gone))?,
@@ -512,7 +517,7 @@ fn test_operations_over_tcp_act_as_they_do_locally() -> R {
     );
     // The replayed run fails again, as it would locally.
     engine.run_until_idle()?;
-    assert_eq!(engine.dead_letters().list()[0].run, dead);
+    assert_eq!(engine.dead_letters().list()?[0].run, dead);
     // Errors come back as the local engine's.
     let w = match c.operate(Operation::Cancel, live) {
         Ok(Reply::Error(w)) => w,
@@ -560,8 +565,8 @@ fn test_an_operation_resent_after_a_cut_counts_as_done_once() -> R {
         let reply = c.operate(op, run);
         assert!(matches!(reply, Ok(Reply::Done)), "{op:?}: {reply:?}");
         assert_eq!(c.connections(), 2, "{op:?}");
-        let status = engine.monitor().run(run).map(|d| d.status);
-        let letters = engine.dead_letters().list();
+        let status = engine.monitor().run(run)?.map(|d| d.status);
+        let letters = engine.dead_letters().list()?;
         match op {
             Operation::Cancel => assert_eq!(status, Some(crate::RunStatus::Cancelled)),
             Operation::Replay => {
@@ -1034,17 +1039,17 @@ fn test_a_connected_engine_does_what_a_local_one_does() -> R {
     // The monitor answers as the owner's.
     let run = sent.runs[0];
     assert_eq!(
-        format!("{:?}", engine.monitor().run(run)),
-        format!("{:?}", owner.monitor().run(run))
+        format!("{:?}", engine.monitor().run(run)?),
+        format!("{:?}", owner.monitor().run(run)?)
     );
     assert_eq!(
-        engine.monitor().snapshot().live_runs,
-        owner.monitor().snapshot().live_runs
+        engine.monitor().snapshot()?.live_runs,
+        owner.monitor().snapshot()?.live_runs
     );
     let all = crate::TaskFilter::new();
     assert_eq!(
-        engine.monitor().tasks(&all).len(),
-        owner.monitor().tasks(&all).len()
+        engine.monitor().tasks(&all)?.len(),
+        owner.monitor().tasks(&all)?.len()
     );
 
     // Cancels and dead letters.
@@ -1055,10 +1060,10 @@ fn test_a_connected_engine_does_what_a_local_one_does() -> R {
     ));
     let dead = engine.emit("job.bad", b"3")?.runs[0];
     owner.run_until_idle()?;
-    let list = engine.dead_letters().list();
+    let list = engine.dead_letters().list()?;
     assert_eq!(
         format!("{list:?}"),
-        format!("{:?}", owner.dead_letters().list())
+        format!("{:?}", owner.dead_letters().list()?)
     );
     engine.dead_letters().replay(dead)?;
     owner.run_until_idle()?;
@@ -1181,21 +1186,31 @@ fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
         engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("a"))),
         Err(crate::DefineError::Unavailable { .. })
     ));
-    let snap = engine.monitor().snapshot();
-    assert!(
-        snap.health
-            .iter()
-            .any(|h| h.component == "link" && h.health == crate::Health::Down),
-        "{:?}",
-        snap.health
-    );
-    assert!(
-        engine
-            .monitor()
-            .run(crate::RunId::from_bytes([1; 16]))
-            .is_none()
-    );
-    assert!(engine.dead_letters().list().is_empty());
+    // The monitor says there was no answer, rather than "nothing there".
+    let m = engine.monitor();
+    assert!(matches!(
+        m.snapshot(),
+        Err(crate::MonitorError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        m.run(crate::RunId::from_bytes([1; 16])),
+        Err(crate::MonitorError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        m.tasks(&crate::TaskFilter::new()),
+        Err(crate::MonitorError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        engine.dead_letters().list(),
+        Err(crate::MonitorError::Unavailable { .. })
+    ));
+    // After shutdown, every call says so.
+    let m = engine.monitor();
+    engine.shutdown(Duration::from_secs(1))?;
+    assert!(matches!(
+        m.snapshot(),
+        Err(crate::MonitorError::ShuttingDown)
+    ));
     Ok(())
 }
 
@@ -1215,9 +1230,36 @@ fn test_a_connected_engine_gets_the_owners_refusals_for_its_rights() -> R {
         engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("pack"))),
         Err(crate::DefineError::NotAllowed { .. })
     ));
-    let snap = engine.monitor().snapshot();
-    assert!(snap.health.iter().any(|h| h.component == "link"));
-    assert!(paths(&log).iter().all(|p| *p == "remote.rights.exceeded"));
+    // Reading the engine's state needs MONITOR: each refusal is a
+    // MonitorError, and a security signal at the engine naming the key.
+    let m = engine.monitor();
+    let not_allowed = |r: Result<(), crate::MonitorError>| {
+        matches!(r, Err(crate::MonitorError::NotAllowed { .. }))
+    };
+    assert!(not_allowed(m.snapshot().map(drop)));
+    assert!(not_allowed(m.run(run).map(drop)));
+    assert!(not_allowed(m.tasks(&crate::TaskFilter::new()).map(drop)));
+    assert!(not_allowed(engine.dead_letters().list().map(drop)));
+    // A refused watch reaches the sink as the link's health.
+    let (tx, rx) = mpsc::channel();
+    let _watch = m.watch(move |e: &MonitorEvent| {
+        let _ = tx.send(e.clone());
+    });
+    match rx.recv_timeout(Duration::from_secs(5))? {
+        MonitorEvent::Health {
+            component: "link",
+            health: crate::Health::Down,
+            detail,
+        } => assert!(detail.contains("may not"), "{detail}"),
+        other => return Err(format!("{other:?}").into()),
+    }
+    // Cancel, define, four queries and the watch: seven refusals, seven
+    // signals, each naming the key.
+    let signals = log.signals();
+    assert_eq!(signals.len(), 7, "{:?}", paths(&log));
+    for s in &signals {
+        assert_eq!((s.path, s.key_id), ("remote.rights.exceeded", Some(1)));
+    }
     Ok(())
 }
 
