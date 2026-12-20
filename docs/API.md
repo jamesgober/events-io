@@ -94,7 +94,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 - `Builder::history(n)` is new: run history is kept in memory, so it needs a bound by count as well as by age (`retention`). `Builder::step_timeout` is new too, as the shorthand for the engine policy's `timeout`, next to `heartbeat_timeout` and `stall_timeout`.
 - `Misbehaving` comes from evidence across workers only (a worker whose failures succeed elsewhere three times). The built-in steps (0.5.0) decode their input strictly, and an input that does not decode fails the step for good, but outputs and checkpoints are not judged as evidence of misbehaviour; checkpoint sequences are assigned by the engine, so they cannot go backwards. A misbehaving local thread is retired and replaced at once, with no quarantine period: quarantine belongs to remote workers (0.6.0).
 - `Dead` exists as a verdict but is not produced before remote workers (0.6.0); there is no `probe_timeout` until then.
-- The `Runner` seam moves to 0.6.0 (PLAN D-037): its `probe` and `retire` exist for remote workers, and the local runner is internal until then.
+- The `Runner` seam moves to 0.6.0 (PLAN D-037): its `probe` and `retire` exist for remote workers, and the local runner is internal until then. 0.6.0 moves it again, to the release that brings the task-io runner (PLAN D-074): remote workers did not need it, and its probe must become asynchronous first.
 
 ## What each version adds
 
@@ -969,7 +969,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 ## Tier 3: seams
 
 ```rust
-pub trait Runner: Send + Sync + 'static {                       // 0.6.0 (PLAN D-037)
+pub trait Runner: Send + Sync + 'static {                       // with task-io (PLAN D-074); probe to become asynchronous
     fn submit(&self, task: Task) -> Result<(), RunnerFull>;
     fn probe(&self, worker: WorkerId, token: Token) -> Probe;
     fn retire(&self, worker: WorkerId, verdict: Verdict);

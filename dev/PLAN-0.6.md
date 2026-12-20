@@ -201,7 +201,7 @@ One PR per item, merged when green, as in 0.5.0; 0.6.0 ships at the last.
 2. The `EIO/1` codec, `wire_decode` and `hello` fuzz targets.
 3. The handshake, sealed frames, rights, the door (net-io `Gate`, `Limits`, bouncer-io) and the security signals.
 4. `listen` and `connect`: remote emit, define, monitor and operate. The simulated network and the remote crash suite start here.
-5. Remote workers: `Serve`, task push, heartbeats, checkpoints, sub-tasks, `Complete` and `Ack`; the `Runner` seam made public (D-037); probes, cancel, quarantine and the `Dead` verdict.
+5. Remote workers: `Serve`, task push, heartbeats, checkpoints, sub-tasks, `Complete` and `Ack`; the `Runner` seam made public (D-037; moved to the task-io release by D-074); probes, cancel, quarantine and the `Dead` verdict.
 6. The `Supervisor` for worker processes.
 7. The standby engine, address lists and `NotOwner`.
 8. The process suites, `docs/SECURITY.md`, the docs, release notes and 0.6.0.
