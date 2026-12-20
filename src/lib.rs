@@ -62,8 +62,12 @@ pub use pipeline::{
     CatchUp, Condition, ConditionSubject, Effect, MAX_ATTEMPTS, MAX_CONDITION_VALUE, MAX_DELAY,
     MAX_REPLACEMENTS, MAX_STEPS, MAX_TRIGGERS, NAME_MAX, Pipeline, Policy, Retry, Step,
 };
+#[cfg(feature = "remote")]
+pub use remote::keys::{PeerKey, RemoteKey, Rights};
 #[cfg(feature = "seal")]
 pub use seal::SEAL_KEY_LEN;
+#[cfg(any(feature = "http", feature = "remote"))]
+pub use steps::security::{SECURITY_LOG_CAP, SecurityLog, SecuritySignal, SecuritySink};
 #[cfg(any(feature = "email", feature = "http"))]
 pub use steps::wire::WIRE_KEY_LEN;
 pub use steps::{
@@ -77,9 +81,7 @@ pub use steps::{
 pub use steps::{
     egress::{EgressPolicy, Refusal, StandardEgress},
     http_send::{DEFAULT_HTTP_TIMEOUT, HttpConfig, MAX_HTTP_TIMEOUT},
-    security::{
-        SECURITY_LOG_CAP, SIGNAL_EGRESS_REFUSED, SecurityLog, SecuritySignal, SecuritySink,
-    },
+    security::SIGNAL_EGRESS_REFUSED,
 };
 
 /// Entry points for the fuzz targets in `fuzz/`, built only under
@@ -145,8 +147,9 @@ pub mod fuzzing {
     }
 
     /// Decodes `data` as the frames read before authentication (a hello and
-    /// its reply): never panics, and whatever decodes encodes back to the
-    /// same bytes.
+    /// its reply): never panics, whatever decodes encodes back to the same
+    /// bytes, and a hello with any public key in it runs the listener's
+    /// half of the handshake without panicking.
     #[cfg(feature = "remote")]
     pub fn hello(data: &[u8]) -> Result<(), String> {
         crate::remote::wire::fuzz_hello(data)

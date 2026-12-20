@@ -199,11 +199,13 @@ jobs:
       # 5.8). The default build's whole tree is first party. The optional
       # steps add first-party crates (smtp-net, crypt-io, http-net, tls-net) that carry
       # third-party crates of their own (rustls, aws-lc), so with all
-      # features only the direct dependencies are checked.
+      # features only the direct dependencies are checked. Remote mode adds
+      # net-io and bouncer-io, whose own trees (better-bucket, clock-lib,
+      # rate-net) are first party too.
       - name: First-party dependencies only
         shell: bash
         run: |
-          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive|smtp-net|crypt-io|http-net|tls-net) v'
+          allowed='^(events-io|wal-db|mod-rand|error-forge|error-forge-derive|smtp-net|crypt-io|http-net|tls-net|net-io|bouncer-io|better-bucket|clock-lib|rate-net) v'
           for flags in "" "--all-features --depth 1" "--no-default-features"; do
             tree=$(cargo tree -e normal --prefix none $flags)
             other=$(printf '%s\n' "$tree" | awk -v re="$allowed" '$0 !~ re' | sort -u)

@@ -1754,6 +1754,22 @@ pub enum MonitorEvent {
         /// Why, in words.
         reason: String,
     },
+    /// A link was refused (remote mode, PLAN-0.6 section 4): at the door,
+    /// in the handshake, or for a frame. The same event goes to the
+    /// engine's security sink as a security signal.
+    LinkRefusal {
+        /// What was refused, as the security signal's path names it, such
+        /// as `"remote.handshake.failed"`.
+        path: &'static str,
+        /// The link's address, when it has one (a local link has none).
+        peer: Option<std::net::SocketAddr>,
+        /// The key id the link named, if it got that far.
+        key_id: Option<u32>,
+        /// The name of the engine's key with that id, when it holds one.
+        key_name: Option<String>,
+        /// Why, in words.
+        reason: String,
+    },
 }
 
 /// How a run stands.

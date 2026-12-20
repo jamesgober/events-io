@@ -14,9 +14,17 @@
 ### Added
 
 - Feature `remote` (0.6.0, being built). So far it holds the `EIO/1` wire format: capped length-prefixed frames, the hello read before authentication, and one message for each call between the engine and a remote emitter or worker. Every count and length is checked before anything is allocated, and two new fuzz targets, `wire_decode` and `hello`, cover it (D-067).
+- Remote mode's secure channel, keys and door (D-068):
+  - Links authenticate with crypt-io's X25519 and pre-shared-key handshake, which gives forward secrecy. Frames are sealed with AES-256-GCM-SIV under per-direction counter nonces, so a replayed, reordered or moved frame does not open.
+  - New public types: `PeerKey`, `RemoteKey` and `Rights`. Every message from a link is checked against its key's rights.
+  - The door is bouncer-io as net-io's gate. A failed handshake, a frame that does not open or a message beyond a key's rights counts as a strike against the source, and repeated strikes ban it.
+  - Every refusal is a `SecuritySignal` and a `MonitorEvent::LinkRefusal`.
+  - `remote` adds net-io and bouncer-io (and through them better-bucket, clock-lib and rate-net), all first party.
+  - Benchmark R-6 compares the frame cipher with ChaCha20-Poly1305: AES-256-GCM-SIV is 2.3 times faster at 256 bytes and 7% faster at 4 KiB, and 9% slower at 64 KiB.
 
 ### Changed
 
+- `SecuritySignal::run` is now `Option<RunId>`, `None` for a refused link, and the signal has two new fields, `key_id` and `key_name`. `SecuritySink`, `SecuritySignal` and `SecurityLog` are exported with feature `remote` as well as `http` (D-068).
 - Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).
 
 ## [0.5.0] - 2026-12-19
