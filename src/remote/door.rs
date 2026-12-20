@@ -96,6 +96,7 @@ pub(crate) mod signal {
     pub(crate) const SOURCE_BANNED: u32 = 10;
     /// 11 is `remote.define`, an audit signal, not a refusal.
     pub(crate) const HELLO_SLOW: u32 = 12;
+    pub(crate) const TASK_FORGED: u32 = 13;
 }
 
 /// The link a refusal is about: its address, and the key it named once it
@@ -233,6 +234,16 @@ impl LinkRefusal {
         };
         r.severity = 70;
         (r, Offence::Rights)
+    }
+
+    /// A message about a task whose lease secret is not the task's (T-5):
+    /// the sender was not given that task.
+    pub(crate) fn task_forged(who: Who<'_>, run: crate::RunId, step: u16) -> Self {
+        let mut r = Self::about(who, signal::TASK_FORGED, "remote.task.forged", "abuse");
+        r.severity = 70;
+        r.reason =
+            format!("a message about run {run} step {step} with a secret that is not its task's");
+        r
     }
 
     /// A link that did not finish its hello in time (a slow or silent

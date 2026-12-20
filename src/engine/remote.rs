@@ -3,11 +3,31 @@
 //! checked against this engine's seams, and is recorded with the key that
 //! made it.
 
-use super::{Accept, Emitted, Inner, PipelineVersion, check_emit, lock};
+use std::{
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
+
+use super::{
+    Accept, Emitted, Inner, PipelineVersion, Ticket, check_emit,
+    ctx::{self, FollowUp, Task, panic_message},
+    lock,
+    monitor::WorkerSlot,
+    serving::{Found, Limits, Placed, ServerId, TaskSink},
+};
 use crate::{
-    error::{DefineError, EmitError},
-    ledger::entry::Header,
+    RunId, StepError,
+    core::StepState,
+    error::{CtxError, DefineError, EmitError},
+    id::Token,
+    ledger::entry::{Header, Verdict},
     pipeline::Spec,
+    remote::{
+        host::OwnedAsk,
+        wire::{FailKind, Msg, Status, TaskRef},
+    },
 };
 
 impl Inner {
@@ -122,5 +142,404 @@ impl Inner {
         reg.versions()
             .find(|v| &*v.spec.name == name && v.version == version)
             .and_then(|v| v.by.clone())
+    }
+}
+
+// ---------------------------------------------------------- remote workers
+
+/// Whether a request settles its step, so a resend may be answered
+/// `Already`.
+fn settles(ask: &OwnedAsk) -> bool {
+    matches!(
+        ask,
+        OwnedAsk::Complete { .. }
+            | OwnedAsk::Compensated { .. }
+            | OwnedAsk::Fail { .. }
+            | OwnedAsk::Skip
+    )
+}
+
+/// A failure as its worker reported it.
+fn step_error(kind: FailKind, reason: &str) -> StepError {
+    match kind {
+        FailKind::Retry => StepError::retry(reason),
+        FailKind::RetryAfter(ms) => StepError::retry_after(Duration::from_millis(ms), reason),
+        FailKind::Permanent => StepError::permanent(reason),
+        FailKind::Unknown => StepError::unknown(reason),
+    }
+}
+
+/// The engine's answer to a worker's request about a task.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TaskAnswer {
+    Held {
+        holds: bool,
+        live: bool,
+    },
+    Ack {
+        status: Status,
+        seq: Option<u64>,
+        value: Option<Arc<[u8]>>,
+    },
+    /// The ledger failed: nothing was recorded.
+    Failed(String),
+}
+
+fn ack(status: Status) -> TaskAnswer {
+    TaskAnswer::Ack {
+        status,
+        seq: None,
+        value: None,
+    }
+}
+
+/// The answer to a request about a task the asker does not hold.
+fn refused(ask: &OwnedAsk) -> TaskAnswer {
+    match ask {
+        OwnedAsk::Hold => TaskAnswer::Held {
+            holds: false,
+            live: false,
+        },
+        _ => ack(Status::Refused),
+    }
+}
+
+fn ctx_answer(e: &CtxError) -> TaskAnswer {
+    match e {
+        CtxError::Fenced => ack(Status::Refused),
+        other => TaskAnswer::Failed(other.to_string()),
+    }
+}
+
+/// A fresh lease secret from the operating system's random source (T-5).
+fn lease_secret() -> Option<u64> {
+    let mut b = [0u8; 8];
+    mod_rand::tier3::fill_bytes(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+/// A step's heartbeat window and timeout, in milliseconds.
+fn limits(task: &Task) -> Limits {
+    task.spec
+        .steps
+        .get(usize::from(task.step))
+        .map_or((u64::MAX, u64::MAX), |s| {
+            (s.watch.heartbeat_ms, s.watch.timeout_ms)
+        })
+}
+
+/// A worker slot that holds `task`, for the core's checks of a request
+/// that arrived on a link (the lease was checked against the table).
+fn standin(task: &Task, now: u64) -> WorkerSlot {
+    let slot = WorkerSlot::new(0);
+    slot.take_bare(task.token.get(), now, 0);
+    slot
+}
+
+impl Inner {
+    /// Sends a task whose handler is served on a link. Its condition is
+    /// checked here first: conditions are this engine's (D-071), so the
+    /// worker never sees a step that is skipped.
+    pub(crate) fn send_remote(&self, handler: &Arc<str>, task: Task) {
+        if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
+            let check = ctx::Check::new(&task);
+            match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self.skip(&task);
+                    return;
+                }
+                Err(p) => {
+                    let reason = format!("the step's condition panicked: {}", panic_message(&*p));
+                    let slot = standin(&task, self.mono());
+                    let _ = self.fail(&task, &slot, &StepError::retry(reason));
+                    return;
+                }
+            }
+        }
+        // Without a secret nothing is sent: the step stays started with
+        // nobody holding it, and the health check fences it.
+        let Some(secret) = lease_secret() else {
+            return;
+        };
+        let l = limits(&task);
+        if let Some(p) = self
+            .serving
+            .place(handler, Arc::new(task), secret, l, self.mono())
+        {
+            self.push_task(&p);
+        }
+    }
+
+    /// Encodes a placed task and queues it on its connection. A task that
+    /// cannot be encoded fails for good; one whose connection is gone keeps
+    /// its lease until it lapses.
+    fn push_task(&self, p: &Placed) {
+        let t = &p.task;
+        let spec = if p.with_spec {
+            self.registry
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .encoded(&t.spec.name, t.version)
+        } else {
+            None
+        };
+        let msg = Msg::Task {
+            task: TaskRef {
+                run: t.run,
+                step: t.step,
+                token: t.token,
+                secret: p.secret,
+            },
+            attempt: t.attempt,
+            key_step: t.spec.steps[usize::from(t.step)].undoes.unwrap_or(t.step),
+            pipeline: &t.spec.name,
+            version: t.version,
+            spec: spec.as_deref(),
+            event: t.event.id,
+            topic: &t.event.topic,
+            headers: t.event.headers.iter().map(|(n, v)| (&**n, &**v)).collect(),
+            payload: &t.event.payload,
+            outputs: t.outputs.iter().map(|(i, o)| (*i, &**o)).collect(),
+            resume: t.resume.as_ref().map(|(s, b)| (*s, &**b)),
+            subtasks: t.subtasks.iter().map(|(n, o)| (&**n, &**o)).collect(),
+            lease_ms: u32::try_from(p.silence_ms).unwrap_or(u32::MAX),
+        };
+        let mut frame = Vec::new();
+        match msg.encode(&mut frame) {
+            Ok(()) => {
+                let _ = p.sink.push(frame);
+                // The monitor watches the lease from now on.
+                self.mon.wake.poke();
+            }
+            Err(e) => {
+                self.serving.release(t.token.get());
+                let slot = standin(t, self.mono());
+                let _ = self.fail(
+                    t,
+                    &slot,
+                    &StepError::permanent(format!(
+                        "the task cannot be sent on a link: {}",
+                        e.reason
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Gives waiting tasks to connections with room.
+    fn pump_remote(&self) {
+        for p in self.serving.pump(self.mono(), lease_secret, limits) {
+            self.push_task(&p);
+        }
+    }
+
+    /// A connection serves `handlers`, up to `capacity` tasks at once: the
+    /// steps parked for them are dispatched to it.
+    pub(crate) fn serve_open(
+        &self,
+        key_id: u32,
+        capacity: u32,
+        handlers: &[&str],
+        sink: Arc<dyn TaskSink>,
+    ) -> ServerId {
+        let id = self.serving.open(key_id, capacity, handlers, sink);
+        let parked: Vec<(RunId, u16)> = {
+            let mut h = lock(&self.handlers);
+            let mut out = Vec::new();
+            for n in handlers {
+                if !h.map.contains_key(*n) {
+                    out.extend(h.parked.remove(*n).unwrap_or_default());
+                }
+            }
+            out
+        };
+        for (run, step) in parked {
+            self.dispatch(run, &[step]);
+        }
+        self.pump_remote();
+        id
+    }
+
+    /// A serving connection closed. Its tasks keep their leases until they
+    /// lapse or move to the worker's next connection.
+    pub(crate) fn serve_close(&self, id: ServerId) {
+        let _ = self.serving.close(id);
+    }
+
+    /// A heartbeat from a worker: renews its task's lease. Returns the
+    /// connection's key id when the secret is not the task's.
+    pub(crate) fn link_heartbeat(&self, from: ServerId, r: &TaskRef) -> Option<u32> {
+        match self
+            .serving
+            .renew(r.token.get(), r.secret, from, self.mono())
+        {
+            Found::Forged { key_id } => Some(key_id),
+            _ => None,
+        }
+    }
+
+    /// Answers a worker's request about a task: checked against its lease
+    /// (token and secret, T-5), then done as for a local worker. A result
+    /// is answered `Recorded` once its record is durable, `Already` when
+    /// this attempt's result was recorded before (a resend after a lost
+    /// answer), and `Refused` otherwise. Returns the connection's key id as
+    /// well when the secret is not the task's.
+    pub(crate) fn link_task(
+        &self,
+        from: ServerId,
+        r: &TaskRef,
+        ask: &OwnedAsk,
+    ) -> (TaskAnswer, Option<u32>) {
+        let token = r.token.get();
+        let now = self.mono();
+        let task = match self.serving.find(token, r.secret, from) {
+            Found::Held(t) if t.run == r.run && t.step == r.step => t,
+            Found::Held(_) => return (refused(ask), None),
+            Found::Forged { key_id } => return (refused(ask), Some(key_id)),
+            Found::Settled if settles(ask) => return (ack(Status::Already), None),
+            Found::Settled => return (refused(ask), None),
+            Found::Unknown => {
+                let answer = if settles(ask) && self.done_by(r.run, r.step, r.token) {
+                    ack(Status::Already)
+                } else {
+                    refused(ask)
+                };
+                return (answer, None);
+            }
+        };
+        if matches!(
+            ask,
+            OwnedAsk::Checkpoint(_) | OwnedAsk::SubtaskRecorded(_) | OwnedAsk::SubtaskDone(..)
+        ) {
+            let _ = self.serving.renew(token, r.secret, from, now);
+        }
+        let slot = standin(&task, now);
+        let answer = match ask {
+            OwnedAsk::Hold => {
+                let (holds, live) = self.current(&task);
+                TaskAnswer::Held { holds, live }
+            }
+            OwnedAsk::EffectStarted => ack(if self.mark_effect(&task) {
+                Status::Recorded
+            } else {
+                Status::Refused
+            }),
+            OwnedAsk::Checkpoint(state) => match Inner::checkpoint(self, &task, &slot, state) {
+                Ok(seq) => TaskAnswer::Ack {
+                    status: Status::Recorded,
+                    seq: Some(seq),
+                    value: None,
+                },
+                Err(e) => ctx_answer(&e),
+            },
+            OwnedAsk::SubtaskRecorded(name) => match Inner::subtask_recorded(self, &task, name) {
+                Ok(value) => TaskAnswer::Ack {
+                    status: Status::Recorded,
+                    seq: None,
+                    value,
+                },
+                Err(e) => ctx_answer(&e),
+            },
+            OwnedAsk::SubtaskDone(name, output) => {
+                match Inner::subtask_done(self, &task, name, output.clone()) {
+                    Ok(v) => TaskAnswer::Ack {
+                        status: Status::Recorded,
+                        seq: None,
+                        value: Some(v),
+                    },
+                    Err(e) => ctx_answer(&e),
+                }
+            }
+            OwnedAsk::Complete {
+                output,
+                emits,
+                micros,
+            } => {
+                let emits: Vec<FollowUp> = emits
+                    .iter()
+                    .map(|(topic, payload)| FollowUp {
+                        topic: topic.clone(),
+                        payload: payload.clone(),
+                    })
+                    .collect();
+                let t = self.complete(&task, &slot, output.as_deref(), &emits, *micros);
+                self.settled(&task, t)
+            }
+            OwnedAsk::Compensated { micros } => {
+                let t = self.compensated(&task, &slot, *micros);
+                self.settled(&task, t)
+            }
+            OwnedAsk::Fail { kind, reason } => {
+                let t = self.fail(&task, &slot, &step_error(*kind, reason));
+                self.settled(&task, t)
+            }
+            OwnedAsk::Skip => {
+                let t = self.skip(&task);
+                self.settled(&task, t)
+            }
+        };
+        (answer, None)
+    }
+
+    /// The answer to a result: `Recorded` once durable, or, when it was not
+    /// recorded, `Already` if this attempt's result was recorded before and
+    /// `Refused` if not.
+    fn settled(&self, task: &Task, ticket: Option<Ticket>) -> TaskAnswer {
+        let token = task.token.get();
+        let answer = match ticket {
+            Some(t) => {
+                self.serving.settle(token, self.mono());
+                match self.ledger.wait(t) {
+                    Ok(()) => ack(Status::Recorded),
+                    Err(e) => TaskAnswer::Failed(e.to_string()),
+                }
+            }
+            None => {
+                self.serving.release(token);
+                if self.done_by(task.run, task.step, task.token) {
+                    ack(Status::Already)
+                } else {
+                    ack(Status::Refused)
+                }
+            }
+        };
+        self.pump_remote();
+        answer
+    }
+
+    /// Whether the step was completed by the attempt holding `token`. A run
+    /// past the history's retention is not found, and the answer is no.
+    fn done_by(&self, run: RunId, step: u16, token: Token) -> bool {
+        let sh = self.shard(&run);
+        sh.find(&run)
+            .and_then(|r| r.steps.get(usize::from(step)))
+            .is_some_and(|s| s.state == StepState::Done { by: token })
+    }
+
+    /// The health check's view of the tasks out on links: those held, those
+    /// waiting for room. Fences the tasks past their step's timeout.
+    pub(crate) fn remote_health(self: &Arc<Self>, now: u64) -> (HashSet<u64>, HashSet<u64>) {
+        let (held, waiting, late) = self.serving.health(now);
+        for task in late {
+            let lease = self.lease_of(&task);
+            let _ = self.fence(&lease, Verdict::TimedOut, None);
+            self.serving.release(task.token.get());
+        }
+        (held, waiting)
+    }
+
+    /// A task fenced by the health check: if it was out on a link, its lease
+    /// ends and its connection's room goes to a waiting task.
+    pub(crate) fn remote_fenced(&self, token: u64) {
+        if self.serving.release(token) {
+            self.pump_remote();
+        }
+    }
+
+    /// The engine is stopping: waiting tasks stay recorded as started and
+    /// resume at the next open.
+    pub(crate) fn remote_stop(&self) {
+        self.serving.drain();
     }
 }

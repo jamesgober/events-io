@@ -523,7 +523,8 @@ impl Inner {
     /// seen once at most), and refreshes the parts' health. Returns whether
     /// any step is running or queued.
     fn health_check(self: &Arc<Self>, now: u64, suspects: &mut HashSet<u64>) -> bool {
-        let held: HashSet<u64> = lock(&self.mon.workers)
+        #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
+        let mut held: HashSet<u64> = lock(&self.mon.workers)
             .iter()
             .map(|w| w.token())
             .filter(|t| *t != IDLE)
@@ -532,6 +533,14 @@ impl Inner {
         self.queue.for_each(|t| {
             queued.insert(t.token.get());
         });
+        // Tasks out on links are held while their leases are live, and
+        // queued while they wait for a connection with room (D-072).
+        #[cfg(feature = "remote")]
+        {
+            let (on_links, waiting) = self.remote_health(now);
+            held.extend(on_links);
+            queued.extend(waiting);
+        }
         let mut running = !queued.is_empty() || !held.is_empty();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut lost: Vec<Lease> = Vec::new();
@@ -571,6 +580,8 @@ impl Inner {
         *suspects = seen;
         for l in &lost {
             let _ = self.fence(l, Verdict::Lost, None);
+            #[cfg(feature = "remote")]
+            self.remote_fenced(l.token);
         }
         self.refresh_health(now);
         running
@@ -913,7 +924,7 @@ impl Inner {
             else {
                 return Ok(output.into());
             };
-            if st.state == StepState::Done {
+            if matches!(st.state, StepState::Done { .. }) {
                 return Ok(output.into());
             }
             if let Some(o) = st.subtask(name) {
@@ -1450,7 +1461,7 @@ impl Monitor {
                     StepState::Ready => StepStatus::Ready,
                     StepState::Running { .. } => StepStatus::Running,
                     StepState::Retry { at_ms } => StepStatus::Retrying { at_ms },
-                    StepState::Done => StepStatus::Done,
+                    StepState::Done { .. } => StepStatus::Done,
                     StepState::Skipped => StepStatus::Skipped,
                     StepState::Failed => StepStatus::Failed,
                 },
@@ -1474,7 +1485,7 @@ impl Monitor {
                 verdicts: s.fences.clone(),
                 checkpoint: s.checkpoint.as_ref().map(|(seq, _)| *seq),
                 subtasks: s.subtasks.iter().map(|(n, _)| n.to_string()).collect(),
-                done_ms: (s.state == StepState::Done).then_some(s.done_at_ms),
+                done_ms: matches!(s.state, StepState::Done { .. }).then_some(s.done_at_ms),
             })
             .collect();
         Some(RunDetail {

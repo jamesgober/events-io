@@ -26,6 +26,8 @@ use std::sync::{
 
 use crypt_io::Zeroizing;
 
+use crate::engine::serving::TaskSink;
+
 use super::{
     channel::{self, Channel, ChannelError},
     door::{LinkRefusal, Offence, Who},
@@ -56,6 +58,11 @@ pub(crate) struct Replies {
     /// A watch's events, bounded: the engine's watch thread never waits on
     /// a slow link (D-070).
     events: Mutex<Events>,
+    /// Tasks for a serving connection, bounded by the capacity it declared
+    /// (D-072).
+    tasks: Mutex<VecDeque<Vec<u8>>>,
+    /// The connection ended: tasks are no longer taken.
+    closed: AtomicBool,
     woken: AtomicBool,
     wake: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -79,6 +86,8 @@ impl Replies {
         Self {
             queue: Mutex::new(VecDeque::new()),
             events: Mutex::new(Events::default()),
+            tasks: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
             woken: AtomicBool::new(false),
             wake,
         }
@@ -116,6 +125,37 @@ impl Replies {
         }
     }
 
+    /// Queues an encoded task and wakes as [`Replies::push`] does; `false`
+    /// when the connection has ended.
+    pub(crate) fn task(&self, task: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(task);
+        if !self.woken.swap(true, Ordering::AcqRel) && !(self.wake)() {
+            self.woken.store(false, Ordering::Release);
+        }
+        true
+    }
+
+    /// The connection ended: tasks pushed from now on are refused.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Takes every queued task into `out`. Call after [`Replies::take`].
+    pub(crate) fn take_tasks(&self, out: &mut Vec<Vec<u8>>) {
+        out.extend(
+            self.tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..),
+        );
+    }
+
     /// Takes every queued reply into `out`.
     pub(crate) fn take(&self, out: &mut Vec<Vec<u8>>) {
         // Cleared before taking: a reply pushed after this wakes again.
@@ -139,6 +179,15 @@ impl Replies {
         out.extend(ev.queue.drain(..));
         ev.bytes = 0;
         std::mem::take(&mut ev.dropped)
+    }
+}
+
+/// Where the engine queues a serving connection's tasks.
+struct LinkTasks(Arc<Replies>);
+
+impl TaskSink for LinkTasks {
+    fn push(&self, frame: Vec<u8>) -> bool {
+        self.0.task(frame)
     }
 }
 
@@ -185,6 +234,15 @@ pub(crate) struct Line {
     /// The watch on this connection (at most one): its request and the
     /// guard that stops it when dropped.
     watch: Option<(u64, Box<dyn Send>)>,
+    /// The connection's serving id and the guard that ends its serving when
+    /// dropped, once it sent `Serve`.
+    serving: Option<(u64, Box<dyn Send>)>,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.replies.close();
+    }
 }
 
 impl Line {
@@ -208,6 +266,7 @@ impl Line {
             opened: Zeroizing::new(Vec::new()),
             taken: Vec::new(),
             watch: None,
+            serving: None,
         }
     }
 
@@ -392,8 +451,20 @@ impl Line {
             }
             Msg::Watch { req } => self.watch(req),
             Msg::Unwatch { req } => self.unwatch(req),
+            Msg::Serve { capacity, handlers } => {
+                self.serve(&key, capacity, &handlers);
+                None
+            }
+            Msg::Heartbeat { task, .. } => {
+                let from = self.serving.as_ref().map_or(0, |(id, _)| *id);
+                self.host.heartbeat(from, &task, &key, self.peer);
+                None
+            }
             other => match Job::of(&other) {
-                Some(job) => {
+                Some(mut job) => {
+                    if let Job::Task { from, .. } = &mut job {
+                        *from = self.serving.as_ref().map_or(0, |(id, _)| *id);
+                    }
                     if self.in_flight >= MAX_REQUESTS {
                         let mut reply = Vec::new();
                         error_reply(
@@ -417,10 +488,10 @@ impl Line {
                     }));
                     None
                 }
-                // Remote workers come in item 5.
+                // Probes come with the rest of item 5.
                 None => {
                     let bye = Msg::Bye {
-                        reason: "this engine does not run remote workers",
+                        reason: "this engine does not take that message yet",
                     };
                     let _ = self.send(&bye);
                     self.state = State::Done;
@@ -428,6 +499,15 @@ impl Line {
                 }
             },
         }
+    }
+
+    /// Starts (or restates) what the connection serves. A second `Serve`
+    /// replaces the first.
+    fn serve(&mut self, key: &PeerKey, capacity: u32, handlers: &[&str]) {
+        // The old serving ends first, so its handlers are not counted twice.
+        self.serving = None;
+        let sink: Arc<dyn TaskSink> = Arc::new(LinkTasks(Arc::clone(&self.replies)));
+        self.serving = self.host.serve(key, capacity, handlers, sink);
     }
 
     /// Starts the connection's watch: answered `Done`, then its events.
@@ -519,6 +599,12 @@ impl Line {
                 next = self.send_encoded(&reply);
             }
         }
+        self.replies.take_tasks(&mut taken);
+        for task in taken.drain(..) {
+            if next.is_none() {
+                next = self.send_encoded(&task);
+            }
+        }
         let dropped = self.replies.take_events(&mut taken);
         for event in taken.drain(..) {
             if next.is_none() {
@@ -550,6 +636,7 @@ mod tests {
         remote::{
             channel::{Channel, Dialing},
             keys::Rights,
+            wire::TaskRef,
         },
     };
 
@@ -565,6 +652,9 @@ mod tests {
         keys: HashMap<u32, Arc<PeerKey>>,
         seen: Mutex<Vec<LinkRefusal>>,
         sink: Arc<Mutex<Option<Sink>>>,
+        /// The serving connection's task sink, and the heartbeats it sent.
+        tasks: Mutex<Option<Arc<dyn TaskSink>>>,
+        beats: Mutex<Vec<(u64, u64)>>,
     }
 
     impl TestHost {
@@ -625,6 +715,25 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
             Box::new(Unsink(Arc::clone(&self.sink)))
         }
+        fn serve(
+            &self,
+            _key: &PeerKey,
+            _capacity: u32,
+            _handlers: &[&str],
+            sink: Arc<dyn TaskSink>,
+        ) -> Option<(u64, Box<dyn Send>)> {
+            *self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+            Some((7, Box::new(())))
+        }
+        fn heartbeat(&self, from: u64, task: &TaskRef, _key: &PeerKey, _peer: Option<SocketAddr>) {
+            self.beats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((from, task.token.get()));
+        }
     }
 
     /// Runs jobs at once, or holds them.
@@ -652,6 +761,8 @@ mod tests {
             keys: HashMap::from([(1, key)]),
             seen: Mutex::new(Vec::new()),
             sink: Arc::new(Mutex::new(None)),
+            tasks: Mutex::new(None),
+            beats: Mutex::new(Vec::new()),
         });
         let replies = Arc::new(Replies::new(Box::new(|| true)));
         let jobs = Arc::new(Jobs {

@@ -20,6 +20,10 @@ mod quota;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(feature = "remote")]
+pub(crate) use remote::TaskAnswer;
+#[cfg(feature = "remote")]
+pub(crate) mod serving;
+#[cfg(feature = "remote")]
 mod watches;
 
 use std::{
@@ -1272,6 +1276,12 @@ pub(crate) struct Inner {
     registry: RwLock<Registry>,
     dedupe: Mutex<Dedupe>,
     handlers: Mutex<Handlers>,
+    /// The connections serving handlers, and the tasks out on them (D-072).
+    #[cfg(feature = "remote")]
+    serving: serving::Serving,
+    /// The handler of a task served on a link: never called here.
+    #[cfg(feature = "remote")]
+    served: HandlerFn,
     queue: Queue<Task>,
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
@@ -2350,6 +2360,10 @@ impl Inner {
             registry: RwLock::new(registry),
             dedupe: Mutex::new(dedupe),
             handlers: Mutex::new(builtins),
+            #[cfg(feature = "remote")]
+            serving: serving::Serving::default(),
+            #[cfg(feature = "remote")]
+            served: Arc::new(|_| Err(StepError::permanent("this step is served on a link"))),
             queue: Queue::new(),
             acts: Queue::new(),
             timers: Timers::new(),
@@ -3119,6 +3133,9 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
+        // Tasks whose handler is served on a link, with that handler.
+        #[cfg(feature = "remote")]
+        let mut on_links: Vec<(Arc<str>, Task)> = Vec::new();
         let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
         {
             let mut sh = self.shard(&run);
@@ -3229,14 +3246,23 @@ impl Inner {
                     continue;
                 }
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
-                let (handler, check) = {
+                let (handler, check, on_link) = {
                     let mut h = lock(&self.handlers);
-                    let Some(f) = h.map.get(&handler_name).map(Arc::clone) else {
-                        h.parked
-                            .entry(handler_name)
-                            .or_default()
-                            .insert((run, step));
-                        continue;
+                    // A handler registered here runs here; one served on a
+                    // link runs there (D-072).
+                    let (f, on_link) = match h.map.get(&handler_name) {
+                        Some(f) => (Arc::clone(f), false),
+                        #[cfg(feature = "remote")]
+                        None if self.serving.serves(&handler_name) => {
+                            (Arc::clone(&self.served), true)
+                        }
+                        None => {
+                            h.parked
+                                .entry(handler_name)
+                                .or_default()
+                                .insert((run, step));
+                            continue;
+                        }
                     };
                     // A step whose predicate is not registered yet waits for
                     // it, as for its handler.
@@ -3253,7 +3279,7 @@ impl Inner {
                         },
                         _ => None,
                     };
-                    (f, check)
+                    (f, check, on_link)
                 };
                 let Ok(token) = self.ledger.next_token() else {
                     return;
@@ -3293,11 +3319,12 @@ impl Inner {
                 // A compensation carries the key of the step it undoes.
                 let key =
                     IdempotencyKey::new(run, spec.steps[usize::from(step)].undoes.unwrap_or(step));
-                tasks.push(Task {
+                let task = Task {
                     run,
                     step,
                     token,
                     attempt,
+                    version: r.version,
                     event: Arc::clone(&r.event),
                     spec,
                     input,
@@ -3307,12 +3334,25 @@ impl Inner {
                     check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
-                });
+                };
+                #[cfg(feature = "remote")]
+                if on_link {
+                    on_links.push((handler_name, task));
+                    continue;
+                }
+                #[cfg(not(feature = "remote"))]
+                let _ = on_link;
+                tasks.push(task);
             }
         }
         // To the runner, through the link (D-066).
         for t in tasks {
             self.queue.deliver(t);
+        }
+        // To the connections that serve them (D-072).
+        #[cfg(feature = "remote")]
+        for (handler, t) in on_links {
+            self.send_remote(&handler, t);
         }
         // Armed once the deadline is durable, as a retry is.
         for (ticket, at, step) in timers {
@@ -3375,11 +3415,11 @@ impl Inner {
         output: Option<&[u8]>,
         emits: &[FollowUp],
         micros: u64,
-    ) {
+    ) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.run(&task.run) else { return };
+            let r = sh.run(&task.run)?;
             let current = r
                 .steps
                 .get(usize::from(task.step))
@@ -3387,14 +3427,14 @@ impl Inner {
             if !current {
                 // Fenced: the step was given to another attempt, or the run
                 // is gone. This result is not recorded.
-                return;
+                return None;
             }
             let failed_on = sh
                 .run_mut(&task.run)
                 .and_then(|r| r.step_mut(task.step))
                 .map(|s| std::mem::take(&mut s.failed_on))
                 .unwrap_or_default();
-            let Some(r) = sh.run(&task.run) else { return };
+            let r = sh.run(&task.run)?;
             let live = sh.live.contains_key(&task.run);
             let finished = live
                 && r.ending.is_none()
@@ -3428,7 +3468,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3465,25 +3505,22 @@ impl Inner {
             retry: None,
             compact: finished,
         });
+        Some(ticket)
     }
 
     /// Records a compensation's completion, if the task still holds its
     /// step, with the run's end when nothing else is left to it. The next
     /// compensation, if any, is dispatched once this is durable.
-    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) {
+    fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.live.get(&task.run) else {
-                return;
-            };
+            let r = sh.live.get(&task.run)?;
             let holds = r
                 .steps
                 .get(usize::from(task.step))
                 .is_some_and(|s| s.state == StepState::Running { token: task.token });
-            let Some(ending) = r.ending.clone().filter(|_| holds) else {
-                return;
-            };
+            let ending = r.ending.clone().filter(|_| holds)?;
             // Compensations run one at a time, with no step of the pipeline
             // running: this one is the last thing the run waits for if it
             // is the last compensation and no follow-up is pending.
@@ -3508,7 +3545,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3544,23 +3581,22 @@ impl Inner {
             retry: None,
             compact: finished.is_some(),
         });
+        Some(ticket)
     }
 
     /// Records that a step's condition was false, if the task still holds
     /// its step. A skipped step satisfies the steps after it.
-    fn skip(&self, task: &Task) {
+    fn skip(&self, task: &Task) -> Option<Ticket> {
         let now = now_ms();
         let (ticket, ready, finished) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.live.get(&task.run) else {
-                return;
-            };
+            let r = sh.live.get(&task.run)?;
             let holds = r
                 .steps
                 .get(usize::from(task.step))
                 .is_some_and(|s| s.state == StepState::Running { token: task.token });
             if !holds {
-                return;
+                return None;
             }
             let finished = r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
             let mut entries = vec![Entry::StepSkipped {
@@ -3576,7 +3612,7 @@ impl Inner {
                 });
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3609,12 +3645,13 @@ impl Inner {
             retry: None,
             compact: finished,
         });
+        Some(ticket)
     }
 
     /// Records a failure: a retry at a later time, or, for good, the run's
     /// compensation (when a completed step has one), its dead letter, or,
     /// in a run already ending, nothing more.
-    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) {
+    fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) -> Option<Ticket> {
         /// What a failure for good does to its run.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Then {
@@ -3625,12 +3662,10 @@ impl Inner {
         let now = now_ms();
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
-            let Some(r) = sh.run(&task.run) else { return };
-            let Some(st) = r.steps.get(usize::from(task.step)) else {
-                return;
-            };
+            let r = sh.run(&task.run)?;
+            let st = r.steps.get(usize::from(task.step))?;
             if st.state != (StepState::Running { token: task.token }) {
-                return;
+                return None;
             }
             let live = sh.live.contains_key(&task.run);
             let compensation = r.is_compensation(task.step);
@@ -3713,7 +3748,7 @@ impl Inner {
                 }),
             }
             let Ok(ticket) = self.ledger.submit(&entries) else {
-                return;
+                return None;
             };
             for e in &entries {
                 let d = sh.apply(e);
@@ -3768,6 +3803,7 @@ impl Inner {
             retry: retry_at.map(|at| (at, task.step)),
             compact: matches!(then, Then::Dead(_)),
         });
+        Some(ticket)
     }
 
     /// Acts on a recorded completion or failure once it is durable. With
@@ -4394,6 +4430,8 @@ impl Inner {
         // started and resume at the next open. The monitor stops first: a
         // task fenced now could not be dispatched again anyway.
         self.queue.stop();
+        #[cfg(feature = "remote")]
+        self.remote_stop();
         self.timers.stop();
         self.stop_monitor();
         let until = std::time::Instant::now() + deadline;
