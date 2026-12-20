@@ -1244,7 +1244,9 @@ pub(crate) fn open_entry(
 }
 
 /// The fuzz target's body: decoding never panics, and whatever decodes
-/// encodes back to the same bytes (the format has one form per value).
+/// encodes back to the same bytes (the format has one form per value). A
+/// format 1 record is written again in the current format: the same
+/// entries, byte for byte, after the format byte.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     let Ok(entries) = decode_all(data) else {
@@ -1252,7 +1254,11 @@ pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     };
     let again = encode_record(&entries)
         .map_err(|e| format!("decoded entries do not encode: {}", e.reason))?;
-    if again != data {
+    let same = match data.split_first() {
+        Some((&FORMAT_1, rest)) => again.get(1..) == Some(rest),
+        _ => again == data,
+    };
+    if !same {
         return Err("decode then encode changed the bytes".into());
     }
     Ok(())
@@ -1837,6 +1843,8 @@ pub(crate) mod tests {
         let mut old = vec![FORMAT_1];
         encode(&defined, &mut old, Sealing::Off).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(decode_all(&old), Ok(vec![defined.clone()]));
+        // The fuzz check takes it, written again in the current format.
+        assert_eq!(fuzz_check(&old), Ok(()));
         let mut current = vec![FORMAT];
         for e in [&defined, &by] {
             encode(e, &mut current, Sealing::Off).unwrap_or_else(|e| panic!("{}", e.reason));

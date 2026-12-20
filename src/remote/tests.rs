@@ -481,10 +481,12 @@ fn test_slowloris_is_cut_at_the_hello_deadline_and_reported() -> R {
     let mut l = listening(&engine, &cfg, &log)?;
     // Two bytes of a hello's header, then nothing.
     let mut slow = std::net::TcpStream::connect(l.addrs()[0])?;
+    // Set before the engine closes it: macOS refuses socket options on a
+    // socket its peer has closed.
+    slow.set_read_timeout(Some(Duration::from_secs(5)))?;
     slow.write_all(&[0, 0])?;
     let s = signal(&log, "remote.hello.slow").ok_or("no slow-hello signal")?;
     assert_eq!(s.addr, Some(std::net::IpAddr::from([127, 0, 0, 1])));
-    slow.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buf = [0u8; 8];
     // Closed by the engine: the end of the stream or a reset.
     assert!(matches!(slow.read(&mut buf), Ok(0) | Err(_)));
