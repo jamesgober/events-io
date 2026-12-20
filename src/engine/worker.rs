@@ -91,6 +91,15 @@ struct Running {
     beat_sent: u64,
 }
 
+/// A probe's answer: every task whose handler is still inside it, fenced
+/// here or not. This worker fences a task itself once its lease lapses
+/// unrenewed, on the same clock the engine probes on, so a stuck handler's
+/// slot may already be fenced when the probe comes; the handler is still
+/// stuck in the task, which is what `Frozen` means.
+fn probed(held: &Held<Running>) -> Vec<crate::Token> {
+    held.running.values().map(|r| r.task.token).collect()
+}
+
 /// The most cancelled tokens kept for tasks that had not started.
 const CANCELLED_MAX: usize = 1024;
 
@@ -495,12 +504,7 @@ impl Worker {
     /// thread that reads the link, so a worker whose handlers are all stuck
     /// still answers (and its stuck tasks are judged frozen, not dead).
     fn probe(&self, nonce: u64) {
-        let tokens: Vec<crate::Token> = lock(&self.running)
-            .running
-            .iter()
-            .filter(|(t, r)| r.slot.holds(**t))
-            .map(|(_, r)| r.task.token)
-            .collect();
+        let tokens = probed(&lock(&self.running));
         let _ = self.client.send_now(&Msg::ProbeReply { nonce, tokens });
     }
 
@@ -813,7 +817,41 @@ impl ToCore for OnLink<'_> {
 
 #[cfg(all(test, not(events_io_loom)))]
 mod held_tests {
-    use super::Held;
+    use std::sync::Arc;
+
+    use super::{Held, Running, WorkerSlot, probed};
+    use crate::{RunId, Token, remote::wire::TaskRef};
+
+    #[test]
+    fn test_a_probe_lists_a_task_whose_handler_is_stuck_even_once_fenced_here() {
+        let mut h: Held<Running> = Held::new();
+        let slot = Arc::new(WorkerSlot::new(1));
+        slot.take_bare(9, 0, 0);
+        let task = TaskRef {
+            run: RunId::from_bytes([1; 16]),
+            step: 0,
+            token: Token::from_u64(9),
+            secret: 5,
+        };
+        assert!(h.start(
+            9,
+            Running {
+                task,
+                slot: Arc::clone(&slot),
+                lease_ms: 150,
+                renewed: 0,
+                beat_sent: 0,
+            },
+        ));
+        assert_eq!(probed(&h), [task.token]);
+        // The lease lapsed here first: the slot is fenced, but the handler
+        // has not returned, so the task is still running (frozen), not lost.
+        assert!(slot.fence(9));
+        assert_eq!(probed(&h), [task.token]);
+        // Once the handler returns it is gone.
+        h.running.remove(&9);
+        assert!(probed(&h).is_empty());
+    }
 
     #[test]
     fn test_a_task_cancelled_before_it_starts_never_starts() {
