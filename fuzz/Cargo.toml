@@ -1,7 +1,8 @@
 # Fuzz targets for events-io's decoders and parsers (dev/PLAN.md section 11).
 # Run with `cargo +nightly fuzz run ledger_decode` (or `spec_decode`,
 # `pipeline_file`, `cron`, `db_write_value`, `notification_value`,
-# `email_value`, `http_url`, `http_response`, `sealed_envelope`) from the repository root. Its own workspace, never a
+# `email_value`, `http_url`, `http_response`, `sealed_envelope`, `wire_decode`,
+# `hello`) from the repository root. Its own workspace, never a
 # dependency of events-io, and not published.
 [package]
 name = "events-io-fuzz"
@@ -14,7 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-events-io = { path = "..", features = ["http", "seal"] }
+events-io = { path = "..", features = ["http", "seal", "remote"] }
 
 [[bin]]
 name = "ledger_decode"
@@ -84,6 +85,20 @@ bench = false
 [[bin]]
 name = "sealed_envelope"
 path = "fuzz_targets/sealed_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_decode"
+path = "fuzz_targets/wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "fuzz_targets/hello.rs"
 test = false
 doc = false
 bench = false

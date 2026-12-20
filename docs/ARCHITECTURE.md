@@ -48,6 +48,7 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 | `engine/mod.rs` | `Engine`, `Builder`, emit, dispatch, completion, failure, compensation, cancel, timers, cron triggers, the outbox, dead letters, shutdown |
 | `engine/ctx.rs` | `Ctx` and `StepError` |
 | `engine/link.rs` | the link between the core and its peers: `ToCore` (what a worker or an emitter may ask of the core, one method per message of the remote protocol), `ToPeer` (how the core hands out tasks), and the worker side of running a task (D-066) |
+| `remote/wire.rs` | feature `remote`: the `EIO/1` wire format: length-prefixed frames under a cap, the hello and its reply read before authentication, and one message for each link call (D-067; fuzzed) |
 | `engine/queue.rs` | the ready queue and the timer heap (retries, timer steps, the next cron tick) |
 | `engine/lease.rs` | the lease slot protocol and the monitor's wake-up |
 | `engine/monitor.rs` | the monitor thread, verdicts, fencing, worker replacement, the watchdog, `Monitor` and `watch` |
