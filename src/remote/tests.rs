@@ -811,11 +811,16 @@ impl Host for LateWatch {
 fn test_a_watch_reports_the_link_up_only_once_the_engine_has_it_again() -> R {
     let (engine, _) = cut_engine()?;
     let log = Arc::new(SecurityLog::new());
-    let cfg = config(vec![web(Rights::MONITOR)], true);
+    // The line installs the watch on its own thread, so holding the watch
+    // holds its pongs too: the heartbeat is long here, so a slow machine
+    // never misses three of them while the watch is held and drops the link
+    // a second time.
+    let cfg = Config {
+        heartbeat: Duration::from_millis(500),
+        ..config(vec![web(Rights::MONITOR)], true)
+    };
     let host: Arc<dyn Host> = Arc::new(LateWatch {
         host: host(&engine, &cfg, &log),
-        // The line installs the watch on its own thread, so this holds its
-        // pongs too: under three 50 ms heartbeats, or the client drops it.
         late: Duration::from_millis(100),
         watches: std::sync::atomic::AtomicUsize::new(0),
     });
