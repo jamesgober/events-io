@@ -457,6 +457,47 @@ fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
 }
 
 #[test]
+fn test_a_worker_that_crashes_after_the_monitor_judged_it_is_judged_crashed() -> R {
+    // The monitor judges the worker while it holds its task and still runs;
+    // the thread then ends before the same scan drops the workers whose
+    // threads ended. The task is fenced as crashed there, not left for the
+    // health check to judge lost.
+    let engine = fast(2).build()?;
+    let ran = Arc::new(AtomicU32::new(0));
+    let r = Arc::clone(&ran);
+    engine.handler("work", move |_| {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("work"))?;
+    let faults = &engine.inner().mon.faults;
+    let (crash_reached_tx, crash_reached) = mpsc::channel();
+    let (crash_release, crash_release_rx) = mpsc::channel();
+    *lock(&faults.crash_hold) = Some((crash_reached_tx, crash_release_rx));
+    let (scan_reached_tx, scan_reached) = mpsc::channel();
+    let (scan_release, scan_release_rx) = mpsc::channel();
+    *lock(&faults.scan_hold) = Some((scan_reached_tx, scan_release_rx));
+    faults.crash.store(true, Ordering::Release);
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    // The worker holds its task and waits to crash; the monitor judges it
+    // (alive) and waits before dropping ended threads.
+    crash_reached.recv_timeout(Duration::from_secs(20))?;
+    scan_reached.recv_timeout(Duration::from_secs(20))?;
+    let _ = crash_release.send(());
+    wait_for("the worker's thread to end", || {
+        engine.inner().a_worker_ended()
+    })?;
+    let _ = scan_release.send(());
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert_eq!(verdicts(&engine, run), vec![Verdict::Crashed]);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
 fn test_a_snapshot_never_shows_a_dead_letter_without_its_stuck_task() -> R {
     // Holds the monitor inside the fence that dead-letters the run, just
     // after the shard is unlocked: whatever the run's status says by then,
