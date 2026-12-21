@@ -64,6 +64,7 @@
 - The standby engine (D-076):
   - `Builder::standby(true)` with `dir`: `build` waits for the directory's lock, then takes the directory over with a new term, which fences an engine still writing it after losing its lock (paused, or cut off from the lock). The fenced engine acknowledges nothing more: after every durable write its ledger reads the term back, and a newer one fails it closed (health `Down`, the reason in its detail). A fenced engine that listens stops listening, so links move on to the next address, the new owner's.
   - Each term writes a log directory of its own (`log-<term>`), and the new owner replays each older one only up to the length it measured after its term was on the disk, so nothing the old engine writes later is read. A takeover asks for a compaction at once, which drops the older logs. A 0.5.0 directory is taken over as it is; a directory opened in standby mode is refused by an engine without it.
+  - The cost, in standby mode only, is one open and read of the owner file per group commit. B-16 on Windows with an NVMe disk: a single emitter's durable acknowledgement goes from 414 to 542 us at the median, and 64 emitters from 85,500 to 72,300 events/s.
   - Crash-suite tests freeze the old engine across a takeover (before a write, after a durable write, and before a head cut) with a power cut at every step of both engines; the same pauses on real directories; the builder through takeovers, a compaction, the lock wait and a fenced listener.
 
 ### Changed

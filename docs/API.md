@@ -882,7 +882,7 @@ let engine = Engine::builder()
 - Nothing the fenced engine acknowledged is lost: it acknowledged a write only after the write was durable and the term was still its own, and the new owner measures the old log only after its own term is on the disk. What the fenced engine writes later is past that measure and never read; a client that never got its acknowledgement sends again with the same key.
 - Every engine must see the directory at the same path, on storage where a flushed write is seen by the next open from any machine: a local disk, or NFS (close-to-open). SMB is expected to behave the same and is not tested here.
 - The lock decides between running standbys: two live engines never take the same directory at once.
-- The cost is one small file read per group commit, in standby mode only.
+- The cost is one open and read of `owner` per group commit, in standby mode only. It is reopened each time because NFS shows another machine's write only to a new open. On Windows with an NVMe disk (B-16), a single emitter's durable acknowledgement goes from 414 to 542 us at the median, and 64 emitters from 85,500 to 72,300 events/s.
 - Layout: `owner` (one record per takeover), `log-<term>/` (each term's log), `bound-<term>` (how far a fenced log is read). A takeover asks for a compaction at once, which drops the older logs. A 0.5.0 directory (`log/`) is taken over as it is; an engine without `standby(true)` refuses a directory in this layout.
 
 ---
