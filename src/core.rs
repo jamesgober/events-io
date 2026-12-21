@@ -144,6 +144,9 @@ impl StepState {
 /// One recorded failure.
 #[derive(Debug, Clone)]
 pub(crate) struct Failure {
+    /// The attempt it was recorded for (0 when no attempt was running, as
+    /// for a restated failure written before 0.6.0).
+    pub(crate) token: Token,
     pub(crate) at_ms: u64,
     pub(crate) reason: Box<str>,
     pub(crate) retry_at_ms: Option<u64>,
@@ -530,7 +533,9 @@ impl Run {
         ];
         // A run is restated as one unit, so its size is kept down: only the
         // last failure of each step keeps its reason (the count is what the
-        // state needs), and an acknowledged follow-up keeps no body.
+        // state needs), and an acknowledged follow-up keeps no body. Each
+        // failure keeps the attempt it was recorded for, so a worker's copy
+        // of its failure report is still told it was recorded.
         fn failed<'a>(
             out: &mut Vec<Entry<'a>>,
             run: RunId,
@@ -545,7 +550,7 @@ impl Run {
                 out.push(Entry::StepFailed {
                     run,
                     step: u16::try_from(i).unwrap_or(u16::MAX),
-                    token: Token::from_u64(0),
+                    token: x.token,
                     at_ms: x.at_ms,
                     reason: if keep { &x.reason } else { "" },
                     retry_at_ms: x.retry_at_ms,
@@ -894,10 +899,10 @@ impl Shard {
             Entry::StepFailed {
                 run,
                 step,
+                token,
                 at_ms,
                 reason,
                 retry_at_ms,
-                ..
             } => {
                 if let Some(r) = self.run_mut(run)
                     && let Some(s) = r.step_mut(*step)
@@ -908,6 +913,7 @@ impl Shard {
                         s.series = s.series.saturating_sub(1);
                     }
                     s.failures.push(Failure {
+                        token: *token,
                         at_ms: *at_ms,
                         reason: (*reason).into(),
                         retry_at_ms: *retry_at_ms,
