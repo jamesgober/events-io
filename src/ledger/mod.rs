@@ -35,6 +35,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod entry;
+pub(crate) mod owner;
 
 #[cfg(all(test, outage))]
 pub(crate) mod crash_tests;
@@ -94,6 +95,9 @@ pub(crate) struct Recovered {
     pub(crate) snapshot: Option<u64>,
     /// Bytes of a torn tail cut at open.
     pub(crate) cut_on_open: u64,
+    /// Fenced logs a standby takeover replayed, dropped by the next
+    /// compaction.
+    pub(crate) fenced_logs: usize,
 }
 
 /// Counters for monitoring.
@@ -145,6 +149,9 @@ struct Shared {
     pending_limit: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
     sealer: Option<Arc<Sealer>>,
+    /// Where the freeze tests stop the committer.
+    #[cfg(test)]
+    hold: hold::Hold,
 }
 
 impl Shared {
@@ -197,6 +204,27 @@ impl DirLock {
                 source,
             }),
         }
+    }
+
+    /// Takes the lock on `dir/LOCK`, waiting for as long as another process
+    /// holds it: how a standby waits for the owner to go away.
+    pub(crate) fn wait(dir: &Path) -> Result<Self, OpenError> {
+        let path = dir.join("LOCK");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| OpenError::Io {
+                context: "open the ledger lock file",
+                source,
+            })?;
+        file.lock().map_err(|source| OpenError::Io {
+            context: "lock the ledger directory",
+            source,
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -280,11 +308,75 @@ impl Ledger {
         })?;
         #[cfg(not(all(test, outage)))]
         let lock = Some(DirLock::acquire(dir)?);
+        if owner::is_standby(dir).map_err(|source| OpenError::Io {
+            context: "read the ledger directory",
+            source,
+        })? {
+            return Err(OpenError::InvalidConfig {
+                what: "dir",
+                reason: format!(
+                    "{} holds a standby ledger; open it with Builder::standby(true)",
+                    dir.display()
+                ),
+            });
+        }
         let log: PathBuf = dir.join("log");
         let wal =
             Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg).with_lock(true))
                 .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, lock, sealer, apply)
+        Self::open_wal(wal, cfg, lock, sealer, None, apply)
+    }
+
+    /// Opens the ledger in `dir` as its owner in standby mode (D-076): waits
+    /// for the directory lock, takes the next term (fencing any engine still
+    /// writing the directory), replays every older log up to its bound, and
+    /// writes from then on to a log of its own term, checking after every
+    /// durable write that the directory is still its own.
+    pub(crate) fn open_dir_standby(
+        dir: &Path,
+        cfg: LedgerConfig,
+        sealer: Option<Arc<Sealer>>,
+        hook: FailureHook,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        // No locks on the crash suite's simulated disk: there every engine
+        // plays one whose lock was lost, which is what the fence is for.
+        #[cfg(all(test, outage))]
+        let (made, lock) = (outage::fs::create_dir_all(dir), None);
+        #[cfg(not(all(test, outage)))]
+        let made = fs::create_dir_all(dir);
+        made.map_err(|source| OpenError::Io {
+            context: "create the ledger directory",
+            source,
+        })?;
+        #[cfg(not(all(test, outage)))]
+        let lock = Some(DirLock::wait(dir)?);
+        Self::take_over(dir, cfg, lock, sealer, hook, apply)
+    }
+
+    /// The takeover itself, by an engine that holds the lock or (in tests)
+    /// plays one that lost it.
+    fn take_over(
+        dir: &Path,
+        cfg: LedgerConfig,
+        lock: Option<DirLock>,
+        sealer: Option<Arc<Sealer>>,
+        hook: FailureHook,
+        apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    ) -> Result<(Self, Recovered), OpenError> {
+        let took = owner::take_over(dir, cfg.segment_size)?;
+        let log = owner::log_dir(dir, took.term);
+        owner::create_log_dir(&log, took.term)?;
+        let wal =
+            Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg).with_lock(true))
+                .map_err(|e| open_error(e, "open the log"))?;
+        let standby = Standby {
+            fence: owner::Fence::new(dir.to_path_buf(), took.term),
+            dir: dir.to_path_buf(),
+            old: took.old,
+            hook,
+        };
+        Self::open_wal(wal, cfg, lock, sealer, Some(standby), apply)
     }
 
     /// Opens a ledger on any wal-db store (memory, a custom backend, the crash
@@ -307,7 +399,7 @@ impl Ledger {
     ) -> Result<(Self, Recovered), OpenError> {
         let wal = Wal::with_store_and_config(store, wal_config(&cfg))
             .map_err(|e| open_error(e, "open the log"))?;
-        Self::open_wal(wal, cfg, None, sealer, apply)
+        Self::open_wal(wal, cfg, None, sealer, None, apply)
     }
 
     fn open_wal<S: WalStore + 'static>(
@@ -315,6 +407,7 @@ impl Ledger {
         cfg: LedgerConfig,
         lock: Option<DirLock>,
         sealer: Option<Arc<Sealer>>,
+        standby: Option<Standby>,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
         let mut recovered = Recovered {
@@ -323,74 +416,55 @@ impl Ledger {
         };
 
         // Pass 1: the highest epoch, and where the last complete snapshot
-        // began. Every record is decoded, so damage the checksum missed is
-        // found here, before anything is applied.
-        let mut max_epoch: u32 = 0;
-        let mut begins: Vec<u64> = Vec::new();
-        let mut last_complete: Option<u64> = None;
-        for record in wal.iter().map_err(|e| open_error(e, "read the log"))? {
-            let record = record.map_err(|e| open_error(e, "read the log"))?;
-            let lsn = record.lsn().get();
-            for (i, item) in decoder(&record, lsn)?.enumerate() {
-                match item? {
-                    Entry::Epoch { epoch } => max_epoch = max_epoch.max(epoch),
-                    Entry::SnapshotBegin { epoch } => {
-                        max_epoch = max_epoch.max(epoch);
-                        // A snapshot begins in a record of its own, so its
-                        // position is the record's.
-                        if i == 0 {
-                            begins.push(lsn);
-                        }
+        // began, in every log: the fenced ones of a standby directory (in
+        // term order), then this engine's. Every record is decoded, so damage
+        // the checksum missed is found here, before anything is applied.
+        let old: Vec<Result<OldWal, OpenError>> = standby
+            .as_ref()
+            .map(|s| s.old.iter().map(|l| open_old(l, &cfg)).collect())
+            .unwrap_or_default();
+        let current = scan(&wal)?;
+        // (index into the chain, position); this engine's log is last.
+        let mut last_complete: Option<(usize, u64)> =
+            current.last_complete.map(|begin| (old.len(), begin));
+        if last_complete.is_none() {
+            last_complete = old.iter().enumerate().rev().find_map(|(i, o)| {
+                o.as_ref()
+                    .ok()
+                    .and_then(|o| o.scan.last_complete.map(|b| (i, b)))
+            });
+        }
+        // A fenced log that could not be read is allowed only before the
+        // last complete snapshot, which restates everything before it.
+        let first = last_complete.map_or(0, |(i, _)| i);
+        let mut max_epoch = current.max_epoch;
+        let mut chain: Vec<(usize, Wal<owner::Bounded>)> = Vec::new();
+        for (i, o) in old.into_iter().enumerate() {
+            match o {
+                Ok(o) => {
+                    max_epoch = max_epoch.max(o.scan.max_epoch);
+                    if i >= first {
+                        chain.push((i, o.wal));
                     }
-                    Entry::SnapshotEnd { begin } if begins.contains(&begin) => {
-                        last_complete = Some(begin);
-                    }
-                    _ => {}
                 }
+                Err(e) if i >= first => return Err(e),
+                Err(_) => {}
             }
         }
 
         // Pass 2: replay from the last complete snapshot, or from the head.
-        let from = match last_complete {
-            Some(begin) => Lsn::new(begin),
-            None => Lsn::new(0),
+        recovered.snapshot = last_complete.map(|(_, b)| b);
+        recovered.fenced_logs = standby.as_ref().map_or(0, |s| s.old.len());
+        let from = |i: usize| match last_complete {
+            Some((at, begin)) if at == i => Lsn::new(begin),
+            _ => Lsn::new(0),
         };
-        recovered.snapshot = last_complete;
-        // The plaintext of one sealed entry at a time.
-        let mut opened = Vec::new();
-        for record in wal
-            .iter_from(from)
-            .map_err(|e| open_error(e, "read the log"))?
-        {
-            let record = record.map_err(|e| open_error(e, "read the log"))?;
-            recovered.records += 1;
-            let lsn = record.lsn().get();
-            for item in decoder(&record, lsn)? {
-                let entry = item?;
-                if codec::is_sealed(&entry) {
-                    // Opened into plaintext and decoded again; one that
-                    // does not open stops the open, never passed on sealed.
-                    opened.clear();
-                    opened.push(codec::FORMAT);
-                    codec::open_entry(&entry, sealer.as_deref(), &mut opened)
-                        .map_err(|e| map_decode(e, lsn))?;
-                    let mut d = codec::Decoder::new(&opened).map_err(|e| map_decode(e, lsn))?;
-                    let Some(plain) = d.next() else {
-                        return Err(map_decode(
-                            codec::DecodeError::Malformed {
-                                at: 0,
-                                reason: "an opened entry is empty",
-                            },
-                            lsn,
-                        ));
-                    };
-                    apply(&plain.map_err(|e| map_decode(e, lsn))?)?;
-                } else {
-                    apply(&entry)?;
-                }
-                recovered.entries += 1;
-            }
+        for (i, w) in &chain {
+            replay(w, from(*i), sealer.as_deref(), apply, &mut recovered)?;
         }
+        drop(chain);
+        let here = standby.as_ref().map_or(0, |s| s.old.len());
+        replay(&wal, from(here), sealer.as_deref(), apply, &mut recovered)?;
 
         let epoch = max_epoch
             .checked_add(1)
@@ -422,11 +496,16 @@ impl Ledger {
             max_record: cfg.max_record.max(64),
             pending_limit: cfg.pending_limit.max(cfg.max_record),
             sealer,
+            #[cfg(test)]
+            hold: hold::Hold::default(),
         });
         let worker = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("events-io-ledger".into())
-            .spawn(move || committer(wal, &worker))
+            .spawn(move || match standby {
+                None => committer(wal, &worker, Plain),
+                Some(s) => committer(wal, &worker, s),
+            })
             .map_err(|source| OpenError::Io {
                 context: "start the ledger thread",
                 source,
@@ -624,6 +703,12 @@ impl Ledger {
         self.shared.lock().cause.clone()
     }
 
+    /// Where the freeze tests stop this ledger's committer.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> &hold::Hold {
+        &self.shared.hold
+    }
+
     /// Writes everything submitted, stops the committer and joins it.
     pub(crate) fn close(&self) -> Result<(), LedgerError> {
         {
@@ -705,9 +790,144 @@ fn map_decode(e: codec::DecodeError, lsn: u64) -> OpenError {
     }
 }
 
+/// What pass 1 found in one log.
+struct Scan {
+    max_epoch: u32,
+    last_complete: Option<u64>,
+}
+
+/// Pass 1 over one log: the highest epoch, and where its last complete
+/// snapshot began. A snapshot begins and ends in the log of the engine that
+/// wrote it, so positions are matched within one log.
+fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
+    let mut max_epoch: u32 = 0;
+    let mut begins: Vec<u64> = Vec::new();
+    let mut last_complete: Option<u64> = None;
+    for record in wal.iter().map_err(|e| open_error(e, "read the log"))? {
+        let record = record.map_err(|e| open_error(e, "read the log"))?;
+        let lsn = record.lsn().get();
+        for (i, item) in decoder(&record, lsn)?.enumerate() {
+            match item? {
+                Entry::Epoch { epoch } => max_epoch = max_epoch.max(epoch),
+                Entry::SnapshotBegin { epoch } => {
+                    max_epoch = max_epoch.max(epoch);
+                    // A snapshot begins in a record of its own, so its
+                    // position is the record's.
+                    if i == 0 {
+                        begins.push(lsn);
+                    }
+                }
+                Entry::SnapshotEnd { begin } if begins.contains(&begin) => {
+                    last_complete = Some(begin);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Scan {
+        max_epoch,
+        last_complete,
+    })
+}
+
+/// Pass 2 over one log: every entry from `from` on, into `apply`.
+fn replay<S: WalStore>(
+    wal: &Wal<S>,
+    from: Lsn,
+    sealer: Option<&Sealer>,
+    apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+    recovered: &mut Recovered,
+) -> Result<(), OpenError> {
+    // The plaintext of one sealed entry at a time.
+    let mut opened = Vec::new();
+    for record in wal
+        .iter_from(from)
+        .map_err(|e| open_error(e, "read the log"))?
+    {
+        let record = record.map_err(|e| open_error(e, "read the log"))?;
+        recovered.records += 1;
+        let lsn = record.lsn().get();
+        for item in decoder(&record, lsn)? {
+            let entry = item?;
+            if codec::is_sealed(&entry) {
+                // Opened into plaintext and decoded again; one that does not
+                // open stops the open, never passed on sealed.
+                opened.clear();
+                opened.push(codec::FORMAT);
+                codec::open_entry(&entry, sealer, &mut opened).map_err(|e| map_decode(e, lsn))?;
+                let mut d = codec::Decoder::new(&opened).map_err(|e| map_decode(e, lsn))?;
+                let Some(plain) = d.next() else {
+                    return Err(map_decode(
+                        codec::DecodeError::Malformed {
+                            at: 0,
+                            reason: "an opened entry is empty",
+                        },
+                        lsn,
+                    ));
+                };
+                apply(&plain.map_err(|e| map_decode(e, lsn))?)?;
+            } else {
+                apply(&entry)?;
+            }
+            recovered.entries += 1;
+        }
+    }
+    Ok(())
+}
+
+/// A fenced log, opened and scanned.
+struct OldWal {
+    wal: Wal<owner::Bounded>,
+    scan: Scan,
+}
+
+/// Opens and scans a fenced log, up to three times: a paused engine waking
+/// to finish its head cut can remove segments under a scan, and since it
+/// writes its head marker before it removes anything, the next try starts
+/// at the new head.
+fn open_old(log: &owner::OldLog, cfg: &LedgerConfig) -> Result<OldWal, OpenError> {
+    let once = || -> Result<OldWal, OpenError> {
+        let store = owner::Bounded::open(&log.dir, cfg.segment_size, log.bound)
+            .map_err(|e| open_error(e, "open a fenced log"))?;
+        let wal = Wal::with_store_and_config(store, wal_config(cfg))
+            .map_err(|e| open_error(e, "open a fenced log"))?;
+        let scan = scan(&wal)?;
+        Ok(OldWal { wal, scan })
+    };
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match once() {
+            Ok(o) => return Ok(o),
+            Err(e) if tries >= 3 => return Err(e),
+            Err(_) => {}
+        }
+    }
+}
+
+/// What the committer of a standby ledger keeps (D-076).
+struct Standby {
+    fence: owner::Fence,
+    dir: PathBuf,
+    /// Fenced logs still on the disk, dropped after this engine's first
+    /// complete snapshot.
+    old: Vec<owner::OldLog>,
+    /// Run once if the ledger fails (see [`FailureHook`]).
+    hook: FailureHook,
+}
+
+/// What a standby ledger runs once, on its committer thread with its state
+/// locked, when it fails (most often: another engine took the directory
+/// over). Whoever takes it out of the slot runs it, so it runs once: the
+/// committer when the ledger fails, or the engine if it fills the slot after
+/// the ledger already failed. It must not block or call the ledger. It lives
+/// with the standby committer, not in the ledger's shared state, so a plain
+/// ledger is laid out as before standby existed.
+pub(crate) type FailureHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// The committer thread: writes what callers submitted, one durable record at
 /// a time, then runs any command.
-fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared) {
+fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     let mut buf: Vec<u8> = Vec::new();
     let mut bounds: Vec<usize> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
@@ -735,6 +955,10 @@ fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared) {
         // Room was freed for callers waiting on the pending limit.
         shared.done.notify_all();
 
+        #[cfg(test)]
+        if !buf.is_empty() {
+            shared.hold.at(hold::Point::BeforeWrite);
+        }
         let mut written = (0u64, 0u64);
         let mut result = write_batch(
             &wal,
@@ -749,10 +973,17 @@ fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared) {
             && let Some(cmd) = command
         {
             let truncated = matches!(cmd, Command::Truncate { .. });
+            #[cfg(test)]
+            if truncated {
+                shared.hold.at(hold::Point::BeforeTruncate);
+            }
             match run(&wal, cmd, &mut record) {
                 Ok(v) => command_result = Some((v, truncated)),
                 Err(e) => result = Err(e),
             }
+        }
+        if M::CHECKS && result.is_ok() {
+            result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
         }
 
         let mut st = shared.lock();
@@ -770,17 +1001,88 @@ fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared) {
                 }
             }
             Err(e) => {
-                st.failed = true;
-                st.cause = Some(e.to_string());
-                st.closed = true;
-                drop(st);
-                shared.done.notify_all();
+                failed(shared, st, &e, &mut mode);
                 return;
             }
         }
         drop(st);
         shared.done.notify_all();
     }
+}
+
+/// What the committer does after a durable write and before anyone is told,
+/// by mode. Plain mode does nothing, and its committer is compiled without
+/// the check at all, so a plain engine's hot loop is unchanged by standby.
+trait Mode: Send + 'static {
+    /// Whether `after_durable` does anything.
+    const CHECKS: bool;
+    fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError>;
+    /// The ledger failed; its state is locked.
+    fn on_failed(&mut self) {}
+}
+
+/// An engine that owns its directory alone.
+struct Plain;
+
+impl Mode for Plain {
+    const CHECKS: bool = false;
+    #[inline(always)]
+    fn after_durable(&mut self, _: bool, _: &Shared) -> Result<(), WalError> {
+        Ok(())
+    }
+}
+
+impl Mode for Standby {
+    const CHECKS: bool = true;
+    #[inline(always)]
+    fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError> {
+        fenced(self, truncated, shared)
+    }
+
+    fn on_failed(&mut self) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+/// The ledger failed: refuse everything from now on, run the failure hook,
+/// and wake every waiter. Out of line: the committer's loop never takes it
+/// while the ledger works.
+#[cold]
+#[inline(never)]
+fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+    st.failed = true;
+    st.cause = Some(e.to_string());
+    st.closed = true;
+    // Under the state lock, before any caller learns of the failure; the
+    // engine checks `failure` (under the same lock) after filling the slot.
+    mode.on_failed();
+    drop(st);
+    shared.done.notify_all();
+}
+
+/// In standby mode, after a write is durable and before anyone is told: is
+/// the directory still this engine's? After the first head cut, which
+/// follows a complete snapshot, the fenced logs are no longer needed.
+#[cold]
+#[inline(never)]
+fn fenced(s: &mut Standby, truncated: bool, shared: &Shared) -> Result<(), WalError> {
+    #[cfg(test)]
+    shared.hold.at(hold::Point::AfterDurable);
+    #[cfg(not(test))]
+    let _ = shared;
+    s.fence.check()?;
+    if truncated {
+        let dir = &s.dir;
+        s.old.retain(|old| owner::drop_log(dir, old).is_err());
+    }
+    Ok(())
 }
 
 fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Result<u64, WalError> {
@@ -797,7 +1099,10 @@ fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Res
 }
 
 /// Writes the entries in `buf` (split at `bounds`) as records of at most
-/// `max_record` bytes, each appended and flushed before the next.
+/// `max_record` bytes, each appended and flushed before the next. Inlined
+/// into the committer's loop, as it was before the loop became generic over
+/// its mode.
+#[inline(always)]
 fn write_batch<S: WalStore>(
     wal: &Wal<S>,
     buf: &[u8],
@@ -829,5 +1134,112 @@ fn write_batch<S: WalStore>(
     Ok(())
 }
 
+/// Points where the freeze tests stop the committer, to play an engine
+/// paused across a takeover.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::{
+        sync::{Condvar, Mutex, MutexGuard, PoisonError},
+        time::{Duration, Instant},
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// A batch taken, before it is written.
+        BeforeWrite,
+        /// A write durable, before the owner check (standby mode).
+        AfterDurable,
+        /// Before a head cut.
+        BeforeTruncate,
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        armed: Option<Point>,
+        held: bool,
+        released: bool,
+    }
+
+    /// One stop, armed by a test, taken once by the committer.
+    #[derive(Debug, Default)]
+    pub(crate) struct Hold {
+        state: Mutex<State>,
+        cv: Condvar,
+    }
+
+    /// Releases its stop when dropped (see [`Hold::armed`]).
+    pub(crate) struct Armed<'a>(&'a Hold);
+
+    impl Drop for Armed<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    impl Hold {
+        fn lock(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The committer stops the next time it reaches `p`.
+        pub(crate) fn arm(&self, p: Point) {
+            let mut st = self.lock();
+            *st = State {
+                armed: Some(p),
+                held: false,
+                released: false,
+            };
+        }
+
+        /// Waits until the committer is stopped. A committer that never
+        /// gets there (the call that should reach it failed first) fails
+        /// the test instead of hanging it.
+        pub(crate) fn wait_held(&self) {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut st = self.lock();
+            while !st.held {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the committer never reached the hold");
+                st = self
+                    .cv
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+
+        /// Arms `p` and returns a guard that releases the stop when dropped,
+        /// so a test that fails while the committer is stopped ends instead
+        /// of waiting on it forever.
+        pub(crate) fn armed(&self, p: Point) -> Armed<'_> {
+            self.arm(p);
+            Armed(self)
+        }
+
+        /// Lets the committer go on.
+        pub(crate) fn release(&self) {
+            let mut st = self.lock();
+            st.released = true;
+            drop(st);
+            self.cv.notify_all();
+        }
+
+        pub(super) fn at(&self, p: Point) {
+            let mut st = self.lock();
+            if st.armed != Some(p) {
+                return;
+            }
+            st.held = true;
+            self.cv.notify_all();
+            while !st.released {
+                st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            st.armed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod standby_tests;
 #[cfg(test)]
 pub(crate) mod tests;

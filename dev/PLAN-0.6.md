@@ -141,6 +141,7 @@ The rule from 0.1.0 stands: the engine's ledger is the only durable state, and n
   - Acknowledging: after a group commit is durable and before anything it holds is acknowledged, the committer reads the owner record. A newer epoch means it fails closed: nothing is acknowledged and the engine stops.
   - Why that is enough: the old engine acknowledges a record only if it read the owner record after the record was durable and found itself still the owner. The standby measures the old files only after its owner record is durable. So any record that was acknowledged was durable before the takeover, and lies inside the measured length. A record durable after the takeover is never acknowledged, and a client's resend with the same key records it again under the new engine.
   - What it needs: the owner record must be visible to another host once it is durable (NFS close-to-open consistency gives this to a reader that opens the file afresh; SMB is to be checked), and the ledger must keep segments per epoch, which may need a wal-db change (to be raised as a gap). It costs one small read per group commit, measured before item 7.
+- **Built (D-076).** The candidate holds, with terms apart from epochs, an append-only owner file, the bound in a file of its own, no wal-db change, and one hazard added: a paused engine's late head cut, covered by acknowledging `SnapshotEnd` only after the owner check. The crash suite freezes the old engine before a write, after a durable write and before a head cut, with a cut at every step of both engines.
 - **The ledger's durability and dedupe** do not change: the group commit, strict open, epochs and compaction are the 0.5.0 ones. Remote mode is a new way in, not a new store.
 
 ## 6. The dist suite
@@ -203,7 +204,7 @@ One PR per item, merged when green, as in 0.5.0; 0.6.0 ships at the last.
 4. `listen` and `connect`: remote emit, define, monitor and operate. The simulated network and the remote crash suite start here.
 5. Remote workers: `Serve`, task push, heartbeats, checkpoints, sub-tasks, `Complete` and `Ack`; the `Runner` seam made public (D-037; moved to the task-io release by D-074); probes, cancel, quarantine and the `Dead` verdict.
 6. The `Supervisor` for worker processes (D-075).
-7. The standby engine, address lists and `NotOwner`.
+7. The standby engine (D-076) and address lists; `NotOwner` stays reserved.
 8. The process suites, `docs/SECURITY.md`, the docs, release notes and 0.6.0.
 
 ## 9. Decisions proposed (D-066 onward)

@@ -50,7 +50,7 @@
 | Sagas | compensation in reverse order of completion, with the original step's key and output |
 | Effects | outbox written with the step's completion; at least once or at most once per step; idempotency keys passed to every target |
 | Built-in steps | email through smtp-net, notify, database write, HTTP with an `Idempotency-Key` header, durable delay, wait for cron |
-| Modes | single-node (the default) and remote workers over authenticated, encrypted links; a standby engine takes over through the ledger lock |
+| Modes | single-node (the default) and remote workers over authenticated, encrypted links; a standby engine takes over through the ledger lock and fences the engine it replaces |
 | Monitoring | snapshots for the dashboard (runs, tasks, stuck tasks, workers, health, latency), a full audit trail per run, a live event stream, JSON with no dependency |
 | Security | bounded decoders everywhere, fuzzed; pre-shared keys per service with session keys and sealed frames; payload sealing at rest; no payload or secret in errors or logs |
 

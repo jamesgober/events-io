@@ -310,3 +310,227 @@ fn test_crash_ledger_failed_sync_is_never_acknowledged() {
         "only {checked} of {tried} failed syncs had anything to check"
     );
 }
+
+/// Standby mode (D-076): an owner paused across a takeover, with a power
+/// cut at every step of both engines. The crash suite's disk has no locks,
+/// so every open plays an engine that took the directory from one that lost
+/// its lock: the case the fence is for.
+mod standby {
+    use std::{collections::BTreeSet, path::Path, thread};
+
+    use outage::{Acks, Budget, Outage};
+
+    use super::{Ack, cfg, model, run_started, serial};
+    use crate::ledger::{Entry, FailureHook, Ledger, Recovered, hold::Point};
+
+    /// A run written by the paused owner after it wakes.
+    const LATE: u8 = 50;
+
+    fn open(dir: &Path) -> Result<(Ledger, Recovered, BTreeSet<u8>), String> {
+        let mut runs = BTreeSet::new();
+        let (ledger, rec) =
+            Ledger::open_dir_standby(dir, cfg(), None, FailureHook::default(), &mut |e| {
+                if let Entry::RunStarted { run, .. } = e {
+                    runs.insert(run.to_bytes()[0]);
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("open: {e}"))?;
+        Ok((ledger, rec, runs))
+    }
+
+    fn filler(n: u8) -> Entry<'static> {
+        static SPEC: [u8; 90] = [3u8; 90];
+        Entry::PipelineDefined {
+            name: if n.is_multiple_of(2) { "even" } else { "odd" },
+            version: 1,
+            spec: &SPEC,
+        }
+    }
+
+    /// The old owner `a` is stopped at `point` inside a write, a new owner
+    /// takes over and works, then `a` wakes. Returns what `a`'s paused call
+    /// returned, which must not be an acknowledgement.
+    fn across_takeover(
+        dir: &Path,
+        acks: &mut Acks<Ack>,
+        a: &Ledger,
+        point: Point,
+        paused: impl FnOnce(&Ledger) -> Result<(), String> + Send,
+    ) -> Result<Ledger, String> {
+        let armed = a.hold().armed(point);
+        thread::scope(|s| {
+            let call = s.spawn(|| paused(a));
+            a.hold().wait_held();
+            // Released on every way out, an error included: the scope waits
+            // for the paused call, which waits for the committer.
+            let _armed = armed;
+            let (b, rec, _) = open(dir)?;
+            acks.push(Ack::Epoch(rec.epoch));
+            b.commit(&[run_started(1)]).map_err(|e| e.to_string())?;
+            acks.push(Ack::Run(1));
+            a.hold().release();
+            match call.join() {
+                Ok(Ok(())) => Err("the paused owner was acknowledged after a takeover".into()),
+                Ok(Err(_)) => Ok(b),
+                Err(_) => Err("the paused owner panicked".into()),
+            }
+        })
+    }
+
+    /// After the takeover the new owner compacts (dropping the old log)
+    /// and writes on.
+    fn finish(b: &Ledger, acks: &mut Acks<Ack>, live: &[u8]) -> Result<(), String> {
+        let snap = b.begin_snapshot().map_err(|e| e.to_string())?;
+        let entries: Vec<Entry<'_>> = live.iter().copied().map(run_started).collect();
+        b.commit(&entries).map_err(|e| e.to_string())?;
+        snap.finish().map_err(|e| e.to_string())?;
+        b.commit(&[run_started(2)]).map_err(|e| e.to_string())?;
+        acks.push(Ack::Run(2));
+        b.close().map_err(|e| e.to_string())
+    }
+
+    fn start(dir: &Path, acks: &mut Acks<Ack>) -> Result<Ledger, String> {
+        let (a, rec, _) = open(dir)?;
+        acks.push(Ack::Epoch(rec.epoch));
+        a.commit(&[run_started(0)]).map_err(|e| e.to_string())?;
+        acks.push(Ack::Run(0));
+        Ok(a)
+    }
+
+    /// Paused with a batch taken and not yet written: once awake it writes
+    /// the late run durably, past the bound the takeover fixed.
+    fn before_write(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let a = start(dir, acks)?;
+        let b = across_takeover(dir, acks, &a, Point::BeforeWrite, |a| {
+            a.commit(&[run_started(LATE)]).map_err(|e| e.to_string())
+        })?;
+        drop(a);
+        finish(&b, acks, &[0, 1])
+    }
+
+    /// Paused with the late run durable and not yet checked: the new owner
+    /// may replay it (it is a crash's durable, unacknowledged record), and
+    /// the old owner must not acknowledge it.
+    fn after_durable(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let a = start(dir, acks)?;
+        let b = across_takeover(dir, acks, &a, Point::AfterDurable, |a| {
+            a.commit(&[run_started(LATE)]).map_err(|e| e.to_string())
+        })?;
+        drop(a);
+        finish(&b, acks, &[0, 1, LATE])
+    }
+
+    /// Paused after its snapshot passed the owner check and before its head
+    /// cut: the cut lands under the new owner, whose later replays (and the
+    /// next taker's) start from that snapshot.
+    fn late_head_cut(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let a = start(dir, acks)?;
+        for n in 0..8 {
+            a.commit(&[filler(n)]).map_err(|e| e.to_string())?;
+        }
+        let b = across_takeover(dir, acks, &a, Point::BeforeTruncate, |a| {
+            let snap = a.begin_snapshot().map_err(|e| e.to_string())?;
+            a.commit(&[run_started(0)]).map_err(|e| e.to_string())?;
+            snap.finish().map(|_| ()).map_err(|e| e.to_string())
+        })?;
+        drop(a);
+        b.commit(&[run_started(2)]).map_err(|e| e.to_string())?;
+        acks.push(Ack::Run(2));
+        b.close().map_err(|e| e.to_string())
+    }
+
+    /// The old owner commits while the taker is between appending its term
+    /// and measuring the old log: the order that makes the bound safe.
+    fn racing_takeover(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        use std::sync::{Arc, Mutex};
+        let a = Arc::new(start(dir, acks)?);
+        let acked = Arc::new(Mutex::new(false));
+        let (a2, acked2) = (Arc::clone(&a), Arc::clone(&acked));
+        crate::ledger::owner::pause::set(move || {
+            let ok = a2.commit(&[run_started(LATE)]).is_ok();
+            *acked2
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ok;
+        });
+        let (b, rec, _) = open(dir)?;
+        if *acked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            acks.push(Ack::Run(LATE));
+        }
+        acks.push(Ack::Epoch(rec.epoch));
+        drop(a);
+        b.commit(&[run_started(1)]).map_err(|e| e.to_string())?;
+        acks.push(Ack::Run(1));
+        finish(&b, acks, &[0, 1, LATE])
+    }
+
+    fn check(dir: &Path, acked: &[Ack], late_allowed: bool) -> Result<(), String> {
+        let (ledger, rec, runs) = open(dir)?;
+        for a in acked {
+            match a {
+                Ack::Run(n) if !runs.contains(n) => {
+                    return Err(format!("run {n} was acknowledged and is gone"));
+                }
+                Ack::Epoch(e) if rec.epoch <= *e => {
+                    return Err(format!(
+                        "reopened in epoch {} after epoch {e} was acknowledged",
+                        rec.epoch
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !late_allowed && runs.contains(&LATE) {
+            return Err("a write the fenced owner made after the takeover was replayed".into());
+        }
+        let submitted: BTreeSet<u8> = [0, 1, 2, LATE].into_iter().collect();
+        if let Some(n) = runs.iter().find(|n| !submitted.contains(n)) {
+            return Err(format!("run {n} was replayed but never submitted"));
+        }
+        ledger.close().map_err(|e| e.to_string())
+    }
+
+    fn crash(
+        workload: fn(&Path, &mut Acks<Ack>) -> Result<(), String>,
+        late_allowed: bool,
+        min_states: usize,
+    ) {
+        let _serial = serial();
+        let report = Outage::new()
+            .model(model())
+            .recovery(Budget::new(8, 20_000))
+            .run(workload, |dir, acked: &[Ack]| {
+                check(dir, acked, late_allowed)
+            });
+        match report {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > min_states, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_crash_standby_an_owner_paused_before_its_write_is_fenced_and_never_replayed() {
+        crash(before_write, false, 40);
+    }
+
+    #[test]
+    fn test_crash_standby_an_owner_paused_after_a_durable_write_acknowledges_nothing() {
+        crash(after_durable, true, 40);
+    }
+
+    #[test]
+    fn test_crash_standby_a_late_head_cut_by_a_paused_owner_leaves_every_replay_whole() {
+        crash(late_head_cut, false, 40);
+    }
+
+    #[test]
+    fn test_crash_standby_an_owner_writing_during_a_takeover_loses_nothing_acknowledged() {
+        crash(racing_takeover, true, 40);
+    }
+}

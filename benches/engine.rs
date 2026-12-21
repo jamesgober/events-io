@@ -97,6 +97,40 @@ fn b3() -> R {
     Ok(())
 }
 
+/// B-16: what standby mode costs (D-076): emit to durable acknowledgement
+/// on a directory, then on one in standby mode, where every group commit
+/// reads the owner file back before it acknowledges.
+fn b16() -> R {
+    for standby in [false, true] {
+        let dir = bench_dir(if standby { "standby" } else { "plain" });
+        let engine = Arc::new(
+            Engine::builder()
+                .dir(&dir)
+                .standby(standby)
+                .workers(1)
+                .build()?,
+        );
+        let mode = if standby { "standby" } else { "plain  " };
+        let mut lat = Vec::with_capacity(2_000);
+        for i in 0..2_000u64 {
+            let t = Instant::now();
+            engine.emit("bench.none", &i.to_le_bytes())?;
+            lat.push(t.elapsed());
+        }
+        lat.sort();
+        println!(
+            "B-16 {mode} emit to durable ack, 1 emitter: p50 {:?}, p99 {:?}",
+            pct(&lat, 0.50),
+            pct(&lat, 0.99)
+        );
+        let r = emit_throughput(&engine, 64, 1_000, "bench.none")?;
+        println!("B-16 {mode} emit, durable, 64 emitters: {r:>12.0} events/s");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
 /// B-1 and B-2: emit to durable acknowledgement, on disk.
 fn b1_b2() -> R {
     let dir = bench_dir("emit");
@@ -842,6 +876,7 @@ fn main() -> R {
         ("b10", b10),
         ("b11", b11),
         ("b15", b15),
+        ("b16", b16),
     ];
     // The cases behind a feature.
     let featured: &[Case] = &[

@@ -22,6 +22,7 @@
 - [Monitoring](#monitoring)
 - [Dead-letter queue](#dead-letter-queue)
 - [Remote workers](#remote-workers)
+- [Standby](#standby)
 - [Identifiers](#identifiers)
 - [Errors](#errors)
 - [Tier 3: seams](#tier-3-seams)
@@ -385,6 +386,7 @@ let engine = Engine::builder()
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
 | `listen(addr)`, `service_key(service, id, key)`, `routes(..)` | none | 0.6.0 |
+| `standby(on)` | off: see [Standby](#standby) | 0.6.0 |
 
 ### Step policy: per engine, per pipeline, per step
 
@@ -862,6 +864,26 @@ workers.stop();                       // kills each, waits for it to exit
 - Children's output lines are forwarded to this process's standard output and error after `[program index]`, or dropped (`discard_output`). A child's exit is seen when its output ends, without polling.
 - A kill is a crash to the engine: the worker's tasks go out again when their leases lapse, and an at-most-once step it was running is dead-lettered as `EffectUnknown`.
 - Dropping `Supervising` stops it, as `stop` does.
+
+## Standby
+
+Delivered in 0.6.0 (D-076). Two or more engines share one ledger directory on shared storage; one owns it, the others wait in `build` and take over when it goes.
+
+```rust
+let engine = Engine::builder()
+    .dir("/mnt/shared/events")
+    .standby(true)
+    .listen("0.0.0.0:7400")
+    .build()?;            // returns once this engine owns the directory
+```
+
+- `build` waits for the directory's lock, then takes the directory over with the next term. Clients and workers list every engine's address; the one that owns the directory answers.
+- A lock on shared storage can be lost while its holder still runs (a long pause, a frozen VM, a lost lease). Taking over fences that engine: after every durable write it reads the term back before it acknowledges anything, and a newer term fails its ledger closed (`LedgerError::Failed`; the monitor's ledger health is `Down` with the reason). It stops listening, so its links move to the next address.
+- Nothing the fenced engine acknowledged is lost: it acknowledged a write only after the write was durable and the term was still its own, and the new owner measures the old log only after its own term is on the disk. What the fenced engine writes later is past that measure and never read; a client that never got its acknowledgement sends again with the same key.
+- Every engine must see the directory at the same path, on storage where a flushed write is seen by the next open from any machine: a local disk, or NFS (close-to-open). SMB is expected to behave the same and is not tested here.
+- The lock decides between running standbys: two live engines never take the same directory at once.
+- The cost is one open and read of `owner` per group commit, in standby mode only. It is reopened each time because NFS shows another machine's write only to a new open. On Windows with an NVMe disk (B-16), a single emitter's durable acknowledgement goes from 414 to 542 us at the median, and 64 emitters from 85,500 to 72,300 events/s.
+- Layout: `owner` (one record per takeover), `log-<term>/` (each term's log), `bound-<term>` (how far a fenced log is read). A takeover asks for a compaction at once, which drops the older logs. A 0.5.0 directory (`log/`) is taken over as it is; an engine without `standby(true)` refuses a directory in this layout.
 
 ---
 

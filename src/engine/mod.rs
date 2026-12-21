@@ -310,6 +310,7 @@ enum Backend {
 /// ```
 pub struct Builder {
     backend: Backend,
+    standby: bool,
     workers: Option<usize>,
     inline: bool,
     max_in_flight: usize,
@@ -389,6 +390,7 @@ impl fmt::Debug for Builder {
         };
         f.debug_struct("Builder")
             .field("backend", &backend)
+            .field("standby", &self.standby)
             .field("workers", &self.workers)
             .field("inline", &self.inline)
             .field("max_in_flight", &self.max_in_flight)
@@ -402,6 +404,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             backend: Backend::Memory,
+            standby: false,
             workers: None,
             inline: false,
             max_in_flight: 100_000,
@@ -469,6 +472,38 @@ impl Builder {
     pub fn dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.owned.push("dir");
         self.backend = Backend::Dir(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Opens [`dir`](Self::dir) in standby mode (D-076): for engines that
+    /// take over from one another on shared storage. `build` waits for the
+    /// directory's lock, then takes the next term, which fences an engine
+    /// still writing the directory after losing its lock (paused, or cut off
+    /// from the lock): that engine acknowledges nothing more and fails closed
+    /// at its next write, and the new owner replays everything it
+    /// acknowledged. Every engine must see the directory at the same path,
+    /// on storage where a flushed write is seen by the next open from any
+    /// machine (a local disk, or NFS under its close-to-open rule). Off by
+    /// default; a directory opened in standby mode is refused without it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::time::Duration;
+    /// let dir = std::env::temp_dir().join(format!("events-io-standby-{}", std::process::id()));
+    /// let engine = events_io::Engine::builder()
+    ///     .dir(&dir)
+    ///     .standby(true)
+    ///     .build()?;
+    /// engine.shutdown(Duration::from_secs(1))?;
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn standby(mut self, on: bool) -> Self {
+        self.owned.push("standby");
+        self.standby = on;
         self
     }
 
@@ -1360,7 +1395,10 @@ impl Builder {
         }
         #[cfg(feature = "remote")]
         let link = self.link()?;
-        let inner = Inner::open(self)?;
+        #[cfg(feature = "remote")]
+        let standby = self.standby;
+        let hook = crate::ledger::FailureHook::default();
+        let inner = Inner::open(self, hook.clone())?;
         let engine = Engine {
             side: Side::Local(Arc::clone(&inner)),
         };
@@ -1374,8 +1412,44 @@ impl Builder {
                         reason,
                     })?;
             *lock(&inner.listening) = Some(listening);
+            if standby {
+                inner.stop_listening_on_failure(&hook);
+            }
         }
         Ok(engine)
+    }
+}
+
+#[cfg(feature = "remote")]
+impl Inner {
+    /// In standby mode a failed ledger (most often: another engine took the
+    /// directory over) stops the listener, so links fail over to the next
+    /// address, the new owner's (D-076).
+    fn stop_listening_on_failure(self: &Arc<Self>, hook: &crate::ledger::FailureHook) {
+        let weak = Arc::downgrade(self);
+        let stop: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // Not on the committer thread: the engine may be dropped here,
+            // and dropping it joins that thread.
+            let _ = std::thread::Builder::new()
+                .name("events-io-fenced".into())
+                .spawn(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        let listening = lock(&inner.listening).take();
+                        if let Some(mut l) = listening {
+                            l.stop(Duration::from_secs(1));
+                        }
+                    }
+                });
+        });
+        *lock(hook) = Some(stop);
+        // Failed before the slot was filled: the committer found it empty.
+        // Taking it from the slot keeps it to one run either way.
+        if self.ledger.failure().is_some() {
+            let stop = lock(hook).take();
+            if let Some(f) = stop {
+                f();
+            }
+        }
     }
 }
 
@@ -2433,7 +2507,7 @@ struct Source {
 }
 
 impl Inner {
-    fn open(mut b: Builder) -> Result<Arc<Self>, OpenError> {
+    fn open(mut b: Builder, hook: crate::ledger::FailureHook) -> Result<Arc<Self>, OpenError> {
         if let Some(crate::steps::notify::Target::Topic(topic)) = &b.notify
             && let Err(fault) = crate::topic::check_topic(topic)
         {
@@ -2504,7 +2578,16 @@ impl Inner {
         };
         #[cfg(not(feature = "seal"))]
         let sealer: Option<Arc<crate::seal::Sealer>> = None;
-        let (ledger, _recovered) = match b.backend {
+        if b.standby && !matches!(b.backend, Backend::Dir(_)) {
+            return Err(OpenError::InvalidConfig {
+                what: "standby",
+                reason: "standby mode needs a ledger directory (Builder::dir)".to_owned(),
+            });
+        }
+        let (ledger, recovered) = match b.backend {
+            Backend::Dir(dir) if b.standby => {
+                Ledger::open_dir_standby(&dir, cfg, sealer.clone(), hook, &mut apply)?
+            }
             Backend::Memory => {
                 Ledger::open_store_sealed(wal_db::MemStore::new(), cfg, sealer.clone(), &mut apply)?
             }
@@ -2584,7 +2667,9 @@ impl Inner {
             dead: AtomicUsize::new(dead),
             state: AtomicU8::new(RUNNING),
             compacted_size: AtomicU64::new(stats.end.saturating_sub(stats.head)),
-            compact_wanted: AtomicBool::new(false),
+            // A standby takeover leaves the fenced logs until a compaction
+            // (D-076): ask for one now, so the next takeover replays less.
+            compact_wanted: AtomicBool::new(recovered.fenced_logs > 0),
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
@@ -2603,6 +2688,9 @@ impl Inner {
         if !b.inline {
             let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
+            if recovered.fenced_logs > 0 {
+                inner.timers.poke();
+            }
         }
         inner.resume();
         inner.cron_due(now_ms());
@@ -4793,5 +4881,7 @@ mod crash_tests;
 mod model_tests;
 #[cfg(test)]
 mod monitor_tests;
+#[cfg(test)]
+mod standby_tests;
 #[cfg(test)]
 mod tests;

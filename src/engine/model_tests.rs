@@ -70,6 +70,10 @@
 //! often a cut makes the worker resend it.
 //!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
+//! The same cases run again on a ledger directory in standby mode (D-076),
+//! a sixty-fourth as many: there every check opens a copy of the directory,
+//! which is a takeover from the live engine, and every reopen takes the
+//! next term and replays the fenced logs.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -134,6 +138,48 @@ impl WalStore for Shared {
     fn len(&self) -> wal_db::Result<u64> {
         Ok(self.0.lock().unwrap_or_else(PoisonError::into_inner).len() as u64)
     }
+}
+
+/// Where a case's ledger lives: in memory, or in a directory in standby
+/// mode (D-076), where opening a copy is a takeover from a live owner and
+/// every reopen takes the next term.
+#[derive(Clone)]
+enum Store {
+    Mem(Shared),
+    Standby(Arc<crate::ledger::tests::TempDir>),
+}
+
+impl Store {
+    fn copy(&self) -> Result<Self, String> {
+        match self {
+            Self::Mem(s) => Ok(Self::Mem(s.copy())),
+            Self::Standby(dir) => {
+                let to = crate::ledger::tests::TempDir::new("model-standby-copy");
+                copy_dir(dir.path(), to.path()).map_err(|e| format!("copy the ledger: {e}"))?;
+                Ok(Self::Standby(Arc::new(to)))
+            }
+        }
+    }
+}
+
+/// Copies a ledger directory as it stands, but for the lock files the live
+/// engine holds. Read and written whole: std opens a file to read with
+/// every share mode, so a segment the live engine holds open is readable.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &to.join(&name))?;
+        } else {
+            std::fs::write(to.join(&name), std::fs::read(e.path())?)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -419,14 +465,19 @@ const VERDICTS: [Verdict; 6] = [
 #[cfg(feature = "seal")]
 const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
 
-/// An emit over a link on the simulated network, with fault `fault`; the
-/// answer, and whether the engine may have seen the request before the
-/// connection that answered it.
 /// A connected engine over the simulated network to `engine`, whose first
-/// connection has fault `fault` (D-071); and whether that fault lets the
-/// request reach the engine before the cut (so its resend is a copy).
+/// connection has fault `fault` (D-071), and the network, which counts the
+/// connections that carried more than the handshake: a request that went
+/// out on more than one may have reached the engine twice, so its resend is
+/// answered as a copy. That is not only the faults' doing: the link
+/// heartbeat here is 10 ms, and a client that hears nothing for three of
+/// them (a slow durable write, a loaded machine) reconnects and sends its
+/// pending requests again.
 #[cfg(feature = "remote")]
-fn linked(engine: &Engine, fault: u8) -> Result<(Engine, bool), TestCaseError> {
+fn linked(
+    engine: &Engine,
+    fault: u8,
+) -> Result<(Engine, Arc<crate::remote::sim::Sim>), TestCaseError> {
     use crate::remote::{
         door::DoorConfig,
         keys::{PeerKey, RemoteKey, Rights},
@@ -436,13 +487,13 @@ fn linked(engine: &Engine, fault: u8) -> Result<(Engine, bool), TestCaseError> {
     const SECRET: [u8; 32] = [3; 32];
     // Client frames: hello, proving ping, request; engine frames: hello
     // reply, welcome, pong, reply.
-    let (faults, resent) = match fault % 6 {
-        0 => (vec![Fault::None], false),
-        1 => (vec![Fault::CutUp(2)], false),
-        2 => (vec![Fault::CutUp(3)], true),
-        3 => (vec![Fault::CutDown(4)], false),
-        4 => (vec![Fault::HoldDown(3)], true),
-        _ => (vec![Fault::Refuse], false),
+    let faults = match fault % 6 {
+        0 => vec![Fault::None],
+        1 => vec![Fault::CutUp(2)],
+        2 => vec![Fault::CutUp(3)],
+        3 => vec![Fault::CutDown(4)],
+        4 => vec![Fault::HoldDown(3)],
+        _ => vec![Fault::Refuse],
     };
     let config = Config {
         addr: String::new(),
@@ -461,15 +512,20 @@ fn linked(engine: &Engine, fault: u8) -> Result<(Engine, bool), TestCaseError> {
         &config,
         Arc::new(crate::SecurityLog::new()),
     ));
+    let sim = Arc::new(Sim::new(host, Script::new(faults)));
     let connected = Engine::connected_over(
-        Arc::new(Sim::new(host, Script::new(faults))),
+        Arc::clone(&sim) as Arc<dyn crate::remote::client::Dialer>,
         &RemoteKey::new(1, &SECRET),
         Duration::from_secs(10),
     )
     .map_err(|e| TestCaseError::fail(e.to_string()))?;
-    Ok((connected, resent))
+    Ok((connected, sim))
 }
 
+/// An emit over a link on the simulated network, with fault `fault`; the
+/// answer, and how many connections carried more than the handshake (more
+/// than one: the engine may have seen the request before the connection
+/// that answered it).
 #[cfg(feature = "remote")]
 fn remote_emit(
     engine: &Engine,
@@ -478,8 +534,8 @@ fn remote_emit(
     key: Option<&[u8]>,
     tenant: Option<&[u8]>,
     fault: u8,
-) -> Result<(super::Emitted, bool), TestCaseError> {
-    let (connected, resent) = linked(engine, fault)?;
+) -> Result<(super::Emitted, usize), TestCaseError> {
+    let (connected, sim) = linked(engine, fault)?;
     let mut b = connected.emit_with(topic, payload);
     if let Some(k) = key {
         b = b.key(k);
@@ -490,8 +546,9 @@ fn remote_emit(
     let sent = b
         .send()
         .map_err(|e| TestCaseError::fail(format!("remote emit: {e}")));
+    let carried = sim.carried();
     let _ = connected.shutdown(Duration::from_secs(1));
-    Ok((sent?, resent))
+    Ok((sent?, carried))
 }
 
 /// What the model operates on a run with.
@@ -543,7 +600,7 @@ fn remote_emit(
     key: Option<&[u8]>,
     tenant: Option<&[u8]>,
     _fault: u8,
-) -> Result<(super::Emitted, bool), TestCaseError> {
+) -> Result<(super::Emitted, usize), TestCaseError> {
     let mut b = engine.emit_with(topic, payload);
     if let Some(k) = key {
         b = b.key(k);
@@ -551,13 +608,10 @@ fn remote_emit(
     if let Some(t) = tenant {
         b = b.header("tenant", t);
     }
-    Ok((
-        b.send().map_err(|e| TestCaseError::fail(e.to_string()))?,
-        false,
-    ))
+    Ok((b.send().map_err(|e| TestCaseError::fail(e.to_string()))?, 0))
 }
 
-fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
+fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
     let mut builder = Engine::builder();
     #[cfg(feature = "seal")]
     {
@@ -584,10 +638,13 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     if done.is_some() {
         builder = builder.serve_any();
     }
+    builder = match store {
+        Store::Mem(s) => builder.ledger_store(s.clone()),
+        Store::Standby(dir) => builder.dir(dir.path()).standby(true),
+    };
     let engine = builder
         .notify_topic("n.out")
         .inline()
-        .ledger_store(store.clone())
         .history(64)
         // Large enough never to refuse: the reference does not model it.
         .tenant_quota(1_000_000)
@@ -945,11 +1002,20 @@ fn tenants_of_live_runs(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
     by.into_iter().collect()
 }
 
-fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseError> {
+fn check(engine: &Engine, store: &Store, done: &Done) -> Result<(), TestCaseError> {
+    // Everything recorded so far made durable first: the engine records
+    // some things without waiting (a fence, a timer step's deadline, D-044
+    // and D-051), and a copy taken before the committer wrote them starts
+    // that timer again, rightly, with a later deadline.
+    engine
+        .inner()
+        .settle()
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
     // One clock for both, so a retry falls due in both or in neither.
     let now = crate::engine::now_ms();
     let live = summary(engine, now);
-    let copy = open(&store.copy(), None).map_err(TestCaseError::fail)?;
+    let copied = store.copy().map_err(TestCaseError::fail)?;
+    let copy = open(&copied, None).map_err(TestCaseError::fail)?;
     let back = summary(&copy, now);
     drop(copy);
     prop_assert_eq!(&live, &back, "recovered state differs from the live state");
@@ -1043,8 +1109,13 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
     }
 }
 
-fn run(ops: &[Op]) -> Result<(), TestCaseError> {
-    let store = Shared::default();
+/// One case at a time: the mail and HTTP sinks are shared by the whole
+/// process and drained by each case, so two property tests running at once
+/// would take each other's messages.
+static ONE_CASE: Mutex<()> = Mutex::new(());
+
+fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
+    let _one = ONE_CASE.lock().unwrap_or_else(PoisonError::into_inner);
     let done: Done = Arc::default();
     let fail = |e: String| TestCaseError::fail(e);
     #[cfg(feature = "email")]
@@ -1104,10 +1175,11 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 let tenant = payload.first().map_or(3, |p| p % 4);
                 let name = [b'a' + tenant];
                 let tenant = (tenant < 3).then_some(&name[..]);
-                // Whether the engine may have seen the request before the
-                // reply that came back: a resend of a generated key then
-                // answers as a duplicate.
-                let (em, resent) = if *via < LOCAL {
+                // How many connections carried the request: with more than
+                // one, the engine may have seen it before the reply that
+                // came back, and a resend of a generated key then answers
+                // as a duplicate.
+                let (em, carried) = if *via < LOCAL {
                     let mut b = engine.emit_with(topic, payload);
                     if let Some(k) = &k {
                         b = b.key(k);
@@ -1115,7 +1187,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     if let Some(t) = tenant {
                         b = b.header("tenant", t);
                     }
-                    (b.send().map_err(|e| fail(e.to_string()))?, false)
+                    (b.send().map_err(|e| fail(e.to_string()))?, 0)
                 } else {
                     remote_emit(
                         &engine,
@@ -1129,19 +1201,28 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 match key.and_then(|k| keys.get(&k)) {
                     Some(first) => {
                         prop_assert!(em.duplicate, "a repeated key started new runs");
-                        prop_assert_eq!(&em.runs, first);
+                        prop_assert_eq!(&em.runs, first, "a repeated key answered other runs");
                     }
                     None => {
                         prop_assert!(
-                            !em.duplicate || resent,
-                            "a first emit answered as a duplicate"
+                            !em.duplicate || carried > 1,
+                            "a first emit answered as a duplicate: {:?} (connections that \
+                             carried it: {}), answered {:?}",
+                            op,
+                            carried,
+                            em
                         );
                         prop_assert!(
                             em.runs.iter().all(|r| !expect.contains_key(r)),
                             "a first emit answered with runs already started"
                         );
                         let names = pipelines(topic);
-                        prop_assert_eq!(em.runs.len(), names.len());
+                        prop_assert_eq!(
+                            em.runs.len(),
+                            names.len(),
+                            "a first emit started the wrong number of runs (duplicate {})",
+                            em.duplicate
+                        );
                         for (run, name) in em.runs.iter().zip(names) {
                             expect.insert(*run, ends_dead(name, payload));
                             if *name == "saga" {
@@ -1432,8 +1513,56 @@ proptest! {
     fn prop_model_recovery_matches_live_state_at_every_prefix(
         ops in proptest::collection::vec(op(), 1..40),
     ) {
-        run(&ops)?;
+        run(&ops, Store::Mem(Shared::default()))?;
     }
+}
+
+proptest! {
+    // On real directories, where every check is a takeover with its
+    // flushes: a sixty-fourth of the cases (156 of the full 10,000).
+    #![proptest_config(ProptestConfig { cases: (cases() / 64).max(4), ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_model_standby_takeovers_recover_the_live_state_at_every_prefix(
+        ops in proptest::collection::vec(op(), 1..40),
+    ) {
+        let dir = crate::ledger::tests::TempDir::new("model-standby");
+        run(&ops, Store::Standby(Arc::new(dir)))?;
+    }
+}
+
+/// A cut after the engine's fourth frame falls before the reply when the
+/// write is slow enough for a heartbeat pong to go first: the request is
+/// recorded, the client sends it again, and the engine answers the copy as
+/// a duplicate. So [`linked`] must allow a duplicate for that fault (3).
+#[cfg(feature = "remote")]
+#[test]
+fn test_a_reply_cut_behind_a_heartbeat_is_resent_and_answered_as_a_duplicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let engine = Engine::builder().memory().build()?;
+    let hold = engine.inner().ledger.hold();
+    let armed = hold.armed(crate::ledger::hold::Point::BeforeWrite);
+    let sent = std::thread::scope(|s| {
+        let emit = s.spawn(|| remote_emit(&engine, "none", b"x", Some(b"k"), None, 3));
+        hold.wait_held();
+        // Several heartbeats of the link (10 ms) while the write waits.
+        std::thread::sleep(Duration::from_millis(150));
+        drop(armed);
+        emit.join()
+    });
+    let (em, carried) = sent
+        .map_err(|_| "the emit panicked")?
+        .map_err(|e| e.to_string())?;
+    assert!(
+        em.duplicate,
+        "the copy was not answered as a duplicate: {em:?}"
+    );
+    assert!(
+        carried > 1,
+        "the model does not allow this duplicate: {carried} connection(s) carried it"
+    );
+    engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
 }
 
 /// The worker of the "far" pipeline: the test itself, over the simulated
