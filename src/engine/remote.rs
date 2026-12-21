@@ -477,7 +477,7 @@ impl Inner {
             Found::Settled if settles(ask) => return (self.already(), None),
             Found::Settled => return (refused(ask), None),
             Found::Unknown => {
-                let answer = if settles(ask) && self.done_by(r.run, r.step, r.token) {
+                let answer = if settles(ask) && self.recorded(ask, r.run, r.step, r.token) {
                     self.already()
                 } else {
                     refused(ask)
@@ -548,19 +548,19 @@ impl Inner {
                 if t.is_some() {
                     self.serving.clear_marks(worker);
                 }
-                self.settled(&task, t)
+                self.settled(&task, ask, t)
             }
             OwnedAsk::Compensated { micros } => {
                 let t = self.compensated(&task, &slot, *micros);
-                self.settled(&task, t)
+                self.settled(&task, ask, t)
             }
             OwnedAsk::Fail { kind, reason } => {
                 let t = self.fail(&task, &slot, &step_error(*kind, reason));
-                self.settled(&task, t)
+                self.settled(&task, ask, t)
             }
             OwnedAsk::Skip => {
                 let t = self.skip(&task);
-                self.settled(&task, t)
+                self.settled(&task, ask, t)
             }
         };
         (answer, None)
@@ -569,7 +569,7 @@ impl Inner {
     /// The answer to a result: `Recorded` once durable, or, when it was not
     /// recorded, `Already` if this attempt's result was recorded before and
     /// `Refused` if not.
-    fn settled(&self, task: &Task, ticket: Option<Ticket>) -> TaskAnswer {
+    fn settled(&self, task: &Task, ask: &OwnedAsk, ticket: Option<Ticket>) -> TaskAnswer {
         let token = task.token.get();
         let answer = match ticket {
             Some(t) => {
@@ -581,7 +581,7 @@ impl Inner {
             }
             None => {
                 let _ = self.serving.release(token);
-                if self.done_by(task.run, task.step, task.token) {
+                if self.recorded(ask, task.run, task.step, task.token) {
                     self.already()
                 } else {
                     ack(Status::Refused)
@@ -608,13 +608,25 @@ impl Inner {
         }
     }
 
-    /// Whether the step was completed by the attempt holding `token`. A run
-    /// past the history's retention is not found, and the answer is no.
-    fn done_by(&self, run: RunId, step: u16, token: Token) -> bool {
+    /// Whether the result `ask` reports for the attempt holding `token` is
+    /// already recorded: the step was completed by that attempt, or, for a
+    /// failure, a failure of that attempt is recorded. Asked of a copy that
+    /// found no lease, or found it and then the step no longer running: the
+    /// copy may have raced its first, which records first and settles the
+    /// lease after. A failure the monitor recorded for the attempt when it
+    /// fenced it (an at-most-once step's unknown outcome) also counts: the
+    /// attempt ended failed, as the worker reports. A run past the history's
+    /// retention is not found, and the answer is no.
+    fn recorded(&self, ask: &OwnedAsk, run: RunId, step: u16, token: Token) -> bool {
         let sh = self.shard(&run);
         sh.find(&run)
             .and_then(|r| r.steps.get(usize::from(step)))
-            .is_some_and(|s| s.state == StepState::Done { by: token })
+            .is_some_and(|s| match ask {
+                OwnedAsk::Fail { .. } => {
+                    token.get() != 0 && s.failures.iter().any(|f| f.token == token)
+                }
+                _ => s.state == StepState::Done { by: token },
+            })
     }
 
     /// The health check's view of the tasks out on links: those held (the
@@ -697,5 +709,106 @@ impl Inner {
     /// resume at the next open.
     pub(crate) fn remote_stop(&self) {
         self.serving.drain();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Mutex, PoisonError},
+        time::Duration,
+    };
+
+    use super::{OwnedAsk, TaskAnswer, standin, step_error};
+    use crate::{
+        Engine, Pipeline, Step,
+        engine::serving::{Found, TaskSink},
+        pipeline::Retry,
+        remote::wire::{FailKind, Msg, Status, TaskRef},
+    };
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    /// A serving connection that keeps the frames it is sent.
+    #[derive(Default)]
+    struct Frames(Mutex<Vec<Vec<u8>>>);
+
+    impl TaskSink for Frames {
+        fn push(&self, frame: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(frame);
+            true
+        }
+
+        fn close(&self) {}
+    }
+
+    fn pushed(f: &Frames) -> Result<TaskRef, Box<dyn std::error::Error>> {
+        let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = frames.first().ok_or("no task was pushed")?;
+        match Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+            Msg::Task { task, .. } => Ok(task),
+            _ => Err("the first frame is not a task".into()),
+        }
+    }
+
+    fn status(a: &TaskAnswer) -> Option<Status> {
+        match a {
+            TaskAnswer::Ack { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Two copies of one failure report (the first sent on a connection the
+    /// worker then gave up on) run at once. The first records the failure;
+    /// before it settles the lease, the second finds the lease, then the
+    /// step no longer running. It is told the failure is recorded, as a
+    /// copy of a completion is.
+    #[test]
+    fn test_a_failure_copy_racing_its_first_is_told_it_was_recorded() -> R {
+        for kind in [FailKind::Permanent, FailKind::Retry] {
+            let engine = Engine::builder().memory().inline().serve_any().build()?;
+            engine.pipeline(
+                Pipeline::new("p")
+                    .on("p.in")
+                    .step(Step::new("h").retries(Retry::attempts(3))),
+            )?;
+            let inner = engine.inner();
+            let sink = Arc::new(Frames::default());
+            let from = inner.serve_open(1, 1, &["h"], None, sink.clone());
+            let _ = engine.emit("p.in", b"")?;
+            let t = pushed(&sink)?;
+            let ask = OwnedAsk::Fail {
+                kind,
+                reason: "no".to_owned(),
+            };
+            // The first copy, as `link_task` runs it, up to the record.
+            let Found::Held((task, worker)) = inner.serving.find(t.token.get(), t.secret, from)
+            else {
+                return Err("the task has no lease".into());
+            };
+            let slot = standin(&task, inner.mono(), worker);
+            let first = inner.fail(&task, &slot, &step_error(kind, "no"));
+            assert!(first.is_some(), "{kind:?}: the failure was not recorded");
+            // The second copy runs now.
+            let (second, forged) = inner.link_task(from, &t, &ask);
+            assert!(forged.is_none());
+            assert_eq!(status(&second), Some(Status::Already), "{kind:?}");
+            // The first settles and is answered; a later copy is told too.
+            assert_eq!(
+                status(&inner.settled(&task, &ask, first)),
+                Some(Status::Recorded),
+                "{kind:?}"
+            );
+            assert_eq!(
+                status(&inner.link_task(from, &t, &ask).0),
+                Some(Status::Already),
+                "{kind:?}"
+            );
+            engine.shutdown(Duration::from_secs(1))?;
+        }
+        Ok(())
     }
 }
