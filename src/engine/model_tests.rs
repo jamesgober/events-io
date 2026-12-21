@@ -486,7 +486,12 @@ fn linked(engine: &Engine, fault: u8) -> Result<(Engine, bool), TestCaseError> {
         0 => (vec![Fault::None], false),
         1 => (vec![Fault::CutUp(2)], false),
         2 => (vec![Fault::CutUp(3)], true),
-        3 => (vec![Fault::CutDown(4)], false),
+        // The fourth frame is the reply only when the write is quick: a
+        // write slower than the link heartbeat (a standby's flush and owner
+        // check on a slow disk) lets a heartbeat pong go first, the cut
+        // falls before the reply, and the resend of the recorded request is
+        // a copy.
+        3 => (vec![Fault::CutDown(4)], true),
         4 => (vec![Fault::HoldDown(3)], true),
         _ => (vec![Fault::Refuse], false),
     };
@@ -1503,6 +1508,37 @@ proptest! {
         let dir = crate::ledger::tests::TempDir::new("model-standby");
         run(&ops, Store::Standby(Arc::new(dir)))?;
     }
+}
+
+/// A cut after the engine's fourth frame falls before the reply when the
+/// write is slow enough for a heartbeat pong to go first: the request is
+/// recorded, the client sends it again, and the engine answers the copy as
+/// a duplicate. So [`linked`] must allow a duplicate for that fault (3).
+#[cfg(feature = "remote")]
+#[test]
+fn test_a_reply_cut_behind_a_heartbeat_is_resent_and_answered_as_a_duplicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let engine = Engine::builder().memory().build()?;
+    let hold = engine.inner().ledger.hold();
+    let armed = hold.armed(crate::ledger::hold::Point::BeforeWrite);
+    let sent = std::thread::scope(|s| {
+        let emit = s.spawn(|| remote_emit(&engine, "none", b"x", Some(b"k"), None, 3));
+        hold.wait_held();
+        // Several heartbeats of the link (10 ms) while the write waits.
+        std::thread::sleep(Duration::from_millis(150));
+        drop(armed);
+        emit.join()
+    });
+    let (em, resent) = sent
+        .map_err(|_| "the emit panicked")?
+        .map_err(|e| e.to_string())?;
+    assert!(
+        em.duplicate,
+        "the copy was not answered as a duplicate: {em:?}"
+    );
+    assert!(resent, "the model does not allow this fault's duplicate");
+    engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
 }
 
 /// The worker of the "far" pipeline: the test itself, over the simulated
