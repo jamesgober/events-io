@@ -1202,21 +1202,29 @@ fn test_a_frozen_remote_handler_is_judged_frozen_and_its_step_runs_again() -> R 
     )?;
     let w = worker(&owner, 2)?;
     let runs = Arc::new(Mutex::new(0u32));
-    let r = Arc::clone(&runs);
-    w.handler("slow", move |ctx| {
+    let again = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r, a) = (Arc::clone(&runs), Arc::clone(&again));
+    w.handler("slow", move |_| {
         let n = {
             let mut n = r.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *n += 1;
             *n
         };
         if n == 1 {
-            // Stuck, sending nothing, until the task is taken away.
+            // Frozen: sending nothing, and not looking at `is_fenced`, until
+            // the step has run again. That attempt starts only once the
+            // engine has judged this one, so every probe finds it running.
+            // (A handler that returned as soon as the worker fenced it would
+            // be gone before a late probe, and rightly judged `Lost`.)
             let start = Instant::now();
-            while !ctx.is_fenced() && start.elapsed() < Duration::from_secs(5) {
+            while !a.load(std::sync::atomic::Ordering::SeqCst)
+                && start.elapsed() < Duration::from_secs(10)
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             return Err(StepError::permanent("the stale attempt's failure"));
         }
+        a.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     })?;
     let run = owner.emit("p.in", b"")?.runs[0];
