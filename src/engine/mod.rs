@@ -2849,6 +2849,15 @@ impl Inner {
     /// in order.
     fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
         let loaded = crate::pipeline::file::read(text)?;
+        #[cfg(feature = "remote")]
+        let listens = lock(&self.listening).is_some();
+        #[cfg(not(feature = "remote"))]
+        let listens = false;
+        loaded.check_mode(if listens {
+            crate::pipeline::file::Mode::Engine
+        } else {
+            crate::pipeline::file::Mode::Single
+        })?;
         {
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {

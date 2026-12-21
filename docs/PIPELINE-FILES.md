@@ -180,14 +180,22 @@ A duration is a whole number and a unit: `ms`, `s`, `m`, `h` or `d`, such as `"5
 
 ## Deployment
 
-The same format says where handlers run. It may share a file with pipelines.
+A file may say what kind of engine it is for. It may share a file with pipelines.
 
 ```toml
 [node]
-mode = "single"
+mode = "connect"
 ```
 
-`mode = "remote"` and `[service."NAME"] remote = "..."`, which send a handler to another service, arrive with remote mode in 0.6.0. Until then the engine refuses them.
+| `mode` | The engine that loads the file |
+|---|---|
+| `"single"` | owns its ledger and does not listen |
+| `"engine"` | owns its ledger and listens (`Builder::listen`) |
+| `"connect"` | is built with `Builder::connect` |
+
+A file cannot choose how an engine is built: it is loaded into one already built, and keys never go in files. So `mode` is a check. An engine built another way refuses the file at the `mode` key, naming the builder call for that mode, or the value that matches the engine. A file without `[node]` loads into any engine.
+
+There is no table for where a handler runs. A handler runs wherever it is registered: in the engine's own process, or in any process built with `Builder::connect` that calls `Engine::handler`, and the engine sends its tasks there. A `[service."NAME"]` table is refused with that advice.
 
 ## The format
 

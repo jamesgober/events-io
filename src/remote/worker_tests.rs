@@ -250,6 +250,32 @@ fn test_a_remote_compensation_runs_on_the_worker() -> R {
     Ok(())
 }
 
+/// A file's `[node] mode` is checked where it is loaded: on the engine that
+/// listens and in the connected process (D-077).
+#[test]
+fn test_a_files_node_mode_is_checked_on_each_side_of_a_link() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    let w = worker(&owner, 1)?;
+    let file = |mode: &str| format!("[node]\nmode = \"{mode}\"\n");
+    assert!(owner.load_str(&file("engine"))?.is_empty());
+    assert!(w.load_str(&file("connect"))?.is_empty());
+    for (engine, mode, fix) in [
+        (&owner, "single", "without Builder::listen"),
+        (&owner, "connect", "with Builder::connect"),
+        (&w, "engine", "with Builder::dir and Builder::listen"),
+        (&w, "single", "without Builder::listen"),
+    ] {
+        match engine.load_str(&file(mode)) {
+            Err(crate::DefineError::File(e)) => assert!(e.to_string().contains(fix), "{mode}: {e}"),
+            other => return Err(format!("{mode}: {other:?}").into()),
+        }
+    }
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 #[test]
 fn test_an_at_most_once_step_runs_after_its_effect_is_recorded() -> R {
     let log = Arc::new(SecurityLog::new());
