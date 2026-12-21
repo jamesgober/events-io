@@ -1,7 +1,5 @@
 //! Tests for the owner file, the bound files and the bounded store.
 
-use std::io::Write as _;
-
 use wal_db::{Lsn, Wal};
 
 use super::*;

@@ -338,7 +338,7 @@ mod standby {
     fn filler(n: u8) -> Entry<'static> {
         static SPEC: [u8; 90] = [3u8; 90];
         Entry::PipelineDefined {
-            name: if n % 2 == 0 { "even" } else { "odd" },
+            name: if n.is_multiple_of(2) { "even" } else { "odd" },
             version: 1,
             spec: &SPEC,
         }

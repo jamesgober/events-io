@@ -1093,7 +1093,13 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
     }
 }
 
+/// One case at a time: the mail and HTTP sinks are shared by the whole
+/// process and drained by each case, so two property tests running at once
+/// would take each other's messages.
+static ONE_CASE: Mutex<()> = Mutex::new(());
+
 fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
+    let _one = ONE_CASE.lock().unwrap_or_else(PoisonError::into_inner);
     let done: Done = Arc::default();
     let fail = |e: String| TestCaseError::fail(e);
     #[cfg(feature = "email")]

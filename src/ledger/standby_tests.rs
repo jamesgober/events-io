@@ -328,7 +328,9 @@ fn test_standby_an_owner_writing_during_a_takeover_is_fenced_or_replayed() -> R 
     // The old owner commits while the takeover is between its two steps.
     owner::pause::set(move || {
         let ok = a2.commit(&[run_started(2)]).is_ok();
-        *acked2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ok);
+        *acked2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ok);
     });
     let (b, _, runs) = lost_lock(dir.path())?;
     let acked = *acked
@@ -340,7 +342,11 @@ fn test_standby_an_owner_writing_during_a_takeover_is_fenced_or_replayed() -> R 
     if acked == Some(true) {
         assert!(runs.contains(&2), "run 2 was acknowledged and is gone");
     }
-    assert_eq!(acked, Some(false), "the old owner acknowledged after the term");
+    assert_eq!(
+        acked,
+        Some(false),
+        "the old owner acknowledged after the term"
+    );
     assert!(runs.contains(&2), "durable before the measure: replayed");
     b.close()?;
     Ok(())
@@ -368,7 +374,11 @@ fn test_standby_the_failure_hook_runs_once_when_fenced_or_at_once_after() -> R {
     a.on_failure(Box::new(move || {
         let _ = c.fetch_add(10, Ordering::SeqCst);
     }));
-    assert_eq!(calls.load(Ordering::SeqCst), 11, "already failed: run at once");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        11,
+        "already failed: run at once"
+    );
     Ok(())
 }
 
