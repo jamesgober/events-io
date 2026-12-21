@@ -1003,6 +1003,14 @@ fn tenants_of_live_runs(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
 }
 
 fn check(engine: &Engine, store: &Store, done: &Done) -> Result<(), TestCaseError> {
+    // Everything recorded so far made durable first: the engine records
+    // some things without waiting (a fence, a timer step's deadline, D-044
+    // and D-051), and a copy taken before the committer wrote them starts
+    // that timer again, rightly, with a later deadline.
+    engine
+        .inner()
+        .settle()
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
     // One clock for both, so a retry falls due in both or in neither.
     let now = crate::engine::now_ms();
     let live = summary(engine, now);
