@@ -1,15 +1,28 @@
-//! Remote workers on the engine's side (PLAN-0.6 item 5, D-072): which
-//! connections serve which handlers, the tasks waiting for one of them to
-//! have room, and the lease of every task out on a link.
+//! Remote workers on the engine's side (PLAN-0.6 item 5, D-072, D-073):
+//! which connections serve which handlers, the tasks waiting for one of them
+//! to have room, and the lease of every task out on a link.
 //!
 //! A task out on a link is held while its worker shows it is alive: its
-//! heartbeats, checkpoints and sub-tasks renew the lease. A lease that lapses
-//! is no longer held, so the monitor's health check finds the step running
-//! with nobody holding it and fences it (`Lost`), and it is dispatched again
-//! with a new token and the same idempotency key. A lease belongs to its
-//! token and secret, not to the connection that took it: a worker that
+//! heartbeats, checkpoints and sub-tasks renew the lease. A lease belongs to
+//! its token and secret, not to the connection that took it: a worker that
 //! reconnects in time keeps its tasks, and they move to the connection its
 //! next message arrives on.
+//!
+//! The monitor sweeps the table ([`Serving::sweep`]) and judges, as it
+//! judges a local worker's tasks (PLAN 6.7):
+//!
+//! - a task past its step's timeout is `TimedOut`;
+//! - a task whose heartbeats arrive but whose progress has not moved for
+//!   the step's stall timeout is `Stalled`;
+//! - a task whose lease lapsed is probed: its connection is sent a `Probe`,
+//!   and the worker answers with the tasks it runs. A task it runs is
+//!   `Frozen`, one it does not is `Lost`. No answer within the probe timeout,
+//!   or no open connection to ask, is `Dead`, and the connection is closed.
+//!
+//! A frozen or stalled task's connection is suspect for one heartbeat
+//! window: it is given no tasks. A connection whose failed attempts keep
+//! succeeding elsewhere is quarantined (D-034's misbehaving worker): it is
+//! given no tasks for the quarantine time.
 //!
 //! The table has its own lock and never calls into the engine while holding
 //! it, so it is never held together with a shard lock.
@@ -20,20 +33,57 @@ use std::{
 };
 
 use super::{ctx::Task, lock};
+use crate::{RunId, ledger::entry::Verdict, remote::wire::TaskRef};
 
 /// Where a serving connection's tasks go.
 pub(crate) trait TaskSink: Send + Sync {
     /// Queues an encoded frame for the connection; `false` when it is gone.
     fn push(&self, frame: Vec<u8>) -> bool;
+    /// Ends the connection: its worker was judged dead.
+    fn close(&self);
 }
 
 /// A serving connection, as the table knows it.
 pub(crate) type ServerId = u64;
 
+/// The worker ids of serving connections have this bit set, so they never
+/// meet a local worker's, which count up from 1.
+pub(crate) const REMOTE_WORKER: u32 = 1 << 31;
+
+/// The worker id of the connection `id`.
+pub(crate) fn worker_id(id: ServerId) -> u32 {
+    REMOTE_WORKER | u32::try_from(id & u64::from(!REMOTE_WORKER)).unwrap_or(0)
+}
+
+/// Failed attempts, of steps that then succeeded elsewhere, that quarantine
+/// a connection (as three retire a local worker, D-034).
+const MISBEHAVE_AFTER: u32 = 3;
+
+/// Where to send a task's `Cancel`.
+pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
+
+/// How long the table waits for a probe's answer, and how long a
+/// misbehaving connection is quarantined, in milliseconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Judging {
+    pub(crate) probe_ms: u64,
+    pub(crate) quarantine_ms: u64,
+}
+
+impl Default for Judging {
+    fn default() -> Self {
+        Self {
+            probe_ms: 2_000,
+            quarantine_ms: 600_000,
+        }
+    }
+}
+
 /// The serving table.
 #[derive(Default)]
 pub(crate) struct Serving {
     table: Mutex<Table>,
+    judging: Judging,
 }
 
 #[derive(Default)]
@@ -41,6 +91,7 @@ struct Table {
     next: ServerId,
     /// Counts placements, so ties go to the connection used least recently.
     placed: u64,
+    next_probe: u64,
     servers: HashMap<ServerId, Server>,
     /// Tasks for a handler whose connections are all full.
     waiting: HashMap<Arc<str>, VecDeque<Arc<Task>>>,
@@ -57,6 +108,32 @@ struct Server {
     specs: HashSet<(Arc<str>, u32)>,
     used: u64,
     open: bool,
+    /// The probe sent to it and not answered yet.
+    probe: Option<Probe>,
+    /// It is given no tasks until then: a task of its froze or stalled.
+    suspect_until: u64,
+    /// It is given no tasks until then: it misbehaved.
+    quarantined_until: u64,
+    /// Its failed attempts of steps that then succeeded elsewhere, since its
+    /// last success.
+    marks: u32,
+}
+
+impl Server {
+    fn takes(&self, handler: &str, now: u64) -> bool {
+        self.open
+            && self.held < self.capacity
+            && self.suspect_until <= now
+            && self.quarantined_until <= now
+            && self.handlers.iter().any(|h| &**h == handler)
+    }
+}
+
+/// A probe: its nonce, when it goes unanswered, and the tasks it asks about.
+struct Probe {
+    nonce: u64,
+    deadline: u64,
+    tokens: Vec<u64>,
 }
 
 /// A task out on a link.
@@ -72,6 +149,16 @@ pub(crate) struct Lease {
     pub(crate) until: u64,
     /// The step's timeout, in milliseconds.
     pub(crate) timeout_ms: u64,
+    /// The step's stall timeout, in milliseconds.
+    stall_ms: u64,
+    /// The progress its heartbeats last reported, and when that changed (0
+    /// while none was reported).
+    progress: u64,
+    progress_at: u64,
+    /// Asked about by the probe out, and not renewed since.
+    probed: bool,
+    /// A probe's answer about it, for the next sweep.
+    verdict: Option<Verdict>,
     /// Its result was recorded: kept until `until`, so a resend after a lost
     /// answer is told so.
     pub(crate) settled: bool,
@@ -102,11 +189,55 @@ pub(crate) enum Found<T> {
     Forged { key_id: u32 },
 }
 
-/// How a step's limits read for a task: the heartbeat window and the
-/// step's timeout, both in milliseconds.
-pub(crate) type Limits = (u64, u64);
+/// A step's limits as a task reads them, in milliseconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// The heartbeat window: the longest the worker may stay silent.
+    pub(crate) silence_ms: u64,
+    pub(crate) timeout_ms: u64,
+    pub(crate) stall_ms: u64,
+}
+
+/// A task taken away from its connection by a sweep, for the engine to
+/// fence.
+pub(crate) struct Judged {
+    pub(crate) task: Arc<Task>,
+    pub(crate) verdict: Verdict,
+    /// Where to send its `Cancel`, if its connection is open and alive.
+    pub(crate) cancel: Option<Cancel>,
+}
+
+/// What a sweep found and did.
+#[derive(Default)]
+pub(crate) struct Sweep {
+    pub(crate) judged: Vec<Judged>,
+    /// Probes to send: the connection's sink and an encoded `Probe`'s nonce.
+    pub(crate) probes: Vec<(Arc<dyn TaskSink>, u64)>,
+    /// Connections judged dead, to close, with their worker ids.
+    pub(crate) dead: Vec<(Arc<dyn TaskSink>, u32)>,
+    /// A connection may take tasks again (room freed, suspicion or
+    /// quarantine over).
+    pub(crate) reopened: bool,
+    /// The next time something in the table is due.
+    pub(crate) next: Option<u64>,
+}
+
+fn earliest(next: &mut Option<u64>, at: u64) {
+    if at != u64::MAX {
+        *next = Some(next.map_or(at, |n| n.min(at)));
+    }
+}
 
 impl Serving {
+    /// A table that waits `judging.probe_ms` for a probe's answer and
+    /// quarantines for `judging.quarantine_ms`.
+    pub(crate) fn new(judging: Judging) -> Self {
+        Self {
+            table: Mutex::default(),
+            judging,
+        }
+    }
+
     /// Registers a connection that serves `handlers`, up to `capacity` tasks
     /// at once.
     pub(crate) fn open(
@@ -130,6 +261,10 @@ impl Serving {
                 specs: HashSet::new(),
                 used: 0,
                 open: true,
+                probe: None,
+                suspect_until: 0,
+                quarantined_until: 0,
+                marks: 0,
             },
         );
         id
@@ -144,6 +279,7 @@ impl Serving {
             return Vec::new();
         };
         s.open = false;
+        s.probe = None;
         let handlers = s.handlers.clone();
         if s.held == 0 {
             t.servers.remove(&id);
@@ -158,8 +294,8 @@ impl Serving {
 
     /// Gives `task` (whose step's handler is `handler`) to the connection
     /// with the most room, or queues it until one has room. `secret` is the
-    /// task's fresh lease secret; `limits` its step's heartbeat window and
-    /// timeout; `now` the engine's monotonic clock.
+    /// task's fresh lease secret; `limits` its step's limits; `now` the
+    /// engine's monotonic clock.
     pub(crate) fn place(
         &self,
         handler: &Arc<str>,
@@ -169,7 +305,7 @@ impl Serving {
         now: u64,
     ) -> Option<Placed> {
         let mut t = lock(&self.table);
-        match t.roomiest(handler) {
+        match t.roomiest(handler, now) {
             Some(id) => Some(t.give(id, task, secret, limits, now)),
             None => {
                 t.waiting
@@ -194,7 +330,7 @@ impl Serving {
         let mut out = Vec::new();
         let handlers: Vec<Arc<str>> = t.waiting.keys().cloned().collect();
         for h in handlers {
-            while let Some(id) = t.roomiest(&h) {
+            while let Some(id) = t.roomiest(&h, now) {
                 if t.waiting.get(&h).is_none_or(VecDeque::is_empty) {
                     break;
                 }
@@ -214,10 +350,10 @@ impl Serving {
         out
     }
 
-    /// Looks a task message up: the task, if `secret` is its lease's. A
-    /// message from another connection of the same worker moves the lease
-    /// there.
-    pub(crate) fn find(&self, token: u64, secret: u64, from: ServerId) -> Found<Arc<Task>> {
+    /// Looks a task message up: the task and the worker id of the
+    /// connection holding it, if `secret` is its lease's. A message from
+    /// another connection of the same worker moves the lease there.
+    pub(crate) fn find(&self, token: u64, secret: u64, from: ServerId) -> Found<(Arc<Task>, u32)> {
         let mut t = lock(&self.table);
         let Some(l) = t.leases.get(&token) else {
             return Found::Unknown;
@@ -230,27 +366,43 @@ impl Serving {
             return Found::Settled;
         }
         let task = Arc::clone(&l.task);
-        let old = l.server;
-        if old != from && t.servers.get(&from).is_some_and(|s| s.open) {
-            t.moved(token, old, from);
+        let mut at = l.server;
+        if at != from && t.servers.get(&from).is_some_and(|s| s.open) {
+            t.moved(token, at, from);
+            at = from;
         }
-        Found::Held(task)
+        Found::Held((task, worker_id(at)))
     }
 
-    /// Renews a lease: a heartbeat, a checkpoint or a sub-task from its
-    /// worker.
-    pub(crate) fn renew(&self, token: u64, secret: u64, from: ServerId, now: u64) -> Found<()> {
-        let found = self.find(token, secret, from);
-        if let Found::Held(_) = found {
-            if let Some(l) = lock(&self.table).leases.get_mut(&token) {
-                l.until = now.saturating_add(l.silence_ms);
+    /// Renews a lease: a heartbeat (with the progress it reports), a
+    /// checkpoint or a sub-task from its worker. A probe's answer not yet
+    /// acted on is forgotten: the task is alive.
+    pub(crate) fn renew(
+        &self,
+        token: u64,
+        secret: u64,
+        from: ServerId,
+        now: u64,
+        progress: Option<u64>,
+    ) -> Found<()> {
+        match self.find(token, secret, from) {
+            Found::Held(_) => {
+                if let Some(l) = lock(&self.table).leases.get_mut(&token) {
+                    l.until = now.saturating_add(l.silence_ms);
+                    l.probed = false;
+                    l.verdict = None;
+                    if let Some(p) = progress
+                        && (l.progress_at == 0 || p != l.progress)
+                    {
+                        l.progress = p;
+                        l.progress_at = now.max(1);
+                    }
+                }
+                Found::Held(())
             }
-            return Found::Held(());
-        }
-        match found {
             Found::Forged { key_id } => Found::Forged { key_id },
             Found::Settled => Found::Settled,
-            _ => Found::Unknown,
+            Found::Unknown => Found::Unknown,
         }
     }
 
@@ -272,29 +424,50 @@ impl Serving {
     }
 
     /// Ends the lease of `token` (its step was fenced, or settled by another
-    /// attempt) and frees its connection's room. Returns whether there was
-    /// one.
-    pub(crate) fn release(&self, token: u64) -> bool {
+    /// attempt) and frees its connection's room. `None` if there was none;
+    /// else where to send the task's `Cancel`, if its connection is open.
+    pub(crate) fn release(&self, token: u64) -> Option<Option<Cancel>> {
         let mut t = lock(&self.table);
-        let Some(l) = t.leases.remove(&token) else {
-            return false;
-        };
+        let l = t.leases.remove(&token)?;
         if !l.settled {
             t.free(l.server);
         }
-        true
+        Some(t.cancel_of(&l))
     }
 
-    /// The tokens out on links whose leases have not lapsed, the tokens
-    /// waiting for room, and the tasks past their step's timeout. Forgets
-    /// settled leases whose window is over.
-    pub(crate) fn health(&self, now: u64) -> (HashSet<u64>, HashSet<u64>, Vec<Arc<Task>>) {
+    /// Ends the leases of the run `run`'s tasks and forgets those waiting
+    /// for room (the run was cancelled). Returns where to send the `Cancel`
+    /// of each task out on an open connection.
+    pub(crate) fn release_run(&self, run: RunId) -> Vec<Cancel> {
         let mut t = lock(&self.table);
-        t.leases.retain(|_, l| !(l.settled && l.until <= now));
+        for q in t.waiting.values_mut() {
+            q.retain(|task| task.run != run);
+        }
+        t.waiting.retain(|_, q| !q.is_empty());
+        let tokens: Vec<u64> = t
+            .leases
+            .iter()
+            .filter(|(_, l)| l.task.run == run && !l.settled)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut out = Vec::new();
+        for token in tokens {
+            if let Some(l) = t.leases.remove(&token) {
+                t.free(l.server);
+                out.extend(t.cancel_of(&l));
+            }
+        }
+        out
+    }
+
+    /// The tokens out on links that no verdict has taken away yet, and the
+    /// tokens waiting for room.
+    pub(crate) fn tokens(&self) -> (HashSet<u64>, HashSet<u64>) {
+        let t = lock(&self.table);
         let held = t
             .leases
             .iter()
-            .filter(|(_, l)| !l.settled && l.until > now)
+            .filter(|(_, l)| !l.settled)
             .map(|(k, _)| *k)
             .collect();
         let waiting = t
@@ -303,16 +476,215 @@ impl Serving {
             .flatten()
             .map(|task| task.token.get())
             .collect();
-        let late = t
-            .leases
-            .values()
-            .filter(|l| !l.settled && now.saturating_sub(l.sent) > l.timeout_ms)
-            .map(|l| Arc::clone(&l.task))
-            .collect();
-        (held, waiting, late)
+        (held, waiting)
     }
 
-    /// The tokens a connection holds (for a test, or a probe).
+    /// Judges the tasks out on links at `now` (see the module's doc): takes
+    /// away the tasks judged, starts the probes due, ends the connections
+    /// whose probe went unanswered, and forgets settled leases whose window
+    /// is over.
+    pub(crate) fn sweep(&self, now: u64) -> Sweep {
+        let mut t = lock(&self.table);
+        let mut out = Sweep::default();
+        t.leases.retain(|_, l| !(l.settled && l.until <= now));
+        let mut unanswered: HashSet<ServerId> = HashSet::new();
+        for (id, s) in &mut t.servers {
+            if s.suspect_until != 0 && s.suspect_until <= now {
+                s.suspect_until = 0;
+                out.reopened = true;
+            }
+            if s.quarantined_until != 0 && s.quarantined_until <= now {
+                s.quarantined_until = 0;
+                out.reopened = true;
+            }
+            if s.suspect_until != 0 {
+                earliest(&mut out.next, s.suspect_until);
+            }
+            if s.quarantined_until != 0 {
+                earliest(&mut out.next, s.quarantined_until);
+            }
+            if let Some(p) = &s.probe {
+                if now >= p.deadline {
+                    unanswered.insert(*id);
+                } else {
+                    earliest(&mut out.next, p.deadline);
+                }
+            }
+        }
+        let mut judged: Vec<(u64, Verdict)> = Vec::new();
+        let mut to_probe: HashMap<ServerId, Vec<u64>> = HashMap::new();
+        let mut dead: HashSet<ServerId> = HashSet::new();
+        for (token, l) in &t.leases {
+            if l.settled {
+                earliest(&mut out.next, l.until);
+                continue;
+            }
+            let timeout_at = l.sent.saturating_add(l.timeout_ms);
+            if now >= timeout_at {
+                judged.push((*token, Verdict::TimedOut));
+                continue;
+            }
+            if let Some(v) = l.verdict {
+                judged.push((*token, v));
+                continue;
+            }
+            let stalled_at = if l.progress_at == 0 {
+                u64::MAX
+            } else {
+                l.progress_at.saturating_add(l.stall_ms)
+            };
+            earliest(&mut out.next, timeout_at);
+            if l.until > now {
+                if now >= stalled_at {
+                    judged.push((*token, Verdict::Stalled));
+                } else {
+                    earliest(&mut out.next, l.until.min(stalled_at));
+                }
+                continue;
+            }
+            match t.servers.get(&l.server) {
+                Some(s) if s.open => match &s.probe {
+                    Some(p) if p.tokens.contains(token) => {
+                        if unanswered.contains(&l.server) {
+                            judged.push((*token, Verdict::Dead));
+                            dead.insert(l.server);
+                        }
+                    }
+                    // A probe already out asks about others; this one waits
+                    // for the next.
+                    Some(_) => {}
+                    None => to_probe.entry(l.server).or_default().push(*token),
+                },
+                // No connection to ask.
+                _ => judged.push((*token, Verdict::Dead)),
+            }
+        }
+        for id in unanswered {
+            if let Some(s) = t.servers.get_mut(&id) {
+                s.probe = None;
+                if dead.contains(&id) {
+                    s.open = false;
+                    out.dead.push((Arc::clone(&s.sink), worker_id(id)));
+                }
+            }
+        }
+        let probe_ms = self.judging.probe_ms;
+        for (id, tokens) in to_probe {
+            t.next_probe += 1;
+            let nonce = t.next_probe;
+            for token in &tokens {
+                if let Some(l) = t.leases.get_mut(token) {
+                    l.probed = true;
+                }
+            }
+            if let Some(s) = t.servers.get_mut(&id) {
+                let deadline = now.saturating_add(probe_ms);
+                s.probe = Some(Probe {
+                    nonce,
+                    deadline,
+                    tokens,
+                });
+                out.probes.push((Arc::clone(&s.sink), nonce));
+                earliest(&mut out.next, deadline);
+            }
+        }
+        for (token, verdict) in judged {
+            let Some(l) = t.leases.remove(&token) else {
+                continue;
+            };
+            t.free(l.server);
+            out.reopened = true;
+            let cancel = match verdict {
+                Verdict::Dead => None,
+                _ => t.cancel_of(&l),
+            };
+            if matches!(verdict, Verdict::Frozen | Verdict::Stalled)
+                && let Some(s) = t.servers.get_mut(&l.server)
+            {
+                s.suspect_until = now.saturating_add(l.silence_ms).max(1);
+                earliest(&mut out.next, s.suspect_until);
+            }
+            out.judged.push(Judged {
+                task: l.task,
+                verdict,
+                cancel,
+            });
+        }
+        let gone: Vec<ServerId> = t
+            .servers
+            .iter()
+            .filter(|(_, s)| !s.open && s.held == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            t.servers.remove(&id);
+        }
+        out
+    }
+
+    /// A probe's answer from `from`: the worker runs `tokens`. Each task the
+    /// probe asked about that was not renewed since is judged `Frozen` if
+    /// the worker runs it and `Lost` if not; the next sweep acts on it.
+    /// Returns whether any was judged.
+    pub(crate) fn probed(&self, from: ServerId, nonce: u64, tokens: &[u64]) -> bool {
+        let mut t = lock(&self.table);
+        let Some(probe) = t
+            .servers
+            .get_mut(&from)
+            .and_then(|s| s.probe.take_if(|p| p.nonce == nonce))
+        else {
+            return false;
+        };
+        let mut any = false;
+        for token in probe.tokens {
+            if let Some(l) = t.leases.get_mut(&token)
+                && !l.settled
+                && l.probed
+                && l.server == from
+            {
+                l.verdict = Some(if tokens.contains(&token) {
+                    Verdict::Frozen
+                } else {
+                    Verdict::Lost
+                });
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// One of `worker`'s failed attempts was followed by a success on
+    /// another worker. At three since its last success the connection is
+    /// quarantined from `now`, and the answer is `true`.
+    pub(crate) fn mark(&self, worker: u32, now: u64) -> bool {
+        let mut t = lock(&self.table);
+        let quarantine_ms = self.judging.quarantine_ms;
+        let Some(s) = t.servers.get_mut(&u64::from(worker & !REMOTE_WORKER)) else {
+            return false;
+        };
+        s.marks += 1;
+        if s.marks < MISBEHAVE_AFTER {
+            return false;
+        }
+        s.marks = 0;
+        s.quarantined_until = now.saturating_add(quarantine_ms).max(1);
+        true
+    }
+
+    /// A step succeeded on `worker`: its marks are cleared.
+    pub(crate) fn clear_marks(&self, worker: u32) {
+        let mut t = lock(&self.table);
+        if let Some(s) = t.servers.get_mut(&u64::from(worker & !REMOTE_WORKER)) {
+            s.marks = 0;
+        }
+    }
+
+    /// How long a probe's answer is waited for, for the tests.
+    #[cfg(test)]
+    pub(crate) fn probe_ms(&self) -> u64 {
+        self.judging.probe_ms
+    }
+
     /// The task out on a link under `token`, for the tests.
     #[cfg(test)]
     pub(crate) fn task(&self, token: u64) -> Option<Arc<Task>> {
@@ -320,6 +692,7 @@ impl Serving {
         t.leases.get(&token).map(|l| Arc::clone(&l.task))
     }
 
+    /// The tokens a connection holds, for the tests.
     #[cfg(test)]
     pub(crate) fn held_by(&self, id: ServerId) -> Vec<u64> {
         let t = lock(&self.table);
@@ -348,14 +721,13 @@ impl Table {
             .any(|s| s.open && s.handlers.iter().any(|h| &**h == handler))
     }
 
-    /// The open connection serving `handler` with the most room; ties go to
-    /// the one used least recently.
-    fn roomiest(&self, handler: &str) -> Option<ServerId> {
+    /// The open connection serving `handler` with the most room, among those
+    /// neither suspect nor quarantined; ties go to the one used least
+    /// recently.
+    fn roomiest(&self, handler: &str, now: u64) -> Option<ServerId> {
         self.servers
             .iter()
-            .filter(|(_, s)| {
-                s.open && s.held < s.capacity && s.handlers.iter().any(|h| &**h == handler)
-            })
+            .filter(|(_, s)| s.takes(handler, now))
             .max_by_key(|(_, s)| (s.capacity - s.held, std::cmp::Reverse(s.used)))
             .map(|(id, _)| *id)
     }
@@ -370,7 +742,6 @@ impl Table {
     ) -> Placed {
         self.placed += 1;
         let placed = self.placed;
-        let (silence_ms, timeout_ms) = limits;
         let version = (Arc::clone(&task.spec.name), task.version);
         let (sink, with_spec) = match self.servers.get_mut(&id) {
             Some(s) => {
@@ -387,10 +758,15 @@ impl Table {
                 task: Arc::clone(&task),
                 secret,
                 server: id,
-                silence_ms,
+                silence_ms: limits.silence_ms,
                 sent: now,
-                until: now.saturating_add(silence_ms),
-                timeout_ms,
+                until: now.saturating_add(limits.silence_ms),
+                timeout_ms: limits.timeout_ms,
+                stall_ms: limits.stall_ms,
+                progress: 0,
+                progress_at: 0,
+                probed: false,
+                verdict: None,
                 settled: false,
             },
         );
@@ -398,7 +774,7 @@ impl Table {
             sink,
             task,
             secret,
-            silence_ms,
+            silence_ms: limits.silence_ms,
             with_spec,
         }
     }
@@ -421,6 +797,21 @@ impl Table {
             s.held += 1;
         }
     }
+
+    /// Where to send the `Cancel` of a lease taken away, if its connection
+    /// is open.
+    fn cancel_of(&self, l: &Lease) -> Option<Cancel> {
+        let s = self.servers.get(&l.server).filter(|s| s.open)?;
+        Some((
+            Arc::clone(&s.sink),
+            TaskRef {
+                run: l.task.run,
+                step: l.task.step,
+                token: l.task.token,
+                secret: l.secret,
+            },
+        ))
+    }
 }
 
 /// A sink for a connection that is gone.
@@ -430,6 +821,8 @@ impl TaskSink for Gone {
     fn push(&self, _frame: Vec<u8>) -> bool {
         false
     }
+
+    fn close(&self) {}
 }
 
 /// The handlers the engine's link keys may serve.
@@ -504,6 +897,8 @@ mod tests {
                 .push(frame);
             true
         }
+
+        fn close(&self) {}
     }
 
     fn task(n: u64) -> Result<Arc<Task>, Box<dyn std::error::Error>> {
@@ -543,7 +938,19 @@ mod tests {
         Arc::from("h")
     }
 
-    const LIMITS: Limits = (100, 1000);
+    const LIMITS: Limits = lim(100, 1000);
+
+    const fn lim(silence_ms: u64, timeout_ms: u64) -> Limits {
+        Limits {
+            silence_ms,
+            timeout_ms,
+            stall_ms: 60_000,
+        }
+    }
+
+    fn held(s: &Serving) -> HashSet<u64> {
+        s.tokens().0
+    }
 
     #[test]
     fn test_a_task_goes_to_the_connection_with_most_room_and_waits_when_all_are_full() -> R {
@@ -561,7 +968,7 @@ mod tests {
         assert_eq!(s.held_by(a), vec![2]);
         // Everyone is full: the fourth waits, and is counted as waiting.
         assert!(s.place(&handler(), task(4)?, 14, LIMITS, 0).is_none());
-        let (held, waiting, _) = s.health(1);
+        let (held, waiting) = s.tokens();
         assert_eq!(held.len(), 3);
         assert_eq!(waiting, HashSet::from([4]));
         // A settled result frees its room, and the pump hands the waiting
@@ -589,14 +996,190 @@ mod tests {
     }
 
     #[test]
-    fn test_a_lease_is_held_while_renewed_and_lapses_without() -> R {
+    fn test_a_lease_is_probed_only_once_it_lapses() -> R {
         let s = Serving::default();
         let a = s.open(1, 4, &["h"], Arc::new(Frames::default()));
-        s.place(&handler(), task(1)?, 11, (100, 10_000), 0);
-        assert!(s.health(99).0.contains(&1));
-        assert_eq!(s.renew(1, 11, a, 90), Found::Held(()));
-        assert!(s.health(150).0.contains(&1));
-        assert!(!s.health(190).0.contains(&1), "a lease not renewed lapses");
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
+        assert!(s.sweep(99).probes.is_empty());
+        assert_eq!(s.renew(1, 11, a, 90, None), Found::Held(()));
+        let sw = s.sweep(150);
+        assert!(sw.probes.is_empty() && sw.judged.is_empty());
+        assert_eq!(sw.next, Some(190), "due when the lease lapses");
+        let sw = s.sweep(190);
+        assert_eq!(sw.probes.len(), 1, "a lease not renewed is probed");
+        assert!(held(&s).contains(&1), "held while the probe is out");
+        Ok(())
+    }
+
+    /// Places task 1 on a fresh connection with a 100 ms window and lets
+    /// its lease lapse at 100: the probe goes out then.
+    fn probed_at_100() -> Result<(Serving, ServerId, u64), Box<dyn std::error::Error>> {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
+        let sw = s.sweep(100);
+        let nonce = sw.probes.first().ok_or("no probe")?.1;
+        assert_eq!(sw.next, Some(150), "due when the probe goes unanswered");
+        Ok((s, a, nonce))
+    }
+
+    fn verdicts(sw: &Sweep) -> Vec<(u64, Verdict, bool)> {
+        sw.judged
+            .iter()
+            .map(|j| (j.task.token.get(), j.verdict, j.cancel.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn test_a_probe_answered_with_the_task_judges_it_frozen_and_the_server_suspect() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        assert!(!s.probed(a, nonce + 1, &[1]), "another nonce is no answer");
+        assert!(s.probed(a, nonce, &[1]));
+        let sw = s.sweep(110);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
+        assert!(held(&s).is_empty(), "the lease is gone, its room freed");
+        // Suspect for a heartbeat window: given nothing until 210.
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 150).is_none());
+        let sw = s.sweep(210);
+        assert!(sw.reopened);
+        assert_eq!(s.pump(210, || Some(13), |_| LIMITS).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_probe_answered_without_the_task_judges_it_lost() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        assert!(s.probed(a, nonce, &[]));
+        assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
+        // Lost says nothing about the server: it takes tasks at once.
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_heartbeat_after_the_probe_answer_keeps_the_task() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        assert!(s.probed(a, nonce, &[1]));
+        assert_eq!(s.renew(1, 11, a, 111, None), Found::Held(()));
+        assert!(s.sweep(112).judged.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_unanswered_probe_judges_the_task_dead_and_closes_the_connection() -> R {
+        let (s, a, _) = probed_at_100()?;
+        assert!(s.sweep(149).judged.is_empty());
+        let sw = s.sweep(150);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Dead, false)]);
+        assert_eq!(sw.dead.len(), 1);
+        assert_eq!(sw.dead[0].1, worker_id(a));
+        assert!(!s.serves("h"), "a dead connection is given nothing more");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_lapsed_lease_with_no_connection_to_ask_is_dead_at_once() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
+        let _ = s.close(a);
+        let sw = s.sweep(100);
+        assert!(sw.probes.is_empty());
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Dead, false)]);
+        assert!(sw.dead.is_empty(), "nothing left to close");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_second_lapse_waits_for_the_probe_already_out() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        s.place(&handler(), task(2)?, 12, lim(10, 10_000), 100);
+        assert!(s.sweep(120).probes.is_empty(), "one probe at a time");
+        assert!(s.probed(a, nonce, &[1, 2]));
+        let sw = s.sweep(121);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
+        assert_eq!(sw.probes.len(), 1, "then the next probe asks about 2");
+        Ok(())
+    }
+
+    #[test]
+    fn test_heartbeats_without_progress_judge_the_task_stalled() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        let l = Limits {
+            silence_ms: 100,
+            timeout_ms: 10_000,
+            stall_ms: 300,
+        };
+        s.place(&handler(), task(1)?, 11, l, 0);
+        // No progress reported yet: never stalled.
+        for now in [50, 140, 230, 320, 410] {
+            let _ = s.renew(1, 11, a, now, None);
+            assert!(s.sweep(now).judged.is_empty());
+        }
+        let _ = s.renew(1, 11, a, 420, Some(5));
+        let _ = s.renew(1, 11, a, 500, Some(6));
+        for now in [590, 680, 770] {
+            let _ = s.renew(1, 11, a, now, Some(6));
+            assert!(s.sweep(now).judged.is_empty(), "at {now}");
+        }
+        let _ = s.renew(1, 11, a, 800, Some(6));
+        assert_eq!(verdicts(&s.sweep(800)), vec![(1, Verdict::Stalled, true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_three_marks_quarantine_a_connection_and_a_success_clears_them() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 4, &["h"], Arc::new(Frames::default()));
+        let w = worker_id(a);
+        assert!(!s.mark(w, 0) && !s.mark(w, 0));
+        s.clear_marks(w);
+        assert!(!s.mark(w, 0) && !s.mark(w, 0));
+        assert!(s.mark(w, 10), "the third mark since the last success");
+        assert!(s.place(&handler(), task(1)?, 11, LIMITS, 500).is_none());
+        let sw = s.sweep(1_010);
+        assert!(sw.reopened);
+        assert_eq!(s.pump(1_010, || Some(12), |_| LIMITS).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_cancelled_run_releases_its_tasks_and_forgets_those_waiting() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
+        let one = task(1)?;
+        let run = one.run;
+        s.place(&handler(), one, 11, LIMITS, 0);
+        // Same run (task ids map to runs mod 250), waiting for room.
+        s.place(&handler(), task(251)?, 12, LIMITS, 0);
+        let cancels = s.release_run(run);
+        assert_eq!(cancels.len(), 1);
+        assert_eq!((cancels[0].1.token.get(), cancels[0].1.secret), (1, 11));
+        assert_eq!(s.tokens(), (HashSet::new(), HashSet::new()));
+        assert!(s.held_by(a).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_released_lease_says_where_its_cancel_goes() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 2, &["h"], Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, LIMITS, 0);
+        s.place(&handler(), task(2)?, 12, LIMITS, 0);
+        assert!(matches!(s.release(1), Some(Some(_))));
+        assert!(s.release(1).is_none());
+        let _ = s.close(a);
+        assert!(
+            matches!(s.release(2), Some(None)),
+            "no Cancel to a closed connection"
+        );
         Ok(())
     }
 
@@ -606,7 +1189,7 @@ mod tests {
         let a = s.open(7, 4, &["h"], Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         assert!(matches!(s.find(1, 12, a), Found::Forged { key_id: 7 }));
-        assert_eq!(s.renew(1, 12, a, 5), Found::Forged { key_id: 7 });
+        assert_eq!(s.renew(1, 12, a, 5, None), Found::Forged { key_id: 7 });
         assert!(matches!(s.find(2, 11, a), Found::Unknown));
         assert!(matches!(s.find(1, 11, a), Found::Held(_)));
         Ok(())
@@ -620,11 +1203,11 @@ mod tests {
         // The connection drops: its lease stays, and nobody serves "h".
         assert_eq!(s.close(a), vec![handler()]);
         assert!(!s.serves("h"));
-        assert!(s.health(1).0.contains(&1));
+        assert!(held(&s).contains(&1));
         // The worker reconnects; its heartbeat moves the lease, which then
         // fills the new connection's room.
         let b = s.open(1, 1, &["h"], Arc::new(Frames::default()));
-        assert_eq!(s.renew(1, 11, b, 2), Found::Held(()));
+        assert_eq!(s.renew(1, 11, b, 2, None), Found::Held(()));
         assert_eq!(s.held_by(b), vec![1]);
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 2).is_none());
         Ok(())
@@ -634,26 +1217,24 @@ mod tests {
     fn test_a_settled_result_is_known_for_one_window_then_forgotten() -> R {
         let s = Serving::default();
         let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
-        s.place(&handler(), task(1)?, 11, (100, 10_000), 0);
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
         s.settle(1, 10);
         assert!(matches!(s.find(1, 11, a), Found::Settled));
-        assert!(!s.health(20).0.contains(&1), "a settled lease is not held");
-        let _ = s.health(111);
+        assert!(!held(&s).contains(&1), "a settled lease is not held");
+        let _ = s.sweep(111);
         assert!(matches!(s.find(1, 11, a), Found::Unknown));
         Ok(())
     }
 
     #[test]
-    fn test_a_task_past_its_timeout_is_reported_late() -> R {
+    fn test_a_task_past_its_timeout_is_timed_out() -> R {
         let s = Serving::default();
         let a = s.open(1, 1, &["h"], Arc::new(Frames::default()));
-        s.place(&handler(), task(1)?, 11, (100, 500), 0);
-        let _ = s.renew(1, 11, a, 450);
-        assert!(s.health(499).2.is_empty());
-        let late = s.health(501).2;
-        assert_eq!(late.len(), 1);
-        assert!(s.release(1));
-        assert!(!s.release(1));
+        s.place(&handler(), task(1)?, 11, lim(100, 500), 0);
+        let _ = s.renew(1, 11, a, 450, None);
+        assert!(s.sweep(499).judged.is_empty());
+        assert_eq!(verdicts(&s.sweep(500)), vec![(1, Verdict::TimedOut, true)]);
+        assert!(s.release(1).is_none(), "the sweep ended the lease");
         Ok(())
     }
 

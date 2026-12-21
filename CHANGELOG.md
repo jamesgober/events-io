@@ -36,18 +36,25 @@
   - An operation resent after a lost connection is done once, and every copy gets the first one's answer.
   - Errors keep their fields across a link. `EmitError`, `DefineError`, `CancelError` and `DeadLetterError` have three new variants for remote mode: `Unavailable`, `NotAllowed` and `Remote`.
   - The remote crash suite and the model test drive cancel, replay and discard over cut links; a loom model covers the event queue.
-- The connected engine (D-071, not yet public):
+- The connected engine (D-071), public from D-073: `Builder::connect(addrs, key)` and `Builder::remote_timeout`. A local application goes remote by changing that one builder line:
   - The same `Engine` and `Monitor`, with every call going over a link to the engine that owns the ledger: emits, pipelines, the monitor, cancels and dead letters.
   - Loading a pipeline file over a link defines none of its pipelines when one is refused, as a local load does. The engine checks each one first with a new `Check` request, which records nothing.
   - Calls that belong to the owner fail with a new `NotOwner` variant: `DefineError::NotOwner` for `condition` and `unseal`, and `RunError::NotOwner` for `run_until_idle`. (`on` and `handler` serve remote workers, below.)
   - A connected process keeps one watch on its link however many it has, modeled under loom. After a lost link, the link is reported back up (`Health::Ok`) only once the engine has answered the watch on the new connection, so an event right after it is not missed; a watch the engine refuses then is reported `Down`.
   - A monitor call with no answer from the engine fails with the new `MonitorError` (see Changed).
-- Remote workers, the task exchange (D-072, not yet public):
+- Remote workers, the task exchange (D-072):
   - A connected engine's `handler` and `on` serve the handler to the engine. Its steps run in the connected process, up to its `workers` count at once, and the engine records their results, checkpoints and sub-tasks.
   - A handler the engine registered itself runs on its own workers. Otherwise its tasks go to the connections serving it, to the one with the most room; a step whose handler nobody serves waits for one.
   - Each task carries a fresh random secret. A message without it is refused and reported as a new `remote.task.forged` security signal naming the key.
   - A remote task the engine stops hearing from is judged lost and sent again, and a worker that cannot reach the engine fences its task itself. A result is answered once durable, as recorded, already recorded (a resend) or refused (a fenced attempt), and the worker resends it until it has an answer. An at-most-once handler runs only after its start is recorded.
   - Worker tests over TCP and the simulated network (cuts at every frame, a split, engine restarts), a remote-worker crash workload, remote workers in the model test, loom models of the task queue, and benchmark R-3: over loopback, a one-step run on a remote worker takes 125 us against 36 us on a local worker, and 8 remote workers finish a run every 42 us against 5.1 us locally. Single-node speed is unchanged against main (B-3 and B-4 within 3% on aligned builds, the emit path's code identical).
+
+- Remote workers, judged as local ones are (D-073):
+  - A remote task the engine stops hearing from is probed: the engine asks its connection which tasks the worker runs. One it runs is `Frozen`, one it does not is `Lost`, and no answer within `Builder::probe_timeout` (default 2 s), or no connection to ask, is `Dead`, which closes the connection. Heartbeats whose `Ctx::progress` stops moving are `Stalled`. Each verdict sends the step again.
+  - Every task taken away is sent a `Cancel`, as is every task of a run that `Engine::cancel` ends; the worker fences a running task and drops a queued one.
+  - A connection with a frozen or stalled task gets no tasks for a heartbeat timeout. One whose failed attempts keep succeeding on other workers is quarantined for `Builder::quarantine_for` (default 10 minutes). Both `Dead` and quarantine are reported as `WorkerRetired`; a remote worker's id has the top bit set.
+  - The door admits 256 connections per address at once and 50 new ones per second (bursts of 256), up from bouncer-io's 64 and 20, so a fleet of workers on one host reconnects at once; `Builder::door_budget` changes it.
+  - Tests over TCP for each verdict, Cancel and quarantine; probes in the model test (every answer, and none) and in the remote-worker crash workload; a loom model of a cancel racing a task's start.
 
 ### Changed
 

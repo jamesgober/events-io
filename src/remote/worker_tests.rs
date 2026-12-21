@@ -24,12 +24,13 @@ type R = Result<(), Box<dyn std::error::Error>>;
 const SECRET: [u8; 32] = [7; 32];
 
 /// An engine listening on the loopback, with one key of `rights`, its
-/// health checked often.
+/// health checked often and its probes answered within 200 ms.
 fn owner(log: &Arc<SecurityLog>, key: PeerKey) -> Result<Engine, Box<dyn std::error::Error>> {
     Ok(Engine::builder()
         .memory()
         .workers(2)
         .health_every(Duration::from_millis(20))
+        .probe_timeout(Duration::from_millis(200))
         .listen("127.0.0.1:0")
         .peer_key(key)
         .security_sink(log.clone())
@@ -269,10 +270,13 @@ fn test_an_at_most_once_step_runs_after_its_effect_is_recorded() -> R {
 
 // ------------------------------------------------ raw serving clients
 
-/// A serving client that keeps the tasks pushed to it.
+/// A serving client that keeps the tasks pushed to it, the probes it was
+/// sent and the tasks it was told to stop.
 #[derive(Default)]
 struct Catch {
     tasks: Mutex<Vec<TaskRef>>,
+    probes: Mutex<Vec<u64>>,
+    cancels: Mutex<Vec<TaskRef>>,
 }
 
 impl Served for Catch {
@@ -285,9 +289,35 @@ impl Served for Catch {
         }
     }
     fn pong(&self, _: u64) {}
+    fn probe(&self, nonce: u64) {
+        self.probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(nonce);
+    }
+    fn cancel(&self, task: &TaskRef) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(*task);
+    }
 }
 
 impl Catch {
+    fn probes(&self) -> Vec<u64> {
+        self.probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn cancels(&self) -> Vec<TaskRef> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn got(&self) -> Vec<TaskRef> {
         self.tasks
             .lock()
@@ -397,7 +427,7 @@ fn test_task_messages_need_the_serve_right_and_the_keys_handlers() -> R {
 }
 
 #[test]
-fn test_a_silent_remote_task_is_lost_and_its_late_result_refused() -> R {
+fn test_a_silent_remote_task_is_judged_dead_and_its_late_result_refused() -> R {
     let log = Arc::new(SecurityLog::new());
     let owner = owner(&log, worker_key())?;
     owner.pipeline(
@@ -405,21 +435,23 @@ fn test_a_silent_remote_task_is_lost_and_its_late_result_refused() -> R {
             .on("p.in")
             .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100))),
     )?;
-    // A worker that takes the task and never heartbeats.
+    // A worker that takes the task, never heartbeats and never answers a
+    // probe.
     let silent = raw(&owner, 1)?;
     let catch = Arc::new(Catch::default());
     silent.serve(1, vec!["h".to_owned()], catch.clone());
     let run = owner.emit("p.in", b"")?.runs[0];
     wait("the task", || !catch.got().is_empty())?;
     let old = catch.got()[0];
-    // The engine judges it lost and sends it again, with a new token.
+    // The engine judges it dead, closes the connection and sends the task
+    // again, with a new token, on the client's next connection.
     wait("the second task", || catch.got().len() >= 2)?;
     let new = catch.got()[1];
     assert_ne!(old.token, new.token);
     assert_ne!(old.secret, new.secret);
     let d = owner.monitor().run(run)?.ok_or("no run")?;
     assert!(
-        d.steps[0].verdicts.contains(&crate::Verdict::Lost),
+        d.steps[0].verdicts.contains(&crate::Verdict::Dead),
         "{:?}",
         d.steps[0].verdicts
     );
@@ -669,7 +701,8 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
     let d = owner.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(end, RunStatus::Completed, "{d:?}");
     assert_eq!(seen(&recorded, run), vec![b"fresh".to_vec()]);
-    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Lost], "{d:?}");
+    // The far side of the split answered no probe.
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Dead], "{d:?}");
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
@@ -677,7 +710,7 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
 
 /// A host that holds every `EffectStarted` (resends after a reconnect
 /// included) until `released`, which the test sets once the engine has
-/// judged the task lost; at most 10 s.
+/// judged the task; at most 10 s.
 struct LateMark {
     host: Arc<dyn Host>,
     released: Arc<std::sync::atomic::AtomicBool>,
@@ -729,10 +762,14 @@ impl Host for LateMark {
         &self,
         from: u64,
         task: &TaskRef,
+        progress: Option<u64>,
         key: &PeerKey,
         peer: Option<std::net::SocketAddr>,
     ) {
-        self.host.heartbeat(from, task, key, peer);
+        self.host.heartbeat(from, task, progress, key, peer);
+    }
+    fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
+        self.host.probed(from, nonce, tokens);
     }
 }
 
@@ -759,9 +796,12 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
         Ok(())
     })?;
     let run = owner.emit("once.in", b"")?.runs[0];
-    // The marks are let through once the first task is judged lost: its
-    // mark is then refused, and the copy sent again is marked.
-    wait("the task to be judged lost", || {
+    // The marks are let through once the first task is judged: its mark is
+    // then refused, and the copy sent again is marked. The simulated network
+    // runs the host's jobs on the connection's own thread, so while a mark
+    // is held the engine reads nothing from it and the probe goes
+    // unanswered: dead, here (over TCP, frozen).
+    wait("the task to be judged", || {
         owner
             .monitor()
             .run(run)
@@ -775,7 +815,11 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
     assert_eq!(end, RunStatus::Completed, "{d:?}");
     let verdicts = &d.steps[0].verdicts;
     assert!(
-        !verdicts.is_empty() && verdicts.iter().all(|v| *v == crate::Verdict::Lost),
+        !verdicts.is_empty()
+            && verdicts.iter().all(|v| matches!(
+                v,
+                crate::Verdict::Dead | crate::Verdict::Frozen | crate::Verdict::Lost
+            )),
         "{d:?}"
     );
     // Every refused mark has been answered by now.
@@ -1064,5 +1108,304 @@ fn bench_r3_one_step_run_on_a_remote_worker() -> R {
     w.shutdown(Duration::from_secs(1))?;
     far.shutdown(Duration::from_secs(1))?;
     near.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------- verdicts
+
+/// The verdicts on the first step of `run`, once there are `n`.
+fn verdicts_of(
+    owner: &Engine,
+    run: RunId,
+    n: usize,
+) -> Result<Vec<crate::Verdict>, Box<dyn std::error::Error>> {
+    wait("the verdicts", || {
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.steps[0].verdicts.len() >= n)
+    })?;
+    Ok(owner.monitor().run(run)?.ok_or("no run")?.steps[0]
+        .verdicts
+        .clone())
+}
+
+#[test]
+fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    let held = owner.emit("p.in", b"1")?.runs[0];
+    let missing = owner.emit("p.in", b"2")?.runs[0];
+    wait("both tasks", || catch.got().len() >= 2)?;
+    let first: Vec<TaskRef> = catch.got();
+    let token_of = |run: RunId| first.iter().find(|t| t.run == run).map(|t| t.token);
+    let kept = token_of(held).ok_or("no task for the first run")?;
+    // Answer every probe: the worker runs the first run's task only.
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    wait("both verdicts", || {
+        let probes = catch.probes();
+        let done = answered.load(std::sync::atomic::Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: vec![kept],
+            });
+        }
+        answered.store(probes.len(), std::sync::atomic::Ordering::Relaxed);
+        [held, missing].iter().all(|r| {
+            owner
+                .monitor()
+                .run(*r)
+                .ok()
+                .flatten()
+                .is_some_and(|d| !d.steps[0].verdicts.is_empty())
+        })
+    })?;
+    assert_eq!(verdicts_of(&owner, held, 1)?, vec![crate::Verdict::Frozen]);
+    assert_eq!(verdicts_of(&owner, missing, 1)?, vec![crate::Verdict::Lost]);
+    // Each was told to stop, and each is sent again under a new token.
+    wait("the cancels", || catch.cancels().len() >= 2)?;
+    let cancelled: Vec<u64> = catch.cancels().iter().map(|t| t.token.get()).collect();
+    for t in &first {
+        assert!(cancelled.contains(&t.token.get()), "no cancel for {t:?}");
+    }
+    wait("the tasks sent again", || catch.got().len() >= 4)?;
+    for t in catch.got().into_iter().skip(2) {
+        assert_eq!(status(complete(&c, t))?, Status::Recorded);
+    }
+    assert_eq!(ended(&owner, held)?, RunStatus::Completed);
+    assert_eq!(ended(&owner, missing)?, RunStatus::Completed);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_frozen_remote_handler_is_judged_frozen_and_its_step_runs_again() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("slow").heartbeat_timeout(Duration::from_millis(150))),
+    )?;
+    let w = worker(&owner, 2)?;
+    let runs = Arc::new(Mutex::new(0u32));
+    let r = Arc::clone(&runs);
+    w.handler("slow", move |ctx| {
+        let n = {
+            let mut n = r.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *n += 1;
+            *n
+        };
+        if n == 1 {
+            // Stuck, sending nothing, until the task is taken away.
+            let start = Instant::now();
+            while !ctx.is_fenced() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err(StepError::permanent("the stale attempt's failure"));
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    // The worker answered the probe holding the task: frozen, not dead.
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Frozen], "{d:?}");
+    assert_eq!(
+        *runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        2
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("spin")
+                .heartbeat_timeout(Duration::from_millis(300))
+                .stall_timeout(Duration::from_millis(200)),
+        ),
+    )?;
+    let w = worker(&owner, 2)?;
+    let runs = Arc::new(Mutex::new(0u32));
+    let r = Arc::clone(&runs);
+    w.handler("spin", move |ctx| {
+        let n = {
+            let mut n = r.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *n += 1;
+            *n
+        };
+        if n == 1 {
+            // Alive, but stuck on the same row.
+            let start = Instant::now();
+            while ctx.progress(7).is_ok() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Ok(());
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Stalled], "{d:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    assert_eq!(verdicts_of(&owner, run, 1)?, vec![crate::Verdict::Dead]);
+    assert!(!catch.probes().is_empty(), "it was probed first");
+    assert!(
+        catch.cancels().is_empty(),
+        "a dead worker is not told to stop"
+    );
+    let retired = owner.monitor().snapshot()?.retired;
+    assert!(
+        retired.iter().any(|r| r.verdict == crate::Verdict::Dead
+            && r.worker & crate::engine::serving::REMOTE_WORKER != 0),
+        "{retired:?}"
+    );
+    // The client reconnects; the step runs on its new connection.
+    wait("the task sent again", || catch.got().len() >= 2)?;
+    let again = catch.got()[1];
+    assert_eq!(status(complete(&c, again))?, Status::Recorded);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_cancelled_run_tells_its_remote_worker_to_stop() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("long").heartbeat_timeout(Duration::from_secs(5))),
+    )?;
+    let w = worker(&owner, 1)?;
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::new(Mutex::new(None::<Duration>));
+    let (s, st) = (Arc::clone(&started), Arc::clone(&stopped));
+    w.handler("long", move |ctx| {
+        s.store(true, std::sync::atomic::Ordering::Release);
+        let start = Instant::now();
+        while ctx.heartbeat().is_ok() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *st.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start.elapsed());
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the handler", || {
+        started.load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    let at = Instant::now();
+    owner.cancel(run)?;
+    wait("the handler to see the cancel", || {
+        stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    })?;
+    // Well inside the 5 s lease: the engine told it, the worker did not
+    // find out by itself.
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    assert_eq!(ended(&owner, run)?, RunStatus::Cancelled);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_remote_worker_whose_failures_succeed_elsewhere_is_quarantined() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h").retries(
+        Retry::attempts(50).backoff(Duration::from_millis(1), Duration::from_millis(1)),
+    )))?;
+    // Two workers serve "h": the bad one fails every task, the good one
+    // runs each. Each task the bad one failed that then succeeds on the
+    // good one marks it; at three it gets no more tasks.
+    let bad = worker(&owner, 1)?;
+    let bad_runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let b = Arc::clone(&bad_runs);
+    bad.handler("h", move |_| {
+        b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(StepError::retry("this worker is broken"))
+    })?;
+    let good = worker(&owner, 1)?;
+    good.handler("h", |_| Ok(()))?;
+    // Each worker's Serve reaches the engine in its own time, so runs go
+    // out one at a time until the quarantine shows: a fixed batch could all
+    // run on the good worker before the bad one is serving.
+    let quarantined = || {
+        owner.monitor().snapshot().is_ok_and(|s| {
+            s.retired.iter().any(|r| {
+                r.verdict == crate::Verdict::Misbehaving
+                    && r.worker & crate::engine::serving::REMOTE_WORKER != 0
+            })
+        })
+    };
+    let start = Instant::now();
+    let mut i = 0u8;
+    while !quarantined() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!(
+                "not quarantined after {i} runs: {:?}",
+                owner.monitor().snapshot()?.retired
+            )
+            .into());
+        }
+        let run = owner.emit("p.in", &[i])?.runs[0];
+        assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+        i = i.wrapping_add(1);
+    }
+    // Quarantined for 10 minutes: no more tasks for the bad worker.
+    let before = bad_runs.load(std::sync::atomic::Ordering::Relaxed);
+    let more: Vec<RunId> = (0..6u8)
+        .map(|i| owner.emit("p.in", &[100 + i]).map(|e| e.runs[0]))
+        .collect::<Result<_, _>>()?;
+    for run in &more {
+        assert_eq!(ended(&owner, *run)?, RunStatus::Completed);
+    }
+    assert_eq!(bad_runs.load(std::sync::atomic::Ordering::Relaxed), before);
+    bad.shutdown(Duration::from_secs(1))?;
+    good.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }

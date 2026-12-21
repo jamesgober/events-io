@@ -15,7 +15,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bouncer_io::{Bouncer, ConnectionGate, Enforcement, StrikeKind, StrikeOutcome, StrikeRules};
+use bouncer_io::{
+    Bouncer, Budgets, ConnectionGate, Enforcement, Rate, StrikeKind, StrikeOutcome, StrikeRules,
+};
 use net_io::{
     AdmitStage, Admitted, CloseReason, ConnectionInfo, Denial, Gate, KillReason, Refusal,
     WriteCheck,
@@ -335,14 +337,44 @@ pub(crate) struct DoorConfig {
     /// Strikes within `window` that ban a source.
     pub(crate) strikes: u16,
     pub(crate) window: Duration,
+    /// Connections one address may hold open at once.
+    pub(crate) connections: u32,
+    /// New connections one address may open each second, in bursts of up
+    /// to `connections`.
+    pub(crate) per_second: u32,
 }
+
+/// The default connections per address (D-073): a fleet of workers on one
+/// host, or behind one address, reconnects at once after the engine
+/// restarts.
+pub(crate) const CONNECTIONS: u32 = 256;
+
+/// The default new connections per address each second.
+pub(crate) const PER_SECOND: u32 = 50;
 
 impl Default for DoorConfig {
     fn default() -> Self {
         Self {
             strikes: 5,
             window: Duration::from_secs(600),
+            connections: CONNECTIONS,
+            per_second: PER_SECOND,
         }
+    }
+}
+
+impl DoorConfig {
+    /// The budgets: per address as configured, per prefix four times the
+    /// connections and ten times the rate.
+    fn budgets(&self) -> Budgets {
+        let conns = self.connections.max(1);
+        let rate = self.per_second.max(1);
+        Budgets::default()
+            .door_rate(
+                Rate::per_second(rate).burst(conns.max(rate)),
+                Rate::per_second(rate.saturating_mul(10)).burst(conns.saturating_mul(4).max(rate)),
+            )
+            .door_concurrency(conns, conns.saturating_mul(4))
     }
 }
 
@@ -365,6 +397,7 @@ impl Door {
             rules = rules.rule(kind, 1, config.strikes, config.window);
         }
         let bouncer = Bouncer::builder()
+            .budgets(config.budgets())
             .strikes(rules)
             .enforcement(Enforcement::enforce_all())
             .build()
@@ -439,6 +472,7 @@ mod tests {
             DoorConfig {
                 strikes,
                 window: Duration::from_secs(600),
+                ..DoorConfig::default()
             },
             report,
         )?;
@@ -451,6 +485,45 @@ mod tests {
             .iter()
             .map(|r| r.path)
             .collect()
+    }
+
+    #[test]
+    fn test_the_default_budget_lets_a_fleet_of_workers_on_one_address_in_at_once() -> R {
+        let (door, _) = door(5)?;
+        let addr: std::net::IpAddr = "192.0.2.9".parse()?;
+        // The whole fleet reconnects at once (an engine restart): every one
+        // fits the burst and the concurrent cap.
+        let held = (0..CONNECTIONS)
+            .map(|_| door.bouncer().door(addr))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("refused inside the budget: {e:?}"))?;
+        assert!(
+            door.bouncer().door(addr).is_err(),
+            "one past the cap is refused"
+        );
+        drop(held);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_configured_budget_is_the_one_kept() -> R {
+        let report: Report = Arc::new(|_: &LinkRefusal| {});
+        let door = Door::new(
+            DoorConfig {
+                connections: 3,
+                per_second: 100,
+                ..DoorConfig::default()
+            },
+            report,
+        )?;
+        let addr: std::net::IpAddr = "192.0.2.10".parse()?;
+        let held = (0..3)
+            .map(|_| door.bouncer().door(addr))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(door.bouncer().door(addr).is_err());
+        drop(held);
+        Ok(())
     }
 
     #[test]

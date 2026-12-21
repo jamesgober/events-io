@@ -794,10 +794,14 @@ impl Host for LateWatch {
         &self,
         from: u64,
         task: &super::wire::TaskRef,
+        progress: Option<u64>,
         key: &PeerKey,
         peer: Option<std::net::SocketAddr>,
     ) {
-        self.host.heartbeat(from, task, key, peer);
+        self.host.heartbeat(from, task, progress, key, peer);
+    }
+    fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
+        self.host.probed(from, nonce, tokens);
     }
 }
 
@@ -807,11 +811,16 @@ impl Host for LateWatch {
 fn test_a_watch_reports_the_link_up_only_once_the_engine_has_it_again() -> R {
     let (engine, _) = cut_engine()?;
     let log = Arc::new(SecurityLog::new());
-    let cfg = config(vec![web(Rights::MONITOR)], true);
+    // The line installs the watch on its own thread, so holding the watch
+    // holds its pongs too: the heartbeat is long here, so a slow machine
+    // never misses three of them while the watch is held and drops the link
+    // a second time.
+    let cfg = Config {
+        heartbeat: Duration::from_millis(500),
+        ..config(vec![web(Rights::MONITOR)], true)
+    };
     let host: Arc<dyn Host> = Arc::new(LateWatch {
         host: host(&engine, &cfg, &log),
-        // The line installs the watch on its own thread, so this holds its
-        // pongs too: under three 50 ms heartbeats, or the client drops it.
         late: Duration::from_millis(100),
         watches: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -1016,6 +1025,7 @@ fn test_repeated_failed_handshakes_ban_the_source_at_the_door() -> R {
     cfg.door = DoorConfig {
         strikes: 2,
         window: Duration::from_secs(60),
+        ..DoorConfig::default()
     };
     let mut l = listening(&engine, &cfg, &log)?;
     let addr = l.addrs()[0].to_string();

@@ -15,7 +15,7 @@ use super::{
     ctx::{self, FollowUp, HandlerFn, Task, panic_message},
     lock,
     monitor::WorkerSlot,
-    serving::{Found, Limits, Placed, ServerId, TaskSink},
+    serving::{Cancel, Found, Limits, Placed, ServerId, TaskSink},
 };
 use crate::{
     RunId, StepError,
@@ -171,6 +171,14 @@ impl Inner {
 
 // ---------------------------------------------------------- remote workers
 
+/// Tells a worker to stop running a task: it was fenced, or its run ended.
+fn send_cancel((sink, task): &Cancel) {
+    let mut frame = Vec::new();
+    if (Msg::Cancel { task: *task }).encode(&mut frame).is_ok() {
+        let _ = sink.push(frame);
+    }
+}
+
 /// Whether a request settles its step, so a resend may be answered
 /// `Already`.
 fn settles(ask: &OwnedAsk) -> bool {
@@ -242,20 +250,28 @@ fn lease_secret() -> Option<u64> {
     Some(u64::from_le_bytes(b))
 }
 
-/// A step's heartbeat window and timeout, in milliseconds.
+/// A step's heartbeat window, timeout and stall timeout.
 fn limits(task: &Task) -> Limits {
-    task.spec
-        .steps
-        .get(usize::from(task.step))
-        .map_or((u64::MAX, u64::MAX), |s| {
-            (s.watch.heartbeat_ms, s.watch.timeout_ms)
-        })
+    task.spec.steps.get(usize::from(task.step)).map_or(
+        Limits {
+            silence_ms: u64::MAX,
+            timeout_ms: u64::MAX,
+            stall_ms: u64::MAX,
+        },
+        |s| Limits {
+            silence_ms: s.watch.heartbeat_ms,
+            timeout_ms: s.watch.timeout_ms,
+            stall_ms: s.watch.stall_ms,
+        },
+    )
 }
 
 /// A worker slot that holds `task`, for the core's checks of a request
 /// that arrived on a link (the lease was checked against the table).
-fn standin(task: &Task, now: u64) -> WorkerSlot {
-    let slot = WorkerSlot::new(0);
+/// `worker` is the connection's worker id, so a failure is counted against
+/// it (D-034), or 0 for a task no connection holds.
+fn standin(task: &Task, now: u64, worker: u32) -> WorkerSlot {
+    let slot = WorkerSlot::new(worker);
     slot.take_bare(task.token.get(), now, 0);
     slot
 }
@@ -290,7 +306,7 @@ impl Inner {
                 }
                 Err(p) => {
                     let reason = format!("the step's condition panicked: {}", panic_message(&*p));
-                    let slot = standin(&task, self.mono());
+                    let slot = standin(&task, self.mono(), 0);
                     let _ = self.fail(&task, &slot, &StepError::retry(reason));
                     return;
                 }
@@ -352,8 +368,8 @@ impl Inner {
                 self.mon.wake.poke();
             }
             Err(e) => {
-                self.serving.release(t.token.get());
-                let slot = standin(t, self.mono());
+                let _ = self.serving.release(t.token.get());
+                let slot = standin(t, self.mono(), 0);
                 let _ = self.fail(
                     t,
                     &slot,
@@ -406,12 +422,18 @@ impl Inner {
         let _ = self.serving.close(id);
     }
 
-    /// A heartbeat from a worker: renews its task's lease. Returns the
-    /// connection's key id when the secret is not the task's.
-    pub(crate) fn link_heartbeat(&self, from: ServerId, r: &TaskRef) -> Option<u32> {
+    /// A heartbeat from a worker, with the progress it reports: renews its
+    /// task's lease. Returns the connection's key id when the secret is not
+    /// the task's.
+    pub(crate) fn link_heartbeat(
+        &self,
+        from: ServerId,
+        r: &TaskRef,
+        progress: Option<u64>,
+    ) -> Option<u32> {
         match self
             .serving
-            .renew(r.token.get(), r.secret, from, self.mono())
+            .renew(r.token.get(), r.secret, from, self.mono(), progress)
         {
             Found::Forged { key_id } => Some(key_id),
             _ => None,
@@ -432,8 +454,8 @@ impl Inner {
     ) -> (TaskAnswer, Option<u32>) {
         let token = r.token.get();
         let now = self.mono();
-        let task = match self.serving.find(token, r.secret, from) {
-            Found::Held(t) if t.run == r.run && t.step == r.step => t,
+        let (task, worker) = match self.serving.find(token, r.secret, from) {
+            Found::Held((t, w)) if t.run == r.run && t.step == r.step => (t, w),
             Found::Held(_) => return (refused(ask), None),
             Found::Forged { key_id } => return (refused(ask), Some(key_id)),
             Found::Settled if settles(ask) => return (self.already(), None),
@@ -451,9 +473,9 @@ impl Inner {
             ask,
             OwnedAsk::Checkpoint(_) | OwnedAsk::SubtaskRecorded(_) | OwnedAsk::SubtaskDone(..)
         ) {
-            let _ = self.serving.renew(token, r.secret, from, now);
+            let _ = self.serving.renew(token, r.secret, from, now, None);
         }
-        let slot = standin(&task, now);
+        let slot = standin(&task, now, worker);
         let answer = match ask {
             OwnedAsk::Hold => {
                 let (holds, live) = self.current(&task);
@@ -507,6 +529,9 @@ impl Inner {
                     })
                     .collect();
                 let t = self.complete(&task, &slot, output.as_deref(), &emits, *micros);
+                if t.is_some() {
+                    self.serving.clear_marks(worker);
+                }
                 self.settled(&task, t)
             }
             OwnedAsk::Compensated { micros } => {
@@ -539,7 +564,7 @@ impl Inner {
                 }
             }
             None => {
-                self.serving.release(token);
+                let _ = self.serving.release(token);
                 if self.done_by(task.run, task.step, task.token) {
                     self.already()
                 } else {
@@ -576,23 +601,79 @@ impl Inner {
             .is_some_and(|s| s.state == StepState::Done { by: token })
     }
 
-    /// The health check's view of the tasks out on links: those held, those
-    /// waiting for room. Fences the tasks past their step's timeout.
-    pub(crate) fn remote_health(self: &Arc<Self>, now: u64) -> (HashSet<u64>, HashSet<u64>) {
-        let (held, waiting, late) = self.serving.health(now);
-        for task in late {
-            let lease = self.lease_of(&task);
-            let _ = self.fence(&lease, Verdict::TimedOut, None);
-            self.serving.release(task.token.get());
+    /// The health check's view of the tasks out on links: those held (the
+    /// sweep judges them), those waiting for room.
+    pub(crate) fn remote_health(&self) -> (HashSet<u64>, HashSet<u64>) {
+        self.serving.tokens()
+    }
+
+    /// Judges the tasks out on links (the monitor calls it each time it
+    /// wakes, D-073): fences what the table judged and sends those tasks'
+    /// `Cancel`, sends the probes due, closes the connections judged dead.
+    /// Returns when it is next due.
+    pub(crate) fn remote_sweep(self: &Arc<Self>, now: u64) -> Option<u64> {
+        let sweep = self.serving.sweep(now);
+        for (sink, nonce) in &sweep.probes {
+            let mut frame = Vec::new();
+            if (Msg::Probe { nonce: *nonce }).encode(&mut frame).is_ok() {
+                let _ = sink.push(frame);
+            }
         }
-        (held, waiting)
+        for j in sweep.judged {
+            let lease = self.lease_of(&j.task);
+            let _ = self.fence(&lease, j.verdict, None);
+            if let Some(c) = &j.cancel {
+                send_cancel(c);
+            }
+        }
+        for (sink, worker) in &sweep.dead {
+            sink.close();
+            self.remote_retired(*worker, Verdict::Dead);
+        }
+        if sweep.reopened {
+            self.pump_remote();
+        }
+        sweep.next
+    }
+
+    /// A probe's answer from the connection `from`: the worker runs
+    /// `tokens`. The monitor acts on it at once.
+    pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
+        let tokens: Vec<u64> = tokens.iter().map(|t| t.get()).collect();
+        if self.serving.probed(from, nonce, &tokens) {
+            self.mon.wake.poke();
+        }
     }
 
     /// A task fenced by the health check: if it was out on a link, its lease
-    /// ends and its connection's room goes to a waiting task.
+    /// ends, its worker is told to stop, and its connection's room goes to a
+    /// waiting task.
     pub(crate) fn remote_fenced(&self, token: u64) {
-        if self.serving.release(token) {
+        if let Some(cancel) = self.serving.release(token) {
+            if let Some(c) = &cancel {
+                send_cancel(c);
+            }
             self.pump_remote();
+        }
+    }
+
+    /// The run `run` was cancelled and has ended: its tasks out on links are
+    /// told to stop, and those waiting for room are forgotten.
+    pub(crate) fn remote_cancelled(&self, run: RunId) {
+        let cancels = self.serving.release_run(run);
+        for c in &cancels {
+            send_cancel(c);
+        }
+        if !cancels.is_empty() {
+            self.pump_remote();
+        }
+    }
+
+    /// One of the connection `worker`'s failed attempts was followed by a
+    /// success elsewhere; at three it is quarantined (D-034).
+    pub(crate) fn remote_mark(&self, worker: u32) {
+        if self.serving.mark(worker, self.mono()) {
+            self.remote_retired(worker, Verdict::Misbehaving);
         }
     }
 
