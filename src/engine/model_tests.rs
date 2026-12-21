@@ -70,6 +70,10 @@
 //! often a cut makes the worker resend it.
 //!
 //! 256 cases by default; `EVENTS_IO_MODEL_CASES=10000` for the full run.
+//! The same cases run again on a ledger directory in standby mode (D-076),
+//! a sixty-fourth as many: there every check opens a copy of the directory,
+//! which is a takeover from the live engine, and every reopen takes the
+//! next term and replays the fenced logs.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -134,6 +138,48 @@ impl WalStore for Shared {
     fn len(&self) -> wal_db::Result<u64> {
         Ok(self.0.lock().unwrap_or_else(PoisonError::into_inner).len() as u64)
     }
+}
+
+/// Where a case's ledger lives: in memory, or in a directory in standby
+/// mode (D-076), where opening a copy is a takeover from a live owner and
+/// every reopen takes the next term.
+#[derive(Clone)]
+enum Store {
+    Mem(Shared),
+    Standby(Arc<crate::ledger::tests::TempDir>),
+}
+
+impl Store {
+    fn copy(&self) -> Result<Self, String> {
+        match self {
+            Self::Mem(s) => Ok(Self::Mem(s.copy())),
+            Self::Standby(dir) => {
+                let to = crate::ledger::tests::TempDir::new("model-standby-copy");
+                copy_dir(dir.path(), to.path()).map_err(|e| format!("copy the ledger: {e}"))?;
+                Ok(Self::Standby(Arc::new(to)))
+            }
+        }
+    }
+}
+
+/// Copies a ledger directory as it stands, but for the lock files the live
+/// engine holds. Read and written whole: std opens a file to read with
+/// every share mode, so a segment the live engine holds open is readable.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &to.join(&name))?;
+        } else {
+            std::fs::write(to.join(&name), std::fs::read(e.path())?)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -557,7 +603,7 @@ fn remote_emit(
     ))
 }
 
-fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
+fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
     let mut builder = Engine::builder();
     #[cfg(feature = "seal")]
     {
@@ -584,10 +630,13 @@ fn open(store: &Shared, done: Option<&Done>) -> Result<Engine, String> {
     if done.is_some() {
         builder = builder.serve_any();
     }
+    builder = match store {
+        Store::Mem(s) => builder.ledger_store(s.clone()),
+        Store::Standby(dir) => builder.dir(dir.path()).standby(true),
+    };
     let engine = builder
         .notify_topic("n.out")
         .inline()
-        .ledger_store(store.clone())
         .history(64)
         // Large enough never to refuse: the reference does not model it.
         .tenant_quota(1_000_000)
@@ -945,11 +994,12 @@ fn tenants_of_live_runs(engine: &Engine) -> Vec<(Vec<u8>, usize)> {
     by.into_iter().collect()
 }
 
-fn check(engine: &Engine, store: &Shared, done: &Done) -> Result<(), TestCaseError> {
+fn check(engine: &Engine, store: &Store, done: &Done) -> Result<(), TestCaseError> {
     // One clock for both, so a retry falls due in both or in neither.
     let now = crate::engine::now_ms();
     let live = summary(engine, now);
-    let copy = open(&store.copy(), None).map_err(TestCaseError::fail)?;
+    let copied = store.copy().map_err(TestCaseError::fail)?;
+    let copy = open(&copied, None).map_err(TestCaseError::fail)?;
     let back = summary(&copy, now);
     drop(copy);
     prop_assert_eq!(&live, &back, "recovered state differs from the live state");
@@ -1043,8 +1093,7 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
     }
 }
 
-fn run(ops: &[Op]) -> Result<(), TestCaseError> {
-    let store = Shared::default();
+fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
     let done: Done = Arc::default();
     let fail = |e: String| TestCaseError::fail(e);
     #[cfg(feature = "email")]
@@ -1432,7 +1481,21 @@ proptest! {
     fn prop_model_recovery_matches_live_state_at_every_prefix(
         ops in proptest::collection::vec(op(), 1..40),
     ) {
-        run(&ops)?;
+        run(&ops, Store::Mem(Shared::default()))?;
+    }
+}
+
+proptest! {
+    // On real directories, where every check is a takeover with its
+    // flushes: a sixty-fourth of the cases (156 of the full 10,000).
+    #![proptest_config(ProptestConfig { cases: (cases() / 64).max(4), ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_model_standby_takeovers_recover_the_live_state_at_every_prefix(
+        ops in proptest::collection::vec(op(), 1..40),
+    ) {
+        let dir = crate::ledger::tests::TempDir::new("model-standby");
+        run(&ops, Store::Standby(Arc::new(dir)))?;
     }
 }
 
