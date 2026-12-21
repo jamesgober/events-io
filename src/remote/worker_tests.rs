@@ -890,6 +890,49 @@ fn test_a_result_resent_after_an_engine_restart_is_already_once_recorded() -> R 
 }
 
 #[test]
+fn test_a_failure_resent_after_an_engine_restart_is_already_once_recorded() -> R {
+    // With and without a compaction before the restart: a snapshot keeps
+    // the attempt each failure was recorded for.
+    for compact in [false, true] {
+        let dir = crate::ledger::tests::TempDir::new("worker-restart-failed");
+        let log = Arc::new(SecurityLog::new());
+        let owner = durable(dir.path(), &log)?;
+        let (c, catch) = serving(&owner)?;
+        let run = owner.emit("p.in", b"")?.runs[0];
+        wait("the task", || !catch.got().is_empty())?;
+        let t = catch.got()[0];
+        let fail = |c: &Client| {
+            c.task_request(|req, out| {
+                Msg::Fail {
+                    req,
+                    task: t,
+                    kind: FailKind::Permanent,
+                    reason: "for good",
+                }
+                .encode(out)
+            })
+        };
+        assert_eq!(status(fail(&c))?, Status::Recorded);
+        assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+        c.close();
+        if compact {
+            owner.inner().compact()?;
+        }
+        // The answer was lost, and the engine restarted: the resend is told
+        // the failure was recorded, not refused.
+        owner.shutdown(Duration::from_secs(1))?;
+        let owner = durable(dir.path(), &log)?;
+        let (c, _) = serving(&owner)?;
+        assert_eq!(status(fail(&c))?, Status::Already, "compact {compact}");
+        assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+        assert!(log.signals().is_empty(), "{:?}", log.signals());
+        c.close();
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn test_a_result_from_before_an_engine_restart_is_refused_and_the_step_runs_again() -> R {
     let dir = crate::ledger::tests::TempDir::new("worker-restart-refused");
     let log = Arc::new(SecurityLog::new());
