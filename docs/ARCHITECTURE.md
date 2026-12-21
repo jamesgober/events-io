@@ -1,6 +1,6 @@
 # events-io - Architecture
 
-How the engine is built, as of `0.3.0`. The full design, with what later versions add, is [`../dev/PLAN.md`](../dev/PLAN.md); decisions are in its section 18 and quoted here by number (D-xxx).
+How the engine is built, as of `0.6.0`. The full design, with what later versions add, is [`../dev/PLAN.md`](../dev/PLAN.md); decisions are in its section 18 and quoted here by number (D-xxx).
 
 ## Contents
 
@@ -14,6 +14,7 @@ How the engine is built, as of `0.3.0`. The full design, with what later version
 - [Recovery and compaction](#recovery-and-compaction)
 - [Sagas, timers and cron](#sagas-timers-and-cron)
 - [Monitoring](#monitoring)
+- [Remote mode](#remote-mode)
 - [Threads](#threads)
 - [How it is tested](#how-it-is-tested)
 
@@ -137,7 +138,7 @@ The wake-up is an atomic holding the time the monitor plans to wake, with two re
 
 **`Misbehaving`** is judged from evidence across workers: when a step succeeds, every other worker that failed an attempt of it is marked, and a worker marked three times is retired and replaced. Its task is not taken away (it has none at that moment), so no `TaskFenced` is recorded (D-034).
 
-`Dead` is the verdict for a remote worker that does not answer a probe; remote workers arrive in 0.6.0, so 0.3.0 never gives it.
+`Dead` is the verdict for a remote worker that does not answer a probe (see [Remote mode](#remote-mode)); a local worker's slot is read directly, so a local worker never gets it.
 
 ### Fence, replace, resume
 
@@ -188,6 +189,26 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 - `watch(sink)`: events pushed as they happen. Publishing is one atomic load while nobody watches. With watchers, events go into a bounded queue (65,536) that one delivery thread drains, so a slow sink never slows a worker; on overflow, events are dropped and the sink is told how many with `Dropped`. A sink that panics is removed.
 - `Snapshot::write_json`: a snapshot as JSON, written by events-io's own small writer.
 
+## Remote mode
+
+Feature `remote` (0.6.0). One `Engine` type plays every role; only the builder changes: `dir` owns the ledger, `dir` with `listen` also serves other processes, and `connect` makes an engine whose core is another process (D-071).
+
+**One message set.** Workers and emits reach the core through one internal link, the same calls remote mode carries over the network (D-066). A single-node engine is a cluster of one over an in-process link, held within 3% of 0.5.0 on B-3 and B-4 by keeping the remote branches out of the hot functions.
+
+**The wire and the channel.** `EIO/1` frames carry a 4-byte length checked against the 24 MiB limit before the body is read, and every count and length in a message is checked against what is left before anything is allocated (D-067). A link starts with crypt-io's X25519 and pre-shared-key handshake, which gives forward secrecy, and seals every frame with AES-256-GCM-SIV under a key per direction and a nonce that is the frame counter, so a replayed, reordered or moved frame does not open (D-068). Each key has rights (`EMIT`, `DEFINE`, `MONITOR`, `OPERATE`, `SERVE`), checked on every message.
+
+**The door.** bouncer-io sits in front of net-io's server as its gate: a failed handshake, a frame that does not open, or a message only the engine sends counts as a strike against the source, and repeated strikes ban it. Every refusal is a `SecuritySignal` on the application's sink and a `MonitorEvent::LinkRefusal`. `docs/SECURITY.md` has the threat table.
+
+**The listening engine.** Each connection is a net-io session. Its requests run on a pool of link threads (32), because each waits for its record to be durable before it is answered (D-069). A resent request is answered as a duplicate: by the application's dedupe key, by a key generated once for an emit without one, or by an operation's own key (D-070). A watch per connection drops what it has no room for and says how many, so a slow link never holds up the engine.
+
+**The connected engine.** One reader thread per link dials the address list in turn, runs the handshake and reads replies; callers seal and write their own requests. Every request stays pending until its reply comes, is sent again byte for byte after a reconnect, and fails as unavailable after `remote_timeout`; nothing is buffered past it.
+
+**Remote workers.** A connected engine that registers handlers sends `Serve` on every new connection, and the engine adds the connection to its serving table (D-072). A task whose handler the engine runs itself goes to its own workers; otherwise it goes to the serving connection with the most room, carrying a fresh random secret that every message about it must return. The engine judges remote leases from the serving table's sweep: a lapsed lease starts a probe, and the answer says `Frozen` (the worker holds the task) or `Lost` (it does not); no answer by `probe_timeout` is `Dead` and closes the connection (D-073). The worker fences its own task when it cannot reach the engine for a heartbeat timeout, so after a split both sides agree the attempt is over. Results are answered `Recorded`, `Already` or `Refused` once durable, and resent until answered.
+
+**The supervisor.** `Supervisor` starts worker processes, tags each with `EVENTS_IO_INSTANCE`, restarts each that exits, and watches the monitor: a connection retired as `Dead` or `Misbehaving` gets its process killed, if the process is the supervisor's own and still the generation that opened the connection (D-075).
+
+**Standby.** With `standby(true)`, `build` waits for the directory's lock and then takes a new term: it appends the term to `owner`, measures each older term's log only after its own term is durable, and writes that bound. Its committer reads `owner` back after every durable write and before waking anyone, so an engine that lost its lock while paused acknowledges nothing more and fails closed (D-076). A plain engine's committer is compiled without the check.
+
 ## Threads
 
 | Thread | Count | Job |
@@ -198,6 +219,10 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 | timer | 1 | moves retries that are due to the ready queue, completes timer steps whose wait is over, starts runs for cron ticks, and compacts |
 | monitor | 1 | scans leases, gives verdicts, fences, replaces, checks health |
 | watch delivery | 0 or 1 | started by the first `watch` |
+| link pool | 32, with `listen` | runs requests from links, each waiting for durability |
+| link reader | 1 per link, with `connect` | dials, reads replies, keeps the link alive |
+| remote workers | `workers`, in a connected engine that serves handlers | run served tasks |
+| supervisor | 1, and 2 per child (its standard output and error) | starts, restarts and kills worker processes; a child's exit is seen when its output ends |
 
 With `Builder::inline()` only the committer runs; `run_until_idle` runs steps on the caller's thread and there is no monitor.
 
@@ -209,6 +234,7 @@ An idle engine makes no wake-ups: the queue's workers park, the timer and the mo
 - **Fault tests** (`engine/monitor_tests.rs`): every verdict produced for real (a frozen, a stalled, a timed-out, a crashed, a lost and a misbehaving worker), poison tasks, the zombie cap, the watchdog, watch order, the snapshot, history across a restart.
 - **Model test**: random operations against a reference model with ledger replay after every one, with monitor fences, cancels, cron ticks on the test's own clock and delay steps; no step completes twice, no sub-task runs twice, every attempt resumes from the last acknowledged checkpoint, compensations undo exactly the completed steps in reverse order, and each tick due starts one run.
 - **loom**: the lease slot (heartbeat, fence and completion), the monitor's wake-up, the ready queue's hand-off (including a retired worker passing its wake-up on) and the retry timers.
-- **Fuzzing**: the ledger and pipeline spec decoders, the pipeline file parser and the cron parser.
+- **Remote** (0.6.0): a simulated network that cuts links at every frame, splits and restarts engines, in the crash suite and the model test; attack tests for every row of the threat table; loom models of the reply queue, the event queue, the task queue and a cancel racing a task's start; and process suites with worker processes killed, frozen and partitioned, and a standby taking over from a killed owner process.
+- **Fuzzing**: the ledger and pipeline spec decoders, the pipeline file parser, the cron parser, and from 0.5.0 and 0.6.0 every new decoder, the wire format and the hello included.
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>. Licensed under Apache-2.0 OR MIT.</sub>
