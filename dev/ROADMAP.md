@@ -68,13 +68,14 @@ Exit: each built-in step passes its integration suite and the crash suite; C-2 h
 
 ## v0.6.0 - Remote mode
 Exit: remote suites pass with worker processes killed, frozen and partitioned; attack tests pass; wire decoder fuzzed clean.
-- [ ] `EIO/1` wire protocol, fuzz target `wire_decode`.
-- [ ] PSK handshake, HKDF session keys, sealed frames.
-- [ ] net-io transport; engine listener; worker side (`events_io::worker`).
-- [ ] The `Runner` seam (moved from 0.3.0, PLAN D-037); remote runner: routes, push dispatch, probes, cancel, quarantine; the `Dead` verdict.
-- [ ] Supervisor for worker processes.
-- [ ] Standby engine on the ledger lock.
-- [ ] `docs/SECURITY.md`.
+- [x] `EIO/1` wire protocol, fuzz targets `wire_decode` and `hello` (D-067).
+- [x] Handshake (crypt-io's X25519 and pre-shared key, which replaces the HKDF design, D-068), sealed frames, rights, the door.
+- [x] net-io transport; engine listener; the worker side is a connected engine (`Builder::connect`, D-071), not a separate `events_io::worker`.
+- [x] Remote workers: push dispatch, probes, cancel, quarantine; the `Dead` verdict (D-072, D-073). The `Runner` seam moves to the task-io release (D-074); routes are replaced by serving (D-077).
+- [x] Supervisor for worker processes (D-075).
+- [x] Standby engine on the ledger lock, with terms that fence the engine it replaces (D-076).
+- [x] Process suites: worker processes killed, frozen (Unix) and partitioned; a standby taking over from a killed owner.
+- [x] `docs/SECURITY.md`.
 
 ## v0.7.0 - Optimisation and benchmarks
 Exit: every target in PLAN 10.1 measured on R1 and R2; the comparison written up honestly.
@@ -90,9 +91,11 @@ Exit: no open finding.
 - [ ] 24 h soak with flat memory and threads.
 - [ ] Adversarial review; every finding fixed test-first.
 - [ ] `docs/PLATFORM-NOTES.md`.
+- [ ] The same-host link (net-io `local`) and TLS under the link (tls-net), moved from 0.6.0 (PLAN D-077). TLS is a compliance item: audits often require standard TLS whatever the link's own sealing.
 
 ## v0.9.0 - Beta
 Exit: API frozen; audit recorded; 7-day soak passed. Stop here; 1.0 is my call.
 - [ ] API review against the simplicity rule; migration notes for any rename.
+- [ ] TLS under the link is in (PLAN D-077), or the reason it is not is written down for audits.
 - [ ] 7-day soak.
 - [ ] `docs/STABILITY-1.0.md` draft.

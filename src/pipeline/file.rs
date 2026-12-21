@@ -661,6 +661,60 @@ impl PolicyKeys {
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
     pub(crate) pipelines: Vec<Pipeline>,
+    /// What its `[node]` table says it is for, and where that is written.
+    mode: Option<(Mode, Pos)>,
+}
+
+/// How an engine is built, which a file's `[node] mode` must match (D-077).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Owns its ledger and does not listen.
+    Single,
+    /// Owns its ledger and listens (`Builder::listen`).
+    Engine,
+    /// Built with `Builder::connect`.
+    Connect,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Engine => "engine",
+            Self::Connect => "connect",
+        }
+    }
+
+    /// How to build an engine this way.
+    fn build(self) -> &'static str {
+        match self {
+            Self::Single => "with Builder::dir or memory and without Builder::listen",
+            Self::Engine => "with Builder::dir and Builder::listen",
+            Self::Connect => "with Builder::connect",
+        }
+    }
+}
+
+impl Loaded {
+    /// Checks the file's `[node] mode`, if it has one, against how the
+    /// engine loading it was built.
+    pub(crate) fn check_mode(&self, is: Mode) -> Result<(), FileError> {
+        match self.mode {
+            Some((want, at)) if want != is => Err(FileError::Invalid {
+                line: at.line,
+                column: at.column,
+                key: "mode".into(),
+                reason: format!(
+                    "the file is for mode \"{}\", and this engine runs as \"{}\": build it {}, or set mode = \"{}\"",
+                    want.name(),
+                    is.name(),
+                    want.build(),
+                    is.name()
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn check_name(name: &str, at: Pos) -> Result<(), FileError> {
@@ -689,6 +743,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
     };
     let mut steps: Vec<(usize, Step)> = Vec::new();
     let mut tables: Vec<(usize, Table)> = Vec::new();
+    let mut mode = None;
     for s in &sections {
         let path: Vec<&str> = s.path.iter().map(String::as_str).collect();
         match (path.as_slice(), s.array) {
@@ -735,8 +790,8 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
                     reason: "must be an array of tables: write [[pipeline.NAME.step]]".into(),
                 });
             }
-            (["node"], false) => node(s)?,
-            (["service", name], false) => service(s, name)?,
+            (["node"], false) => mode = node(s)?.or(mode),
+            (["service", _], false) => return Err(service(s)),
             _ => {
                 return Err(FileError::UnknownKey {
                     line: s.at.line,
@@ -758,7 +813,7 @@ pub(crate) fn read(text: &str) -> Result<Loaded, FileError> {
     for (at, step) in steps {
         pipelines[at].steps.push(step);
     }
-    Ok(Loaded { pipelines })
+    Ok(Loaded { pipelines, mode })
 }
 
 /// The keys of one `[pipeline.NAME]` table.
@@ -1008,34 +1063,46 @@ fn http_request(
     Ok(Some(h))
 }
 
-/// `[node]`: single-node mode is the only mode until 0.6.0.
-fn node(s: &Section) -> Result<(), FileError> {
+/// `[node]`: what the file is for. A file cannot choose how an engine is
+/// built (it is loaded into one already built, and keys never go in files),
+/// so `mode` is a check that the engine loading it was built that way
+/// (D-077).
+fn node(s: &Section) -> Result<Option<(Mode, Pos)>, FileError> {
+    let mut mode = None;
     for p in &s.pairs {
         match p.key.as_str() {
-            "mode" => match string(p)? {
-                "single" => {}
-                "remote" => return Err(invalid(p, "\"remote\" arrives in 0.6.0")),
-                _ => return Err(invalid(p, "must be \"single\" or \"remote\"")),
-            },
+            "mode" => {
+                let m = match string(p)? {
+                    "single" => Mode::Single,
+                    "engine" => Mode::Engine,
+                    "connect" => Mode::Connect,
+                    "remote" => {
+                        return Err(invalid(
+                            p,
+                            "write \"engine\" for an engine that listens, or \"connect\" for a process built with Builder::connect",
+                        ));
+                    }
+                    _ => {
+                        return Err(invalid(p, "must be \"single\", \"engine\" or \"connect\""));
+                    }
+                };
+                mode = Some((m, p.value_at));
+            }
             _ => return Err(unknown(p)),
         }
     }
-    Ok(())
+    Ok(mode)
 }
 
-/// `[service."NAME"]`: where a handler runs, which needs remote mode.
-fn service(s: &Section, name: &str) -> Result<(), FileError> {
-    check_name(name, s.at)?;
-    match s.pairs.first() {
-        None => Ok(()),
-        Some(p) if p.key == "remote" => {
-            string(p)?;
-            Err(invalid(
-                p,
-                "names a remote service, which needs remote mode (0.6.0)",
-            ))
-        }
-        Some(p) => Err(unknown(p)),
+/// `[service."NAME"]` is refused: a handler runs wherever a process built
+/// with `Builder::connect` registers it, so there is no route to configure
+/// (D-077).
+fn service(s: &Section) -> FileError {
+    FileError::Invalid {
+        line: s.at.line,
+        column: s.at.column,
+        key: s.path.join("."),
+        reason: "handlers are not routed in a file: register the handler with Engine::handler in a process built with Builder::connect, and remove this table".into(),
     }
 }
 
@@ -1340,18 +1407,51 @@ on = "a\u0062\U00000063\t\"\\"
                 "[[pipeline.p.step]]\nname = \"a\"\ndelay = \"1h\"\nrun = \"h\"\n",
                 "runs no handler",
             ),
-            ("[node]\nmode = \"remote\"\n", "arrives in 0.6.0"),
-            ("[node]\nmode = \"cluster\"\n", "\"single\" or \"remote\""),
+            ("[node]\nmode = \"remote\"\n", "Builder::connect"),
+            (
+                "[node]\nmode = \"cluster\"\n",
+                "\"single\", \"engine\" or \"connect\"",
+            ),
             (
                 "[service.\"media.thumbs\"]\nremote = \"media\"\n",
-                "needs remote mode",
+                "register the handler with Engine::handler",
             ),
+            ("[service.\"media.thumbs\"]\n", "remove this table"),
         ] {
             let e = err(text);
             assert!(e.contains(reason), "{text:?} gave {e:?}, not {reason:?}");
         }
         assert!(read("[node]\nmode = \"single\"\n").is_ok_and(|l| l.pipelines.is_empty()));
         assert!(read("").is_ok_and(|l| l.pipelines.is_empty()));
+    }
+
+    #[test]
+    fn test_node_mode_must_match_how_the_engine_was_built() {
+        let all = [Mode::Single, Mode::Engine, Mode::Connect];
+        for want in all {
+            let text = format!("[node]\nmode = \"{}\"\n", want.name());
+            let loaded = read(&text).map_err(|e| e.to_string());
+            let Ok(loaded) = loaded else {
+                panic!("{text:?} did not read: {loaded:?}");
+            };
+            for is in all {
+                let r = loaded.check_mode(is);
+                if want == is {
+                    assert!(r.is_ok(), "{want:?} on {is:?}: {r:?}");
+                } else {
+                    let e = r.map_or_else(|e| e.to_string(), |()| String::new());
+                    assert!(e.contains(want.build()), "{want:?} on {is:?}: {e}");
+                    assert!(
+                        e.contains(&format!("set mode = \"{}\"", is.name())),
+                        "{want:?} on {is:?}: {e}"
+                    );
+                    assert!(e.contains("line 2, column 8"), "{e}");
+                }
+            }
+        }
+        // A file without `[node]` loads anywhere.
+        let any = read("").map_err(|e| e.to_string());
+        assert!(any.is_ok_and(|l| all.iter().all(|m| l.check_mode(*m).is_ok())));
     }
 
     #[test]

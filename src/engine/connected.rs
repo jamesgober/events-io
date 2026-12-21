@@ -284,6 +284,7 @@ impl Connected {
     /// a file with one bad pipeline defines none, as a local `load` does.
     pub(crate) fn load(&self, text: &str) -> Result<Vec<PipelineVersion>, DefineError> {
         let loaded = crate::pipeline::file::read(text)?;
+        loaded.check_mode(crate::pipeline::file::Mode::Connect)?;
         let policy = self.client.policy().map_err(DefineError::of)?;
         let mut specs = Vec::with_capacity(loaded.pipelines.len());
         for p in &loaded.pipelines {

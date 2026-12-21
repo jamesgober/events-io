@@ -66,10 +66,11 @@ email = ["dep:smtp-net", "dep:crypt-io"]
 http = ["dep:http-net", "dep:tls-net", "dep:crypt-io"]
 # Sealing at rest: AES-256-GCM-SIV from crypt-io (PLAN-0.5 item 6).
 seal = ["dep:crypt-io", "crypt-io/aead-aes-gcm-siv"]
-# Remote mode (0.6.0, being built): the EIO/1 wire format; its secure
+# Remote mode (0.6.0): the EIO/1 wire format; its secure
 # channel, crypt-io's X25519 and pre-shared-key handshake with frames
 # sealed under AES-256-GCM-SIV; link keys and rights (PeerKey, RemoteKey,
-# Rights); and the door, bouncer-io as net-io's gate.
+# Rights); the door, bouncer-io as net-io's gate; listening, connected
+# engines, remote workers, the supervisor.
 remote = ["dep:crypt-io", "crypt-io/kex-x25519-pure", "crypt-io/aead-aes-gcm-siv", "dep:net-io", "dep:bouncer-io"]
 # aws-lc's prebuilt NASM objects, so a Windows x86-64 build needs no NASM.
 # Passed to smtp-net, tls-net and crypt-io; turns on nothing else.

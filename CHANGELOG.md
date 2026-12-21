@@ -13,7 +13,7 @@
 
 ### Added
 
-- Feature `remote` (0.6.0, being built). So far it holds the `EIO/1` wire format: capped length-prefixed frames, the hello read before authentication, and one message for each call between the engine and a remote emitter or worker. Every count and length is checked before anything is allocated, and two new fuzz targets, `wire_decode` and `hello`, cover it (D-067).
+- Feature `remote`: remote mode. Its wire format is `EIO/1`: capped length-prefixed frames, the hello read before authentication, and one message for each call between the engine and a remote emitter or worker. Every count and length is checked before anything is allocated, and two new fuzz targets, `wire_decode` and `hello`, cover it (D-067).
 - Remote mode's secure channel, keys and door (D-068):
   - Links authenticate with crypt-io's X25519 and pre-shared-key handshake, which gives forward secrecy. Frames are sealed with AES-256-GCM-SIV under per-direction counter nonces, so a replayed, reordered or moved frame does not open.
   - New public types: `PeerKey`, `RemoteKey` and `Rights`. Every message from a link is checked against its key's rights.
@@ -67,6 +67,13 @@
   - The cost, in standby mode only, is one open and read of the owner file per group commit. B-16 on Windows with an NVMe disk: a single emitter's durable acknowledgement goes from 414 to 542 us at the median, and 64 emitters from 85,500 to 72,300 events/s.
   - Crash-suite tests freeze the old engine across a takeover (before a write, after a durable write, and before a head cut) with a power cut at every step of both engines; the same pauses on real directories; the builder through takeovers, a compaction, the lock wait and a fenced listener.
 
+- Process suites: real worker and engine processes over TCP. Worker processes under the supervisor are killed in the middle of steps, from inside and from outside, and no run is lost, no at-most-once step runs twice, and the record is the same after a restart. A worker process is stopped whole (`SIGSTOP`, Unix) and judged dead, and its late result is refused. A worker process is cut off by a partition that forwards nothing, and it fences its own attempt while the step is recorded once. A standby takes over from an owner process killed while a client emits, and every emit the client saw acknowledged is in the new owner's record.
+- `docs/SECURITY.md`: the threat table, each row with its defence, its cost and the tests that attack it; the security signals; what events-io does not cover; and a hardening checklist.
+
+### Not in this release
+
+- Routes are replaced by `connect`: a handler runs wherever a connected process registers it (D-077). The same-host link and TLS under the link are planned for 0.8.0. The public `Transport` and `Runner` seams come with the task-io runner (D-074, D-077).
+
 ### Changed
 
 - **Breaking:** `Monitor::snapshot`, `Monitor::run`, `Monitor::tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (D-071). A connected engine asks another process, which may not answer or may refuse, and an empty list must not stand for "unreachable". A local engine always answers `Ok`. `MonitorError` is `#[non_exhaustive]`: `Unavailable { after }`, `NotAllowed { reason }` (also a security signal at the engine), `ShuttingDown` and `Remote { code, reason }`. To migrate, add `?` (or handle the error):
@@ -78,6 +85,7 @@
   let snap = engine.monitor().snapshot()?;
   ```
 
+- A pipeline file's `[node] mode` is `"single"`, `"engine"` or `"connect"`, and is checked against how the loading engine was built: a mismatch is refused at the `mode` key, naming the fix. `mode = "remote"` and any `[service."NAME"]` table are refused, with what to write instead (D-077).
 - The ledger's record format is 2, for the entry that says which key defined a pipeline. Records in format 1 still read (D-069).
 - Defining a pipeline again while its first definition waits on a sync now waits for that sync too, so a repeat after a failed sync fails as the first did.
 - Cancelling a run that is already ending now waits until what ended it is durable, so a cancel repeated after a failed sync fails as the first did (D-070).

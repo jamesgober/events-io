@@ -108,7 +108,8 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
-| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`, `Supervising`, `WorkerProcess`, `INSTANCE_ENV`; `RemoteWorker`, `Snapshot::remote_workers`, `MonitorEvent::RemoteWorkerJoined` and `RemoteWorkerLeft`; `Transport` | 0.6.0 |
+| Remote mode | `Builder::listen`, `peer_key`, `remote_define`, `remote_resend_window`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`, `standby`; `Engine::listening`; `PeerKey`, `RemoteKey`, `Rights`; `SecuritySink`, `SecuritySignal`, `SecurityLog` (also feature `remote`); `MonitorError`; `Supervisor`, `Supervising`, `WorkerProcess`, `INSTANCE_ENV`; `RemoteWorker`, `Snapshot::remote_workers`, `MonitorEvent::LinkRefusal`, `RemoteDefine`, `RemoteWorkerJoined` and `RemoteWorkerLeft` | 0.6.0 |
+| Not built | routes (`Builder::routes`, `[service]`, `DefineError::UnknownRoute`), replaced by serving from connected processes; the same-host link and TLS under the link (0.8.0); the public `Transport` and `Runner` seams (with the task-io runner). PLAN D-074, D-077 | |
 
 ---
 
@@ -688,15 +689,14 @@ after = ["thumbnails"]
 - `attempts`, not `retries`: the file uses the builder's word for the builder's number (PLAN D-045). There is no `version` key; the engine numbers versions (D-046).
 - `load` checks every pipeline in the file before it defines any (D-047). Errors in the text are `DefineError::File(FileError)`, with line and column.
 
-The deployment tables say where handlers run, and may share a file with pipelines. They hold no secrets; keys come from the application through the builder. Until remote mode (0.6.0) the only mode is `single`.
+A `[node]` table says what kind of engine the file is for, and may share a file with pipelines. It holds no secrets; keys come from the application through the builder. A file cannot choose how an engine is built, so `mode` is a check: an engine built another way refuses the file and names the fix (PLAN D-077).
 
 ```toml
 [node]
-mode = "remote"                    # 0.6.0
-
-[service."media.thumbnails"]
-remote = "media-workers"           # 0.6.0
+mode = "connect"                   # "single", "engine" (listens) or "connect"
 ```
+
+A handler runs wherever it is registered, so there is no table for routing one: register it with `Engine::handler` in a process built with `Builder::connect`. A `[service."NAME"]` table is refused with that advice.
 
 ---
 
@@ -1003,11 +1003,18 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | `OpenError` | adds `InvalidConfig { what, reason }`, `UnknownSealKey { id }` |
 | `EmitError` | adds `TenantBusy { tenant, limit }` (the tenant's quota is reached; retry later or raise it) |
 
-### Planned
+### Shipped in 0.6.0
 
-| Type | Variants | In |
-|---|---|---|
-| `DefineError` | `UnknownRoute` | 0.6.0 |
+| Type | Variants |
+|---|---|
+| `EmitError`, `DefineError`, `CancelError`, `DeadLetterError` | add `Unavailable { after }` (no reply over the link in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly) |
+| `DefineError` | adds `NotOwner { call }` (`condition` or `unseal` in a connected process) |
+| `RunError` | adds `NotOwner { call }` (`run_until_idle` in a connected process) |
+| `MonitorError` | new: `Unavailable { after }`, `NotAllowed { reason }`, `ShuttingDown`, `Remote { code, reason }`; returned by `Monitor::snapshot`, `run`, `tasks` and `DeadLetters::list` |
+| `OpenError` | `InvalidConfig { what: "dir", .. }` also for a directory in the standby layout opened without `standby(true)` |
+| `FileError` | `Invalid` at a `[node] mode` that does not match the engine, and at any `[service]` table (PLAN D-077) |
+
+`DefineError::UnknownRoute`, planned for 0.6.0, is not built: there are no routes (PLAN D-077).
 
 ---
 
@@ -1033,7 +1040,8 @@ pub trait MonitorSink: Send + 'static {                         // shipped in 0.
     fn event(&mut self, event: &MonitorEvent);
 }
 
-pub trait Transport: Send + Sync + 'static { /* 0.6.0: net-io by default, in-memory for tests */ }
+// `Transport` stays crate-private (net-io, and a simulated network for the tests) and goes
+// public with `Runner` (PLAN D-077).
 ```
 
 - `Database::apply` must apply each key once and say so: `Applied::New` or `Applied::Already`. Store the key with the row, in the same transaction. `MemoryDatabase` is the reference, for tests.
