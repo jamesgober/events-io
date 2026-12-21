@@ -523,8 +523,9 @@ fn linked(
 }
 
 /// An emit over a link on the simulated network, with fault `fault`; the
-/// answer, and whether the engine may have seen the request before the
-/// connection that answered it.
+/// answer, and how many connections carried more than the handshake (more
+/// than one: the engine may have seen the request before the connection
+/// that answered it).
 #[cfg(feature = "remote")]
 fn remote_emit(
     engine: &Engine,
@@ -533,7 +534,7 @@ fn remote_emit(
     key: Option<&[u8]>,
     tenant: Option<&[u8]>,
     fault: u8,
-) -> Result<(super::Emitted, bool), TestCaseError> {
+) -> Result<(super::Emitted, usize), TestCaseError> {
     let (connected, sim) = linked(engine, fault)?;
     let mut b = connected.emit_with(topic, payload);
     if let Some(k) = key {
@@ -545,9 +546,9 @@ fn remote_emit(
     let sent = b
         .send()
         .map_err(|e| TestCaseError::fail(format!("remote emit: {e}")));
-    let resent = sim.carried() > 1;
+    let carried = sim.carried();
     let _ = connected.shutdown(Duration::from_secs(1));
-    Ok((sent?, resent))
+    Ok((sent?, carried))
 }
 
 /// What the model operates on a run with.
@@ -599,7 +600,7 @@ fn remote_emit(
     key: Option<&[u8]>,
     tenant: Option<&[u8]>,
     _fault: u8,
-) -> Result<(super::Emitted, bool), TestCaseError> {
+) -> Result<(super::Emitted, usize), TestCaseError> {
     let mut b = engine.emit_with(topic, payload);
     if let Some(k) = key {
         b = b.key(k);
@@ -607,10 +608,7 @@ fn remote_emit(
     if let Some(t) = tenant {
         b = b.header("tenant", t);
     }
-    Ok((
-        b.send().map_err(|e| TestCaseError::fail(e.to_string()))?,
-        false,
-    ))
+    Ok((b.send().map_err(|e| TestCaseError::fail(e.to_string()))?, 0))
 }
 
 fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
@@ -1169,10 +1167,11 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
                 let tenant = payload.first().map_or(3, |p| p % 4);
                 let name = [b'a' + tenant];
                 let tenant = (tenant < 3).then_some(&name[..]);
-                // Whether the engine may have seen the request before the
-                // reply that came back: a resend of a generated key then
-                // answers as a duplicate.
-                let (em, resent) = if *via < LOCAL {
+                // How many connections carried the request: with more than
+                // one, the engine may have seen it before the reply that
+                // came back, and a resend of a generated key then answers
+                // as a duplicate.
+                let (em, carried) = if *via < LOCAL {
                     let mut b = engine.emit_with(topic, payload);
                     if let Some(k) = &k {
                         b = b.key(k);
@@ -1180,7 +1179,7 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
                     if let Some(t) = tenant {
                         b = b.header("tenant", t);
                     }
-                    (b.send().map_err(|e| fail(e.to_string()))?, false)
+                    (b.send().map_err(|e| fail(e.to_string()))?, 0)
                 } else {
                     remote_emit(
                         &engine,
@@ -1198,8 +1197,12 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
                     }
                     None => {
                         prop_assert!(
-                            !em.duplicate || resent,
-                            "a first emit answered as a duplicate"
+                            !em.duplicate || carried > 1,
+                            "a first emit answered as a duplicate: {:?} (connections that \
+                             carried it: {}), answered {:?}",
+                            op,
+                            carried,
+                            em
                         );
                         prop_assert!(
                             em.runs.iter().all(|r| !expect.contains_key(r)),
@@ -1539,14 +1542,17 @@ fn test_a_reply_cut_behind_a_heartbeat_is_resent_and_answered_as_a_duplicate()
         drop(armed);
         emit.join()
     });
-    let (em, resent) = sent
+    let (em, carried) = sent
         .map_err(|_| "the emit panicked")?
         .map_err(|e| e.to_string())?;
     assert!(
         em.duplicate,
         "the copy was not answered as a duplicate: {em:?}"
     );
-    assert!(resent, "the model does not allow this fault's duplicate");
+    assert!(
+        carried > 1,
+        "the model does not allow this duplicate: {carried} connection(s) carried it"
+    );
     engine.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
