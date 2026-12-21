@@ -292,11 +292,14 @@ fn pump(
         inbound.extend_from_slice(&bytes);
         let mut next = Next::Go;
         for f in frames(&mut inbound) {
-            next = line.input(&f);
             sent_up += 1;
+            // Counted as it goes in, not after: the line runs the request
+            // there, and a slow write keeps it there while the client gives
+            // up and its copy is answered on the next connection.
             if sent_up == 3 {
                 let _ = carried.fetch_add(1, Ordering::AcqRel);
             }
+            next = line.input(&f);
             if next != Next::Go {
                 break;
             }
