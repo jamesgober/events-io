@@ -17,6 +17,8 @@ pub(crate) mod keys;
 pub(crate) mod line;
 pub(crate) mod listen;
 #[cfg(test)]
+mod process_tests;
+#[cfg(test)]
 pub(crate) mod sim;
 pub(crate) mod supervisor;
 #[cfg(test)]
