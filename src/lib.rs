@@ -49,9 +49,9 @@ pub use engine::{
     EmitBuilder, Emitted, Engine, Health, LedgerInfo, MAX_CHECKPOINT, MAX_EMIT_BYTES, MAX_EMITS,
     MAX_HEADER_VALUE, MAX_HEADERS, MAX_KEY, MAX_OUTPUT, MAX_PAYLOAD, MAX_REASON, MAX_SUBTASK_BYTES,
     MAX_SUBTASKS, Monitor, MonitorEvent, MonitorSink, NO_TENANT, PipelineRuns, PipelineVersion,
-    RetiredWorker, RunDetail, RunStatus, ShutdownReport, Snapshot, StepDetail, StepError,
-    StepLatency, StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo,
-    WorkerState,
+    RemoteWorker, RetiredWorker, RunDetail, RunStatus, ShutdownReport, Snapshot, StepDetail,
+    StepError, StepLatency, StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle,
+    WorkerInfo, WorkerState,
 };
 pub use error::{
     CancelError, CtxError, DeadLetterError, DefineError, EmitError, FileError, LedgerError,
@@ -64,6 +64,8 @@ pub use pipeline::{
 };
 #[cfg(feature = "remote")]
 pub use remote::keys::{PeerKey, RemoteKey, Rights};
+#[cfg(feature = "remote")]
+pub use remote::supervisor::{INSTANCE_ENV, Supervising, Supervisor, WorkerProcess};
 #[cfg(feature = "seal")]
 pub use seal::SEAL_KEY_LEN;
 #[cfg(any(feature = "http", feature = "remote"))]

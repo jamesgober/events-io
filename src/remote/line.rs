@@ -473,8 +473,12 @@ impl Line {
             }
             Msg::Watch { req } => self.watch(req),
             Msg::Unwatch { req } => self.unwatch(req),
-            Msg::Serve { capacity, handlers } => {
-                self.serve(&key, capacity, &handlers);
+            Msg::Serve {
+                capacity,
+                handlers,
+                instance,
+            } => {
+                self.serve(&key, capacity, &handlers, instance);
                 None
             }
             Msg::Heartbeat { task, progress } => {
@@ -532,11 +536,11 @@ impl Line {
 
     /// Starts (or restates) what the connection serves. A second `Serve`
     /// replaces the first.
-    fn serve(&mut self, key: &PeerKey, capacity: u32, handlers: &[&str]) {
+    fn serve(&mut self, key: &PeerKey, capacity: u32, handlers: &[&str], instance: Option<&str>) {
         // The old serving ends first, so its handlers are not counted twice.
         self.serving = None;
         let sink: Arc<dyn TaskSink> = Arc::new(LinkTasks(Arc::clone(&self.replies)));
-        self.serving = self.host.serve(key, capacity, handlers, sink);
+        self.serving = self.host.serve(key, capacity, handlers, instance, sink);
     }
 
     /// Starts the connection's watch: answered `Done`, then its events.
@@ -760,6 +764,7 @@ mod tests {
             _key: &PeerKey,
             _capacity: u32,
             _handlers: &[&str],
+            _instance: Option<&str>,
             sink: Arc<dyn TaskSink>,
         ) -> Option<(u64, Box<dyn Send>)> {
             *self

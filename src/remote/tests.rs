@@ -786,9 +786,10 @@ impl Host for LateWatch {
         key: &PeerKey,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn crate::engine::serving::TaskSink>,
     ) -> Option<(u64, Box<dyn Send>)> {
-        self.host.serve(key, capacity, handlers, sink)
+        self.host.serve(key, capacity, handlers, instance, sink)
     }
     fn heartbeat(
         &self,

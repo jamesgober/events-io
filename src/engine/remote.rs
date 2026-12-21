@@ -396,9 +396,17 @@ impl Inner {
         key_id: u32,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn TaskSink>,
     ) -> ServerId {
-        let id = self.serving.open(key_id, capacity, handlers, sink);
+        let id = self
+            .serving
+            .open(key_id, capacity, handlers, instance, sink);
+        self.publish(|| crate::MonitorEvent::RemoteWorkerJoined {
+            worker: super::serving::worker_id(id),
+            key_id,
+            instance: instance.map(str::to_owned),
+        });
         let parked: Vec<(RunId, u16)> = {
             let mut h = lock(&self.handlers);
             let mut out = Vec::new();
@@ -420,6 +428,14 @@ impl Inner {
     /// lapse or move to the worker's next connection.
     pub(crate) fn serve_close(&self, id: ServerId) {
         let _ = self.serving.close(id);
+        self.publish(|| crate::MonitorEvent::RemoteWorkerLeft {
+            worker: super::serving::worker_id(id),
+        });
+    }
+
+    /// The open serving connections, for a snapshot.
+    pub(crate) fn remote_workers(&self) -> Vec<crate::RemoteWorker> {
+        self.serving.workers(self.mono())
     }
 
     /// A heartbeat from a worker, with the progress it reports: renews its

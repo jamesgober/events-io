@@ -1443,6 +1443,10 @@ impl Monitor {
             monitor_restarts: inner.mon.restarts.load(Ordering::Acquire),
             watch_dropped: inner.mon.watchers.dropped_total.load(Ordering::Relaxed),
             latency,
+            #[cfg(feature = "remote")]
+            remote_workers: inner.remote_workers(),
+            #[cfg(not(feature = "remote"))]
+            remote_workers: Vec::new(),
         }
     }
 
@@ -1916,6 +1920,25 @@ pub enum MonitorEvent {
         /// That key's name.
         key_name: String,
     },
+    /// A connection started serving handlers (feature `remote`): a remote
+    /// worker. A connection that restates what it serves joins again
+    /// under a new number.
+    RemoteWorkerJoined {
+        /// Its number, with the top bit set (`0x8000_0000`).
+        worker: u32,
+        /// The key it authenticated with.
+        key_id: u32,
+        /// The instance a `Supervisor` started its
+        /// process as, if one did.
+        instance: Option<String>,
+    },
+    /// A remote worker's connection closed, or it restated what it serves.
+    /// Its tasks keep their leases until they lapse or move to its next
+    /// connection.
+    RemoteWorkerLeft {
+        /// Its number.
+        worker: u32,
+    },
 }
 
 /// How a run stands.
@@ -2235,6 +2258,32 @@ pub struct Snapshot {
     pub watch_dropped: u64,
     /// Per-step handler latency.
     pub latency: Vec<StepLatency>,
+    /// The connections serving handlers (feature `remote`; empty without
+    /// it), by worker number.
+    pub remote_workers: Vec<RemoteWorker>,
+}
+
+/// A connection serving handlers, as a snapshot shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoteWorker {
+    /// Its number, with the top bit set (`0x8000_0000`).
+    pub worker: u32,
+    /// The key it authenticated with.
+    pub key_id: u32,
+    /// The instance a `Supervisor` started its process
+    /// as, if one did.
+    pub instance: Option<String>,
+    /// The handlers it serves.
+    pub handlers: Vec<String>,
+    /// How many tasks it runs at once.
+    pub capacity: u32,
+    /// How many it holds now.
+    pub held: u32,
+    /// It is given no tasks for a while: one of its tasks froze or stalled.
+    pub suspect: bool,
+    /// It is quarantined: its failures kept succeeding elsewhere.
+    pub quarantined: bool,
 }
 
 impl Snapshot {
@@ -2330,6 +2379,29 @@ impl Snapshot {
             j.num("worker", u64::from(r.worker))?;
             j.str("verdict", &r.verdict.to_string())?;
             j.num("at_ms", r.at_ms)?;
+            j.close('}')?;
+        }
+        j.close(']')?;
+        j.key("remote_workers")?;
+        j.open('[')?;
+        for r in &self.remote_workers {
+            j.open('{')?;
+            j.num("worker", u64::from(r.worker))?;
+            j.num("key_id", u64::from(r.key_id))?;
+            match &r.instance {
+                Some(i) => j.str("instance", i)?,
+                None => j.null("instance")?,
+            }
+            j.key("handlers")?;
+            j.open('[')?;
+            for h in &r.handlers {
+                j.item(h)?;
+            }
+            j.close(']')?;
+            j.num("capacity", u64::from(r.capacity))?;
+            j.num("held", u64::from(r.held))?;
+            j.bool("suspect", r.suspect)?;
+            j.bool("quarantined", r.quarantined)?;
             j.close('}')?;
         }
         j.close(']')?;
@@ -2526,6 +2598,11 @@ impl<'a> Json<'a> {
         self.key(k)?;
         self.after_key = false;
         self.w.write_all(b"null")
+    }
+    /// A string as an element of the array open now.
+    fn item(&mut self, v: &str) -> io::Result<()> {
+        self.sep()?;
+        write_str(self.w, v)
     }
 }
 

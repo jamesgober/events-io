@@ -265,6 +265,7 @@ pub(crate) trait Host: Send + Sync + 'static {
         key: &PeerKey,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn TaskSink>,
     ) -> Option<(u64, Box<dyn Send>)>;
 

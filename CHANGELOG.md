@@ -56,6 +56,11 @@
   - The door admits 256 connections per address at once and 50 new ones per second (bursts of 256), up from bouncer-io's 64 and 20, so a fleet of workers on one host reconnects at once; `Builder::door_budget` changes it.
   - Tests over TCP for each verdict, Cancel and quarantine; probes in the model test (every answer, and none) and in the remote-worker crash workload; a loom model of a cancel racing a task's start.
 
+- The supervisor for worker processes (D-075):
+  - `Supervisor::new(program).args(..).instances(n).start(&engine)` starts worker processes, restarts each that exits (after a pause that doubles from 100 ms to 30 s while it keeps exiting soon after starting), and kills each whose connection the engine retires as `Dead` or `Misbehaving`. `Supervising::instances` reports each one's process, starts, exits and kills, and `stop` (or dropping it) kills them all.
+  - Each child gets `EVENTS_IO_INSTANCE`, which a connected engine sends with what it serves. The engine reports it in the new `MonitorEvent::RemoteWorkerJoined` (with `RemoteWorkerLeft`) and in `Snapshot::remote_workers`, which lists each serving connection with its key, instance, handlers, capacity, tasks held and whether it is suspect or quarantined. A supervisor kills only its own children, and only the generation that opened the retired connection.
+  - Tests with real child processes (restarts, a quarantined instance killed and started again, stop, a missing program), and a property test of the supervisor's decisions against a model.
+
 ### Changed
 
 - **Breaking:** `Monitor::snapshot`, `Monitor::run`, `Monitor::tasks` and `DeadLetters::list` return `Result<_, MonitorError>` (D-071). A connected engine asks another process, which may not answer or may refuse, and an empty list must not stand for "unreachable". A local engine always answers `Ok`. `MonitorError` is `#[non_exhaustive]`: `Unavailable { after }`, `NotAllowed { reason }` (also a security signal at the engine), `ShuttingDown` and `Remote { code, reason }`. To migrate, add `?` (or handle the error):

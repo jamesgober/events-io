@@ -107,7 +107,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Task monitor | `Ctx::heartbeat`, `progress`, `checkpoint`, `resume`, `subtask`, `is_fenced`; health scans; `Monitor`; `Step::timeout`, `Policy::timeout`, `Builder::retention` | 0.3.0 |
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
-| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`; `Transport` | 0.6.0 |
+| Remote mode | `Builder::listen`, `routes`, `peer_key`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`; `PeerKey`, `RemoteKey`, `Rights`; `Supervisor`, `Supervising`, `WorkerProcess`, `INSTANCE_ENV`; `RemoteWorker`, `Snapshot::remote_workers`, `MonitorEvent::RemoteWorkerJoined` and `RemoteWorkerLeft`; `Transport` | 0.6.0 |
 
 ---
 
@@ -744,12 +744,13 @@ impl Monitor {
 | `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`: `Ok`, `Slow` or `Down`, with a detail |
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
+| `remote_workers: Vec<RemoteWorker>` | feature `remote` (empty without it): each serving connection's worker number, key, supervisor instance, handlers, capacity, tasks held, and whether it is suspect or quarantined (0.6.0) |
 
 `RunDetail` holds a run's pipeline, version, topic, event, start, status (`Running`, `Compensating`, `Completed`, `Compensated`, `Cancelled`, `DeadLettered`), end and reason, and per step (`StepDetail`): its state, attempts, every failure kept (`AttemptFailure`: when, reason, retry time), its verdicts, checkpoint sequence, recorded sub-tasks, and when it completed. The steps are listed in definition order, then the compensation of each step that has one (`StepDetail::compensation`). A completed, compensated or cancelled run is kept in the history, without its payload and outputs, for `retention` and up to `history` runs; the history survives compaction and restarts. A saga adds two events: `MonitorEvent::Compensating { run, pipeline, reason }` when a run starts to end, and `StepCompensated { run, pipeline, step }` for each compensation.
 
 **Watch.** A sink is any `FnMut(&MonitorEvent) + Send + 'static` or an `mpsc::Sender<MonitorEvent>`. Events reach every sink in the order they happened, from one delivery thread, so a slow sink never slows a worker. When watchers fall 65,536 events behind, the newest are dropped and each sink then gets `MonitorEvent::Dropped { events }`. A sink that panics is removed. With no watcher, publishing costs one atomic load.
 
-**Verdicts.** The monitor sleeps until the earliest deadline of the tasks in hand and judges each one: `TimedOut` (it ran past the step's timeout), `Frozen` (no heartbeat for the heartbeat timeout), `Stalled` (progress reported, then not moving for the stall timeout), `Crashed` (the worker's thread ended outside its handler), `Lost` (the ledger says the step runs, but no worker holds it, in two health checks in a row) or `Misbehaving` (a worker whose failed attempts succeed on other workers, three times). `Dead` is for remote workers (0.6.0). The task is fenced (`TaskFenced` in the ledger), a worker still inside the handler is abandoned and replaced, and the step is dispatched again; it resumes from its last checkpoint with its sub-tasks kept. A replacement is not a retry attempt. Past `max_replacements` verdicts in one attempt series, or once `zombie_cap` abandoned threads are still running, the run goes to the dead-letter queue instead, with the verdicts in its reason.
+**Verdicts.** The monitor sleeps until the earliest deadline of the tasks in hand and judges each one: `TimedOut` (it ran past the step's timeout), `Frozen` (no heartbeat for the heartbeat timeout), `Stalled` (progress reported, then not moving for the stall timeout), `Crashed` (the worker's thread ended outside its handler), `Lost` (the ledger says the step runs, but no worker holds it, in two health checks in a row) or `Misbehaving` (a worker whose failed attempts succeed on other workers, three times). `Dead` is for remote workers (0.6.0): a worker that answers no probe. A remote worker's connection is reported as `RemoteWorkerJoined` when it starts serving and `RemoteWorkerLeft` when it closes. The task is fenced (`TaskFenced` in the ledger), a worker still inside the handler is abandoned and replaced, and the step is dispatched again; it resumes from its last checkpoint with its sub-tasks kept. A replacement is not a retry attempt. Past `max_replacements` verdicts in one attempt series, or once `zombie_cap` abandoned threads are still running, the run goes to the dead-letter queue instead, with the verdicts in its reason.
 
 ---
 
@@ -838,7 +839,29 @@ worker.handler("media.thumbnails", make_thumbnails)?;
 - A result is answered `Recorded` once durable, `Already` when the same attempt's result was recorded before (a resend after a lost answer or an engine restart), and `Refused` otherwise (a fenced attempt). The worker resends a result over each new connection until it is answered. An at-most-once handler runs only after its start is recorded.
 - `Engine::shutdown` on a worker stops taking tasks, waits up to the deadline for the running ones, and counts those still running in `ShutdownReport::busy_workers`; the engine sends them again once their leases lapse.
 
-`Supervisor::new(command).instances(n)` starts worker processes, restarts them when they exit, and kills them when the monitor retires them.
+### Supervisor
+
+Delivered in 0.6.0 (D-075), with feature `remote`. `Supervisor` starts worker processes from a command line, restarts them when they exit, and kills them when the monitor retires them, so "delete the bad worker and start a new one" is literal for process workers.
+
+```rust
+let engine = Engine::builder()
+    .connect(&["engine.internal:7400"], RemoteKey::new(3, &ops_secret))   // Rights::MONITOR
+    .build()?;
+let workers = Supervisor::new("/usr/local/bin/media-worker")
+    .args(["--config", "/etc/media-worker.toml"])
+    .instances(4)
+    .start(&engine)?;
+// workers.instances(): pid, starts, exits, kills, last exit, per instance
+workers.stop();                       // kills each, waits for it to exit
+```
+
+- It watches the monitor of any `Engine` it is given: the one that owns the ledger, or one connected with `Rights::MONITOR`, on the workers' host.
+- Each child gets `INSTANCE_ENV` (`EVENTS_IO_INSTANCE`): the supervisor's random tag, the child's index and its generation. A connected engine sends it with what it serves, and the engine reports it in `MonitorEvent::RemoteWorkerJoined` and `Snapshot::remote_workers`. The worker's code does nothing for it.
+- A connection retired as `Dead` or `Misbehaving` gets its process killed, if the process is this supervisor's (its tag) and still the generation that opened it. A process it did not start is never killed, and neither is a restarted child for its predecessor's verdict.
+- A child that exits starts again after a pause: 100 ms after one that stayed up a minute, doubling up to 30 s while it keeps exiting sooner (`restart_backoff`).
+- Children's output lines are forwarded to this process's standard output and error after `[program index]`, or dropped (`discard_output`). A child's exit is seen when its output ends, without polling.
+- A kill is a crash to the engine: the worker's tasks go out again when their leases lapse, and an at-most-once step it was running is dead-lettered as `EffectUnknown`.
+- Dropping `Supervising` stops it, as `stop` does.
 
 ---
 

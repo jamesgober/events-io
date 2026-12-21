@@ -39,6 +39,8 @@ pub(crate) const MAX_FRAME: usize = 24 * 1024 * 1024;
 
 /// The most handlers one connection may serve.
 pub(crate) const MAX_SERVE: usize = 4096;
+/// The longest instance name a `Serve` may carry, in bytes.
+pub(crate) const MAX_INSTANCE: usize = 64;
 
 /// The most tokens a probe reply may list.
 pub(crate) const MAX_PROBE: usize = 65_536;
@@ -243,10 +245,12 @@ pub(crate) enum Msg<'a> {
         version: u32,
         new: bool,
     },
-    /// The handlers this connection runs, and how many tasks at once.
+    /// The handlers this connection runs, and how many tasks at once; and
+    /// the instance a supervisor started the process as, if one did.
     Serve {
         capacity: u32,
         handlers: Vec<&'a str>,
+        instance: Option<&'a str>,
     },
     /// A task to run.
     Task {
@@ -748,13 +752,23 @@ impl Msg<'_> {
                 put_varint(out, u64::from(*version));
                 put_bool(out, *new);
             }
-            Self::Serve { capacity, handlers } => {
+            Self::Serve {
+                capacity,
+                handlers,
+                instance,
+            } => {
                 out.push(T_SERVE);
                 put_varint(out, u64::from(*capacity));
                 put_count(out, handlers.len(), MAX_SERVE, "too many handlers")?;
                 for h in handlers {
                     put_bytes(out, h.as_bytes(), NAME_MAX, "handler name over its limit")?;
                 }
+                put_opt_bytes(
+                    out,
+                    instance.map(str::as_bytes),
+                    MAX_INSTANCE,
+                    "instance name over its limit",
+                )?;
             }
             Self::Task {
                 task,
@@ -1155,7 +1169,18 @@ impl<'a> Msg<'a> {
                 for _ in 0..n {
                     handlers.push(r.str(NAME_MAX, "handler name over its limit")?);
                 }
-                Self::Serve { capacity, handlers }
+                let instance = match r.opt_bytes(MAX_INSTANCE, "instance name over its limit")? {
+                    None => None,
+                    Some(b) => match std::str::from_utf8(b) {
+                        Ok(s) => Some(s),
+                        Err(_) => return r.err("instance name is not UTF-8"),
+                    },
+                };
+                Self::Serve {
+                    capacity,
+                    handlers,
+                    instance,
+                }
             }
             T_TASK => {
                 let task = task_of(r)?;
@@ -1502,6 +1527,12 @@ mod tests {
             Msg::Serve {
                 capacity: 8,
                 handlers: vec!["charge", "ship"],
+                instance: None,
+            },
+            Msg::Serve {
+                capacity: 2,
+                handlers: vec!["thumbs"],
+                instance: Some("5d1f-0-1"),
             },
             Msg::Task {
                 task: t,

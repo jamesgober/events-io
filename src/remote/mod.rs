@@ -18,6 +18,7 @@ pub(crate) mod line;
 pub(crate) mod listen;
 #[cfg(test)]
 pub(crate) mod sim;
+pub(crate) mod supervisor;
 #[cfg(test)]
 mod tests;
 pub(crate) mod view;

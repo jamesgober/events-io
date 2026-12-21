@@ -162,6 +162,9 @@ struct Timer {
 pub(crate) struct Worker {
     client: Arc<Client>,
     capacity: u32,
+    /// The instance a supervisor started this process as, from
+    /// `EVENTS_IO_INSTANCE`; sent with every `Serve`.
+    instance: Option<String>,
     handlers: Mutex<HashMap<Arc<str>, HandlerFn>>,
     /// The definitions the engine sent, by pipeline and version.
     specs: Mutex<Specs>,
@@ -210,6 +213,7 @@ impl Worker {
         Arc::new(Self {
             client,
             capacity: capacity.max(1),
+            instance: crate::remote::supervisor::instance_of_env(),
             handlers: Mutex::new(HashMap::new()),
             specs: Mutex::new(HashMap::new()),
             queue: Queue::new(),
@@ -247,7 +251,8 @@ impl Worker {
             self.start()?;
         }
         let to: Arc<dyn Served> = Arc::new(ToWorker(Arc::downgrade(self)));
-        self.client.serve(self.capacity, names, to);
+        self.client
+            .serve_as(self.capacity, names, self.instance.clone(), to);
         Ok(true)
     }
 

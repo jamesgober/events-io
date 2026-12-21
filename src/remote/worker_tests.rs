@@ -754,9 +754,10 @@ impl Host for LateMark {
         key: &PeerKey,
         capacity: u32,
         handlers: &[&str],
+        instance: Option<&str>,
         sink: Arc<dyn crate::engine::serving::TaskSink>,
     ) -> Option<(u64, Box<dyn Send>)> {
-        self.host.serve(key, capacity, handlers, sink)
+        self.host.serve(key, capacity, handlers, instance, sink)
     }
     fn heartbeat(
         &self,
@@ -1406,6 +1407,68 @@ fn test_a_remote_worker_whose_failures_succeed_elsewhere_is_quarantined() -> R {
     assert_eq!(bad_runs.load(std::sync::atomic::Ordering::Relaxed), before);
     bad.shutdown(Duration::from_secs(1))?;
     good.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_serving_connection_is_reported_joining_and_leaving_and_listed_in_the_snapshot() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key())?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    let _watch = owner.monitor().watch(move |e: &crate::MonitorEvent| {
+        if matches!(
+            e,
+            crate::MonitorEvent::RemoteWorkerJoined { .. }
+                | crate::MonitorEvent::RemoteWorkerLeft { .. }
+        ) {
+            s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(e.clone());
+        }
+    });
+    let w = worker(&owner, 3)?;
+    w.handler("h", |_| Ok(()))?;
+    let listed = || owner.monitor().snapshot().map(|s| s.remote_workers);
+    wait("the worker listed", || listed().is_ok_and(|l| l.len() == 1))?;
+    let l = listed()?;
+    assert_eq!(l[0].key_id, 1);
+    assert_eq!(l[0].handlers, ["h"]);
+    assert_eq!(l[0].capacity, 3);
+    assert_eq!(l[0].instance, std::env::var(crate::INSTANCE_ENV).ok());
+    assert!(!l[0].suspect && !l[0].quarantined);
+    let id = l[0].worker;
+    assert_ne!(id & crate::engine::serving::REMOTE_WORKER, 0);
+    // Shown in the snapshot's JSON too.
+    let mut json = Vec::new();
+    owner.monitor().snapshot()?.write_json(&mut json)?;
+    let json = String::from_utf8(json)?;
+    assert!(
+        json.contains(&format!(
+            "\"remote_workers\":[{{\"worker\":{id},\"key_id\":1,"
+        )),
+        "{json}"
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    wait("the worker gone", || listed().is_ok_and(|l| l.is_empty()))?;
+    wait("the leave event", || {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|e| matches!(e, crate::MonitorEvent::RemoteWorkerLeft { worker } if *worker == id))
+    })?;
+    let events = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        matches!(
+            events.first(),
+            Some(crate::MonitorEvent::RemoteWorkerJoined { worker, key_id: 1, .. }) if *worker == id
+        ),
+        "{events:?}"
+    );
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
