@@ -318,20 +318,21 @@ mod standby {
     use outage::{Acks, Budget, Outage};
 
     use super::{Ack, cfg, model, run_started, serial};
-    use crate::ledger::{Entry, Ledger, Recovered, hold::Point};
+    use crate::ledger::{Entry, FailureHook, Ledger, Recovered, hold::Point};
 
     /// A run written by the paused owner after it wakes.
     const LATE: u8 = 50;
 
     fn open(dir: &Path) -> Result<(Ledger, Recovered, BTreeSet<u8>), String> {
         let mut runs = BTreeSet::new();
-        let (ledger, rec) = Ledger::open_dir_standby(dir, cfg(), None, &mut |e| {
-            if let Entry::RunStarted { run, .. } = e {
-                runs.insert(run.to_bytes()[0]);
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("open: {e}"))?;
+        let (ledger, rec) =
+            Ledger::open_dir_standby(dir, cfg(), None, FailureHook::default(), &mut |e| {
+                if let Entry::RunStarted { run, .. } = e {
+                    runs.insert(run.to_bytes()[0]);
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("open: {e}"))?;
         Ok((ledger, rec, runs))
     }
 

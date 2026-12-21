@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeSet, path::Path, thread};
 
-use super::{Entry, Ledger, LedgerConfig, Recovered, hold::Point, owner, tests::TempDir};
+use super::{
+    Entry, FailureHook, Ledger, LedgerConfig, Recovered, hold::Point, owner, tests::TempDir,
+};
 use crate::{
     error::{LedgerError, OpenError},
     id::{EventId, RunId},
@@ -57,13 +59,13 @@ fn collect(
 
 /// Opens as an engine that holds the lock.
 fn standby(dir: &Path) -> Result<Opened, OpenError> {
-    collect(|apply| Ledger::open_dir_standby(dir, cfg(), None, apply))
+    collect(|apply| Ledger::open_dir_standby(dir, cfg(), None, FailureHook::default(), apply))
 }
 
 /// Opens as an engine that took the directory while another still believes
 /// it owns it (its lock was lost): the case the fence is for.
 fn lost_lock(dir: &Path) -> Result<Opened, OpenError> {
-    collect(|apply| Ledger::take_over(dir, cfg(), None, None, apply))
+    collect(|apply| Ledger::take_over(dir, cfg(), None, None, FailureHook::default(), apply))
 }
 
 fn set(runs: &[u8]) -> BTreeSet<u8> {
@@ -353,32 +355,30 @@ fn test_standby_an_owner_writing_during_a_takeover_is_fenced_or_replayed() -> R 
 }
 
 #[test]
-fn test_standby_the_failure_hook_runs_once_when_fenced_or_at_once_after() -> R {
+fn test_standby_the_failure_hook_runs_once_when_fenced_and_before_the_caller_learns() -> R {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
     let dir = TempDir::new("standby-hook");
-    let (a, _, _) = standby(dir.path())?;
     let calls = Arc::new(AtomicUsize::new(0));
+    let hook = FailureHook::default();
     let c = Arc::clone(&calls);
-    a.on_failure(Box::new(move || {
+    *hook.lock().map_err(|_| "poisoned")? = Some(Box::new(move || {
         let _ = c.fetch_add(1, Ordering::SeqCst);
     }));
+    let (a, _, _) = collect(|apply| {
+        Ledger::open_dir_standby(dir.path(), cfg(), None, Arc::clone(&hook), apply)
+    })?;
     a.commit(&[run_started(1)])?;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(lost_lock(dir.path())?);
     assert!(a.commit(&[run_started(2)]).is_err());
+    // The hook ran on the committer before the commit above was answered.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let c = Arc::clone(&calls);
-    a.on_failure(Box::new(move || {
-        let _ = c.fetch_add(10, Ordering::SeqCst);
-    }));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        11,
-        "already failed: run at once"
-    );
+    assert!(hook.lock().map_err(|_| "poisoned")?.is_none(), "taken once");
+    assert!(a.commit(&[run_started(3)]).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

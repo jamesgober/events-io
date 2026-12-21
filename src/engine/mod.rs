@@ -1397,7 +1397,8 @@ impl Builder {
         let link = self.link()?;
         #[cfg(feature = "remote")]
         let standby = self.standby;
-        let inner = Inner::open(self)?;
+        let hook = crate::ledger::FailureHook::default();
+        let inner = Inner::open(self, hook.clone())?;
         let engine = Engine {
             side: Side::Local(Arc::clone(&inner)),
         };
@@ -1412,7 +1413,7 @@ impl Builder {
                     })?;
             *lock(&inner.listening) = Some(listening);
             if standby {
-                inner.stop_listening_on_failure();
+                inner.stop_listening_on_failure(&hook);
             }
         }
         Ok(engine)
@@ -1424,9 +1425,9 @@ impl Inner {
     /// In standby mode a failed ledger (most often: another engine took the
     /// directory over) stops the listener, so links fail over to the next
     /// address, the new owner's (D-076).
-    fn stop_listening_on_failure(self: &Arc<Self>) {
+    fn stop_listening_on_failure(self: &Arc<Self>, hook: &crate::ledger::FailureHook) {
         let weak = Arc::downgrade(self);
-        self.ledger.on_failure(Box::new(move || {
+        let stop: Box<dyn FnOnce() + Send> = Box::new(move || {
             // Not on the committer thread: the engine may be dropped here,
             // and dropping it joins that thread.
             let _ = std::thread::Builder::new()
@@ -1439,7 +1440,16 @@ impl Inner {
                         }
                     }
                 });
-        }));
+        });
+        *lock(hook) = Some(stop);
+        // Failed before the slot was filled: the committer found it empty.
+        // Taking it from the slot keeps it to one run either way.
+        if self.ledger.failure().is_some() {
+            let stop = lock(hook).take();
+            if let Some(f) = stop {
+                f();
+            }
+        }
     }
 }
 
@@ -2497,7 +2507,7 @@ struct Source {
 }
 
 impl Inner {
-    fn open(mut b: Builder) -> Result<Arc<Self>, OpenError> {
+    fn open(mut b: Builder, hook: crate::ledger::FailureHook) -> Result<Arc<Self>, OpenError> {
         if let Some(crate::steps::notify::Target::Topic(topic)) = &b.notify
             && let Err(fault) = crate::topic::check_topic(topic)
         {
@@ -2576,7 +2586,7 @@ impl Inner {
         }
         let (ledger, recovered) = match b.backend {
             Backend::Dir(dir) if b.standby => {
-                Ledger::open_dir_standby(&dir, cfg, sealer.clone(), &mut apply)?
+                Ledger::open_dir_standby(&dir, cfg, sealer.clone(), hook, &mut apply)?
             }
             Backend::Memory => {
                 Ledger::open_store_sealed(wal_db::MemStore::new(), cfg, sealer.clone(), &mut apply)?

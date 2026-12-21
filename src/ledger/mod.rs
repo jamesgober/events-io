@@ -149,8 +149,6 @@ struct Shared {
     pending_limit: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
     sealer: Option<Arc<Sealer>>,
-    /// Run once, on the committer thread, when the ledger fails.
-    on_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Where the freeze tests stop the committer.
     #[cfg(test)]
     hold: hold::Hold,
@@ -338,6 +336,7 @@ impl Ledger {
         dir: &Path,
         cfg: LedgerConfig,
         sealer: Option<Arc<Sealer>>,
+        hook: FailureHook,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
         // No locks on the crash suite's simulated disk: there every engine
@@ -352,7 +351,7 @@ impl Ledger {
         })?;
         #[cfg(not(all(test, outage)))]
         let lock = Some(DirLock::wait(dir)?);
-        Self::take_over(dir, cfg, lock, sealer, apply)
+        Self::take_over(dir, cfg, lock, sealer, hook, apply)
     }
 
     /// The takeover itself, by an engine that holds the lock or (in tests)
@@ -362,6 +361,7 @@ impl Ledger {
         cfg: LedgerConfig,
         lock: Option<DirLock>,
         sealer: Option<Arc<Sealer>>,
+        hook: FailureHook,
         apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     ) -> Result<(Self, Recovered), OpenError> {
         let took = owner::take_over(dir, cfg.segment_size)?;
@@ -374,6 +374,7 @@ impl Ledger {
             fence: owner::Fence::new(dir.to_path_buf(), took.term),
             dir: dir.to_path_buf(),
             old: took.old,
+            hook,
         };
         Self::open_wal(wal, cfg, lock, sealer, Some(standby), apply)
     }
@@ -495,14 +496,16 @@ impl Ledger {
             max_record: cfg.max_record.max(64),
             pending_limit: cfg.pending_limit.max(cfg.max_record),
             sealer,
-            on_failure: Mutex::new(None),
             #[cfg(test)]
             hold: hold::Hold::default(),
         });
         let worker = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("events-io-ledger".into())
-            .spawn(move || committer(wal, &worker, standby))
+            .spawn(move || match standby {
+                None => committer(wal, &worker, Plain),
+                Some(s) => committer(wal, &worker, s),
+            })
             .map_err(|source| OpenError::Io {
                 context: "start the ledger thread",
                 source,
@@ -698,25 +701,6 @@ impl Ledger {
     /// What made the ledger fail, if it failed.
     pub(crate) fn failure(&self) -> Option<String> {
         self.shared.lock().cause.clone()
-    }
-
-    /// Runs `f` once when the ledger fails (at once if it already has), on
-    /// the committer thread with the ledger's state locked, before any
-    /// caller is told: `f` must not block, must not call this ledger, and
-    /// must not drop the last handle of anything that owns it.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
-    pub(crate) fn on_failure(&self, f: Box<dyn FnOnce() + Send>) {
-        let st = self.shared.lock();
-        if st.failed {
-            drop(st);
-            f();
-            return;
-        }
-        *self
-            .shared
-            .on_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
     }
 
     /// Where the freeze tests stop this ledger's committer.
@@ -928,11 +912,22 @@ struct Standby {
     /// Fenced logs still on the disk, dropped after this engine's first
     /// complete snapshot.
     old: Vec<owner::OldLog>,
+    /// Run once if the ledger fails (see [`FailureHook`]).
+    hook: FailureHook,
 }
+
+/// What a standby ledger runs once, on its committer thread with its state
+/// locked, when it fails (most often: another engine took the directory
+/// over). Whoever takes it out of the slot runs it, so it runs once: the
+/// committer when the ledger fails, or the engine if it fills the slot after
+/// the ledger already failed. It must not block or call the ledger. It lives
+/// with the standby committer, not in the ledger's shared state, so a plain
+/// ledger is laid out as before standby existed.
+pub(crate) type FailureHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// The committer thread: writes what callers submitted, one durable record at
 /// a time, then runs any command.
-fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared, mut standby: Option<Standby>) {
+fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     let mut buf: Vec<u8> = Vec::new();
     let mut bounds: Vec<usize> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
@@ -987,10 +982,8 @@ fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared, mut standby: Option<Stan
                 Err(e) => result = Err(e),
             }
         }
-        if let Some(s) = &mut standby
-            && result.is_ok()
-        {
-            result = fenced(s, command_result.is_some_and(|(_, t)| t), shared);
+        if M::CHECKS && result.is_ok() {
+            result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
         }
 
         let mut st = shared.lock();
@@ -1008,28 +1001,70 @@ fn committer<S: WalStore>(wal: Wal<S>, shared: &Shared, mut standby: Option<Stan
                 }
             }
             Err(e) => {
-                st.failed = true;
-                st.cause = Some(e.to_string());
-                st.closed = true;
-                // Under the state lock, as `on_failure` registers under it:
-                // a hook is never missed, and it has run before any caller
-                // learns of the failure.
-                let hook = shared
-                    .on_failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(f) = hook {
-                    f();
-                }
-                drop(st);
-                shared.done.notify_all();
+                failed(shared, st, &e, &mut mode);
                 return;
             }
         }
         drop(st);
         shared.done.notify_all();
     }
+}
+
+/// What the committer does after a durable write and before anyone is told,
+/// by mode. Plain mode does nothing, and its committer is compiled without
+/// the check at all, so a plain engine's hot loop is unchanged by standby.
+trait Mode: Send + 'static {
+    /// Whether `after_durable` does anything.
+    const CHECKS: bool;
+    fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError>;
+    /// The ledger failed; its state is locked.
+    fn on_failed(&mut self) {}
+}
+
+/// An engine that owns its directory alone.
+struct Plain;
+
+impl Mode for Plain {
+    const CHECKS: bool = false;
+    #[inline(always)]
+    fn after_durable(&mut self, _: bool, _: &Shared) -> Result<(), WalError> {
+        Ok(())
+    }
+}
+
+impl Mode for Standby {
+    const CHECKS: bool = true;
+    #[inline(always)]
+    fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError> {
+        fenced(self, truncated, shared)
+    }
+
+    fn on_failed(&mut self) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+/// The ledger failed: refuse everything from now on, run the failure hook,
+/// and wake every waiter. Out of line: the committer's loop never takes it
+/// while the ledger works.
+#[cold]
+#[inline(never)]
+fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+    st.failed = true;
+    st.cause = Some(e.to_string());
+    st.closed = true;
+    // Under the state lock, before any caller learns of the failure; the
+    // engine checks `failure` (under the same lock) after filling the slot.
+    mode.on_failed();
+    drop(st);
+    shared.done.notify_all();
 }
 
 /// In standby mode, after a write is durable and before anyone is told: is
@@ -1064,7 +1099,10 @@ fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Res
 }
 
 /// Writes the entries in `buf` (split at `bounds`) as records of at most
-/// `max_record` bytes, each appended and flushed before the next.
+/// `max_record` bytes, each appended and flushed before the next. Inlined
+/// into the committer's loop, as it was before the loop became generic over
+/// its mode.
+#[inline(always)]
 fn write_batch<S: WalStore>(
     wal: &Wal<S>,
     buf: &[u8],
