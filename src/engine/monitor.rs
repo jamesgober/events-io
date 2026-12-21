@@ -106,6 +106,13 @@ pub(crate) struct Faults {
     /// The next fence, once its entries are applied and the shard is
     /// unlocked, says so on the first channel and waits on the second.
     pub(crate) fence_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// The next worker to crash (with `crash`), its task taken, says so on
+    /// the first channel and waits on the second before it panics.
+    pub(crate) crash_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// The next scan that judged a worker holding a task says so on the
+    /// first channel and waits on the second before it drops the workers
+    /// whose threads ended.
+    pub(crate) scan_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// The monitor's state, part of the engine.
@@ -200,6 +207,15 @@ impl Drop for Ended<'_> {
 }
 
 impl Inner {
+    /// Whether some worker's thread has ended and is not yet dropped, for
+    /// the tests.
+    #[cfg(test)]
+    pub(crate) fn a_worker_ended(&self) -> bool {
+        lock(&self.mon.workers)
+            .iter()
+            .any(|w| w.ended.load(Ordering::Acquire))
+    }
+
     /// Monotonic milliseconds since the engine opened, from 1.
     pub(crate) fn mono(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_millis())
@@ -282,6 +298,10 @@ impl Inner {
             #[cfg(test)]
             {
                 if self.mon.faults.crash.swap(false, Ordering::AcqRel) {
+                    if let Some((reached, release)) = lock(&self.mon.faults.crash_hold).take() {
+                        let _ = reached.send(());
+                        let _ = release.recv();
+                    }
                     panic!("events-io test: a worker crashed outside its handler");
                 }
                 if self.mon.faults.lose.swap(false, Ordering::AcqRel) {
@@ -508,10 +528,16 @@ impl Inner {
     fn scan(self: &Arc<Self>, now: u64) -> Option<u64> {
         let slots: Vec<Arc<WorkerSlot>> = lock(&self.mon.workers).clone();
         let mut next: Option<u64> = None;
+        #[cfg(test)]
+        let mut judged_one = false;
         for slot in &slots {
             let token = slot.token();
             if token == IDLE {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                judged_one = true;
             }
             let Some(lease) = slot.lease(token) else {
                 continue;
@@ -525,6 +551,11 @@ impl Inner {
                 let _ = self.fence(&lease, v, Some(slot));
             }
         }
+        #[cfg(test)]
+        if judged_one && let Some((reached, release)) = lock(&self.mon.faults.scan_hold).take() {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
         // Threads that ended: abandoned ones leave the zombie count; one
         // that ended without being retired crashed.
         let mut gone = Vec::new();
@@ -537,6 +568,16 @@ impl Inner {
             }
         });
         for slot in gone {
+            // A thread that ended after the judging above, its task still in
+            // its slot: once dropped from the workers, no one holds the task,
+            // and the health check would judge it lost. It crashed. (A task
+            // the judging fenced is not fenced again.)
+            let token = slot.token();
+            if token != IDLE
+                && let Some(lease) = slot.lease(token)
+            {
+                let _ = self.fence(&lease, Verdict::Crashed, Some(&slot));
+            }
             if slot.pay_done() {
                 self.queue.done();
             }
