@@ -15,7 +15,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -175,6 +175,8 @@ pub(crate) struct Sim {
     split: Arc<AtomicBool>,
     /// The open connections' pipes, to cut on a restart.
     open: Mutex<Vec<(Arc<Pipe>, Arc<Pipe>)>>,
+    /// How many connections carried a frame past the handshake.
+    carried: Arc<AtomicUsize>,
 }
 
 impl Sim {
@@ -185,7 +187,18 @@ impl Sim {
             peer: SocketAddr::from(([10, 0, 0, 9], 40_000)),
             split: Arc::new(AtomicBool::new(false)),
             open: Mutex::new(Vec::new()),
+            carried: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// How many connections have carried a frame past the handshake (the
+    /// hello and the proving ping) to the engine. For a client that sends
+    /// one request, more than one means the engine may have seen it twice,
+    /// whether a fault cut the first connection after it or the client gave
+    /// up on a link that went quiet. A heartbeat ping counts too, so this
+    /// can say twice when it was once, never the other way.
+    pub(crate) fn carried(&self) -> usize {
+        self.carried.load(Ordering::Acquire)
     }
 
     /// Splits the network (`true`) or heals it.
@@ -234,9 +247,10 @@ impl Dialer for Sim {
         }
         let (u, d) = (Arc::clone(&up), Arc::clone(&down));
         let split = Arc::clone(&self.split);
+        let carried = Arc::clone(&self.carried);
         std::thread::Builder::new()
             .name("events-io-sim".to_owned())
-            .spawn(move || pump(line, &u, &d, &woken, fault, &split))?;
+            .spawn(move || pump(line, &u, &d, &woken, fault, &split, &carried))?;
         Ok((
             Box::new(ClientRead(Arc::clone(&down))),
             Box::new(ClientWrite { up, down }),
@@ -253,6 +267,7 @@ fn pump(
     woken: &AtomicBool,
     fault: Fault,
     split: &AtomicBool,
+    carried: &AtomicUsize,
 ) {
     let (mut sent_up, mut sent_down) = (0usize, 0usize);
     let mut inbound = Vec::new();
@@ -277,8 +292,14 @@ fn pump(
         inbound.extend_from_slice(&bytes);
         let mut next = Next::Go;
         for f in frames(&mut inbound) {
-            next = line.input(&f);
             sent_up += 1;
+            // Counted as it goes in, not after: the line runs the request
+            // there, and a slow write keeps it there while the client gives
+            // up and its copy is answered on the next connection.
+            if sent_up == 3 {
+                let _ = carried.fetch_add(1, Ordering::AcqRel);
+            }
+            next = line.input(&f);
             if next != Next::Go {
                 break;
             }

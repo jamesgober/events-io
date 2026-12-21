@@ -291,10 +291,13 @@ fn test_crash_ledger_failed_sync_is_never_acknowledged() {
         }
         match report {
             Ok(_) => checked += 1,
-            // A sync of the open failed: the open fails and nothing was
-            // acknowledged, so there is nothing to check. Only ever before
-            // the first acknowledgement.
-            Err(outage::Error::NoAcknowledgement) if checked == 0 => {}
+            // Nothing was acknowledged before the failed sync (a sync of the
+            // open, or of the first writes), so there is nothing to check.
+            // Which writes the first syncs carry depends on how the group
+            // commits fall, so this can happen at any position, not only
+            // before the first one checked; the count below keeps the test
+            // from passing on nothing.
+            Err(outage::Error::NoAcknowledgement) => {}
             Err(e) => panic!("sync {nth} of {total} failing: {e}"),
         }
     }
