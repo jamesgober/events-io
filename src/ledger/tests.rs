@@ -605,3 +605,54 @@ fn test_ledger_debug_shows_stats() -> Result<(), OpenError> {
     assert!(format!("{ledger:?}").contains("Ledger"));
     Ok(())
 }
+
+#[test]
+fn test_linger_only_after_a_long_write_that_released_several_threads() {
+    use std::time::Duration;
+    // A memory write: no wait, however many it released.
+    assert_eq!(Linger::after(64, Duration::from_micros(1)), None);
+    // A device flush that released one thread: nobody else to wait for.
+    assert_eq!(Linger::after(1, Duration::from_micros(350)), None);
+    let l = Linger::after(8, Duration::from_micros(320)).unwrap();
+    assert_eq!(l.expect, 8);
+    assert_eq!(l.quiet, Duration::from_micros(10));
+    let left = l.until.saturating_duration_since(std::time::Instant::now());
+    assert!(left <= Duration::from_micros(40), "{left:?}");
+}
+
+#[test]
+fn test_ledger_dir_many_committers_each_entry_once_in_their_order() -> Result<(), OpenError> {
+    // Eight threads committing on a file ledger, where a write after a
+    // device flush waits for the threads it released: every entry is read
+    // back once, each thread's in its own order.
+    let dir = TempDir::new("linger-many");
+    {
+        let (ledger, _) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+        let ledger = Arc::new(ledger);
+        let handles: Vec<_> = (0..8u8)
+            .map(|t| {
+                let l = Arc::clone(&ledger);
+                std::thread::spawn(move || {
+                    (0..25u8).all(|i| l.commit(&[run_started(t * 25 + i)]).is_ok())
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap_or(false));
+        }
+        ledger.close()?;
+    }
+    let mut log = Vec::new();
+    let _open = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+        log.push(seen(e));
+        Ok(())
+    })?;
+    let mut next = [0u8; 8];
+    for n in runs(&log) {
+        let (t, i) = (usize::from(n / 25), n % 25);
+        assert_eq!(i, next[t], "thread {t} out of order");
+        next[t] += 1;
+    }
+    assert_eq!(next, [25; 8]);
+    Ok(())
+}

@@ -56,12 +56,26 @@ const YIELDS: u32 = 8;
 #[cfg(all(test, events_io_loom))]
 const YIELDS: u32 = 1;
 
-/// How many threads each waker unparks. Under loom, one, so that two
-/// waiters already make a chain.
+/// How many threads each woken waiter unparks, and the fewest a publish
+/// unparks. Under loom, one, so that two waiters already make a chain.
 #[cfg(not(all(test, events_io_loom)))]
 const WAKE_FAN: usize = 2;
 #[cfg(all(test, events_io_loom))]
 const WAKE_FAN: usize = 1;
+
+/// A publish unparks one thread itself for each `WAKE_COST` the record's
+/// write took, and leaves the rest to the chain.
+///
+/// Unparking a thread costs the committer a few microseconds, and while it
+/// unparks it is not cutting the next record. After a memory write of about
+/// a microsecond, unparking all 64 waiters itself cut B-3 at 64 emitters
+/// from 1.2 million events/s to 530,000. But each step of the chain waits
+/// for a thread to wake, and after a 350 us device flush every waiter is
+/// parked: leaving all but two to the chain cut B-2 by a quarter, as the
+/// next record was cut before most of them had submitted again. Tying the
+/// count to the write's time keeps the unparking a small share of each
+/// record either way.
+const WAKE_COST: std::time::Duration = std::time::Duration::from_micros(8);
 
 /// How a wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,13 +246,20 @@ impl Waiters {
     }
 
     /// Everything up to `upto` is durable: moves the threads that waited for
-    /// it to the hand-off list and unparks the first of them, who unpark
-    /// the rest.
-    pub(crate) fn publish(&self, upto: u64) {
+    /// it to the hand-off list and unparks some of them, who unpark the
+    /// rest. `took` is how long the record's write took (see
+    /// [`WAKE_COST`]). Returns how many parked threads it released.
+    pub(crate) fn publish(&self, upto: u64, took: std::time::Duration) -> usize {
         self.durable.store(upto, Ordering::Release);
+        let direct = usize::try_from(took.as_nanos() / WAKE_COST.as_nanos()).unwrap_or(usize::MAX);
+        // More than the fan only after a long write, where this allocation
+        // is a small share of it.
+        let mut more = Vec::new();
+        let released;
         let fan = {
             let mut lists = self.lock();
             let Lists { parked, handoff } = &mut *lists;
+            let before = handoff.len();
             parked.retain(|(ticket, s)| {
                 if *ticket <= upto {
                     handoff.push(Arc::clone(s));
@@ -247,9 +268,21 @@ impl Waiters {
                     true
                 }
             });
+            released = lists.handoff.len() - before;
+            if direct > WAKE_FAN {
+                let from = lists.handoff.len().saturating_sub(direct);
+                more.extend(lists.handoff.drain(from..).map(|s| {
+                    s.listed.store(false, Ordering::Relaxed);
+                    s.thread.clone()
+                }));
+            }
             lists.take_fan()
         };
         unpark(fan);
+        for t in more {
+            t.unpark();
+        }
+        released
     }
 
     /// The ledger failed or closed: wakes every waiter.
@@ -286,6 +319,8 @@ mod loom_tests {
     //! Run with `RUSTFLAGS="--cfg events_io_loom" cargo test --release --lib loom`.
     //! A wake-up the code forgets to send shows as a deadlock in the model.
 
+    use std::time::Duration;
+
     use loom::{sync::Arc, thread};
 
     use super::*;
@@ -296,7 +331,7 @@ mod loom_tests {
             let w = Arc::new(Waiters::new());
             let w2 = Arc::clone(&w);
             let waiter = thread::spawn(move || w2.wait(1));
-            w.publish(1);
+            w.publish(1, Duration::ZERO);
             assert_eq!(waiter.join().unwrap(), Woke::Durable);
             assert_eq!(w.listed(), 0);
         });
@@ -311,7 +346,7 @@ mod loom_tests {
             let (a, b) = (Arc::clone(&w), Arc::clone(&w));
             let first = thread::spawn(move || a.wait(1));
             let second = thread::spawn(move || b.wait(2));
-            w.publish(2);
+            w.publish(2, Duration::ZERO);
             assert_eq!(first.join().unwrap(), Woke::Durable);
             assert_eq!(second.join().unwrap(), Woke::Durable);
             assert_eq!(w.listed(), 0);
@@ -331,7 +366,7 @@ mod loom_tests {
             let (a, b) = (Arc::clone(&w), Arc::clone(&w));
             let first = thread::spawn(move || a.wait(1));
             let second = thread::spawn(move || b.wait(1));
-            w.publish(1);
+            w.publish(1, Duration::ZERO);
             assert_eq!(first.join().unwrap(), Woke::Durable);
             assert_eq!(second.join().unwrap(), Woke::Durable);
             assert_eq!(w.listed(), 0);
@@ -356,7 +391,7 @@ mod loom_tests {
                     thread::spawn(move || w.wait(1))
                 })
                 .collect();
-            w.publish(1);
+            w.publish(1, Duration::ZERO);
             for t in threads {
                 assert_eq!(t.join().unwrap(), Woke::Durable);
             }
@@ -370,7 +405,7 @@ mod loom_tests {
             let w = Arc::new(Waiters::new());
             let w2 = Arc::clone(&w);
             let waiter = thread::spawn(move || w2.wait(2));
-            w.publish(1);
+            w.publish(1, Duration::ZERO);
             w.end();
             assert_eq!(waiter.join().unwrap(), Woke::Ended);
         });
@@ -382,7 +417,7 @@ mod loom_tests {
             let w = Arc::new(Waiters::new());
             let w2 = Arc::clone(&w);
             let publisher = thread::spawn(move || {
-                w2.publish(1);
+                w2.publish(1, Duration::ZERO);
                 w2.end();
             });
             let woke = w.wait(1);
@@ -415,7 +450,7 @@ mod tests {
     #[test]
     fn test_waiters_a_published_ticket_returns_at_once() {
         let w = Waiters::new();
-        w.publish(3);
+        w.publish(3, Duration::ZERO);
         assert_eq!(w.wait(2), Woke::Durable);
         assert_eq!(w.wait(3), Woke::Durable);
         assert!(!w.is_durable(4));
@@ -433,12 +468,12 @@ mod tests {
             thread::spawn(move || w.wait(5))
         };
         until_listed(&w, 2);
-        w.publish(1);
+        w.publish(1, Duration::ZERO);
         assert_eq!(low.join().unwrap(), Woke::Durable);
         // The higher ticket is still parked, and only it.
         let parked: Vec<u64> = w.lock().parked.iter().map(|(t, _)| *t).collect();
         assert_eq!(parked, [5]);
-        w.publish(5);
+        w.publish(5, Duration::ZERO);
         assert_eq!(high.join().unwrap(), Woke::Durable);
         assert_eq!(w.listed(), 0);
     }
@@ -453,11 +488,30 @@ mod tests {
             })
             .collect();
         until_listed(&w, 40);
-        w.publish(40);
+        w.publish(40, Duration::ZERO);
         for h in waiters {
             assert_eq!(h.join().unwrap(), Woke::Durable);
         }
         assert_eq!(w.listed(), 0);
+    }
+
+    #[test]
+    fn test_waiters_after_a_long_write_the_publish_unparks_every_waiter_itself() {
+        let w = Arc::new(Waiters::new());
+        let waiters: Vec<_> = (1..=6)
+            .map(|t| {
+                let w = Arc::clone(&w);
+                thread::spawn(move || w.wait(t))
+            })
+            .collect();
+        until_listed(&w, 6);
+        // Six wakes' worth of write: none is left on the hand-off list for
+        // the chain.
+        w.publish(6, WAKE_COST * 6);
+        assert_eq!(w.listed(), 0);
+        for h in waiters {
+            assert_eq!(h.join().unwrap(), Woke::Durable);
+        }
     }
 
     #[test]
@@ -511,7 +565,7 @@ mod tests {
             })
         };
         for upto in 1..=16 * 300 {
-            w.publish(upto);
+            w.publish(upto, Duration::ZERO);
             if upto % 64 == 0 {
                 thread::sleep(Duration::from_micros(200));
             }

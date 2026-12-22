@@ -50,6 +50,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 pub(crate) use entry::Entry;
@@ -978,18 +979,82 @@ fn encode_unit(
 
 /// The committer thread: writes what callers submitted, one durable record at
 /// a time, then runs any command.
+/// How long the committer waits, after a long write, for the threads that
+/// write released to submit again before it cuts the next record.
+///
+/// The waiters a record makes durable are woken one after another, and the
+/// first to submit again would otherwise start the next record with only
+/// the few that were awake by then: at 8 emitters on a durable engine, 5
+/// units a record where 8 were waiting. Waiting for them fills the record,
+/// and costs at most a share of the write just done: up to `until`, and
+/// only while units keep coming, at most `quiet` apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Linger {
+    /// Units pending once every released thread has submitted again.
+    expect: usize,
+    until: Instant,
+    quiet: Duration,
+}
+
+impl Linger {
+    /// The longest wait, as a share of the write: an eighth.
+    const SHARE: u32 = 8;
+    /// The longest gap between two units, as a share of the write.
+    const QUIET_SHARE: u32 = 32;
+    /// No wait when the gap would be shorter than this: polling costs a
+    /// yield, about a microsecond, so a memory engine's writes never wait.
+    const QUIET_MIN: Duration = Duration::from_micros(2);
+
+    /// The wait after a write that took `took` and released `released`
+    /// parked threads, if any.
+    fn after(released: usize, took: Duration) -> Option<Self> {
+        let quiet = took / Self::QUIET_SHARE;
+        (released > 1 && quiet >= Self::QUIET_MIN).then(|| Self {
+            expect: released,
+            until: Instant::now() + took / Self::SHARE,
+            quiet,
+        })
+    }
+}
+
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     let mut buf: Vec<u8> = Vec::new();
     let mut bounds: Vec<usize> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
+    let mut linger: Option<Linger> = None;
     loop {
         let (upto, command, room_waiters) = {
             let mut st = shared.lock();
-            while st.pending.is_empty() && st.command.is_none() && !st.closing {
-                st = shared
-                    .work
-                    .wait(st)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let linger = linger.take();
+            // The last time the pending count grew, and to what.
+            let mut seen = (0usize, Instant::now());
+            loop {
+                if st.command.is_some() || st.closing {
+                    break;
+                }
+                if st.pending.is_empty() {
+                    st = shared
+                        .work
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                let Some(l) = linger.filter(|l| st.bounds.len() < l.expect) else {
+                    break;
+                };
+                let now = Instant::now();
+                if st.bounds.len() > seen.0 {
+                    seen = (st.bounds.len(), now);
+                }
+                if now >= l.until.min(seen.1 + l.quiet) {
+                    break;
+                }
+                // A timed wait would sleep a millisecond or more on some
+                // systems; a yield also lets a late waiter run where threads
+                // outnumber processors.
+                drop(st);
+                std::thread::yield_now();
+                st = shared.lock();
             }
             if st.pending.is_empty() && st.command.is_none() {
                 st.closed = true;
@@ -1014,6 +1079,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             shared.hold.at(hold::Point::BeforeWrite);
         }
         let mut written = (0u64, 0u64);
+        let write_start = Instant::now();
         let mut result = write_batch(
             &wal,
             &buf,
@@ -1040,6 +1106,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
         }
 
+        let took = write_start.elapsed();
         let mut st = shared.lock();
         st.stats.records += written.0;
         st.stats.flushes += written.1;
@@ -1060,7 +1127,8 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         }
         let command_waiter = command_result.is_some() && st.waiting > 0;
         drop(st);
-        shared.durable.publish(upto);
+        let released = shared.durable.publish(upto, took);
+        linger = Linger::after(released, took);
         if command_waiter {
             shared.done.notify_all();
         }
