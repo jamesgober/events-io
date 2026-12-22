@@ -134,6 +134,24 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings --cfg events_io_loom"
 
+  measure:
+    # Measurements that count rather than time, so a shared runner does not
+    # change them: idle wake-ups (I-1, which reads /proc, so Linux only),
+    # memory per run in flight (M-1) and allocations per operation (A-1).
+    # They are reported, not judged (dev/PLAN-0.7.md section 1).
+    name: Measurements (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: I-1 idle wake-ups
+        run: cargo bench --bench engine
+        env:
+          EVENTS_IO_BENCH_ONLY: i1
+      - name: M-1 and A-1
+        run: cargo bench --bench memory
+
   fuzz:
     name: Fuzz smoke run (nightly)
     runs-on: ubuntu-latest
