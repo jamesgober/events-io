@@ -36,11 +36,13 @@
 pub(crate) mod codec;
 pub(crate) mod entry;
 pub(crate) mod owner;
+mod waiters;
 
 #[cfg(all(test, outage))]
 pub(crate) mod crash_tests;
 
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -129,7 +131,6 @@ struct State {
     /// Start offset of each entry in `pending`.
     bounds: Vec<usize>,
     submitted: u64,
-    durable: u64,
     command: Option<Command>,
     command_result: Option<u64>,
     failed: bool,
@@ -137,14 +138,18 @@ struct State {
     closing: bool,
     closed: bool,
     stats: LedgerStats,
+    /// Threads waiting on `done`: for room, or for a command's result.
+    waiting: usize,
 }
 
 struct Shared {
     state: Mutex<State>,
     /// The committer waits here for work.
     work: Condvar,
-    /// Callers wait here for durability, room, or a command's result.
+    /// Callers wait here for room or a command's result.
     done: Condvar,
+    /// Callers wait here for durability, each woken only for its own ticket.
+    durable: waiters::Waiters,
     max_record: usize,
     pending_limit: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
@@ -164,10 +169,14 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn wait_done<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.done
+    fn wait_done<'a>(&self, mut guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        guard.waiting += 1;
+        let mut guard = self
+            .done
             .wait(guard)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting -= 1;
+        guard
     }
 }
 
@@ -482,7 +491,6 @@ impl Ledger {
                 pending: Vec::new(),
                 bounds: Vec::new(),
                 submitted: 0,
-                durable: 0,
                 command: None,
                 command_result: None,
                 failed: false,
@@ -490,9 +498,11 @@ impl Ledger {
                 closing: false,
                 closed: false,
                 stats,
+                waiting: 0,
             }),
             work: Condvar::new(),
             done: Condvar::new(),
+            durable: waiters::Waiters::new(),
             max_record: cfg.max_record.max(64),
             pending_limit: cfg.pending_limit.max(cfg.max_record),
             sealer,
@@ -529,6 +539,39 @@ impl Ledger {
     /// cannot fit in one record is refused with `TooLarge`. Wait on the
     /// ticket for durability.
     pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
+        thread_local! {
+            /// Where a submit encodes, and seals, before it takes the lock.
+            static UNIT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let shared = &*self.shared;
+        UNIT.with_borrow_mut(|unit| {
+            unit.clear();
+            let encoded = encode_unit(shared, entries, unit);
+            let out = match encoded {
+                Ok(()) => self.append(unit),
+                Err(e) => {
+                    // A ledger that cannot take anything says so first, as
+                    // when the encoding was done under its lock.
+                    let st = shared.lock();
+                    if st.failed {
+                        Err(LedgerError::Failed)
+                    } else if st.closing {
+                        Err(LedgerError::Closed)
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+            if unit.capacity() > UNIT_KEPT {
+                *unit = Vec::new();
+            }
+            out
+        })
+    }
+
+    /// Appends one encoded unit to the pending bytes and hands out its
+    /// ticket.
+    fn append(&self, unit: &[u8]) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
         let mut st = shared.lock();
         while st.pending.len() > shared.pending_limit && !st.failed && !st.closing {
@@ -540,42 +583,15 @@ impl Ledger {
         if st.closing {
             return Err(LedgerError::Closed);
         }
-        // One bound per submit: the committer splits records only between
-        // units, never inside one.
-        let mark = st.pending.len();
-        for e in entries {
-            let st_ref = &mut *st;
-            let sealing = match &shared.sealer {
-                Some(s) => codec::Sealing::With(s),
-                None => codec::Sealing::Off,
-            };
-            let result = codec::encode(e, &mut st_ref.pending, sealing);
-            let size = st.pending.len() - mark;
-            if let Err(codec::EncodeError {
-                reason,
-                sealing: true,
-            }) = result
-            {
-                // Nothing is written in plaintext in its place.
-                st.pending.truncate(mark);
-                return Err(LedgerError::Io {
-                    context: "seal an entry",
-                    source: std::io::Error::other(reason),
-                });
-            }
-            if result.is_err() || size + 1 > shared.max_record {
-                st.pending.truncate(mark);
-                return Err(LedgerError::TooLarge {
-                    size,
-                    limit: shared.max_record,
-                });
-            }
-        }
-        if st.pending.len() == mark {
+        if unit.is_empty() {
             // Nothing to write: the ticket is durable once everything
             // submitted before it is.
             return Ok(Ticket(st.submitted));
         }
+        // One bound per submit: the committer splits records only between
+        // units, never inside one.
+        let mark = st.pending.len();
+        st.pending.extend_from_slice(unit);
         st.bounds.push(mark);
         st.submitted += 1;
         let ticket = Ticket(st.submitted);
@@ -586,19 +602,15 @@ impl Ledger {
 
     /// Waits until everything up to `ticket` is on stable storage.
     pub(crate) fn wait(&self, ticket: Ticket) -> Result<(), LedgerError> {
-        let shared = &*self.shared;
-        let mut st = shared.lock();
-        loop {
-            if st.durable >= ticket.0 {
-                return Ok(());
+        match self.shared.durable.wait(ticket.0) {
+            waiters::Woke::Durable => Ok(()),
+            waiters::Woke::Ended => {
+                if self.shared.lock().failed {
+                    Err(LedgerError::Failed)
+                } else {
+                    Err(LedgerError::Closed)
+                }
             }
-            if st.failed {
-                return Err(LedgerError::Failed);
-            }
-            if st.closed {
-                return Err(LedgerError::Closed);
-            }
-            st = shared.wait_done(st);
         }
     }
 
@@ -925,6 +937,45 @@ struct Standby {
 /// ledger is laid out as before standby existed.
 pub(crate) type FailureHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
+/// A submit's buffer above this size is let go after use, so one large
+/// unit does not hold memory on its thread for good.
+const UNIT_KEPT: usize = 64 * 1024;
+
+/// Encodes, and seals where the engine seals, one unit of entries into
+/// `unit`, checking it fits in one record. Runs before the ledger's lock is
+/// taken.
+fn encode_unit(
+    shared: &Shared,
+    entries: &[Entry<'_>],
+    unit: &mut Vec<u8>,
+) -> Result<(), LedgerError> {
+    let sealing = || match &shared.sealer {
+        Some(s) => codec::Sealing::With(s),
+        None => codec::Sealing::Off,
+    };
+    for e in entries {
+        let result = codec::encode(e, unit, sealing());
+        if let Err(codec::EncodeError {
+            reason,
+            sealing: true,
+        }) = result
+        {
+            // Nothing is written in plaintext in its place.
+            return Err(LedgerError::Io {
+                context: "seal an entry",
+                source: std::io::Error::other(reason),
+            });
+        }
+        if result.is_err() || unit.len() + 1 > shared.max_record {
+            return Err(LedgerError::TooLarge {
+                size: unit.len(),
+                limit: shared.max_record,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The committer thread: writes what callers submitted, one durable record at
 /// a time, then runs any command.
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
@@ -932,7 +983,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     let mut bounds: Vec<usize> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
     loop {
-        let (upto, command) = {
+        let (upto, command, room_waiters) = {
             let mut st = shared.lock();
             while st.pending.is_empty() && st.command.is_none() && !st.closing {
                 st = shared
@@ -943,6 +994,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             if st.pending.is_empty() && st.command.is_none() {
                 st.closed = true;
                 drop(st);
+                shared.durable.end();
                 shared.done.notify_all();
                 return;
             }
@@ -950,10 +1002,12 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             bounds.clear();
             std::mem::swap(&mut buf, &mut st.pending);
             std::mem::swap(&mut bounds, &mut st.bounds);
-            (st.submitted, st.command.take())
+            (st.submitted, st.command.take(), st.waiting > 0)
         };
         // Room was freed for callers waiting on the pending limit.
-        shared.done.notify_all();
+        if room_waiters {
+            shared.done.notify_all();
+        }
 
         #[cfg(test)]
         if !buf.is_empty() {
@@ -991,7 +1045,6 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         st.stats.flushes += written.1;
         match result {
             Ok(()) => {
-                st.durable = upto;
                 st.stats.end = wal.len();
                 if let Some((v, truncated)) = command_result {
                     if truncated {
@@ -1005,8 +1058,12 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 return;
             }
         }
+        let command_waiter = command_result.is_some() && st.waiting > 0;
         drop(st);
-        shared.done.notify_all();
+        shared.durable.publish(upto);
+        if command_waiter {
+            shared.done.notify_all();
+        }
     }
 }
 
@@ -1064,6 +1121,7 @@ fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError,
     // engine checks `failure` (under the same lock) after filling the slot.
     mode.on_failed();
     drop(st);
+    shared.durable.end();
     shared.done.notify_all();
 }
 
