@@ -32,7 +32,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: built-in steps (<code>0.5.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays and cron triggers, with effect policies, the built-in steps (database write, notify, email, HTTP with a destination check), sealing at rest and per-tenant quotas. Remote workers and services come in <code>0.6.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: remote mode (<code>0.6.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine. Optimisation and published benchmarks come in <code>0.7.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -105,7 +105,7 @@ The default build is pure Rust. The `email` and `http` features bring in TLS (tl
 
 ```toml
 [dependencies]
-events-io = { version = "0.5", features = ["email", "http", "prebuilt-nasm"] }
+events-io = { version = "0.6", features = ["email", "http", "prebuilt-nasm"] }
 ```
 
 | Feature | Default | Adds |
@@ -113,13 +113,23 @@ events-io = { version = "0.5", features = ["email", "http", "prebuilt-nasm"] }
 | `email` | no | `Step::email`, `Builder::smtp`, `Builder::wire_key` (smtp-net, crypt-io) |
 | `http` | no | sending `Step::http` requests: `Builder::http`, `Builder::security_sink`, `Builder::wire_key` (http-net, tls-net, crypt-io) |
 | `seal` | no | sealing a pipeline's data in the ledger: `Builder::seal_key`, `Engine::unseal` (crypt-io, AES-256-GCM-SIV; pure Rust) |
+| `remote` | no | remote mode: `Builder::listen`, `peer_key`, `connect`, `standby`, `Supervisor`, `PeerKey`, `RemoteKey`, `Rights` (net-io, bouncer-io, crypt-io with X25519 and AES-256-GCM-SIV; pure Rust) |
 | `prebuilt-nasm` | no | aws-lc's prebuilt NASM objects on Windows x86-64; turns on nothing else |
 
 CMake is needed only for a FIPS build of aws-lc, which events-io does not use. CI builds and tests `email` and `http` on a Windows runner with CMake and NASM removed.
 
 <br>
 
-## What ships in 0.5.0
+## What ships in 0.6.0
+
+- **Remote mode** (feature `remote`): an engine that owns its ledger listens with `Builder::listen`, and any other process builds an `Engine` with `Builder::connect(addrs, key)` in place of `dir`. That one builder line is the whole change for a local application: emits, pipelines, the monitor, cancels and dead letters go over the link, each answered once durable, and a resend after a lost connection is answered as a duplicate.
+- **Remote workers:** a connected process that registers a handler serves it. The engine pushes that handler's tasks to the connections serving it, judges them as it judges local workers (probes, `Frozen`, `Stalled`, `Lost`, `Dead`), sends a `Cancel` for every task it takes away, and quarantines a worker whose failures keep succeeding elsewhere.
+- **Links:** crypt-io's X25519 and pre-shared-key handshake, frames sealed with AES-256-GCM-SIV, a set of rights per key, and a door (bouncer-io) that bans a source after repeated failures. Every refusal is a security signal. The threat model, with the tests that attack each row, is in [`docs/SECURITY.md`](./docs/SECURITY.md).
+- **The supervisor:** `Supervisor` starts worker processes, restarts each one that exits, and kills each one the monitor retires as dead or misbehaving.
+- **The standby engine:** `Builder::standby(true)` waits for the ledger directory's lock and takes the directory over with a new term, which fences an engine still writing it. The old engine acknowledges nothing after that.
+- **Breaking:** `Monitor::snapshot`, `run`, `tasks` and `DeadLetters::list` return `Result<_, MonitorError>`, since a connected engine may get no answer. A local engine always answers `Ok`; add `?`.
+
+## What shipped in 0.5.0
 
 - **Effect policies:** `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before it runs. A step whose result was never recorded is not run again: its run goes to the dead-letter queue as `EffectUnknown` for an operator to settle.
 - **Built-in steps:** `Step::db_write` (through the application's `Database`), `Step::notify` (to a `Notifier`, or as an event on a topic, exactly once), `Step::email` (feature `email`, on smtp-net) and `Step::http` (feature `http`, on http-net). Each sends the step's idempotency key, or a keyed hash of it for outside systems, so a retry is safe on a target that honours it.

@@ -83,6 +83,7 @@ Exit: every target in PLAN 10.1 measured on R1 and R2; the comparison written up
 - [ ] Benchmarks B-1 to B-8, R-1 to R-3, I-1, M-1.
 - [ ] Profiling and tuning; counting-allocator proofs.
 - [ ] `docs/PERFORMANCE.md`.
+- [ ] Emit-loop placement: with every function aligned, 0.5.0's B-3 one-emitter rate rises 4 to 5% (to about 1.07 million events/s) and 0.6.0's does not (0.6.0 release notes). Find why (where `send` and `accept` land, hot and cold splitting) and whether a code change (cold paths, `#[inline]` choices, the local-or-connected check out of the loop body) gets the plain build there.
 
 ## v0.8.0 - Hardening (alpha)
 Exit: no open finding.

@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 ### Added
 
 - Feature `remote`: remote mode. Its wire format is `EIO/1`: capped length-prefixed frames, the hello read before authentication, and one message for each call between the engine and a remote emitter or worker. Every count and length is checked before anything is allocated, and two new fuzz targets, `wire_decode` and `hello`, cover it (D-067).
@@ -90,7 +92,12 @@
 - Defining a pipeline again while its first definition waits on a sync now waits for that sync too, so a repeat after a failed sync fails as the first did.
 - Cancelling a run that is already ending now waits until what ended it is durable, so a cancel repeated after a failed sync fails as the first did (D-070).
 - `SecuritySignal::run` is now `Option<RunId>`, `None` for a refused link, and the signal has two new fields, `key_id` and `key_name`. `SecuritySink`, `SecuritySignal` and `SecurityLog` are exported with feature `remote` as well as `http` (D-068).
-- Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged (B-3 and B-4 within the spread of 0.5.0, measured alternately and pinned).
+- Workers and emits reach the engine core through one internal link, the calls remote mode carries over the network (0.6.0, D-066). Nothing an application sees changes, and single-node speed is unchanged: B-3 and B-4 are within 2.1% of 0.5.0 in fat-LTO release builds, with default features and with `remote` (measured alternately and pinned; figures in the release notes).
+- With feature `remote`, each emit checks whether the engine is local or connected, about one branch per event. B-4's emit time is 1.4% higher in that build than in 0.5.0.
+
+### Fixed
+
+- A worker thread that ended while the monitor was judging the workers (its panic still unwinding when it was looked at) was retired as crashed, but its task was left without a verdict, and a later health check judged it `Lost`. The task ran again either way; its verdict and stuck-task record said lost instead of crashed. The monitor now fences the task an ended worker still holds, as `Crashed`, when it drops the worker.
 
 ## [0.5.0] - 2026-12-19
 
@@ -317,7 +324,8 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/events-io/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jamesgober/events-io/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jamesgober/events-io/compare/v0.3.0...v0.4.0
