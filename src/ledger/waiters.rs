@@ -128,6 +128,14 @@ pub(crate) struct Waiters {
     durable: AtomicU64,
     /// The ledger failed or closed: nothing more becomes durable.
     ended: AtomicBool,
+    /// Set while the committer waits, after a record, for the threads it
+    /// released to submit again (D-080), and cleared when it cuts.
+    lingering: AtomicBool,
+    /// While `lingering`, how many waits began for a ticket not yet
+    /// durable: each is a thread that submitted and now needs the next
+    /// record. Units alone cannot say this, as a worker's completion is a
+    /// unit nobody waits on.
+    returned: AtomicU64,
     /// Taken by `publish` and `end` after they move the marks, and by a
     /// waiter to check the marks before it parks, so a mark moved after
     /// that check finds the waiter listed.
@@ -144,6 +152,8 @@ impl Waiters {
         Self {
             durable: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            lingering: AtomicBool::new(false),
+            returned: AtomicU64::new(0),
             lists: Mutex::new(Lists::default()),
             #[cfg(all(test, events_io_loom))]
             stray_wakes: 0,
@@ -181,6 +191,15 @@ impl Waiters {
     /// Blocks until `ticket` is durable or the ledger ended. A ticket that
     /// became durable before the ledger ended is reported durable.
     pub(crate) fn wait(&self, ticket: u64) -> Woke {
+        if self.is_durable(ticket) {
+            return Woke::Durable;
+        }
+        // Counted only while the committer lingers, so no wait writes this
+        // line otherwise. Acquire pairs with `linger_begin`: a wait that
+        // sees the flag counts after its reset.
+        if self.lingering.load(Ordering::Acquire) {
+            self.returned.fetch_add(1, Ordering::Relaxed);
+        }
         for round in 0..SPINS {
             if self.is_durable(ticket) {
                 return Woke::Durable;
@@ -249,6 +268,24 @@ impl Waiters {
     /// it to the hand-off list and unparks some of them, who unpark the
     /// rest. `took` is how long the record's write took (see
     /// [`WAKE_COST`]). Returns how many parked threads it released.
+    /// Starts counting the waits that begin from now: called before the
+    /// `publish` whose released threads the committer may wait for.
+    pub(crate) fn linger_begin(&self) {
+        self.returned.store(0, Ordering::Relaxed);
+        self.lingering.store(true, Ordering::Release);
+    }
+
+    /// How many waits for a ticket not yet durable began since
+    /// `linger_begin`.
+    pub(crate) fn returned(&self) -> u64 {
+        self.returned.load(Ordering::Relaxed)
+    }
+
+    /// Stops counting.
+    pub(crate) fn linger_end(&self) {
+        self.lingering.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn publish(&self, upto: u64, took: std::time::Duration) -> usize {
         self.durable.store(upto, Ordering::Release);
         let direct = usize::try_from(took.as_nanos() / WAKE_COST.as_nanos()).unwrap_or(usize::MAX);
@@ -454,6 +491,44 @@ mod tests {
         assert_eq!(w.wait(2), Woke::Durable);
         assert_eq!(w.wait(3), Woke::Durable);
         assert!(!w.is_durable(4));
+    }
+
+    #[test]
+    fn test_waiters_count_only_waits_for_a_ticket_not_durable_while_lingering() {
+        let w = Arc::new(Waiters::new());
+        w.publish(2, Duration::ZERO);
+        // Not lingering: a wait that has to wait is not counted.
+        let before = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.wait(3))
+        };
+        until_listed(&w, 1);
+        assert_eq!(w.returned(), 0);
+        w.linger_begin();
+        // A durable ticket returns at once and is not a thread coming back.
+        assert_eq!(w.wait(2), Woke::Durable);
+        assert_eq!(w.returned(), 0);
+        let back = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.wait(4))
+        };
+        until_listed(&w, 2);
+        assert_eq!(w.returned(), 1);
+        w.linger_end();
+        let after = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.wait(5))
+        };
+        until_listed(&w, 3);
+        assert_eq!(w.returned(), 1);
+        // The next linger counts from nothing.
+        w.linger_begin();
+        assert_eq!(w.returned(), 0);
+        w.linger_end();
+        w.publish(5, Duration::ZERO);
+        for t in [before, back, after] {
+            assert_eq!(t.join().unwrap(), Woke::Durable);
+        }
     }
 
     #[test]

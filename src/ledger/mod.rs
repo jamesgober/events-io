@@ -980,7 +980,7 @@ fn encode_unit(
 /// only while units keep coming, at most `quiet` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Linger {
-    /// Units waiting once every released thread has submitted again.
+    /// Waits begun once every released thread has submitted again.
     expect: u64,
     until: Instant,
     quiet: Duration,
@@ -989,11 +989,17 @@ struct Linger {
 impl Linger {
     /// The longest wait, as a share of the write: an eighth.
     const SHARE: u32 = 8;
-    /// The longest gap between two units, as a share of the write.
+    /// The longest gap between two threads coming back, as a share of the
+    /// write.
     const QUIET_SHARE: u32 = 32;
     /// No wait when the gap would be shorter than this: polling costs a
     /// yield, about a microsecond, so a memory engine's writes never wait.
     const QUIET_MIN: Duration = Duration::from_micros(2);
+
+    /// Whether a write that took `took` may be followed by a wait.
+    fn may_follow(took: Duration) -> bool {
+        took / Self::QUIET_SHARE >= Self::QUIET_MIN
+    }
 
     /// The wait after a write that took `took` and released `released`
     /// parked threads, if any.
@@ -1016,7 +1022,8 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         let (command, closing) = {
             let mut st = shared.lock();
             let linger = linger.take();
-            // The last time the count of units waiting grew, and to what.
+            let lingered = linger.is_some();
+            // The last time the count of threads back grew, and to what.
             let mut seen = (0u64, Instant::now());
             loop {
                 if st.command.is_some() || st.closing {
@@ -1033,7 +1040,11 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 let Some(l) = linger else {
                     break;
                 };
-                let waiting = shared.stripes.numbered().saturating_sub(cut.upto);
+                // Threads back in a wait, not units: in a pipeline most
+                // units are workers' completions that nobody waits on, and
+                // counting them cut the record before the emitters it
+                // released had sent again (B-8: 9 of 16 in each record).
+                let waiting = shared.durable.returned();
                 if waiting >= l.expect {
                     break;
                 }
@@ -1050,6 +1061,9 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 drop(st);
                 std::thread::yield_now();
                 st = shared.lock();
+            }
+            if lingered {
+                shared.durable.linger_end();
             }
             // The command is taken before the cut: every unit submitted
             // before the command was set is then in the cut, ahead of it.
@@ -1120,8 +1134,15 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         }
         let command_waiter = command_result.is_some() && st.waiting > 0;
         drop(st);
+        let may_linger = Linger::may_follow(took);
+        if may_linger {
+            shared.durable.linger_begin();
+        }
         let released = shared.durable.publish(upto, took);
         linger = Linger::after(released, took);
+        if may_linger && linger.is_none() {
+            shared.durable.linger_end();
+        }
         if command_waiter {
             shared.done.notify_all();
         }
