@@ -809,14 +809,17 @@ fn r1_at(n: usize) -> R {
 fn i1() -> R {
     #[cfg(target_os = "linux")]
     {
-        fn switches(skip: &str) -> R<u64> {
-            let mut total = 0;
+        /// Context switches of every thread but those in `skip`, and how
+        /// many threads were read.
+        fn switches(skip: &[String]) -> R<(u64, usize)> {
+            let (mut total, mut threads) = (0, 0);
             for task in std::fs::read_dir("/proc/self/task")? {
                 let task = task?;
-                if task.file_name() == skip {
+                if skip.iter().any(|s| task.file_name() == s.as_str()) {
                     continue;
                 }
                 let status = std::fs::read_to_string(task.path().join("status"))?;
+                threads += 1;
                 for line in status.lines() {
                     if let Some(v) = line
                         .strip_prefix("voluntary_ctxt_switches:")
@@ -826,12 +829,47 @@ fn i1() -> R {
                     }
                 }
             }
-            Ok(total)
+            Ok((total, threads))
         }
-        let me = std::fs::read_link("/proc/thread-self")?
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        /// This thread's id under /proc/self/task.
+        fn tid() -> R<String> {
+            Ok(std::fs::read_link("/proc/thread-self")?
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        }
+        let me = tid()?;
+        // The control: a thread that wakes every 100 ms, counted alone, must
+        // read about 600 a minute, or the count is not working.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || -> Result<(), String> {
+                tx.send(tid().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            })
+        };
+        let control_tid = rx.recv()?;
+        let only_control = |all: (u64, usize), others: (u64, usize)| all.0 - others.0;
+        let all_before = switches(std::slice::from_ref(&me))?;
+        let skip = [me.clone(), control_tid.clone()];
+        let others_before = switches(&skip)?;
+        thread::sleep(Duration::from_secs(5));
+        let all_after = switches(std::slice::from_ref(&me))?;
+        let others_after = switches(&skip)?;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        control.join().map_err(|_| "control thread panicked")??;
+        let control_wakes =
+            only_control(all_after, others_after) - only_control(all_before, others_before);
+        println!(
+            "I-1 control, a thread sleeping 100 ms at a time: {} wake-ups/min (about 600 expected)",
+            control_wakes * 12
+        );
         let dir = bench_dir("idle");
         for durable in [false, true] {
             let builder = Engine::builder();
@@ -842,12 +880,13 @@ fn i1() -> R {
             };
             engine.on("bench.idle", |_ctx| Ok(()))?;
             thread::sleep(Duration::from_secs(2));
-            let before = switches(&me)?;
+            let skip = std::slice::from_ref(&me);
+            let (before, threads) = switches(skip)?;
             thread::sleep(Duration::from_secs(20));
-            let woke = switches(&me)? - before;
+            let woke = switches(skip)?.0 - before;
             let kind = if durable { "durable" } else { "memory" };
             println!(
-                "I-1 idle engine, {kind}, defaults: {} wake-ups/min",
+                "I-1 idle engine, {kind}, defaults: {} wake-ups/min over {threads} engine threads",
                 woke * 3
             );
             drop(engine);
