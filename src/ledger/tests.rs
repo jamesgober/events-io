@@ -20,6 +20,8 @@ pub(crate) struct SharedMem {
     bytes: Arc<Mutex<Vec<u8>>>,
     fail_sync: Arc<AtomicBool>,
     syncs: Arc<AtomicU64>,
+    /// Microseconds each sync takes, standing in for a device flush.
+    sync_us: Arc<AtomicU64>,
 }
 
 impl SharedMem {
@@ -57,6 +59,10 @@ impl WalStore for SharedMem {
 
     fn sync(&self) -> wal_db::Result<()> {
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        let us = self.sync_us.load(Ordering::Relaxed);
+        if us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
         if self.fail_sync.load(Ordering::Relaxed) {
             return Err(wal_db::WalError::from(std::io::Error::other(
                 "injected sync failure",
@@ -618,6 +624,88 @@ fn test_linger_only_after_a_long_write_that_released_several_threads() {
     assert_eq!(l.quiet, Duration::from_micros(10));
     let left = l.until.saturating_duration_since(std::time::Instant::now());
     assert!(left <= Duration::from_micros(40), "{left:?}");
+}
+
+#[test]
+fn test_linger_the_shortest_write_a_wait_may_follow_is_where_the_quiet_gap_reaches_its_floor() {
+    use std::time::Duration;
+
+    let min = Linger::MIN_WRITE;
+    for took in [
+        Duration::ZERO,
+        Duration::from_micros(1),
+        min - Duration::from_nanos(1),
+        min,
+        min + Duration::from_nanos(1),
+        Duration::from_millis(2),
+    ] {
+        assert_eq!(
+            took >= min,
+            took / Linger::QUIET_SHARE >= Linger::QUIET_MIN,
+            "{took:?}"
+        );
+    }
+    // Below it no wait follows, however many threads the write released.
+    assert!(Linger::after(16, min - Duration::from_nanos(1)).is_none());
+    assert!(Linger::after(16, min).is_some());
+}
+
+#[test]
+fn test_linger_ends_by_the_cap_however_the_threads_come_back() {
+    use std::time::{Duration, Instant};
+    let took = Duration::from_micros(320);
+    let begun = Instant::now();
+    let l = Linger::after(2, took).unwrap();
+    let cap = l.until;
+    assert!(cap >= begun + took / Linger::SHARE, "{:?}", cap - begun);
+    // One of the two released threads comes back every half quiet gap,
+    // and the other never does: the gap never passes, and the wait goes
+    // on only until the cap, wherever the checks fall.
+    let step = l.quiet / 4;
+    let mut grew = begun;
+    let mut now = begun;
+    while now < cap + l.quiet {
+        if now >= grew + l.quiet / 2 {
+            grew = now;
+        }
+        assert_eq!(l.over(1, grew, now), now >= cap, "{:?}", now - begun);
+        now += step;
+    }
+    // Nobody back: over at the quiet gap.
+    assert!(!l.over(0, begun, begun + l.quiet - Duration::from_nanos(1)));
+    assert!(l.over(0, begun, begun + l.quiet));
+    // Everyone back: over at once.
+    assert!(l.over(2, begun, begun));
+}
+
+#[test]
+fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenError> {
+    // Each sync takes a millisecond, long enough for a wait after it. One
+    // thread committing alone is released alone, so the committer never
+    // waits for anybody: its entries wait for nothing beyond their flush.
+    let store = SharedMem::default();
+    store.sync_us.store(1_000, Ordering::Relaxed);
+    let (ledger, _, _) = open_mem(&store)?;
+    for i in 0..30u8 {
+        ledger.commit(&[run_started(i)])?;
+    }
+    assert_eq!(ledger.shared.lingers.load(Ordering::Relaxed), 0);
+    // Several threads at once: then it does wait, so the count above is
+    // not zero for want of counting.
+    let ledger = Arc::new(ledger);
+    let handles: Vec<_> = (0..4u8)
+        .map(|t| {
+            let l = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                (0..10u8).all(|i| l.commit(&[run_started(100 + t * 10 + i)]).is_ok())
+            })
+        })
+        .collect();
+    for h in handles {
+        assert!(h.join().unwrap_or(false));
+    }
+    assert!(ledger.shared.lingers.load(Ordering::Relaxed) > 0);
+    Ok(())
 }
 
 #[test]

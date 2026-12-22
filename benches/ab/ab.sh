@@ -22,6 +22,16 @@
 #   NICE      Linux only: the nice level (default 0; negative needs root)
 #   WAIT      minutes to wait before each repeat for other cargo or rustc
 #             processes to finish (default 30); the count left is logged
+#   FLUSH     a device-flush metric, any part of its name (for example
+#             "16 emitters | device flush p50", B-8's): a round where a run
+#             printed a flush more than RATIO times the reference ran on a
+#             slowed disk and runs again, at most twice; the rerun replaces
+#             it. When more than half the rounds are slow, nothing reruns and
+#             the result does not count (optional)
+#   RATIO     for FLUSH (default 1.5)
+#   FLUSH_QUIET  a quiet disk's figure for FLUSH, in microseconds: the
+#             reference (without it, the median of every run, which a disk
+#             slowed for the whole job moves with it)
 #   BUDGET    percent: the report exits 1 when a metric got worse by more
 #
 # Build the binaries first, each in its own target directory, for example
@@ -111,6 +121,33 @@ for rerun in 1 2 3; do
   repeat "$next"
   live[$((at - 1))]="$OUT/repeat-$next.log"
 done
+
+# A round run on a slowed disk runs again, in its own order, appended to its
+# log: the analysis reads the last run of a round.
+if [ -n "${FLUSH:-}" ]; then
+  for pass in 1 2 3; do
+    fargs=(flush --metric "$FLUSH" --ratio "${RATIO:-1.5}")
+    [ -n "${FLUSH_QUIET:-}" ] && fargs+=(--quiet "$FLUSH_QUIET")
+    out=$("$ab_bin" "${fargs[@]}" "${live[@]}"); code=$?
+    echo "$out"
+    [ $code = 0 ] && break
+    [ $code != 3 ] && { echo "ab.sh: the flush check failed" >&2; exit 2; }
+    slow=$(echo "$out" | grep -c '^slow: ')
+    if [ $((2 * slow)) -gt $((ROUNDS * ${#live[@]})) ]; then
+      echo "== $slow of $((ROUNDS * ${#live[@]})) rounds ran on a slowed disk: the result does not count"; exit 3
+    fi
+    [ "$pass" = 3 ] && { echo "== rounds on a slowed disk remain after two reruns: the result does not count"; exit 3; }
+    while read -r at i; do
+      log=${live[$((at - 1))]}
+      echo "== $log round $i ran on a slowed disk; it runs again"
+      {
+        echo "== rerun of round $i $(date -u +%Y-%m-%dT%H:%MZ), $(load)"
+        if [ $((i % 2)) = 1 ]; then run_one old "$old" "$i"; run_one new "$new" "$i"
+        else run_one new "$new" "$i"; run_one old "$old" "$i"; fi
+      } >> "$log"
+    done < <(echo "$out" | sed -n 's/^slow: //p')
+  done
+fi
 
 args=(report)
 [ -n "${BUDGET:-}" ] && args+=(--budget "$BUDGET")

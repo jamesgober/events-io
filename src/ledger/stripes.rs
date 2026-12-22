@@ -290,12 +290,6 @@ impl Stripes {
         self.counters.next.fetch_add(0, Ordering::AcqRel)
     }
 
-    /// The last number handed out, read plainly: for the committer to see
-    /// how many units came since its last cut.
-    pub(crate) fn numbered(&self) -> u64 {
-        self.counters.next.load(Ordering::Acquire)
-    }
-
     /// Whether a stripe may hold units not yet cut.
     pub(crate) fn any(&self) -> bool {
         self.counters.mask.load(Ordering::Acquire) & !ASLEEP != 0

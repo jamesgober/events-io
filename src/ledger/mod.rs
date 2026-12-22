@@ -153,6 +153,9 @@ struct Shared {
     /// Where the freeze tests stop the committer.
     #[cfg(test)]
     hold: hold::Hold,
+    /// How many times the committer waited after a record, for the tests.
+    #[cfg(test)]
+    lingers: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -504,6 +507,8 @@ impl Ledger {
             sealer,
             #[cfg(test)]
             hold: hold::Hold::default(),
+            #[cfg(test)]
+            lingers: std::sync::atomic::AtomicU64::new(0),
         });
         let worker = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
@@ -980,7 +985,7 @@ fn encode_unit(
 /// only while units keep coming, at most `quiet` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Linger {
-    /// Units waiting once every released thread has submitted again.
+    /// Waits begun once every released thread has submitted again.
     expect: u64,
     until: Instant,
     quiet: Duration,
@@ -989,11 +994,26 @@ struct Linger {
 impl Linger {
     /// The longest wait, as a share of the write: an eighth.
     const SHARE: u32 = 8;
-    /// The longest gap between two units, as a share of the write.
+    /// The longest gap between two threads coming back, as a share of the
+    /// write.
     const QUIET_SHARE: u32 = 32;
     /// No wait when the gap would be shorter than this: polling costs a
     /// yield, about a microsecond, so a memory engine's writes never wait.
     const QUIET_MIN: Duration = Duration::from_micros(2);
+
+    /// The shortest write a wait may follow: one whose quiet gap reaches
+    /// `QUIET_MIN`. A memory ledger's writes are far shorter, so it never
+    /// lingers and its waits never count.
+    const MIN_WRITE: Duration = Self::QUIET_MIN.saturating_mul(Self::QUIET_SHARE);
+
+    /// Whether the wait is over at `now`: every released thread is back
+    /// (`back` of them came), none came for the quiet gap since `grew`, the
+    /// last time the count grew (or the wait began), or the cap set when the
+    /// wait began has passed. Threads that keep coming one at a time, short
+    /// of all of them, keep it going only until the cap.
+    fn over(&self, back: u64, grew: Instant, now: Instant) -> bool {
+        back >= self.expect || now >= self.until.min(grew + self.quiet)
+    }
 
     /// The wait after a write that took `took` and released `released`
     /// parked threads, if any.
@@ -1007,6 +1027,20 @@ impl Linger {
     }
 }
 
+/// Publishes a write long enough to wait after, counting the waits that
+/// begin from just before it, and returns the wait, if any. Kept out of line,
+/// off a memory ledger's path.
+#[inline(never)]
+fn publish_and_linger(shared: &Shared, upto: u64, took: Duration) -> Option<Linger> {
+    shared.durable.linger_begin();
+    let released = shared.durable.publish(upto, took);
+    let linger = Linger::after(released, took);
+    if linger.is_none() {
+        shared.durable.linger_end();
+    }
+    linger
+}
+
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     shared.stripes.register_committer();
     let mut cut = stripes::Cut::default();
@@ -1016,7 +1050,14 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         let (command, closing) = {
             let mut st = shared.lock();
             let linger = linger.take();
-            // The last time the count of units waiting grew, and to what.
+            let lingered = linger.is_some();
+            #[cfg(test)]
+            if lingered {
+                shared
+                    .lingers
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // The last time the count of threads back grew, and to what.
             let mut seen = (0u64, Instant::now());
             loop {
                 if st.command.is_some() || st.closing {
@@ -1033,15 +1074,16 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 let Some(l) = linger else {
                     break;
                 };
-                let waiting = shared.stripes.numbered().saturating_sub(cut.upto);
-                if waiting >= l.expect {
-                    break;
-                }
+                // Threads back in a wait, not units: in a pipeline most
+                // units are workers' completions that nobody waits on, and
+                // counting them cut the record before the emitters it
+                // released had sent again (B-8: 9 of 16 in each record).
+                let waiting = shared.durable.returned();
                 let now = Instant::now();
                 if waiting > seen.0 {
                     seen = (waiting, now);
                 }
-                if now >= l.until.min(seen.1 + l.quiet) {
+                if l.over(waiting, seen.1, now) {
                     break;
                 }
                 // A timed wait would sleep a millisecond or more on some
@@ -1050,6 +1092,9 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 drop(st);
                 std::thread::yield_now();
                 st = shared.lock();
+            }
+            if lingered {
+                shared.durable.linger_end();
             }
             // The command is taken before the cut: every unit submitted
             // before the command was set is then in the cut, ahead of it.
@@ -1120,8 +1165,14 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         }
         let command_waiter = command_result.is_some() && st.waiting > 0;
         drop(st);
-        let released = shared.durable.publish(upto, took);
-        linger = Linger::after(released, took);
+        // One compare decides: a memory ledger's write is never long enough,
+        // and publishes as it did before the wait counted threads.
+        linger = if took >= Linger::MIN_WRITE {
+            publish_and_linger(shared, upto, took)
+        } else {
+            shared.durable.publish(upto, took);
+            None
+        };
         if command_waiter {
             shared.done.notify_all();
         }

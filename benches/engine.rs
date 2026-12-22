@@ -65,12 +65,18 @@ fn emit_throughput(engine: &Arc<Engine>, threads: usize, per: usize, topic: &str
 /// The device's flush latency in `dir`: 500 appends of 64 bytes, each
 /// followed by `sync_data`, sorted.
 fn flush_latencies(dir: &std::path::Path) -> R<Vec<Duration>> {
+    flush_probe(dir, 500)
+}
+
+/// `n` appends of 64 bytes in `dir`, each followed by `sync_data`: their
+/// latencies, sorted.
+fn flush_probe(dir: &std::path::Path, n: u64) -> R<Vec<Duration>> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let path = dir.join("flush-probe");
     let mut f = std::fs::File::create(&path)?;
-    let mut lat = Vec::with_capacity(500);
-    for i in 0..500u64 {
+    let mut lat = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    for i in 0..n {
         let t = Instant::now();
         f.write_all(&[i as u8; 64])?;
         f.sync_data()?;
@@ -689,8 +695,13 @@ fn c1() -> R {
 }
 
 /// B-8: a three-step ordered pipeline, durable, end to end with workers.
+/// Sixteen emitters each wait for their run's durable acknowledgement, so
+/// the rate follows the device's flush: the flush is measured in the same
+/// directory just before and just after, and printed with the rate, so a
+/// run on a slowed disk shows as one (benches/ab: `FLUSH`).
 fn b8() -> R {
     let dir = bench_dir("pipeline");
+    let mut flush = flush_probe(&dir, 250)?;
     let engine = Arc::new(Engine::builder().dir(&dir).workers(8).build()?);
     let finished = Arc::new(AtomicUsize::new(0));
     for name in ["one", "two"] {
@@ -719,8 +730,14 @@ fn b8() -> R {
         thread::sleep(Duration::from_millis(1));
     }
     let r = rate(n, start.elapsed());
-    println!("B-8 3-step ordered pipeline, durable, 8 workers, 16 emitters: {r:>9.0} runs/s");
     drop(engine);
+    flush.extend(flush_probe(&dir, 250)?);
+    flush.sort();
+    println!(
+        "B-8 3-step ordered pipeline, durable, 8 workers, 16 emitters: {r:>9.0} runs/s, device flush p50 {:?}, device flush p99 {:?}",
+        pct(&flush, 0.50),
+        pct(&flush, 0.99)
+    );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
