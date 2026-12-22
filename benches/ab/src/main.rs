@@ -1,0 +1,572 @@
+//! Reads the logs `ab.sh` writes and reports what changed between two builds
+//! (dev/PLAN-0.7.md section 3, D-079).
+//!
+//! A log holds rounds. Each round runs the old build and the new one, in
+//! turn, each printing lines such as
+//!
+//! ```text
+//! == old round 1
+//! B-3 emit, memory, no pipeline, 1 emitter(s):      1033616 events/s
+//! B-4 one-step run, memory, inline: emit + dispatch 1.836µs/run, completion 1.4µs/step, 307241 runs/s
+//! == new round 1
+//! ...
+//! ```
+//!
+//! Every number with a unit on a bench line is a metric. A rate (a unit
+//! ending in `/s`) is better higher, a duration (`ns`, `us`, `µs`, `ms`, `s`)
+//! better lower. Each round gives one ratio, new over old, per metric; the
+//! report is the median of those ratios over every round of every log given,
+//! with their quartiles and how many rounds the new build lost.
+//!
+//! ```text
+//! ab report [--budget PCT] LOG...
+//! ab baseline --metric TEXT [--quiet VALUE] [--spread PCT] [--drift PCT] LOG...
+//! ```
+//!
+//! `baseline` ends with a line `void: ` and the positions (from 1) of the
+//! void logs among those given.
+//!
+//! `report` exits 1 when `--budget` is given and some metric got worse by
+//! more than that. `baseline` takes the old build's median of the first
+//! metric whose name contains TEXT, per log (one log per repeat), and
+//! exits 3 when a repeat is void: more than `--spread` (5%) from the median
+//! of every repeat's baseline (which one stray repeat cannot move), or more
+//! than `--drift` (8%) from `--quiet`, a quiet machine's figure. Usage and
+//! file errors exit 2.
+
+use std::{collections::BTreeMap, fmt::Write as _, process::ExitCode};
+
+/// Which way a metric is better.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Better {
+    Higher,
+    Lower,
+}
+
+/// One number read from a bench line.
+#[derive(Clone, Debug, PartialEq)]
+struct Metric {
+    name: String,
+    /// Rates as printed; durations in nanoseconds.
+    value: f64,
+    better: Better,
+}
+
+/// The metrics on one bench line, or none when it is not one. A bench line
+/// starts with an id such as `B-3` or `R-1`; the text before its first
+/// colon names it, and each comma-separated part after the colon holds at
+/// most one number with its unit, named by the words in front of it.
+fn parse_line(line: &str) -> Vec<Metric> {
+    let line = line.trim();
+    if !is_bench_id(line) {
+        return Vec::new();
+    }
+    let Some((head, tail)) = line.split_once(':') else {
+        return Vec::new();
+    };
+    let head = head.trim();
+    tail.split(", ")
+        .filter_map(parse_part)
+        .map(|(label, value, better)| Metric {
+            name: if label.is_empty() {
+                head.to_owned()
+            } else {
+                format!("{head} | {label}")
+            },
+            value,
+            better,
+        })
+        .collect()
+}
+
+/// `B-3 ...`, `R-12 ...`: a capital letter, a hyphen, digits, a space.
+fn is_bench_id(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_uppercase() || b[1] != b'-' {
+        return false;
+    }
+    let digits = b[2..].iter().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && b.get(2 + digits) == Some(&b' ')
+}
+
+/// The label, value and direction of the first number with a known unit in
+/// `part`.
+fn parse_part(part: &str) -> Option<(String, f64, Better)> {
+    let tokens: Vec<&str> = part.split_whitespace().collect();
+    let at = tokens
+        .iter()
+        .position(|t| t.starts_with(|c: char| c.is_ascii_digit()))?;
+    let token = tokens[at];
+    let end = token
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(token.len());
+    let number: f64 = token[..end].parse().ok()?;
+    let unit = if end < token.len() {
+        &token[end..]
+    } else {
+        tokens.get(at + 1).copied().unwrap_or("")
+    };
+    let base = unit.split('/').next().unwrap_or("");
+    let (value, better) = match base {
+        "ns" => (number, Better::Lower),
+        "us" | "µs" => (number * 1e3, Better::Lower),
+        "ms" => (number * 1e6, Better::Lower),
+        "s" => (number * 1e9, Better::Lower),
+        _ if unit.ends_with("/s") => (number, Better::Higher),
+        _ => return None,
+    };
+    Some((tokens[..at].join(" "), value, better))
+}
+
+/// One build's metrics in one round.
+type Side = BTreeMap<String, (f64, Better)>;
+
+/// One log: its rounds (old, new) and the metric names in the order first
+/// seen.
+#[derive(Debug, Default)]
+struct Log {
+    rounds: BTreeMap<u32, (Side, Side)>,
+    order: Vec<String>,
+}
+
+/// Reads a log's text.
+fn parse_log(text: &str) -> Log {
+    let mut log = Log::default();
+    let mut at: Option<(u32, bool)> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("== ") {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            at = match words.as_slice() {
+                [side @ ("old" | "new"), "round", n, ..] => {
+                    n.parse().ok().map(|n| (n, *side == "new"))
+                }
+                _ => None,
+            };
+            continue;
+        }
+        let Some((round, new)) = at else { continue };
+        for m in parse_line(line) {
+            if !log.order.contains(&m.name) {
+                log.order.push(m.name.clone());
+            }
+            let sides = log.rounds.entry(round).or_default();
+            let side = if new { &mut sides.1 } else { &mut sides.0 };
+            side.insert(m.name, (m.value, m.better));
+        }
+    }
+    log
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    match n {
+        0 => f64::NAN,
+        _ if n % 2 == 1 => v[n / 2],
+        _ => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
+}
+
+/// The value at quantile `q` of sorted `v`, the nearest rank below.
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let i = ((sorted.len() as f64) * q) as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+/// What a report says about one metric.
+#[derive(Debug)]
+struct Change {
+    name: String,
+    better: Better,
+    old: f64,
+    new: f64,
+    /// Median of the per-round ratio new / old, as a change in percent.
+    change: f64,
+    q1: f64,
+    q3: f64,
+    worse: usize,
+    rounds: usize,
+    /// The same median, per log.
+    per_log: Vec<f64>,
+}
+
+impl Change {
+    /// The change in percent, positive when the new build is better.
+    fn gain(&self) -> f64 {
+        match self.better {
+            Better::Higher => self.change,
+            Better::Lower => -self.change,
+        }
+    }
+}
+
+fn pct(ratio: f64) -> f64 {
+    (ratio - 1.0) * 100.0
+}
+
+/// Compares new against old over every round of every log.
+fn compare(logs: &[Log]) -> Vec<Change> {
+    let mut order: Vec<String> = Vec::new();
+    for log in logs {
+        for name in &log.order {
+            if !order.contains(name) {
+                order.push(name.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for name in order {
+        let (mut ratios, mut olds, mut news, mut per_log) = (vec![], vec![], vec![], vec![]);
+        let mut better = Better::Higher;
+        for log in logs {
+            let mut mine = Vec::new();
+            for (old, new) in log.rounds.values() {
+                if let (Some(&(o, b)), Some(&(n, _))) = (old.get(&name), new.get(&name))
+                    && o > 0.0
+                {
+                    better = b;
+                    mine.push(n / o);
+                    olds.push(o);
+                    news.push(n);
+                }
+            }
+            if !mine.is_empty() {
+                ratios.extend_from_slice(&mine);
+                per_log.push(pct(median(&mut mine)));
+            }
+        }
+        if ratios.is_empty() {
+            continue;
+        }
+        ratios.sort_by(f64::total_cmp);
+        let worse = ratios
+            .iter()
+            .filter(|&&r| match better {
+                Better::Higher => r < 1.0,
+                Better::Lower => r > 1.0,
+            })
+            .count();
+        out.push(Change {
+            better,
+            old: median(&mut olds),
+            new: median(&mut news),
+            change: pct(median(&mut ratios.clone())),
+            q1: pct(quantile(&ratios, 0.25)),
+            q3: pct(quantile(&ratios, 0.75)),
+            worse,
+            rounds: ratios.len(),
+            per_log,
+            name,
+        });
+    }
+    out
+}
+
+fn show(value: f64, better: Better) -> String {
+    match better {
+        Better::Higher => format!("{value:.0}/s"),
+        Better::Lower if value >= 1e6 => format!("{:.3} ms", value / 1e6),
+        Better::Lower => format!("{:.3} us", value / 1e3),
+    }
+}
+
+fn render(changes: &[Change]) -> String {
+    let mut s = String::new();
+    for c in changes {
+        let word = if c.gain() >= 0.0 { "better" } else { "worse" };
+        let reps: Vec<String> = c.per_log.iter().map(|p| format!("{p:+.1}")).collect();
+        let _ = writeln!(
+            s,
+            "{}\n  old {}  new {}  change {:+.2}% ({word})  IQR [{:+.1}, {:+.1}]  new worse in {}/{}  per repeat {}",
+            c.name,
+            show(c.old, c.better),
+            show(c.new, c.better),
+            c.change,
+            c.q1,
+            c.q3,
+            c.worse,
+            c.rounds,
+            reps.join(" ")
+        );
+    }
+    s
+}
+
+/// One repeat's baseline and why it is void, if it is.
+#[derive(Debug, PartialEq)]
+struct Baseline {
+    value: f64,
+    void: Vec<String>,
+}
+
+/// The old build's median of the first metric containing `metric`, per
+/// log, judged against the median of them all and against `quiet`.
+fn baselines(
+    logs: &[Log],
+    metric: &str,
+    quiet: Option<f64>,
+    spread: f64,
+    drift: f64,
+) -> Result<Vec<Baseline>, String> {
+    let mut values = Vec::new();
+    for (i, log) in logs.iter().enumerate() {
+        let name = log
+            .order
+            .iter()
+            .find(|n| n.contains(metric))
+            .ok_or_else(|| format!("log {}: no metric containing {metric:?}", i + 1))?;
+        let mut v: Vec<f64> = log
+            .rounds
+            .values()
+            .filter_map(|(old, _)| old.get(name).map(|&(x, _)| x))
+            .collect();
+        values.push(median(&mut v));
+    }
+    let middle = median(&mut values.clone());
+    Ok(values
+        .iter()
+        .map(|&value| {
+            let mut void = Vec::new();
+            if values.len() > 1 {
+                let d = pct(value / middle);
+                if d.abs() > spread {
+                    void.push(format!("{d:+.1}% from the repeats' median"));
+                }
+            }
+            if let Some(q) = quiet {
+                let d = pct(value / q);
+                if d.abs() > drift {
+                    void.push(format!("{d:+.1}% from a quiet machine's {q}"));
+                }
+            }
+            Baseline { value, void }
+        })
+        .collect())
+}
+
+/// Splits `--flag value` options from the file arguments.
+fn options(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let mut opts = BTreeMap::new();
+    let mut files = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(flag) = a.strip_prefix("--") {
+            let v = it.next().ok_or_else(|| format!("--{flag} needs a value"))?;
+            opts.insert(flag.to_owned(), v.clone());
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if files.is_empty() {
+        return Err("no log given".into());
+    }
+    Ok((opts, files))
+}
+
+fn number(opts: &BTreeMap<String, String>, key: &str) -> Result<Option<f64>, String> {
+    opts.get(key)
+        .map(|v| v.parse().map_err(|_| format!("--{key}: not a number: {v}")))
+        .transpose()
+}
+
+fn run(args: &[String]) -> Result<u8, String> {
+    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
+    let (opts, files) = options(rest)?;
+    let logs = files
+        .iter()
+        .map(|f| {
+            std::fs::read(f)
+                .map(|b| parse_log(&String::from_utf8_lossy(&b)))
+                .map_err(|e| format!("{f}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match cmd.as_str() {
+        "report" => {
+            let changes = compare(&logs);
+            print!("{}", render(&changes));
+            let Some(budget) = number(&opts, "budget")? else {
+                return Ok(0);
+            };
+            let over: Vec<&Change> = changes.iter().filter(|c| c.gain() < -budget).collect();
+            for c in &over {
+                println!("OVER BUDGET ({budget}%): {}", c.name);
+            }
+            Ok(u8::from(!over.is_empty()))
+        }
+        "baseline" => {
+            let metric = opts.get("metric").ok_or("baseline needs --metric")?;
+            let quiet = number(&opts, "quiet")?;
+            let spread = number(&opts, "spread")?.unwrap_or(5.0);
+            let drift = number(&opts, "drift")?.unwrap_or(8.0);
+            let found = baselines(&logs, metric, quiet, spread, drift)?;
+            let mut void = Vec::new();
+            for (i, (f, b)) in files.iter().zip(&found).enumerate() {
+                if b.void.is_empty() {
+                    println!("{f}: baseline {:.0}", b.value);
+                } else {
+                    println!("{f}: baseline {:.0}; VOID: {}", b.value, b.void.join(", "));
+                    void.push((i + 1).to_string());
+                }
+            }
+            // By position among the logs given: a shell may have rewritten
+            // the paths on the way in.
+            println!("void: {}", void.join(" "));
+            Ok(if void.is_empty() { 0 } else { 3 })
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+const USAGE: &str = "usage: ab report [--budget PCT] LOG... | ab baseline --metric TEXT [--quiet VALUE] [--spread PCT] [--drift PCT] LOG...";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("ab: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6 * b.abs().max(1.0)
+    }
+
+    #[test]
+    fn test_a_rate_line_is_one_metric_better_higher() {
+        let m = parse_line("B-3 emit, memory, no pipeline, 8 emitter(s):       157592 events/s");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "B-3 emit, memory, no pipeline, 8 emitter(s)");
+        assert!(close(m[0].value, 157_592.0));
+        assert_eq!(m[0].better, Better::Higher);
+    }
+
+    #[test]
+    fn test_durations_are_read_in_nanoseconds_and_better_lower() {
+        let m = parse_line(
+            "B-4 one-step run, memory, inline: emit + dispatch 1.836µs/run, completion 1.4µs/step, 307241 runs/s",
+        );
+        let names: Vec<&str> = m.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "B-4 one-step run, memory, inline | emit + dispatch",
+                "B-4 one-step run, memory, inline | completion",
+                "B-4 one-step run, memory, inline",
+            ]
+        );
+        assert!(close(m[0].value, 1836.0));
+        assert_eq!(m[0].better, Better::Lower);
+        assert!(close(m[1].value, 1400.0));
+        assert_eq!(m[2].better, Better::Higher);
+
+        let m = parse_line("B-1 emit to durable ack, 1 emitter: p50 1.04ms, p99 850ns, max 2.5s");
+        assert!(close(m[0].value, 1_040_000.0));
+        assert!(close(m[1].value, 850.0));
+        assert!(close(m[2].value, 2.5e9));
+        assert_eq!(m[2].name, "B-1 emit to durable ack, 1 emitter | max");
+        let m = parse_line("B-6 heartbeat in a running handler: 12.5 ns each (1000 calls)");
+        assert!(close(m[0].value, 12.5));
+    }
+
+    #[test]
+    fn test_other_lines_and_numbers_without_a_unit_are_not_metrics() {
+        assert!(parse_line("events-io 0.6.0 on windows x86_64 (32 threads)").is_empty());
+        assert!(parse_line("Benchmarking: 12 events/s").is_empty());
+        assert!(parse_line("B-3 no colon 12 events/s").is_empty());
+        assert!(parse_line("R-3 sub-tasks run again after a replacement: 0").is_empty());
+    }
+
+    const LOG: &str = "old=a new=b
+== old round 1
+B-3 emit, 1 emitter(s): 1000 events/s
+B-4 run: emit 2µs/run
+== new round 1
+B-3 emit, 1 emitter(s): 1100 events/s
+B-4 run: emit 1µs/run
+== new round 2
+B-3 emit, 1 emitter(s): 900 events/s
+B-4 run: emit 3µs/run
+== old round 2
+B-3 emit, 1 emitter(s): 1000 events/s
+B-4 run: emit 2µs/run
+== done
+";
+
+    #[test]
+    fn test_rounds_pair_each_side_whatever_order_they_ran_in() {
+        let log = parse_log(LOG);
+        assert_eq!(log.rounds.len(), 2);
+        assert_eq!(log.order, ["B-3 emit, 1 emitter(s)", "B-4 run | emit"]);
+        let (old, new) = &log.rounds[&2];
+        assert!(close(old["B-3 emit, 1 emitter(s)"].0, 1000.0));
+        assert!(close(new["B-3 emit, 1 emitter(s)"].0, 900.0));
+    }
+
+    #[test]
+    fn test_the_change_is_the_median_ratio_and_worse_follows_the_direction() {
+        let changes = compare(&[parse_log(LOG), parse_log(LOG)]);
+        let rate = &changes[0];
+        // Ratios 1.1 and 0.9 twice: median 1.0, two of four rounds worse.
+        assert!(close(rate.change, 0.0));
+        assert_eq!((rate.worse, rate.rounds), (2, 4));
+        assert_eq!(rate.per_log.len(), 2);
+        let time = &changes[1];
+        // Ratios 0.5 and 1.5: the 1.5 rounds (slower) are the worse ones.
+        assert_eq!(time.worse, 2);
+        assert_eq!(time.better, Better::Lower);
+        let rendered = render(&changes);
+        assert!(rendered.contains("new worse in 2/4"), "{rendered}");
+    }
+
+    #[test]
+    fn test_a_gain_is_positive_when_the_new_build_is_better() {
+        let faster = "== old round 1\nB-1 x: 100 events/s\n== new round 1\nB-1 x: 110 events/s\n";
+        let slower = "== old round 1\nB-1 x: 1µs\n== new round 1\nB-1 x: 1.1µs\n";
+        let gain = |t: &str| compare(&[parse_log(t)])[0].gain();
+        assert!(close(gain(faster), 10.0));
+        assert!(close(gain(slower), -10.0));
+    }
+
+    fn log_with_baseline(old: &[f64]) -> Log {
+        let mut t = String::new();
+        for (i, v) in old.iter().enumerate() {
+            let _ = writeln!(
+                t,
+                "== old round {}\nB-3 emit, 1 emitter(s): {v} events/s",
+                i + 1
+            );
+            let _ = writeln!(
+                t,
+                "== new round {}\nB-3 emit, 1 emitter(s): {v} events/s",
+                i + 1
+            );
+        }
+        parse_log(&t)
+    }
+
+    #[test]
+    fn test_a_repeat_whose_baseline_drifts_is_void() {
+        let logs = [
+            log_with_baseline(&[1_030_000.0, 1_040_000.0, 1_035_000.0]),
+            log_with_baseline(&[1_015_000.0]),
+            log_with_baseline(&[815_000.0]),
+        ];
+        let b = baselines(&logs, "B-3 emit", Some(1_020_000.0), 5.0, 8.0).unwrap_or_default();
+        assert!(close(b[0].value, 1_035_000.0));
+        assert!(b[0].void.is_empty() && b[1].void.is_empty(), "{b:?}");
+        // 815k: -20% from the median (1.015M) and from the quiet figure;
+        // it moves neither of the others.
+        assert_eq!(b[2].void.len(), 2, "{b:?}");
+        assert!(baselines(&logs, "B-9", None, 5.0, 8.0).is_err());
+    }
+}

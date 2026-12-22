@@ -8,6 +8,7 @@
 
 # Fuzz output
 /fuzz/target/
+/benches/ab/target/
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/Cargo.lock
