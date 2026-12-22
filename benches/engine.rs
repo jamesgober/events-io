@@ -1,9 +1,9 @@
 //! Measurements of the engine and its monitor against the targets in dev/PLAN.md
-//! section 10.1. Plain timing loops, no harness dependency: criterion and
-//! the comparison harness arrive with the 0.7 baselines.
+//! section 10.1. Plain timing loops, no harness dependency.
 //!
 //! Run with `cargo bench --bench engine`. Set `EVENTS_IO_BENCH_DIR` to put
 //! the durable cases on a particular disk (default: the system temp dir).
+//! To compare two builds, use `benches/ab/ab.sh` (dev/PLAN-0.7.md section 3).
 
 use std::{
     error::Error,
@@ -62,13 +62,13 @@ fn emit_throughput(engine: &Arc<Engine>, threads: usize, per: usize, topic: &str
     Ok(rate(threads * per, start.elapsed()))
 }
 
-/// B-0: the device's own flush latency (std write plus `sync_data`), the
-/// floor under every durable figure.
-fn b0() -> R {
+/// The device's flush latency in `dir`: 500 appends of 64 bytes, each
+/// followed by `sync_data`, sorted.
+fn flush_latencies(dir: &std::path::Path) -> R<Vec<Duration>> {
     use std::io::Write;
-    let dir = bench_dir("flush");
-    std::fs::create_dir_all(&dir)?;
-    let mut f = std::fs::File::create(dir.join("probe"))?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("flush-probe");
+    let mut f = std::fs::File::create(&path)?;
     let mut lat = Vec::with_capacity(500);
     for i in 0..500u64 {
         let t = Instant::now();
@@ -76,13 +76,22 @@ fn b0() -> R {
         f.sync_data()?;
         lat.push(t.elapsed());
     }
+    drop(f);
+    std::fs::remove_file(&path)?;
     lat.sort();
+    Ok(lat)
+}
+
+/// B-0: the device's own flush latency (std write plus `sync_data`), the
+/// floor under every durable figure.
+fn b0() -> R {
+    let dir = bench_dir("flush");
+    let lat = flush_latencies(&dir)?;
     println!(
         "B-0 device flush (64-byte append + sync_data): p50 {:?}, p99 {:?}",
         pct(&lat, 0.50),
         pct(&lat, 0.99)
     );
-    drop(f);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -131,9 +140,13 @@ fn b16() -> R {
     Ok(())
 }
 
-/// B-1 and B-2: emit to durable acknowledgement, on disk.
+/// B-1 and B-2: emit to durable acknowledgement, on disk. B-1 measures the
+/// device's flush in the same directory just before, so its target (p50 at
+/// most the flush plus 20 us, PLAN 10.1) is judged against the flush of the
+/// same disk at the same time.
 fn b1_b2() -> R {
     let dir = bench_dir("emit");
+    let flush = pct(&flush_latencies(&dir)?, 0.50);
     let engine = Arc::new(Engine::builder().dir(&dir).workers(1).build()?);
     let mut lat = Vec::with_capacity(2_000);
     for i in 0..2_000u64 {
@@ -142,10 +155,11 @@ fn b1_b2() -> R {
         lat.push(t.elapsed());
     }
     lat.sort();
+    let p50 = pct(&lat, 0.50);
     println!(
-        "B-1 emit to durable ack, 1 emitter: p50 {:?}, p99 {:?}",
-        pct(&lat, 0.50),
-        pct(&lat, 0.99)
+        "B-1 emit to durable ack, 1 emitter: p50 {p50:?}, p99 {:?}, device flush p50 {flush:?}, above the flush {:?}",
+        pct(&lat, 0.99),
+        p50.saturating_sub(flush)
     );
     for threads in [8, 64] {
         let r = emit_throughput(&engine, threads, 64_000 / threads, "bench.none")?;

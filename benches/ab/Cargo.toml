@@ -1,0 +1,15 @@
+# The analysis half of events-io's A/B measuring method (dev/PLAN-0.7.md
+# section 3, D-079). `ab.sh` beside this file runs two builds of a bench
+# binary alternately and pinned; this program reads its logs. Its own
+# workspace, std only, never a dependency of events-io, and not published.
+[package]
+name = "events-io-ab"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ab"
+path = "src/main.rs"
+
+[workspace]

@@ -45,6 +45,12 @@ jobs:
         run: cargo test --all-features
       - name: Test (no default features)
         run: cargo test --no-default-features
+      - name: A/B analysis program (benches/ab)
+        shell: bash
+        run: |
+          cargo fmt --manifest-path benches/ab/Cargo.toml -- --check
+          cargo clippy --manifest-path benches/ab/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path benches/ab/Cargo.toml
       - name: Build examples
         run: cargo build --examples
       - name: Doc (all features)
