@@ -2559,6 +2559,16 @@ mod http {
     /// "build" passes the payload on; "send" sends it with `effect`; "keep"
     /// records the response body it got.
     fn define(engine: &Engine, request: Http, effect: Effect) -> Result<Kept, DefineError> {
+        define_with(engine, request, effect, now_retry())
+    }
+
+    /// As `define`, with the pipeline's retry policy given.
+    fn define_with(
+        engine: &Engine,
+        request: Http,
+        effect: Effect,
+        retry: Retry,
+    ) -> Result<Kept, DefineError> {
         engine.handler("build", |ctx| {
             let p = ctx.input().to_vec();
             ctx.set_output(&p)?;
@@ -2576,7 +2586,7 @@ mod http {
         engine.pipeline(
             Pipeline::new("orders")
                 .on("order.placed")
-                .policy(Policy::new().retries(now_retry()))
+                .policy(Policy::new().retries(retry))
                 .step(Step::new("build"))
                 .step(
                     Step::http("send", request)
@@ -2697,21 +2707,39 @@ mod http {
 
     #[test]
     fn test_a_reply_lost_after_the_request_is_resent_with_the_same_key_or_dead_lettered() -> R {
+        // The server drops the first two requests on purpose. A connection
+        // the machine itself fails to open (Windows' WSAENOBUFS under load,
+        // dev/PLAN.md 11.4) is an attempt too, retried as nothing was sent,
+        // so the run gets room for a few of those besides the two drops.
         let server = Server::start(false, vec![Act::Drop, Act::Drop])?;
         let (engine, _) = open_for(&server)?;
-        define(&engine, Http::post(&server.url("/")), Effect::AtLeastOnce)?;
+        let retry = Retry::attempts(8).backoff(Duration::ZERO, Duration::ZERO);
+        define_with(
+            &engine,
+            Http::post(&server.url("/")),
+            Effect::AtLeastOnce,
+            retry,
+        )?;
         let run = engine.emit("order.placed", b"x")?.runs[0];
         engine.run_until_idle()?;
-        // Seen dead-lettered once (dev/PLAN.md 11.4): say why if it is again.
-        assert_eq!(
-            status(&engine, run),
-            Some(RunStatus::Completed),
-            "{:?}, the server got {} requests",
-            engine.monitor().run(run)?.map(|d| d.steps),
-            server.got().len()
-        );
+        let steps = engine.monitor().run(run)?.map(|d| d.steps);
+        let why = format!("{steps:?}, the server got {} requests", server.got().len());
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed), "{why}");
+        let send = steps
+            .iter()
+            .flatten()
+            .find(|s| s.name == "send")
+            .ok_or("no send step")?;
+        let local = send
+            .failures
+            .iter()
+            .filter(|f| f.reason.starts_with("cannot connect"))
+            .count();
+        // Every other failure is one of the server's drops, and there are two.
+        assert_eq!(send.failures.len() - local, 2, "{why}");
+        assert_eq!(send.attempts as usize, 3 + local, "{why}");
         let got = server.got();
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 3, "{why}");
         let key = wire_id(run, "127.0.0.1");
         assert!(
             got.iter()
