@@ -386,7 +386,10 @@ let engine = Engine::builder()
 | `seal_key(id, key)` | none | 0.5.0 |
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
-| `listen(addr)`, `service_key(service, id, key)`, `routes(..)` | none | 0.6.0 |
+| `listen(addr)`, `peer_key(PeerKey)` (feature `remote`) | none: an engine that listens needs a `security_sink` | 0.6.0 |
+| `remote_define(on)`, `remote_resend_window(d)` (feature `remote`) | on; 15 min, never longer than `dedupe_window` | 0.6.0 |
+| `probe_timeout(d)`, `quarantine_for(d)`, `door_budget(connections, per_second)` (feature `remote`) | 2 s; 10 min; 256 and 50 per address | 0.6.0 |
+| `connect(addrs, RemoteKey)`, `remote_timeout(d)` (feature `remote`) | none; 30 s | 0.6.0 |
 | `standby(on)` | off: see [Standby](#standby) | 0.6.0 |
 
 ### Step policy: per engine, per pipeline, per step
