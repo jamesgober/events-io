@@ -13,8 +13,8 @@
 //! ```
 //!
 //! Every number with a unit on a bench line is a metric. A rate (a unit
-//! ending in `/s`) is better higher, a duration (`ns`, `us`, `µs`, `ms`, `s`)
-//! better lower. Each round gives one ratio, new over old, per metric; the
+//! ending in `/s`) is better higher; a duration (`ns`, `us`, `µs`, `ms`, `s`),
+//! a size in `bytes` and a count of `allocs` are better lower. Each round gives one ratio, new over old, per metric; the
 //! report is the median of those ratios over every round of every log given,
 //! with their quartiles and how many rounds the new build lost.
 //!
@@ -36,20 +36,32 @@
 
 use std::{collections::BTreeMap, fmt::Write as _, process::ExitCode};
 
-/// Which way a metric is better.
+/// What a metric measures, which decides which way is better.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Better {
-    Higher,
-    Lower,
+enum Kind {
+    /// Per second: better higher.
+    Rate,
+    /// Nanoseconds: better lower.
+    Time,
+    /// Bytes: better lower.
+    Bytes,
+    /// Allocations: better lower.
+    Allocs,
+}
+
+impl Kind {
+    fn higher_is_better(self) -> bool {
+        self == Kind::Rate
+    }
 }
 
 /// One number read from a bench line.
 #[derive(Clone, Debug, PartialEq)]
 struct Metric {
     name: String,
-    /// Rates as printed; durations in nanoseconds.
+    /// As printed, but durations in nanoseconds.
     value: f64,
-    better: Better,
+    kind: Kind,
 }
 
 /// The metrics on one bench line, or none when it is not one. A bench line
@@ -67,14 +79,14 @@ fn parse_line(line: &str) -> Vec<Metric> {
     let head = head.trim();
     tail.split(", ")
         .filter_map(parse_part)
-        .map(|(label, value, better)| Metric {
+        .map(|(label, value, kind)| Metric {
             name: if label.is_empty() {
                 head.to_owned()
             } else {
                 format!("{head} | {label}")
             },
             value,
-            better,
+            kind,
         })
         .collect()
 }
@@ -91,7 +103,7 @@ fn is_bench_id(line: &str) -> bool {
 
 /// The label, value and direction of the first number with a known unit in
 /// `part`.
-fn parse_part(part: &str) -> Option<(String, f64, Better)> {
+fn parse_part(part: &str) -> Option<(String, f64, Kind)> {
     let tokens: Vec<&str> = part.split_whitespace().collect();
     let at = tokens
         .iter()
@@ -107,19 +119,21 @@ fn parse_part(part: &str) -> Option<(String, f64, Better)> {
         tokens.get(at + 1).copied().unwrap_or("")
     };
     let base = unit.split('/').next().unwrap_or("");
-    let (value, better) = match base {
-        "ns" => (number, Better::Lower),
-        "us" | "µs" => (number * 1e3, Better::Lower),
-        "ms" => (number * 1e6, Better::Lower),
-        "s" => (number * 1e9, Better::Lower),
-        _ if unit.ends_with("/s") => (number, Better::Higher),
+    let (value, kind) = match base {
+        "ns" => (number, Kind::Time),
+        "us" | "µs" => (number * 1e3, Kind::Time),
+        "ms" => (number * 1e6, Kind::Time),
+        "s" => (number * 1e9, Kind::Time),
+        "bytes" => (number, Kind::Bytes),
+        "allocs" => (number, Kind::Allocs),
+        _ if unit.ends_with("/s") => (number, Kind::Rate),
         _ => return None,
     };
-    Some((tokens[..at].join(" "), value, better))
+    Some((tokens[..at].join(" "), value, kind))
 }
 
 /// One build's metrics in one round.
-type Side = BTreeMap<String, (f64, Better)>;
+type Side = BTreeMap<String, (f64, Kind)>;
 
 /// One log: its rounds (old, new) and the metric names in the order first
 /// seen.
@@ -151,7 +165,7 @@ fn parse_log(text: &str) -> Log {
             }
             let sides = log.rounds.entry(round).or_default();
             let side = if new { &mut sides.1 } else { &mut sides.0 };
-            side.insert(m.name, (m.value, m.better));
+            side.insert(m.name, (m.value, m.kind));
         }
     }
     log
@@ -180,7 +194,7 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 #[derive(Debug)]
 struct Change {
     name: String,
-    better: Better,
+    kind: Kind,
     old: f64,
     new: f64,
     /// Median of the per-round ratio new / old, as a change in percent.
@@ -196,9 +210,10 @@ struct Change {
 impl Change {
     /// The change in percent, positive when the new build is better.
     fn gain(&self) -> f64 {
-        match self.better {
-            Better::Higher => self.change,
-            Better::Lower => -self.change,
+        if self.kind.higher_is_better() {
+            self.change
+        } else {
+            -self.change
         }
     }
 }
@@ -220,14 +235,14 @@ fn compare(logs: &[Log]) -> Vec<Change> {
     let mut out = Vec::new();
     for name in order {
         let (mut ratios, mut olds, mut news, mut per_log) = (vec![], vec![], vec![], vec![]);
-        let mut better = Better::Higher;
+        let mut kind = Kind::Rate;
         for log in logs {
             let mut mine = Vec::new();
             for (old, new) in log.rounds.values() {
-                if let (Some(&(o, b)), Some(&(n, _))) = (old.get(&name), new.get(&name))
+                if let (Some(&(o, k)), Some(&(n, _))) = (old.get(&name), new.get(&name))
                     && o > 0.0
                 {
-                    better = b;
+                    kind = k;
                     mine.push(n / o);
                     olds.push(o);
                     news.push(n);
@@ -244,13 +259,16 @@ fn compare(logs: &[Log]) -> Vec<Change> {
         ratios.sort_by(f64::total_cmp);
         let worse = ratios
             .iter()
-            .filter(|&&r| match better {
-                Better::Higher => r < 1.0,
-                Better::Lower => r > 1.0,
+            .filter(|&&r| {
+                if kind.higher_is_better() {
+                    r < 1.0
+                } else {
+                    r > 1.0
+                }
             })
             .count();
         out.push(Change {
-            better,
+            kind,
             old: median(&mut olds),
             new: median(&mut news),
             change: pct(median(&mut ratios.clone())),
@@ -265,11 +283,13 @@ fn compare(logs: &[Log]) -> Vec<Change> {
     out
 }
 
-fn show(value: f64, better: Better) -> String {
-    match better {
-        Better::Higher => format!("{value:.0}/s"),
-        Better::Lower if value >= 1e6 => format!("{:.3} ms", value / 1e6),
-        Better::Lower => format!("{:.3} us", value / 1e3),
+fn show(value: f64, kind: Kind) -> String {
+    match kind {
+        Kind::Rate => format!("{value:.0}/s"),
+        Kind::Time if value >= 1e6 => format!("{:.3} ms", value / 1e6),
+        Kind::Time => format!("{:.3} us", value / 1e3),
+        Kind::Bytes => format!("{value:.0} bytes"),
+        Kind::Allocs => format!("{value:.3} allocs"),
     }
 }
 
@@ -282,8 +302,8 @@ fn render(changes: &[Change]) -> String {
             s,
             "{}\n  old {}  new {}  change {:+.2}% ({word})  IQR [{:+.1}, {:+.1}]  new worse in {}/{}  per repeat {}",
             c.name,
-            show(c.old, c.better),
-            show(c.new, c.better),
+            show(c.old, c.kind),
+            show(c.new, c.kind),
             c.change,
             c.q1,
             c.q3,
@@ -447,7 +467,7 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].name, "B-3 emit, memory, no pipeline, 8 emitter(s)");
         assert!(close(m[0].value, 157_592.0));
-        assert_eq!(m[0].better, Better::Higher);
+        assert_eq!(m[0].kind, Kind::Rate);
     }
 
     #[test]
@@ -465,9 +485,9 @@ mod tests {
             ]
         );
         assert!(close(m[0].value, 1836.0));
-        assert_eq!(m[0].better, Better::Lower);
+        assert_eq!(m[0].kind, Kind::Time);
         assert!(close(m[1].value, 1400.0));
-        assert_eq!(m[2].better, Better::Higher);
+        assert_eq!(m[2].kind, Kind::Rate);
 
         let m = parse_line("B-1 emit to durable ack, 1 emitter: p50 1.04ms, p99 850ns, max 2.5s");
         assert!(close(m[0].value, 1_040_000.0));
@@ -476,6 +496,11 @@ mod tests {
         assert_eq!(m[2].name, "B-1 emit to durable ack, 1 emitter | max");
         let m = parse_line("B-6 heartbeat in a running handler: 12.5 ns each (1000 calls)");
         assert!(close(m[0].value, 12.5));
+        let m = parse_line("M-1 per run, 8-byte payload: 412 bytes/run, heartbeat 0.0000 allocs");
+        assert_eq!(
+            (m.len(), m[0].kind, m[1].kind),
+            (2, Kind::Bytes, Kind::Allocs)
+        );
     }
 
     #[test]
@@ -523,7 +548,7 @@ B-4 run: emit 2µs/run
         let time = &changes[1];
         // Ratios 0.5 and 1.5: the 1.5 rounds (slower) are the worse ones.
         assert_eq!(time.worse, 2);
-        assert_eq!(time.better, Better::Lower);
+        assert_eq!(time.kind, Kind::Time);
         let rendered = render(&changes);
         assert!(rendered.contains("new worse in 2/4"), "{rendered}");
     }

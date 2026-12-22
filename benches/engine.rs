@@ -192,6 +192,65 @@ fn b4() -> R {
         done / n as u32,
         rate(n, emitted + done)
     );
+    // One run at a time, each emit and each completion timed alone, for the
+    // target's p99 (PLAN 10.1: p50 at most 2 us, p99 at most 20 us).
+    let n = 20_000;
+    let (mut emits, mut steps) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for i in 0..n as u64 {
+        let t = Instant::now();
+        engine.emit("bench.step", &i.to_le_bytes())?;
+        emits.push(t.elapsed());
+        let t = Instant::now();
+        let ran = engine.run_until_idle()?;
+        steps.push(t.elapsed());
+        assert_eq!(ran, 1);
+    }
+    emits.sort();
+    steps.sort();
+    println!(
+        "B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 {:?}, emit + dispatch p99 {:?}, completion p50 {:?}, completion p99 {:?}",
+        pct(&emits, 0.50),
+        pct(&emits, 0.99),
+        pct(&steps, 0.50),
+        pct(&steps, 0.99)
+    );
+    Ok(())
+}
+
+/// B-5: durable step completions per second alone. Eight workers hold their
+/// first step until every run is queued, so the timing starts with the
+/// queue full and measures completions, not emits. A run leaves the live
+/// count when its end is written, before it is durable, so the timing ends
+/// with one more emit, whose durable acknowledgement covers everything the
+/// ledger wrote before it.
+fn b5() -> R {
+    use std::sync::atomic::AtomicBool;
+    let dir = bench_dir("complete");
+    let engine = Arc::new(Engine::builder().dir(&dir).workers(8).build()?);
+    let open = Arc::new(AtomicBool::new(false));
+    let o = Arc::clone(&open);
+    engine.on("bench.done", move |_ctx| {
+        while !o.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_micros(100));
+        }
+        Ok(())
+    })?;
+    let n = 40_000;
+    emit_throughput(&engine, 64, n / 64, "bench.done")?;
+    let start = Instant::now();
+    open.store(true, Ordering::Release);
+    let deadline = start + Duration::from_secs(120);
+    while engine.monitor().snapshot()?.live_runs > 0 {
+        if Instant::now() > deadline {
+            return Err("completion benchmark timed out".into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    engine.emit("bench.none", b"durable")?;
+    let r = rate(n, start.elapsed());
+    println!("B-5 step completions, durable, 8 workers, queue full: {r:>10.0} completions/s");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -656,12 +715,27 @@ fn b8() -> R {
     Ok(())
 }
 
-/// R-1: open and replay a ledger holding live runs.
+/// R-1: open and replay a ledger holding live runs, at about 300,000 and
+/// 1,000,000 entries (PLAN 10.1: at most 1 s per million), then the first
+/// task's dispatch after the open (at most 50 ms).
 fn r1() -> R {
+    for n in [100_000, 333_334] {
+        r1_at(n)?;
+    }
+    Ok(())
+}
+
+fn r1_at(n: usize) -> R {
+    use std::sync::OnceLock;
     let dir = bench_dir("recover");
-    let n = 100_000;
     {
-        let engine = Arc::new(Engine::builder().dir(&dir).inline().build()?);
+        let engine = Arc::new(
+            Engine::builder()
+                .dir(&dir)
+                .max_in_flight(n)
+                .inline()
+                .build()?,
+        );
         engine.on("bench.live", |_ctx| Ok(()))?;
         emit_throughput(&engine, 16, n / 16, "bench.live")?;
         // Dropped with every run still waiting for its step.
@@ -671,18 +745,114 @@ fn r1() -> R {
     let mut opened = Duration::MAX;
     for _ in 0..4 {
         let t = Instant::now();
-        drop(Engine::builder().dir(&dir).inline().build()?);
+        drop(
+            Engine::builder()
+                .dir(&dir)
+                .max_in_flight(n)
+                .inline()
+                .build()?,
+        );
         opened = opened.min(t.elapsed());
     }
     let t = Instant::now();
-    let engine = Engine::builder().dir(&dir).inline().build()?;
+    let engine = Engine::builder()
+        .dir(&dir)
+        .max_in_flight(n)
+        .inline()
+        .build()?;
     let opened = opened.min(t.elapsed());
     println!(
         "R-1 open and replay {n} live runs (about {} entries): {opened:?}",
         n * 3
     );
     drop(engine);
+    // With a worker: from the open's return to the first handler call. The
+    // handler is registered right after the open, as an application does.
+    let engine = Engine::builder()
+        .dir(&dir)
+        .max_in_flight(n)
+        .workers(1)
+        .build()?;
+    let opened_at = Instant::now();
+    let first: Arc<OnceLock<Instant>> = Arc::default();
+    let f = Arc::clone(&first);
+    engine.on("bench.live", move |_ctx| {
+        let _ = f.set(Instant::now());
+        Ok(())
+    })?;
+    let deadline = opened_at + Duration::from_secs(30);
+    let first_at = loop {
+        if let Some(t) = first.get() {
+            break *t;
+        }
+        if Instant::now() > deadline {
+            return Err("no task dispatched after the open".into());
+        }
+        thread::sleep(Duration::from_micros(200));
+    };
+    println!(
+        "R-1 first task after the open, {n} live runs: {:?}",
+        first_at.duration_since(opened_at)
+    );
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// I-1: wake-ups of an idle engine, with no work and no timers (target 0 a
+/// minute). Counts the context switches of every thread but this one, from
+/// `/proc`, over 20 seconds, for a memory engine and a durable one.
+/// Linux only: std has no other way to read them.
+fn i1() -> R {
+    #[cfg(target_os = "linux")]
+    {
+        fn switches(skip: &str) -> R<u64> {
+            let mut total = 0;
+            for task in std::fs::read_dir("/proc/self/task")? {
+                let task = task?;
+                if task.file_name() == skip {
+                    continue;
+                }
+                let status = std::fs::read_to_string(task.path().join("status"))?;
+                for line in status.lines() {
+                    if let Some(v) = line
+                        .strip_prefix("voluntary_ctxt_switches:")
+                        .or_else(|| line.strip_prefix("nonvoluntary_ctxt_switches:"))
+                    {
+                        total += v.trim().parse::<u64>()?;
+                    }
+                }
+            }
+            Ok(total)
+        }
+        let me = std::fs::read_link("/proc/thread-self")?
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = bench_dir("idle");
+        for durable in [false, true] {
+            let builder = Engine::builder();
+            let engine = if durable {
+                builder.dir(&dir).build()?
+            } else {
+                builder.build()?
+            };
+            engine.on("bench.idle", |_ctx| Ok(()))?;
+            thread::sleep(Duration::from_secs(2));
+            let before = switches(&me)?;
+            thread::sleep(Duration::from_secs(20));
+            let woke = switches(&me)? - before;
+            let kind = if durable { "durable" } else { "memory" };
+            println!(
+                "I-1 idle engine, {kind}, defaults: {} wake-ups/min",
+                woke * 3
+            );
+            drop(engine);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(not(target_os = "linux"))]
+    println!("I-1 idle engine: not measured here; it reads /proc, so it needs Linux");
     Ok(())
 }
 
@@ -881,6 +1051,7 @@ fn main() -> R {
         ("b3", b3),
         ("b4", b4),
         ("b1", b1_b2),
+        ("b5", b5),
         ("b8", b8),
         ("r1", r1),
         ("b6", b6_b7),
@@ -891,6 +1062,7 @@ fn main() -> R {
         ("b11", b11),
         ("b15", b15),
         ("b16", b16),
+        ("i1", i1),
     ];
     // The cases behind a feature.
     let featured: &[Case] = &[
