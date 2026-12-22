@@ -8,19 +8,19 @@ R1 (Windows 11, AMD Ryzen 9 9950X3D, NVMe), fat-LTO release builds, pinned, medi
 
 | Metric (PLAN 10.1) | Target | Measured | Gap |
 |---|---|---|---|
-| B-1 emit to durable acknowledgement, 1 emitter | p50 at most flush + 20 us | 414 us p50 (B-16, standby off, 0.6.0) | flush on R1 not measured beside it; B-0 to be run in the same job |
-| B-2 emit, durable, 64 emitters | 100,000 events/s | 85,500 events/s (B-16, standby off, 0.6.0) | 15% short |
-| B-3 emit, memory, 1 emitter | (no separate target) | 1,030,000 events/s (0.6.0 gate) | |
-| B-3 emit, memory, 8 emitters | 1,000,000 events/s on 8 cores | 1,730,000 events/s on 8 cores of one CCD; 590,000 on 16 cores across both CCDs (0.6.0 build, measured 2026-12-21) | **met inside one CCD; 40% short across both, and the rate falls as emitters pass the core count** |
-| B-4 engine overhead per step, memory | p50 at most 2 us | 1.8 us emit and dispatch, 1.4 us completion | met at the median; p99 not measured |
-| B-5 durable completions | 50,000/s | not measured | |
+| B-1 emit to durable acknowledgement, 1 emitter | p50 at most flush + 20 us | 394 us p50 beside a 378 us flush on the whole machine; 366 us beside 354 us on one CCD (2026-12-22) | met: 15 to 16 us above the flush |
+| B-2 emit, durable, 64 emitters | 100,000 events/s | 107,000 events/s on the whole machine, 120,000 on one CCD; at 8 emitters 16,800 and 17,500 (2026-12-22) | met |
+| B-3 emit, memory, 1 emitter | (no separate target) | 1,006,000 events/s on the whole machine, 1,047,000 on one CCD, 1,118,000 on one core (2026-12-22) | |
+| B-3 emit, memory, 8 emitters | 1,000,000 events/s on 8 cores | 1,983,000 events/s on the whole machine; 4,368,000 on 8 cores of one CCD (2026-12-22). Before: 590,000 and 1,730,000 (0.6.0 build) | **met on both; at 64 emitters 1,274,000 on the whole machine against 4,685,000 inside one CCD, so across CCDs the rate still falls past the peak** |
+| B-4 engine overhead per step, memory | p50 at most 2 us | one at a time, p50 1.2 to 1.5 us emit and dispatch, 1.2 to 1.7 us completion; p99 2.1 to 3.3 us and 1.6 to 2.9 us (one core to the whole machine, 2026-12-22) | met |
+| B-5 durable completions | 50,000/s | 739,000/s (2026-12-21) | met |
 | B-6 heartbeat | at most 20 ns, no allocation, no lock | measured in 0.3.0 | allocation not proven |
 | B-7 checkpoint | one flush share | measured in 0.3.0 | |
 | B-8 3-step pipeline, durable | 30,000 runs/s | 10,005 runs/s (0.3.0) | three times short, and stale |
-| R-1 open and replay | at most 1 s per 1,000,000 entries; first task within 50 ms | 226 ms for 100,000 runs (0.5.0) | first-task time not measured |
+| R-1 open and replay | at most 1 s per 1,000,000 entries; first task within 50 ms | 865 ms for 333,334 runs (about 1,000,000 entries), first task 33 to 98 us after the open (2026-12-21) | met |
 | R-2, R-3, C-1, C-2 | as PLAN 10.1 | measured in 0.3.0 to 0.6.0 | |
-| I-1 idle wake-ups | 0 per minute | not measured | |
-| M-1 memory per run in flight | at most 1 KiB plus data | not measured | |
+| I-1 idle wake-ups | 0 per minute | 0 per minute over 8 engine threads, memory and durable (Linux CI; a control thread sleeping 100 ms reads 588 of 600) | met |
+| M-1 memory per run in flight | at most 1 KiB plus data | 1,052 bytes a run besides an 8-byte payload; 2,377 besides a 1 KiB payload (2026-12-21) | 28 bytes over with a small payload; with 1 KiB about one more copy of the payload |
 
 Eight emitters run six times slower than one. That is contention in the emit path, and it is the first thing 0.7.0 is for: an event-distribution system has many producers, and it is where Kafka is strongest.
 

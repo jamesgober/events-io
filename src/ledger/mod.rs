@@ -36,11 +36,13 @@
 pub(crate) mod codec;
 pub(crate) mod entry;
 pub(crate) mod owner;
+mod waiters;
 
 #[cfg(all(test, outage))]
 pub(crate) mod crash_tests;
 
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -48,6 +50,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 pub(crate) use entry::Entry;
@@ -129,7 +132,6 @@ struct State {
     /// Start offset of each entry in `pending`.
     bounds: Vec<usize>,
     submitted: u64,
-    durable: u64,
     command: Option<Command>,
     command_result: Option<u64>,
     failed: bool,
@@ -137,14 +139,18 @@ struct State {
     closing: bool,
     closed: bool,
     stats: LedgerStats,
+    /// Threads waiting on `done`: for room, or for a command's result.
+    waiting: usize,
 }
 
 struct Shared {
     state: Mutex<State>,
     /// The committer waits here for work.
     work: Condvar,
-    /// Callers wait here for durability, room, or a command's result.
+    /// Callers wait here for room or a command's result.
     done: Condvar,
+    /// Callers wait here for durability, each woken only for its own ticket.
+    durable: waiters::Waiters,
     max_record: usize,
     pending_limit: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
@@ -164,10 +170,14 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn wait_done<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.done
+    fn wait_done<'a>(&self, mut guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        guard.waiting += 1;
+        let mut guard = self
+            .done
             .wait(guard)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiting -= 1;
+        guard
     }
 }
 
@@ -482,7 +492,6 @@ impl Ledger {
                 pending: Vec::new(),
                 bounds: Vec::new(),
                 submitted: 0,
-                durable: 0,
                 command: None,
                 command_result: None,
                 failed: false,
@@ -490,9 +499,11 @@ impl Ledger {
                 closing: false,
                 closed: false,
                 stats,
+                waiting: 0,
             }),
             work: Condvar::new(),
             done: Condvar::new(),
+            durable: waiters::Waiters::new(),
             max_record: cfg.max_record.max(64),
             pending_limit: cfg.pending_limit.max(cfg.max_record),
             sealer,
@@ -529,6 +540,39 @@ impl Ledger {
     /// cannot fit in one record is refused with `TooLarge`. Wait on the
     /// ticket for durability.
     pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
+        thread_local! {
+            /// Where a submit encodes, and seals, before it takes the lock.
+            static UNIT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let shared = &*self.shared;
+        UNIT.with_borrow_mut(|unit| {
+            unit.clear();
+            let encoded = encode_unit(shared, entries, unit);
+            let out = match encoded {
+                Ok(()) => self.append(unit),
+                Err(e) => {
+                    // A ledger that cannot take anything says so first, as
+                    // when the encoding was done under its lock.
+                    let st = shared.lock();
+                    if st.failed {
+                        Err(LedgerError::Failed)
+                    } else if st.closing {
+                        Err(LedgerError::Closed)
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+            if unit.capacity() > UNIT_KEPT {
+                *unit = Vec::new();
+            }
+            out
+        })
+    }
+
+    /// Appends one encoded unit to the pending bytes and hands out its
+    /// ticket.
+    fn append(&self, unit: &[u8]) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
         let mut st = shared.lock();
         while st.pending.len() > shared.pending_limit && !st.failed && !st.closing {
@@ -540,42 +584,15 @@ impl Ledger {
         if st.closing {
             return Err(LedgerError::Closed);
         }
-        // One bound per submit: the committer splits records only between
-        // units, never inside one.
-        let mark = st.pending.len();
-        for e in entries {
-            let st_ref = &mut *st;
-            let sealing = match &shared.sealer {
-                Some(s) => codec::Sealing::With(s),
-                None => codec::Sealing::Off,
-            };
-            let result = codec::encode(e, &mut st_ref.pending, sealing);
-            let size = st.pending.len() - mark;
-            if let Err(codec::EncodeError {
-                reason,
-                sealing: true,
-            }) = result
-            {
-                // Nothing is written in plaintext in its place.
-                st.pending.truncate(mark);
-                return Err(LedgerError::Io {
-                    context: "seal an entry",
-                    source: std::io::Error::other(reason),
-                });
-            }
-            if result.is_err() || size + 1 > shared.max_record {
-                st.pending.truncate(mark);
-                return Err(LedgerError::TooLarge {
-                    size,
-                    limit: shared.max_record,
-                });
-            }
-        }
-        if st.pending.len() == mark {
+        if unit.is_empty() {
             // Nothing to write: the ticket is durable once everything
             // submitted before it is.
             return Ok(Ticket(st.submitted));
         }
+        // One bound per submit: the committer splits records only between
+        // units, never inside one.
+        let mark = st.pending.len();
+        st.pending.extend_from_slice(unit);
         st.bounds.push(mark);
         st.submitted += 1;
         let ticket = Ticket(st.submitted);
@@ -586,19 +603,15 @@ impl Ledger {
 
     /// Waits until everything up to `ticket` is on stable storage.
     pub(crate) fn wait(&self, ticket: Ticket) -> Result<(), LedgerError> {
-        let shared = &*self.shared;
-        let mut st = shared.lock();
-        loop {
-            if st.durable >= ticket.0 {
-                return Ok(());
+        match self.shared.durable.wait(ticket.0) {
+            waiters::Woke::Durable => Ok(()),
+            waiters::Woke::Ended => {
+                if self.shared.lock().failed {
+                    Err(LedgerError::Failed)
+                } else {
+                    Err(LedgerError::Closed)
+                }
             }
-            if st.failed {
-                return Err(LedgerError::Failed);
-            }
-            if st.closed {
-                return Err(LedgerError::Closed);
-            }
-            st = shared.wait_done(st);
         }
     }
 
@@ -925,24 +938,128 @@ struct Standby {
 /// ledger is laid out as before standby existed.
 pub(crate) type FailureHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
+/// A submit's buffer above this size is let go after use, so one large
+/// unit does not hold memory on its thread for good.
+const UNIT_KEPT: usize = 64 * 1024;
+
+/// Encodes, and seals where the engine seals, one unit of entries into
+/// `unit`, checking it fits in one record. Runs before the ledger's lock is
+/// taken.
+fn encode_unit(
+    shared: &Shared,
+    entries: &[Entry<'_>],
+    unit: &mut Vec<u8>,
+) -> Result<(), LedgerError> {
+    let sealing = || match &shared.sealer {
+        Some(s) => codec::Sealing::With(s),
+        None => codec::Sealing::Off,
+    };
+    for e in entries {
+        let result = codec::encode(e, unit, sealing());
+        if let Err(codec::EncodeError {
+            reason,
+            sealing: true,
+        }) = result
+        {
+            // Nothing is written in plaintext in its place.
+            return Err(LedgerError::Io {
+                context: "seal an entry",
+                source: std::io::Error::other(reason),
+            });
+        }
+        if result.is_err() || unit.len() + 1 > shared.max_record {
+            return Err(LedgerError::TooLarge {
+                size: unit.len(),
+                limit: shared.max_record,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The committer thread: writes what callers submitted, one durable record at
 /// a time, then runs any command.
+/// How long the committer waits, after a long write, for the threads that
+/// write released to submit again before it cuts the next record.
+///
+/// The waiters a record makes durable are woken one after another, and the
+/// first to submit again would otherwise start the next record with only
+/// the few that were awake by then: at 8 emitters on a durable engine, 5
+/// units a record where 8 were waiting. Waiting for them fills the record,
+/// and costs at most a share of the write just done: up to `until`, and
+/// only while units keep coming, at most `quiet` apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Linger {
+    /// Units pending once every released thread has submitted again.
+    expect: usize,
+    until: Instant,
+    quiet: Duration,
+}
+
+impl Linger {
+    /// The longest wait, as a share of the write: an eighth.
+    const SHARE: u32 = 8;
+    /// The longest gap between two units, as a share of the write.
+    const QUIET_SHARE: u32 = 32;
+    /// No wait when the gap would be shorter than this: polling costs a
+    /// yield, about a microsecond, so a memory engine's writes never wait.
+    const QUIET_MIN: Duration = Duration::from_micros(2);
+
+    /// The wait after a write that took `took` and released `released`
+    /// parked threads, if any.
+    fn after(released: usize, took: Duration) -> Option<Self> {
+        let quiet = took / Self::QUIET_SHARE;
+        (released > 1 && quiet >= Self::QUIET_MIN).then(|| Self {
+            expect: released,
+            until: Instant::now() + took / Self::SHARE,
+            quiet,
+        })
+    }
+}
+
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
     let mut buf: Vec<u8> = Vec::new();
     let mut bounds: Vec<usize> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
+    let mut linger: Option<Linger> = None;
     loop {
-        let (upto, command) = {
+        let (upto, command, room_waiters) = {
             let mut st = shared.lock();
-            while st.pending.is_empty() && st.command.is_none() && !st.closing {
-                st = shared
-                    .work
-                    .wait(st)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let linger = linger.take();
+            // The last time the pending count grew, and to what.
+            let mut seen = (0usize, Instant::now());
+            loop {
+                if st.command.is_some() || st.closing {
+                    break;
+                }
+                if st.pending.is_empty() {
+                    st = shared
+                        .work
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                let Some(l) = linger.filter(|l| st.bounds.len() < l.expect) else {
+                    break;
+                };
+                let now = Instant::now();
+                if st.bounds.len() > seen.0 {
+                    seen = (st.bounds.len(), now);
+                }
+                if now >= l.until.min(seen.1 + l.quiet) {
+                    break;
+                }
+                // A timed wait would sleep a millisecond or more on some
+                // systems; a yield also lets a late waiter run where threads
+                // outnumber processors.
+                drop(st);
+                std::thread::yield_now();
+                st = shared.lock();
             }
             if st.pending.is_empty() && st.command.is_none() {
                 st.closed = true;
                 drop(st);
+                shared.durable.end();
                 shared.done.notify_all();
                 return;
             }
@@ -950,16 +1067,19 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             bounds.clear();
             std::mem::swap(&mut buf, &mut st.pending);
             std::mem::swap(&mut bounds, &mut st.bounds);
-            (st.submitted, st.command.take())
+            (st.submitted, st.command.take(), st.waiting > 0)
         };
         // Room was freed for callers waiting on the pending limit.
-        shared.done.notify_all();
+        if room_waiters {
+            shared.done.notify_all();
+        }
 
         #[cfg(test)]
         if !buf.is_empty() {
             shared.hold.at(hold::Point::BeforeWrite);
         }
         let mut written = (0u64, 0u64);
+        let write_start = Instant::now();
         let mut result = write_batch(
             &wal,
             &buf,
@@ -986,12 +1106,12 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
         }
 
+        let took = write_start.elapsed();
         let mut st = shared.lock();
         st.stats.records += written.0;
         st.stats.flushes += written.1;
         match result {
             Ok(()) => {
-                st.durable = upto;
                 st.stats.end = wal.len();
                 if let Some((v, truncated)) = command_result {
                     if truncated {
@@ -1005,8 +1125,13 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 return;
             }
         }
+        let command_waiter = command_result.is_some() && st.waiting > 0;
         drop(st);
-        shared.done.notify_all();
+        let released = shared.durable.publish(upto, took);
+        linger = Linger::after(released, took);
+        if command_waiter {
+            shared.done.notify_all();
+        }
     }
 }
 
@@ -1064,6 +1189,7 @@ fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError,
     // engine checks `failure` (under the same lock) after filling the slot.
     mode.on_failed();
     drop(st);
+    shared.durable.end();
     shared.done.notify_all();
 }
 

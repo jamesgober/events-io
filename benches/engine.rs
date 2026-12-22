@@ -96,11 +96,14 @@ fn b0() -> R {
     Ok(())
 }
 
-/// B-3: emit throughput, memory, no pipeline matched (the accept path alone).
+/// B-3: emit throughput, memory, no pipeline matched (the accept path alone),
+/// at 1, 8 and 64 emitters. Run it on as many cores as emitters, or a
+/// second time on the whole machine: pinned to fewer, it measures the pin
+/// set (dev/PLAN-0.7.md section 3).
 fn b3() -> R {
     let engine = Arc::new(Engine::builder().workers(1).build()?);
-    for threads in [1, 8] {
-        let r = emit_throughput(&engine, threads, 200_000 / threads, "bench.none")?;
+    for (threads, total) in [(1, 200_000), (8, 200_000), (64, 640_000)] {
+        let r = emit_throughput(&engine, threads, total / threads, "bench.none")?;
         println!("B-3 emit, memory, no pipeline, {threads} emitter(s): {r:>12.0} events/s");
     }
     Ok(())
