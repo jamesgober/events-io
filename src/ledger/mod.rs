@@ -36,6 +36,7 @@
 pub(crate) mod codec;
 pub(crate) mod entry;
 pub(crate) mod owner;
+mod stripes;
 mod waiters;
 
 #[cfg(all(test, outage))]
@@ -127,11 +128,6 @@ enum Command {
 }
 
 struct State {
-    /// Encoded entries waiting for the committer (no format byte).
-    pending: Vec<u8>,
-    /// Start offset of each entry in `pending`.
-    bounds: Vec<usize>,
-    submitted: u64,
     command: Option<Command>,
     command_result: Option<u64>,
     failed: bool,
@@ -139,20 +135,19 @@ struct State {
     closing: bool,
     closed: bool,
     stats: LedgerStats,
-    /// Threads waiting on `done`: for room, or for a command's result.
+    /// Threads waiting on `done` for a command's result.
     waiting: usize,
 }
 
 struct Shared {
     state: Mutex<State>,
-    /// The committer waits here for work.
-    work: Condvar,
-    /// Callers wait here for room or a command's result.
+    /// Callers wait here for a command's result.
     done: Condvar,
     /// Callers wait here for durability, each woken only for its own ticket.
     durable: waiters::Waiters,
+    /// Submitted units, waiting for the committer (no format byte).
+    stripes: stripes::Stripes,
     max_record: usize,
-    pending_limit: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
     sealer: Option<Arc<Sealer>>,
     /// Where the freeze tests stop the committer.
@@ -489,9 +484,6 @@ impl Ledger {
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                pending: Vec::new(),
-                bounds: Vec::new(),
-                submitted: 0,
                 command: None,
                 command_result: None,
                 failed: false,
@@ -501,11 +493,14 @@ impl Ledger {
                 stats,
                 waiting: 0,
             }),
-            work: Condvar::new(),
             done: Condvar::new(),
             durable: waiters::Waiters::new(),
+            stripes: {
+                let n = std::thread::available_parallelism().map_or(1, usize::from);
+                let n = n.min(stripes::STRIPES_MAX);
+                stripes::Stripes::new(n, (cfg.pending_limit / n).max(cfg.max_record))
+            },
             max_record: cfg.max_record.max(64),
-            pending_limit: cfg.pending_limit.max(cfg.max_record),
             sealer,
             #[cfg(test)]
             hold: hold::Hold::default(),
@@ -570,35 +565,27 @@ impl Ledger {
         })
     }
 
-    /// Appends one encoded unit to the pending bytes and hands out its
+    /// Appends one encoded unit to this thread's stripe and hands out its
     /// ticket.
     fn append(&self, unit: &[u8]) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
-        let mut st = shared.lock();
-        while st.pending.len() > shared.pending_limit && !st.failed && !st.closing {
-            st = shared.wait_done(st);
-        }
-        if st.failed {
-            return Err(LedgerError::Failed);
-        }
-        if st.closing {
-            return Err(LedgerError::Closed);
-        }
         if unit.is_empty() {
             // Nothing to write: the ticket is durable once everything
             // submitted before it is.
-            return Ok(Ticket(st.submitted));
+            let st = shared.lock();
+            if st.failed {
+                return Err(LedgerError::Failed);
+            }
+            if st.closing {
+                return Err(LedgerError::Closed);
+            }
+            return Ok(Ticket(shared.stripes.last()));
         }
-        // One bound per submit: the committer splits records only between
-        // units, never inside one.
-        let mark = st.pending.len();
-        st.pending.extend_from_slice(unit);
-        st.bounds.push(mark);
-        st.submitted += 1;
-        let ticket = Ticket(st.submitted);
-        drop(st);
-        shared.work.notify_one();
-        Ok(ticket)
+        match shared.stripes.append(unit) {
+            Ok(n) => Ok(Ticket(n)),
+            Err(stripes::Refused::Failed) => Err(LedgerError::Failed),
+            Err(stripes::Refused::Closing) => Err(LedgerError::Closed),
+        }
     }
 
     /// Waits until everything up to `ticket` is on stable storage.
@@ -691,7 +678,7 @@ impl Ledger {
         }
         st.command = Some(command);
         st.command_result = None;
-        shared.work.notify_one();
+        shared.stripes.wake();
         loop {
             if let Some(result) = st.command_result.take() {
                 return Ok(result);
@@ -724,11 +711,14 @@ impl Ledger {
 
     /// Writes everything submitted, stops the committer and joins it.
     pub(crate) fn close(&self) -> Result<(), LedgerError> {
+        // Appends are refused first, so the committer's last cut holds every
+        // unit that got in.
+        self.shared.stripes.close();
         {
             let mut st = self.shared.lock();
             st.closing = true;
         }
-        self.shared.work.notify_all();
+        self.shared.stripes.wake();
         self.shared.done.notify_all();
         let handle = self
             .committer
@@ -990,8 +980,8 @@ fn encode_unit(
 /// only while units keep coming, at most `quiet` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Linger {
-    /// Units pending once every released thread has submitted again.
-    expect: usize,
+    /// Units waiting once every released thread has submitted again.
+    expect: u64,
     until: Instant,
     quiet: Duration,
 }
@@ -1010,7 +1000,7 @@ impl Linger {
     fn after(released: usize, took: Duration) -> Option<Self> {
         let quiet = took / Self::QUIET_SHARE;
         (released > 1 && quiet >= Self::QUIET_MIN).then(|| Self {
-            expect: released,
+            expect: u64::try_from(released).unwrap_or(u64::MAX),
             until: Instant::now() + took / Self::SHARE,
             quiet,
         })
@@ -1018,33 +1008,38 @@ impl Linger {
 }
 
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut bounds: Vec<usize> = Vec::new();
+    shared.stripes.register_committer();
+    let mut cut = stripes::Cut::default();
     let mut record: Vec<u8> = Vec::new();
     let mut linger: Option<Linger> = None;
     loop {
-        let (upto, command, room_waiters) = {
+        let (command, closing) = {
             let mut st = shared.lock();
             let linger = linger.take();
-            // The last time the pending count grew, and to what.
-            let mut seen = (0usize, Instant::now());
+            // The last time the count of units waiting grew, and to what.
+            let mut seen = (0u64, Instant::now());
             loop {
                 if st.command.is_some() || st.closing {
                     break;
                 }
-                if st.pending.is_empty() {
-                    st = shared
-                        .work
-                        .wait(st)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !shared.stripes.any() {
+                    // A command or the close set under this lock is seen
+                    // above; one set after it unparks the sleep.
+                    drop(st);
+                    shared.stripes.sleep();
+                    st = shared.lock();
                     continue;
                 }
-                let Some(l) = linger.filter(|l| st.bounds.len() < l.expect) else {
+                let Some(l) = linger else {
                     break;
                 };
+                let waiting = shared.stripes.numbered().saturating_sub(cut.upto);
+                if waiting >= l.expect {
+                    break;
+                }
                 let now = Instant::now();
-                if st.bounds.len() > seen.0 {
-                    seen = (st.bounds.len(), now);
+                if waiting > seen.0 {
+                    seen = (waiting, now);
                 }
                 if now >= l.until.min(seen.1 + l.quiet) {
                     break;
@@ -1056,23 +1051,21 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 std::thread::yield_now();
                 st = shared.lock();
             }
-            if st.pending.is_empty() && st.command.is_none() {
-                st.closed = true;
-                drop(st);
+            // The command is taken before the cut: every unit submitted
+            // before the command was set is then in the cut, ahead of it.
+            (st.command.take(), st.closing)
+        };
+        shared.stripes.cut(&mut cut);
+        if cut.bounds.is_empty() && command.is_none() {
+            if closing && !shared.stripes.any() {
+                shared.lock().closed = true;
                 shared.durable.end();
                 shared.done.notify_all();
                 return;
             }
-            buf.clear();
-            bounds.clear();
-            std::mem::swap(&mut buf, &mut st.pending);
-            std::mem::swap(&mut bounds, &mut st.bounds);
-            (st.submitted, st.command.take(), st.waiting > 0)
-        };
-        // Room was freed for callers waiting on the pending limit.
-        if room_waiters {
-            shared.done.notify_all();
+            continue;
         }
+        let (buf, bounds, upto) = (&cut.bytes, &cut.bounds, cut.upto);
 
         #[cfg(test)]
         if !buf.is_empty() {
@@ -1082,8 +1075,8 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         let write_start = Instant::now();
         let mut result = write_batch(
             &wal,
-            &buf,
-            &bounds,
+            buf,
+            bounds,
             shared.max_record,
             &mut record,
             &mut written,
@@ -1189,6 +1182,7 @@ fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError,
     // engine checks `failure` (under the same lock) after filling the slot.
     mode.on_failed();
     drop(st);
+    shared.stripes.fail();
     shared.durable.end();
     shared.done.notify_all();
 }

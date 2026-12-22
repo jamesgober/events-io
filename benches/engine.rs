@@ -210,12 +210,19 @@ fn b4() -> R {
     }
     emits.sort();
     steps.sort();
+    // The means as well: a clock that counts in 0.1 us steps (Windows) moves
+    // a p50 by a whole step for a shift of a few nanoseconds, and a mean of
+    // many samples resolves below the step.
+    let mean =
+        |d: &[Duration]| d.iter().sum::<Duration>() / u32::try_from(d.len()).unwrap_or(u32::MAX);
     println!(
-        "B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 {:?}, emit + dispatch p99 {:?}, completion p50 {:?}, completion p99 {:?}",
+        "B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 {:?}, emit + dispatch p99 {:?}, emit + dispatch mean {:?}, completion p50 {:?}, completion p99 {:?}, completion mean {:?}",
         pct(&emits, 0.50),
         pct(&emits, 0.99),
+        mean(&emits),
         pct(&steps, 0.50),
-        pct(&steps, 0.99)
+        pct(&steps, 0.99),
+        mean(&steps)
     );
     Ok(())
 }

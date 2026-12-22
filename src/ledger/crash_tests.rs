@@ -235,6 +235,104 @@ fn test_crash_ledger_small_workload_every_state_exhaustively() {
     }
 }
 
+/// Threads committing at once, each through its own stripe: thread `t`'s
+/// `i`th run is `t * 16 + i`, and a thread commits its runs one after
+/// another. Each also submits one run without waiting, `t * 16 + 15`.
+const THREADS: u8 = 4;
+const PER_THREAD: u8 = 10;
+
+fn many_writers(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+    let (ledger, rec, _) = open(dir)?;
+    acks.push(Ack::Epoch(rec.epoch));
+    let acks = std::sync::Mutex::new(acks);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (ledger, acks) = (&ledger, &acks);
+                scope.spawn(move || -> Result<(), String> {
+                    for i in 0..PER_THREAD {
+                        let n = t * 16 + i;
+                        if i == PER_THREAD / 2 {
+                            ledger
+                                .submit(&[run_started(t * 16 + 15)])
+                                .map_err(|e| e.to_string())?;
+                        }
+                        ledger
+                            .commit(&[run_started(n)])
+                            .map_err(|e| e.to_string())?;
+                        acks.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(Ack::Run(n));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .try_for_each(|h| h.join().unwrap_or_else(|_| Err("a writer panicked".into())))
+    })?;
+    ledger.close().map_err(|e| e.to_string())
+}
+
+fn check_many_writers(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+    let mut order = Vec::new();
+    let (ledger, rec) = Ledger::open_dir(dir, cfg(), &mut |e| {
+        if let Entry::RunStarted { run, .. } = e {
+            order.push(run.to_bytes()[0]);
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("open: {e}"))?;
+    for a in acked {
+        match a {
+            Ack::Run(n) if !order.contains(n) => {
+                return Err(format!("run {n} was acknowledged and is gone"));
+            }
+            Ack::Epoch(e) if rec.epoch <= *e => {
+                return Err(format!("reopened in epoch {} after epoch {e}", rec.epoch));
+            }
+            _ => {}
+        }
+    }
+    // Each thread's committed runs come back in its order, with none
+    // missing before one that is there: a run was submitted only after the
+    // one before it was durable.
+    let mut next = [0u8; THREADS as usize];
+    for &n in &order {
+        let (t, i) = (n / 16, n % 16);
+        if t >= THREADS || (i >= PER_THREAD && i != 15) {
+            return Err(format!("run {n} was replayed but never submitted"));
+        }
+        if i == 15 {
+            continue;
+        }
+        if i != next[usize::from(t)] {
+            return Err(format!(
+                "thread {t}: run {i} replayed after {:?}",
+                next[usize::from(t)].checked_sub(1)
+            ));
+        }
+        next[usize::from(t)] += 1;
+    }
+    ledger.close().map_err(|e| e.to_string())
+}
+
+#[test]
+fn test_crash_ledger_writers_on_many_stripes_keep_their_order_and_every_ack() {
+    let _serial = serial();
+    let report = Outage::new()
+        .model(model())
+        .run(many_writers, check_many_writers);
+    match report {
+        Ok(r) => {
+            println!("{r}");
+            assert!(r.states_checked > 50, "{r}");
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
 #[test]
 fn test_crash_ledger_failed_sync_is_never_acknowledged() {
     let _serial = serial();
