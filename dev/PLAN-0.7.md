@@ -10,8 +10,8 @@ R1 (Windows 11, AMD Ryzen 9 9950X3D, NVMe), fat-LTO release builds, pinned, medi
 |---|---|---|---|
 | B-1 emit to durable acknowledgement, 1 emitter | p50 at most flush + 20 us | 394 us p50 beside a 378 us flush on the whole machine; 366 us beside 354 us on one CCD (2026-12-22) | met: 15 to 16 us above the flush |
 | B-2 emit, durable, 64 emitters | 100,000 events/s | 107,000 events/s on the whole machine, 120,000 on one CCD; at 8 emitters 16,800 and 17,500 (2026-12-22) | met |
-| B-3 emit, memory, 1 emitter | (no separate target) | 1,006,000 events/s on the whole machine, 1,047,000 on one CCD, 1,118,000 on one core (2026-12-22) | |
-| B-3 emit, memory, 8 emitters | 1,000,000 events/s on 8 cores | 1,983,000 events/s on the whole machine; 4,368,000 on 8 cores of one CCD (2026-12-22). Before: 590,000 and 1,730,000 (0.6.0 build) | **met on both; at 64 emitters 1,274,000 on the whole machine against 4,685,000 inside one CCD, so across CCDs the rate still falls past the peak** |
+| B-3 emit, memory, 1 emitter | (no separate target) | 1,270,000 events/s on the whole machine, 1,191,000 on one CCD, 1,679,000 on one core (2026-12-22, striped submission) | |
+| B-3 emit, memory, 8 emitters | 1,000,000 events/s on 8 cores | 3,709,000 events/s on the whole machine; 4,690,000 on 8 cores of one CCD (2026-12-22). Before: 590,000 and 1,730,000 (0.6.0 build) | **met on both, and no fall past the peak: at 64 emitters 4,886,000 on the whole machine and 5,174,000 on one CCD** |
 | B-4 engine overhead per step, memory | p50 at most 2 us | one at a time, p50 1.2 to 1.5 us emit and dispatch, 1.2 to 1.7 us completion; p99 2.1 to 3.3 us and 1.6 to 2.9 us (one core to the whole machine, 2026-12-22) | met |
 | B-5 durable completions | 50,000/s | 739,000/s (2026-12-21) | met |
 | B-6 heartbeat | at most 20 ns, no allocation, no lock | measured in 0.3.0 | allocation not proven |
