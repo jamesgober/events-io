@@ -1,6 +1,6 @@
 # events-io 0.7.0 plan: optimisation and benchmarks
 
-A design note, **for review; nothing here is built yet.** Sources: `ROADMAP.md` v0.7.0; `PLAN.md` 5.2, 10.1, 10.2, 11; the 0.6.0 release notes (the release gate and the emit-loop placement finding); [`KAFKA-COMPARISON.md`](./KAFKA-COMPARISON.md). Decisions taken here go into `PLAN.md` section 18 as D-078 onward when the work that needs them lands. Departures from `PLAN.md` are marked **(changes the plan)**.
+A design note. **Approved on 2026-12-21**, with the decisions recorded in section 10; build in the order of section 7. Sources: `ROADMAP.md` v0.7.0; `PLAN.md` 5.2, 10.1, 10.2, 11; the 0.6.0 release notes (the release gate and the emit-loop placement finding); [`KAFKA-COMPARISON.md`](./KAFKA-COMPARISON.md). Decisions taken here go into `PLAN.md` section 18 as D-078 onward when the work that needs them lands. Departures from `PLAN.md` are marked **(changes the plan)**.
 
 ## 1. Where 0.6.0 stands against the targets
 
@@ -84,10 +84,18 @@ Each item starts with a profile (Windows: the `perf`-equivalent ETW sampling thr
 - **D-078** Apache Kafka joins the PLAN 10.2 alternatives, measured as `KAFKA-COMPARISON.md` sets out. Reason: the crate is to carry an event-distribution business, whose reference system is Kafka, not a job queue.
 - **D-079** The section 3 method is the standard for every performance claim, in release notes and in `docs/PERFORMANCE.md`.
 - **O-6 (open)** R2, the Linux machine: which machine, its CPU, memory, disk and kernel. 0.7.0's exit needs it.
-- **O-7 (open)** Whether events-io keeps a readable event log that a subscriber can read again from a point (Kafka's replay from an offset, `KAFKA-COMPARISON.md` W-5). A product decision, outside 0.7.0; until then the comparison reports replay as not supported.
+- **O-7 (decided, section 10)** events-io keeps a readable event log that a subscriber can read again from an offset (Kafka's replay, `KAFKA-COMPARISON.md` W-5), built in 0.8.0; its design note is written during 0.7.0.
 
 ## 9. Questions for review
 
-1. Is the order in section 4 right, multi-emitter first?
-2. Does Kafka get its own section in `docs/PERFORMANCE.md`, or one table with the others?
-3. R2: which machine?
+Answered in section 10.
+
+## 10. Approval (2026-12-21)
+
+1. D-078 (Kafka joins the alternatives) and D-079 (the section 3 method for every performance claim): accepted.
+2. Section 4's order, the multi-emitter path first: approved. Six times short at 8 emitters is the gap that matters most against Kafka.
+3. Kafka gets its own section in `docs/PERFORMANCE.md`, with the losses shown as plainly as the wins.
+4. O-7 decided: events-io keeps a readable event log that a subscriber can read again from an offset, built in 0.8.0. A short design note (retention, offsets per subscriber, compaction, how it sits beside the ledger) is written during 0.7.0 for review. Until it ships, the comparison reports replay as not supported.
+5. Every comparison table keeps its durability tier, so events-io (always flushed) is never shown against Kafka's default without saying so.
+6. JDK 21 for Kafka, once the downloads are approved.
+7. O-6 (R2) and the downloads in `KAFKA-COMPARISON.md` section 8 wait for my decision. Until then, section 7's steps 1 to 4 are built on R1 with nothing downloaded.

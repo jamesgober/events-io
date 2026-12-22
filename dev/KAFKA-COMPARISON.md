@@ -1,6 +1,6 @@
 # events-io against Apache Kafka: benchmark design
 
-A design for review. **Nothing has been downloaded or run.** It belongs to 0.7.0 ([`PLAN-0.7.md`](./PLAN-0.7.md), D-078), and its results go into `docs/PERFORMANCE.md` with the method, hardware, versions, configurations and raw numbers, including every case events-io loses.
+A design, **approved on 2026-12-21** ([`PLAN-0.7.md`](./PLAN-0.7.md) section 10). **Nothing has been downloaded or run;** the downloads in section 8 wait for approval. It belongs to 0.7.0 ([`PLAN-0.7.md`](./PLAN-0.7.md), D-078), and its results go into a section of their own in `docs/PERFORMANCE.md`, with the losses shown as plainly as the wins, and with the method, hardware, versions, configurations and raw numbers, including every case events-io loses.
 
 The aim is for events-io to beat Kafka on the jobs an event-distribution system runs on. This design says which jobs those are, how each is measured on both systems so neither is handicapped, and what we expect today.
 
@@ -40,7 +40,7 @@ Payloads of 100 bytes and 1 KiB in every workload; 16 KiB in W-1 and W-6. Keys f
 **W-5 Replay from an offset.** Write 10 million events, then one consumer group reads them all from offset 0; measure the read rate and the time to the first event.
 - events-io has no readable event log, so it cannot do this today. It is reported as not supported, not as a slow result.
 - The nearest it has (recovery replay, R-1; dead-letter replay) is not the same job and is not put in the table.
-- Whether events-io should keep a readable event log is a product decision. It is proposed as PLAN O-7, outside 0.7.0.
+- events-io will keep a readable event log that a subscriber can read again from an offset (PLAN-0.7 O-7, decided), built in 0.8.0. Until then this workload is reported as not supported.
 
 **W-6 End-to-end latency at fixed rates.** From the moment an event is scheduled to be produced to the moment a subscriber's handler starts, at 1,000, 10,000, 50,000, 100,000 and 250,000 events/s, and beyond until either system cannot keep up.
 - Open-loop: each send has a scheduled time, and its latency counts from that time, so a stall cannot hide (coordinated omission).
@@ -123,7 +123,7 @@ Expectations from what events-io measures now (0.6.0, Windows NVMe) and what Kaf
 | W-7b failover | unknown | Kafka elects a new leader in place; events-io's standby takes the directory lock and replays the fenced log. The takeover time has not been measured |
 | W-7c subscriber killed | close by construction | detection timeouts set equal; what remains is redistribution, which both do quickly |
 
-In short: today events-io should win on latency at moderate rates, on embedded use, on single-node durable latency and probably on single-node recovery. It should lose clearly on throughput with many producers, on fan-out and on replay. The first two are 0.7.0's tuning work; replay is a product decision.
+In short: today events-io should win on latency at moderate rates, on embedded use, on single-node durable latency and probably on single-node recovery. It should lose clearly on throughput with many producers, on fan-out and on replay. The first two are 0.7.0's tuning work; replay is the readable event log, built in 0.8.0.
 
 ## 7. What the result has to show
 
@@ -136,8 +136,7 @@ Nothing below has been downloaded. Sizes are from the mirrors' `Content-Length` 
 | Item | Version | File | Size | Why |
 |---|---|---|---|---|
 | Apache Kafka, binary (Scala 2.13) | 4.4.0, released 2026-10-06, the newest on downloads.apache.org | `kafka_2.13-4.4.0.tgz`, with its `.sha512` and `.asc` | 135,295,923 bytes (129 MiB) | the broker (KRaft, no ZooKeeper), and Kafka's own perf tools for the cross-check |
-| JDK for the broker (Kafka 4.x needs Java 17 or newer) | Eclipse Temurin 21.0.13 LTS, Linux x64 | `OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz` | 207,869,899 bytes (198 MiB) | runs Kafka; 21 is the LTS release Kafka is most tested on |
-| or, alternatively | Temurin 25.0.5 LTS, Linux x64 | `OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz` | 141,362,230 bytes (135 MiB) | newer LTS; only if Kafka 4.4 lists it as supported |
+| JDK for the broker (Kafka 4.x needs Java 17 or newer) | Eclipse Temurin 21.0.13 LTS, Linux x64 | `OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz` | 207,869,899 bytes (198 MiB) | runs Kafka; 21 is the LTS release most used with Kafka in production (chosen, PLAN-0.7 section 10) |
 | Kafka client for the load generator | `rdkafka` 0.40.0 with `rdkafka-sys` 4.11.1, which bundles librdkafka 2.16.0 and builds it from source | crates.io | `rdkafka-sys` is 5,364,213 bytes; `rdkafka`'s other dependencies are a few MB more from crates.io | the client the generator uses for Kafka |
 | Histograms | `hdrhistogram` (latest 7.x) | crates.io | under 1 MB | latency recording |
 | Rust in the Linux distro | 1.100.1, minimal profile | rustc, cargo, rust-std for `x86_64-unknown-linux-gnu` | 84,930,740 + 10,932,160 + 31,378,852 bytes (121 MiB) | builds events-io and the generator on Linux |

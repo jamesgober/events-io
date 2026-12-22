@@ -85,6 +85,7 @@ Exit: every target in PLAN 10.1 measured on R1 and R2; the comparison written up
 - [ ] `docs/PERFORMANCE.md`.
 - [ ] Apache Kafka in the comparison (PLAN-0.7 D-078), as [`KAFKA-COMPARISON.md`](./KAFKA-COMPARISON.md) designs it; nothing it needs is downloaded until approved.
 - [ ] The multi-emitter emit path: B-3 at 8 emitters is about 160,000 events/s against 1.03 million for one (PLAN-0.7 section 4).
+- [ ] The design note for the readable event log (0.8.0), for review.
 - [ ] Emit-loop placement: with every function aligned, 0.5.0's B-3 one-emitter rate rises 4 to 5% (to about 1.07 million events/s) and 0.6.0's does not (0.6.0 release notes). Find why (where `send` and `accept` land, hot and cold splitting) and whether a code change (cold paths, `#[inline]` choices, the local-or-connected check out of the loop body) gets the plain build there.
 
 ## v0.8.0 - Hardening (alpha)
@@ -94,6 +95,7 @@ Exit: no open finding.
 - [ ] 24 h soak with flat memory and threads.
 - [ ] Adversarial review; every finding fixed test-first.
 - [ ] `docs/PLATFORM-NOTES.md`.
+- [ ] A readable event log that a subscriber can read again from an offset (PLAN-0.7 O-7): retention, offsets per subscriber, compaction, beside the ledger. Design note written in 0.7.0.
 - [ ] The same-host link (net-io `local`) and TLS under the link (tls-net), moved from 0.6.0 (PLAN D-077). TLS is a compliance item: audits often require standard TLS whatever the link's own sealing.
 
 ## v0.9.0 - Beta
