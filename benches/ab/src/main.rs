@@ -21,10 +21,22 @@
 //! ```text
 //! ab report [--budget PCT] LOG...
 //! ab baseline --metric TEXT [--quiet VALUE] [--spread PCT] [--drift PCT] LOG...
+//! ab flush --metric TEXT [--ratio X] [--quiet US] LOG...
 //! ```
 //!
 //! `baseline` ends with a line `void: ` and the positions (from 1) of the
 //! void logs among those given.
+//!
+//! `flush` judges each run by a device flush it printed (the first metric
+//! whose name contains TEXT, such as B-8's `device flush p50`): a run whose
+//! flush is more than `--ratio` (1.5) times the reference ran on a slowed
+//! disk, and its round is void. The reference is `--quiet`, a quiet disk's
+//! flush in microseconds, or without it the median over every run of every
+//! log given, which a disk slowed for the whole job moves with it. It prints a
+//! line `slow: LOG ROUND` per void round, LOG the position among the logs
+//! given, and exits 3 if there is one. `ab.sh` runs such a round again and
+//! appends it to its log, where it replaces the first: a slow run is never
+//! averaged in.
 //!
 //! `report` exits 1 when `--budget` is given and some metric got worse by
 //! more than that. `baseline` takes the old build's median of the first
@@ -367,6 +379,50 @@ fn baselines(
         .collect())
 }
 
+/// A round with a run on a slowed disk: the log's position from 1, the
+/// round, and the run's flush.
+type Slow = (usize, u32, f64);
+
+/// The rounds with a run whose `metric` exceeds `ratio` times the median
+/// of that metric over every run, both builds, of every log; and the
+/// median.
+fn slow_flushes(
+    logs: &[Log],
+    metric: &str,
+    ratio: f64,
+    quiet: Option<f64>,
+) -> Result<(Vec<Slow>, f64), String> {
+    let mut names = Vec::new();
+    let mut all = Vec::new();
+    for (i, log) in logs.iter().enumerate() {
+        let name = log
+            .order
+            .iter()
+            .find(|n| n.contains(metric))
+            .ok_or_else(|| format!("log {}: no metric containing {metric:?}", i + 1))?;
+        for (old, new) in log.rounds.values() {
+            all.extend(old.get(name).map(|&(x, _)| x));
+            all.extend(new.get(name).map(|&(x, _)| x));
+        }
+        names.push(name.clone());
+    }
+    let middle = quiet.unwrap_or_else(|| median(&mut all));
+    let mut slow = Vec::new();
+    for (i, (log, name)) in logs.iter().zip(&names).enumerate() {
+        for (&round, (old, new)) in &log.rounds {
+            let worst = [old.get(name), new.get(name)]
+                .into_iter()
+                .flatten()
+                .map(|&(x, _)| x)
+                .fold(f64::NAN, f64::max);
+            if worst > ratio * middle {
+                slow.push((i + 1, round, worst));
+            }
+        }
+    }
+    Ok((slow, middle))
+}
+
 /// Splits `--flag value` options from the file arguments.
 fn options(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
     let mut opts = BTreeMap::new();
@@ -436,11 +492,34 @@ fn run(args: &[String]) -> Result<u8, String> {
             println!("void: {}", void.join(" "));
             Ok(if void.is_empty() { 0 } else { 3 })
         }
+        "flush" => {
+            let metric = opts.get("metric").ok_or("flush needs --metric")?;
+            let ratio = number(&opts, "ratio")?.unwrap_or(1.5);
+            let quiet = number(&opts, "quiet")?.map(|us| us * 1_000.0);
+            let (slow, middle) = slow_flushes(&logs, metric, ratio, quiet)?;
+            let from = if quiet.is_some() {
+                "quiet disk"
+            } else {
+                "median over every run"
+            };
+            println!("flush reference ({from}): {}", show(middle, Kind::Time));
+            for (log, round, v) in &slow {
+                println!(
+                    "{}: round {round}: flush {} is more than {ratio} times the reference; VOID",
+                    files[log - 1],
+                    show(*v, Kind::Time)
+                );
+            }
+            for (log, round, _) in &slow {
+                println!("slow: {log} {round}");
+            }
+            Ok(if slow.is_empty() { 0 } else { 3 })
+        }
         _ => Err(USAGE.into()),
     }
 }
 
-const USAGE: &str = "usage: ab report [--budget PCT] LOG... | ab baseline --metric TEXT [--quiet VALUE] [--spread PCT] [--drift PCT] LOG...";
+const USAGE: &str = "usage: ab report [--budget PCT] LOG... | ab baseline --metric TEXT [--quiet VALUE] [--spread PCT] [--drift PCT] LOG... | ab flush --metric TEXT [--ratio X] [--quiet US] LOG...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -577,6 +656,60 @@ B-4 run: emit 2µs/run
             );
         }
         parse_log(&t)
+    }
+
+    #[test]
+    fn test_a_run_on_a_slowed_disk_voids_its_round_and_its_rerun_replaces_it() {
+        let run = |side: &str, n: u32, rate: u32, flush: u32| {
+            format!(
+                "== {side} round {n}\nB-8 pipeline, durable: {rate} runs/s, device flush p50 {flush}µs, device flush p99 900µs\n"
+            )
+        };
+        let mut a = String::new();
+        for n in 1..=4 {
+            a += &run("old", n, 20_000, 330);
+            a += &run("new", n, 30_000, if n == 3 { 2_200 } else { 335 });
+        }
+        let b = run("old", 1, 20_000, 340) + &run("new", 1, 30_000, 320);
+        let logs = [parse_log(&a), parse_log(&b)];
+        let (slow, middle) = slow_flushes(&logs, "device flush p50", 1.5, None).unwrap_or_default();
+        assert!(close(middle, 332_500.0), "{middle}");
+        assert_eq!(slow.len(), 1, "{slow:?}");
+        assert_eq!((slow[0].0, slow[0].1), (1, 3));
+        // The round runs again and is appended: the rerun's figures stand,
+        // the slow run's are gone, and nothing is void any more.
+        a += "== rerun of round 3\n";
+        a += &run("old", 3, 20_000, 330);
+        a += &run("new", 3, 31_000, 333);
+        let logs = [parse_log(&a), parse_log(&b)];
+        let (slow, _) = slow_flushes(&logs, "device flush p50", 1.5, None).unwrap_or_default();
+        assert!(slow.is_empty(), "{slow:?}");
+        let rate = &compare(&logs)[0];
+        assert_eq!(rate.rounds, 5);
+        assert!(slow_flushes(&logs, "B-9", 1.5, None).is_err());
+    }
+
+    #[test]
+    fn test_a_disk_slowed_for_the_whole_job_voids_every_round_against_a_quiet_disk() {
+        let run = |side: &str, n: u32, flush: u32| {
+            format!(
+                "== {side} round {n}\nB-8 pipeline, durable: 6000 runs/s, device flush p50 {flush}µs\n"
+            )
+        };
+        let mut a = String::new();
+        for n in 1..=4 {
+            a += &run("old", n, 2_040);
+            a += &run("new", n, 2_060);
+        }
+        let logs = [parse_log(&a)];
+        // Against its own median every run looks normal.
+        let (slow, _) = slow_flushes(&logs, "device flush p50", 1.5, None).unwrap_or_default();
+        assert!(slow.is_empty(), "{slow:?}");
+        // Against a quiet disk's 330 us every round is void.
+        let (slow, reference) =
+            slow_flushes(&logs, "device flush p50", 1.5, Some(330_000.0)).unwrap_or_default();
+        assert!(close(reference, 330_000.0), "{reference}");
+        assert_eq!(slow.len(), 4, "{slow:?}");
     }
 
     #[test]

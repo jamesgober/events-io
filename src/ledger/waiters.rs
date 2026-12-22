@@ -122,20 +122,35 @@ fn unpark(fan: [Option<Thread>; WAKE_FAN]) {
     }
 }
 
-/// The durable mark and the threads parked until it passes their ticket.
-pub(crate) struct Waiters {
-    /// The highest ticket on stable storage. Only grows.
-    durable: AtomicU64,
-    /// The ledger failed or closed: nothing more becomes durable.
-    ended: AtomicBool,
-    /// Set while the committer waits, after a record, for the threads it
-    /// released to submit again (D-080), and cleared when it cuts.
+/// While the committer waits after a record for the threads it released
+/// (D-082), the waits that begin. On a cache line of its own, apart from
+/// the durable mark and the lists, so a count written by one die never
+/// takes the line every wait reads from the others. Boxed, so its alignment
+/// leaves the layout of `Waiters`, and of the ledger state around it, as it
+/// was before the count existed.
+#[repr(align(128))]
+struct Back {
+    /// Set while the committer waits, and cleared when it cuts.
     lingering: AtomicBool,
     /// While `lingering`, how many waits began for a ticket not yet
     /// durable: each is a thread that submitted and now needs the next
     /// record. Units alone cannot say this, as a worker's completion is a
     /// unit nobody waits on.
     returned: AtomicU64,
+}
+
+/// The durable mark and the threads parked until it passes their ticket.
+pub(crate) struct Waiters {
+    /// The highest ticket on stable storage. Only grows.
+    durable: AtomicU64,
+    /// The ledger failed or closed: nothing more becomes durable.
+    ended: AtomicBool,
+    /// Set once, by the first write long enough for the committer to wait
+    /// after it. Until then no wait looks at `back`: a memory ledger never
+    /// sets it, and its waits run as they did before the count existed.
+    counts: AtomicBool,
+    /// The count of threads coming back while the committer waits.
+    back: Box<Back>,
     /// Taken by `publish` and `end` after they move the marks, and by a
     /// waiter to check the marks before it parks, so a mark moved after
     /// that check finds the waiter listed.
@@ -152,8 +167,11 @@ impl Waiters {
         Self {
             durable: AtomicU64::new(0),
             ended: AtomicBool::new(false),
-            lingering: AtomicBool::new(false),
-            returned: AtomicU64::new(0),
+            counts: AtomicBool::new(false),
+            back: Box::new(Back {
+                lingering: AtomicBool::new(false),
+                returned: AtomicU64::new(0),
+            }),
             lists: Mutex::new(Lists::default()),
             #[cfg(all(test, events_io_loom))]
             stray_wakes: 0,
@@ -191,14 +209,8 @@ impl Waiters {
     /// Blocks until `ticket` is durable or the ledger ended. A ticket that
     /// became durable before the ledger ended is reported durable.
     pub(crate) fn wait(&self, ticket: u64) -> Woke {
-        if self.is_durable(ticket) {
-            return Woke::Durable;
-        }
-        // Counted only while the committer lingers, so no wait writes this
-        // line otherwise. Acquire pairs with `linger_begin`: a wait that
-        // sees the flag counts after its reset.
-        if self.lingering.load(Ordering::Acquire) {
-            self.returned.fetch_add(1, Ordering::Relaxed);
+        if self.counts.load(Ordering::Relaxed) {
+            self.count_back(ticket);
         }
         for round in 0..SPINS {
             if self.is_durable(ticket) {
@@ -268,22 +280,37 @@ impl Waiters {
     /// it to the hand-off list and unparks some of them, who unpark the
     /// rest. `took` is how long the record's write took (see
     /// [`WAKE_COST`]). Returns how many parked threads it released.
+    /// Counts a wait for a ticket not yet durable while the committer
+    /// lingers, so no wait writes `back` otherwise. Acquire pairs with
+    /// `linger_begin`: a wait that sees the flag counts after its reset.
+    /// Out of line: a memory ledger's waits never reach it.
+    #[cold]
+    #[inline(never)]
+    fn count_back(&self, ticket: u64) {
+        if !self.is_durable(ticket) && self.back.lingering.load(Ordering::Acquire) {
+            self.back.returned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Starts counting the waits that begin from now: called before the
     /// `publish` whose released threads the committer may wait for.
     pub(crate) fn linger_begin(&self) {
-        self.returned.store(0, Ordering::Relaxed);
-        self.lingering.store(true, Ordering::Release);
+        if !self.counts.load(Ordering::Relaxed) {
+            self.counts.store(true, Ordering::Relaxed);
+        }
+        self.back.returned.store(0, Ordering::Relaxed);
+        self.back.lingering.store(true, Ordering::Release);
     }
 
     /// How many waits for a ticket not yet durable began since
     /// `linger_begin`.
     pub(crate) fn returned(&self) -> u64 {
-        self.returned.load(Ordering::Relaxed)
+        self.back.returned.load(Ordering::Relaxed)
     }
 
     /// Stops counting.
     pub(crate) fn linger_end(&self) {
-        self.lingering.store(false, Ordering::Relaxed);
+        self.back.lingering.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn publish(&self, upto: u64, took: std::time::Duration) -> usize {
