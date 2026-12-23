@@ -19,6 +19,12 @@ use crate::id::{EventId, RunId};
 pub(crate) struct SharedMem {
     bytes: Arc<Mutex<Vec<u8>>>,
     fail_sync: Arc<AtomicBool>,
+    /// Fail every sync from this count of syncs on (0: never).
+    fail_from_sync: Arc<AtomicU64>,
+    /// Fail every head cut.
+    fail_cut: Arc<AtomicBool>,
+    /// Panic in every write, as a broken custom store might.
+    panic_write: Arc<AtomicBool>,
     syncs: Arc<AtomicU64>,
     /// Microseconds each sync takes, standing in for a device flush.
     sync_us: Arc<AtomicU64>,
@@ -34,6 +40,10 @@ impl SharedMem {
 
 impl WalStore for SharedMem {
     fn write_at(&self, offset: u64, data: &[u8]) -> wal_db::Result<()> {
+        assert!(
+            !self.panic_write.load(Ordering::Relaxed),
+            "injected panic in a write"
+        );
         let mut b = self.bytes();
         let start = offset as usize;
         let end = start + data.len();
@@ -63,7 +73,10 @@ impl WalStore for SharedMem {
         if us > 0 {
             std::thread::sleep(std::time::Duration::from_micros(us));
         }
-        if self.fail_sync.load(Ordering::Relaxed) {
+        let from = self.fail_from_sync.load(Ordering::Relaxed);
+        if self.fail_sync.load(Ordering::Relaxed)
+            || (from > 0 && self.syncs.load(Ordering::Relaxed) >= from)
+        {
             return Err(wal_db::WalError::from(std::io::Error::other(
                 "injected sync failure",
             )));
@@ -73,6 +86,15 @@ impl WalStore for SharedMem {
 
     fn len(&self) -> wal_db::Result<u64> {
         Ok(self.bytes().len() as u64)
+    }
+
+    fn truncate_before(&self, _offset: u64) -> wal_db::Result<u64> {
+        if self.fail_cut.load(Ordering::Relaxed) {
+            return Err(wal_db::WalError::from(std::io::Error::other(
+                "injected head cut failure",
+            )));
+        }
+        Ok(0)
     }
 }
 
@@ -760,5 +782,115 @@ fn test_ledger_dir_many_committers_each_entry_once_in_their_order() -> Result<()
         next[t] += 1;
     }
     assert_eq!(next, [25; 8]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_unit_synced_before_a_failed_head_cut_is_durable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A unit written and synced in the same pass as a head cut that then
+    // fails is on disk. Its waiter is told so before the ledger ends, so a
+    // retry does not write it twice.
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    store.fail_cut.store(true, Ordering::Relaxed);
+    let hold = ledger.hold();
+    let armed = hold.armed(hold::Point::BeforeWrite);
+    let (first, cut, second) = std::thread::scope(|s| {
+        let first = s.spawn(|| ledger.commit(&[run_started(1)]));
+        hold.wait_held();
+        // While the committer holds the first unit: the second unit, then
+        // the head cut, both for its next pass.
+        let ticket = ledger.submit(&[run_started(2)]);
+        // At 0, so wal-db hands the cut to the store, which fails it.
+        let cut = s.spawn(|| ledger.run_command(Command::Truncate { at: 0 }));
+        while ledger.shared.lock().command.is_none() {
+            std::thread::yield_now();
+        }
+        drop(armed);
+        let second = ticket.and_then(|t| ledger.wait(t));
+        (first.join(), cut.join(), second)
+    });
+    assert!(matches!(first, Ok(Ok(()))));
+    assert!(matches!(cut, Ok(Err(LedgerError::Failed))), "{cut:?}");
+    assert!(
+        second.is_ok(),
+        "a synced unit was reported {second:?} when the head cut after it failed"
+    );
+    assert!(ledger.failure().is_some_and(|c| c.contains("head cut")));
+    // And it is there when the store is opened again.
+    drop(ledger);
+    store.fail_cut.store(false, Ordering::Relaxed);
+    let (_l, _, log) = open_mem(&store)?;
+    assert_eq!(runs(&log), vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_records_synced_before_a_later_record_fails_are_durable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A batch too large for one record is written as several, each synced
+    // before the next. When a later one fails, the units of the earlier ones
+    // are on disk and their waiters are told so; the rest fail.
+    let store = SharedMem::default();
+    let mut unit = vec![codec::FORMAT];
+    let _ = codec::encode(&run_started(2), &mut unit, codec::Sealing::Off);
+    // Room for one unit in a record, not two.
+    let cfg = LedgerConfig {
+        max_record: unit.len() * 3 / 2,
+        ..LedgerConfig::default()
+    };
+    // The ledger takes at least 64 bytes a record.
+    assert!(2 * unit.len() - 1 > cfg.max_record.max(64));
+    let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+    let hold = ledger.hold();
+    let armed = hold.armed(hold::Point::BeforeWrite);
+    let (first, second, third) = std::thread::scope(|s| {
+        let first = s.spawn(|| ledger.commit(&[run_started(1)]));
+        hold.wait_held();
+        let second = ledger.submit(&[run_started(2)]);
+        let third = ledger.submit(&[run_started(3)]);
+        // The first unit's sync, then the second's; the third's fails.
+        store
+            .fail_from_sync
+            .store(store.syncs.load(Ordering::Relaxed) + 3, Ordering::Relaxed);
+        drop(armed);
+        (
+            first.join(),
+            second.and_then(|t| ledger.wait(t)),
+            third.and_then(|t| ledger.wait(t)),
+        )
+    });
+    assert!(matches!(first, Ok(Ok(()))));
+    assert!(
+        second.is_ok(),
+        "a unit in a synced record was reported {second:?} when a later record failed"
+    );
+    assert!(third.is_err(), "the unit whose record failed: {third:?}");
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_committer_that_panics_fails_its_waiters() -> Result<(), Box<dyn std::error::Error>>
+{
+    // A store that panics on the committer's thread used to leave every
+    // waiter blocked for good. The ledger now ends as it unwinds.
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    ledger.commit(&[run_started(1)])?;
+    store.panic_write.store(true, Ordering::Relaxed);
+    // Detached, so a waiter left blocked fails the test instead of hanging it.
+    let ledger: &'static Ledger = Box::leak(Box::new(ledger));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(ledger.commit(&[run_started(2)]));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30));
+    assert!(
+        matches!(got, Ok(Err(LedgerError::Failed))),
+        "a waiter after the committer panicked: {got:?}"
+    );
+    assert!(ledger.failure().is_some_and(|c| c.contains("panicked")));
+    assert!(ledger.submit(&[run_started(3)]).is_err());
     Ok(())
 }

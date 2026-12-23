@@ -16,7 +16,10 @@
 - An emit whose event was already durable could return `LedgerError::Failed` or `Closed` when the ledger ended in the same moment, so a caller that retried without a dedupe key stored the event twice. A wait now reads the durable mark again after it sees the end. The loom model of a park that returns early no longer yields, which had hidden this, and a new model and a real-thread test cover it. 0.6.0 does not have this.
 - An emit from a thread-local's destructor, as a per-thread buffer sends what it held when its thread ends, no longer aborts the process. The ledger encoded into a thread-local buffer that is already gone at that point; such an emit now uses a buffer of its own. 0.6.0 does not have this.
 - After a long write the committer waits for the threads it released to emit again, and that wait now ends within 1 ms however long the write took; after a disk stall of seconds it could hold ready events back for an eighth as long again. It times the write alone, without a head cut or owner check after it.
-- One application thread emitting to a matched pipeline on a durable engine no longer makes the committer wait after its records. The engine's acknowledger was counted among the threads a record released, so a lone emitter was two.
+- One application thread emitting to a matched pipeline on a durable engine no longer makes the committer wait after its records. The engine's acknowledger was counted among the threads a record released, so a lone emitter was two. The follow-ups a step sends and the runs a cron pipeline starts are not counted either: the acknowledger and the timer thread send them, not a caller.
+
+- An event already synced to disk is no longer reported `LedgerError::Failed` when the ledger fails right after it in the same pass: a snapshot or head cut written after the batch, or a later record of a batch too large for one. Its emitter is told it is durable before the ledger ends, so a retry does not write it twice. In standby mode only once the directory is confirmed still the engine's. 0.6.0 and earlier have this.
+- A custom `ledger_store` that panics on the ledger's thread no longer leaves every emit waiting for good: the ledger fails as the thread unwinds, and a standby engine runs its failure hook as for any other failure.
 
 ## [0.6.0] - 2026-12-21
 

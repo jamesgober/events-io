@@ -1089,7 +1089,62 @@ fn publish_and_linger(shared: &Shared, upto: u64, took: Duration) -> Option<Ling
     linger
 }
 
+/// The ledger is about to fail, after `synced` of the cut's `units` units
+/// reached stable storage: a later record of the cut, or the command after
+/// it, failed. Those units are on disk, so their waiters are told so before
+/// the ledger ends, and a retry does not write them twice. A cut's units are
+/// numbered consecutively up to `upto`, so the first `synced` end at `upto`
+/// less the rest. In standby mode only once the directory is still this
+/// engine's. Out of line: it runs once, as the ledger fails.
+#[cold]
+#[inline(never)]
+fn publish_synced<M: Mode>(
+    shared: &Shared,
+    mode: &mut M,
+    upto: u64,
+    units: usize,
+    synced: usize,
+    took: Duration,
+) {
+    if M::CHECKS && mode.after_durable(false, shared).is_err() {
+        return;
+    }
+    let unsynced = u64::try_from(units.saturating_sub(synced)).unwrap_or(u64::MAX);
+    shared.durable.publish(upto.saturating_sub(unsynced), took);
+}
+
+/// Ends the ledger when the committer's thread unwinds, as a custom store
+/// that panics makes it: every waiter is then told the ledger failed,
+/// instead of waiting for good on a committer that is gone.
+/// A standby ledger's failure hook runs then too, as in [`failed`].
+struct EndOnUnwind<'a>(&'a Shared, Option<FailureHook>);
+
+impl Drop for EndOnUnwind<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut st = self.0.lock();
+        st.failed = true;
+        st.cause = Some("the ledger thread panicked".to_owned());
+        st.closed = true;
+        let hook = self.1.as_ref().and_then(|h| {
+            h.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
+        if let Some(f) = hook {
+            f();
+        }
+        drop(st);
+        self.0.stripes.fail();
+        self.0.durable.end();
+        self.0.done.notify_all();
+    }
+}
+
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
+    let _end = EndOnUnwind(shared, mode.failure_hook());
     shared.stripes.register_committer();
     let mut cut = stripes::Cut::default();
     let mut record: Vec<u8> = Vec::new();
@@ -1165,6 +1220,8 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             shared.hold.at(hold::Point::BeforeWrite);
         }
         let mut written = (0u64, 0u64);
+        // Units of this cut on stable storage, from its first.
+        let mut synced = 0usize;
         let write_start = Instant::now();
         let mut result = write_batch(
             &wal,
@@ -1173,6 +1230,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             shared.max_record,
             &mut record,
             &mut written,
+            &mut synced,
         );
         // The write alone: a head cut or an owner check after it says
         // nothing about how long the next flush will take.
@@ -1191,8 +1249,13 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 Err(e) => result = Err(e),
             }
         }
+        let mut owner_refused = false;
         if M::CHECKS && result.is_ok() {
             result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
+            owner_refused = result.is_err();
+        }
+        if result.is_err() && !owner_refused && synced > 0 {
+            publish_synced(shared, &mut mode, upto, bounds.len(), synced, took);
         }
 
         let mut st = shared.lock();
@@ -1238,6 +1301,10 @@ trait Mode: Send + 'static {
     fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError>;
     /// The ledger failed; its state is locked.
     fn on_failed(&mut self) {}
+    /// What runs if the committer's thread unwinds (see [`EndOnUnwind`]).
+    fn failure_hook(&self) -> Option<FailureHook> {
+        None
+    }
 }
 
 /// An engine that owns its directory alone.
@@ -1256,6 +1323,10 @@ impl Mode for Standby {
     #[inline(always)]
     fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError> {
         fenced(self, truncated, shared)
+    }
+
+    fn failure_hook(&self) -> Option<FailureHook> {
+        Some(Arc::clone(&self.hook))
     }
 
     fn on_failed(&mut self) {
@@ -1331,6 +1402,7 @@ fn write_batch<S: WalStore>(
     max_record: usize,
     record: &mut Vec<u8>,
     written: &mut (u64, u64),
+    synced: &mut usize,
 ) -> Result<(), WalError> {
     if buf.is_empty() {
         return Ok(());
@@ -1344,6 +1416,7 @@ fn write_batch<S: WalStore>(
             let _lsn = wal.append_and_sync(record)?;
             written.0 += 1;
             written.1 += 1;
+            *synced = i;
             record.clear();
             record.push(codec::FORMAT);
         }
@@ -1352,6 +1425,7 @@ fn write_batch<S: WalStore>(
     let _lsn = wal.append_and_sync(record)?;
     written.0 += 1;
     written.1 += 1;
+    *synced = bounds.len();
     Ok(())
 }
 

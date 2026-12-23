@@ -159,6 +159,11 @@ pub(crate) struct Stripes {
     closing: AtomicBool,
     failed: AtomicBool,
     committer: Committer,
+    /// The last cut's mark, to check in debug builds that every cut holds
+    /// the units numbered since it, no more and no fewer. Not a loom
+    /// atomic: only the committer touches it.
+    #[cfg(debug_assertions)]
+    last_cut: std::sync::atomic::AtomicU64,
 }
 
 /// Which stripe a thread appends to: handed out in turn as threads first
@@ -193,7 +198,22 @@ impl Stripes {
             closing: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             committer: Committer::default(),
+            #[cfg(debug_assertions)]
+            last_cut: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Debug builds: `cut` holds exactly the units numbered after the last
+    /// cut's mark, up to its own.
+    #[cfg(debug_assertions)]
+    fn check_numbered(&self, cut: &Cut) {
+        let last = self.last_cut.swap(cut.upto, Ordering::Relaxed);
+        debug_assert_eq!(
+            cut.bounds.len() as u64,
+            cut.upto - last,
+            "a cut to {} after one to {last} must hold every unit numbered between",
+            cut.upto
+        );
     }
 
     fn lock(&self, i: usize) -> MutexGuard<'_, Buffer> {
@@ -278,6 +298,13 @@ impl Stripes {
         }
         // The bit first, then the number: a cut that reads the counter at or
         // past this number then finds the bit (see the module notes).
+        //
+        // A number, once taken, is always pushed: no return between the two
+        // lines below and the push. A cut's units are then numbered without
+        // gaps, from the last cut's mark to its own, and the committer relies
+        // on that when a later record fails: the units it synced end at the
+        // mark less the rest (`publish_synced`). The cut checks it in debug
+        // builds.
         let before = self.counters.mask.fetch_or(1 << i, Ordering::AcqRel);
         let n = self.counters.next.fetch_add(1, Ordering::AcqRel) + 1;
         let start = b.bytes.len();
@@ -309,9 +336,13 @@ impl Stripes {
         let mask = self.counters.mask.swap(0, Ordering::AcqRel) & !ASLEEP;
         cut.upto = upto;
         if mask == 0 {
+            #[cfg(debug_assertions)]
+            self.check_numbered(cut);
             return;
         }
         if mask.is_power_of_two() && self.cut_whole(mask.trailing_zeros() as usize, cut) {
+            #[cfg(debug_assertions)]
+            self.check_numbered(cut);
             return;
         }
         let mut left = 0u64;
@@ -348,6 +379,8 @@ impl Stripes {
             self.counters.mask.fetch_or(left, Ordering::AcqRel);
         }
         merge(cut);
+        #[cfg(debug_assertions)]
+        self.check_numbered(cut);
     }
 
     /// The cut when one stripe holds units and every one of them is numbered

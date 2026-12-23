@@ -3686,20 +3686,25 @@ fn test_a_lone_emitter_causes_no_wait_after_its_records_when_a_pipeline_matches(
     // to come back (D-082). One application thread emitting alone should
     // cost no such wait. The engine's acknowledger waits on every run's
     // records too, and while it was counted one emitter was two threads:
-    // 497 waits in 504 records once a pipeline matched.
-    for matched in [false, true] {
+    // 497 waits in 504 records once a pipeline matched. A step's follow-ups
+    // are sent by the acknowledger as well, and are not counted either.
+    for topic in ["lone.no", "lone.yes", "lone.follow"] {
         let dir = TempDir::new("lone-linger");
         let engine = Engine::builder().workers(4).dir(dir.path()).build()?;
         engine.on("lone.yes", |_ctx| Ok(()))?;
+        engine.on("lone.follow", |ctx| {
+            ctx.emit("lone.followed", b"x")?;
+            Ok(())
+        })?;
+        engine.on("lone.followed", |_ctx| Ok(()))?;
         let lingers = engine.inner().ledger.lingers();
         let records = engine.inner().ledger.stats().records;
         for i in 0..500u32 {
-            let topic = if matched { "lone.yes" } else { "lone.no" };
             engine.emit(topic, &i.to_le_bytes())?;
         }
         let n = engine.inner().ledger.lingers() - lingers;
         let r = engine.inner().ledger.stats().records - records;
-        assert_eq!(n, 0, "matched {matched}: {n} waits after {r} records");
+        assert_eq!(n, 0, "{topic}: {n} waits after {r} records");
     }
     Ok(())
 }
