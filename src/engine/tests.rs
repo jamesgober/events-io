@@ -2300,7 +2300,7 @@ mod http {
     use std::{
         collections::VecDeque,
         io::{Read, Write},
-        net::{IpAddr, Ipv4Addr, TcpListener},
+        net::{IpAddr, Ipv4Addr},
         sync::mpsc,
         time::Instant,
     };
@@ -2373,7 +2373,7 @@ mod http {
 
     impl Server {
         fn start(tls: bool, script: Vec<Act>) -> Result<Self, Box<dyn std::error::Error>> {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let listener = crate::test_net::bind_loopback()?;
             let port = listener.local_addr()?.port();
             let shared = Arc::new(Shared {
                 script: Mutex::new(script.into()),
