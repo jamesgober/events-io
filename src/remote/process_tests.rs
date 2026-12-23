@@ -253,18 +253,20 @@ fn until(secs: u64, what: &str, mut f: impl FnMut() -> Res<bool>) -> R {
 
 /// An engine listening on the loopback for worker processes.
 fn owner(dir: Option<&Path>) -> Res<Engine> {
-    let b = Engine::builder();
-    let b = match dir {
-        Some(d) => b.dir(d),
-        None => b.memory(),
-    };
-    Ok(b.workers(1)
-        .health_every(Duration::from_millis(20))
-        .probe_timeout(Duration::from_millis(300))
-        .listen("127.0.0.1:0")
-        .peer_key(key())
-        .security_sink(Arc::new(SecurityLog::new()))
-        .build()?)
+    Ok(crate::test_net::listening(|| {
+        let b = Engine::builder();
+        let b = match dir {
+            Some(d) => b.dir(d),
+            None => b.memory(),
+        };
+        b.workers(1)
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_millis(300))
+            .listen("127.0.0.1:0")
+            .peer_key(key())
+            .security_sink(Arc::new(SecurityLog::new()))
+            .build()
+    })?)
 }
 
 fn ended(engine: &Engine, run: RunId, secs: u64) -> Res<RunStatus> {

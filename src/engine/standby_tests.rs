@@ -121,14 +121,16 @@ fn test_a_standby_engine_waits_for_the_owner_then_takes_over() -> R {
 fn test_a_fenced_listening_engine_stops_listening_so_links_fail_over() -> R {
     use crate::{PeerKey, Rights, SecurityLog};
     let dir = TempDir::new("eng-fenced-listen");
-    let engine = Engine::builder()
-        .inline()
-        .dir(dir.path())
-        .standby(true)
-        .listen("127.0.0.1:0")
-        .peer_key(PeerKey::new("app", 1, &[7u8; 32]).rights(Rights::ALL))
-        .security_sink(Arc::new(SecurityLog::new()))
-        .build()?;
+    let engine = crate::test_net::listening(|| {
+        Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .standby(true)
+            .listen("127.0.0.1:0")
+            .peer_key(PeerKey::new("app", 1, &[7u8; 32]).rights(Rights::ALL))
+            .security_sink(Arc::new(SecurityLog::new()))
+            .build()
+    })?;
     engine.on("ok", |_ctx| Ok(()))?;
     assert_eq!(engine.listening().len(), 1);
     fence(&dir)?;

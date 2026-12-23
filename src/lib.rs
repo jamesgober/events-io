@@ -206,6 +206,27 @@ pub(crate) mod test_net {
             }
         }
     }
+
+    /// An engine from `build`, built again while its listen fails, for up
+    /// to 2 s, for the reason `bind_loopback` gives: a test's engine that
+    /// listens on a free loopback port. A build whose listen failed has
+    /// closed what it opened, its directory included, so the next try can
+    /// open the same one.
+    #[cfg(feature = "remote")]
+    pub(crate) fn listening(
+        build: impl Fn() -> Result<crate::Engine, crate::OpenError>,
+    ) -> Result<crate::Engine, crate::OpenError> {
+        let mut tries = 0;
+        loop {
+            match build() {
+                Err(crate::OpenError::InvalidConfig { what: "listen", .. }) if tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                built => return built,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2321,19 +2321,22 @@ mod remote_workers {
     /// handlers) and defines the pipelines. The check opens it without:
     /// recovery restores the pipelines, and their steps wait.
     fn open(dir: &Path, serving: bool) -> Result<Engine, String> {
-        let mut b = Engine::builder()
-            .dir(dir)
-            .segment_size(SEGMENT)
-            .workers(1)
-            .health_every(Duration::from_millis(20))
-            .probe_timeout(Duration::from_millis(100));
-        if serving {
-            b = b
-                .listen("127.0.0.1:0")
-                .peer_key(key())
-                .security_sink(Arc::new(SecurityLog::new()));
-        }
-        let engine = b.build().map_err(|e| format!("open: {e}"))?;
+        let engine = crate::test_net::listening(|| {
+            let mut b = Engine::builder()
+                .dir(dir)
+                .segment_size(SEGMENT)
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .probe_timeout(Duration::from_millis(100));
+            if serving {
+                b = b
+                    .listen("127.0.0.1:0")
+                    .peer_key(key())
+                    .security_sink(Arc::new(SecurityLog::new()));
+            }
+            b.build()
+        })
+        .map_err(|e| format!("open: {e}"))?;
         if serving {
             let watch = |s: Step| s.heartbeat_timeout(Duration::from_millis(150));
             engine

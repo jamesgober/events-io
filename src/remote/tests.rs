@@ -118,12 +118,14 @@ fn emitted(
 #[test]
 fn test_remote_emit_over_tcp_records_once_and_a_resend_is_a_duplicate() -> R {
     let log = Arc::new(SecurityLog::new());
-    let engine = Engine::builder()
-        .inline()
-        .listen("127.0.0.1:0")
-        .peer_key(web(Rights::EMIT))
-        .security_sink(log.clone())
-        .build()?;
+    let engine = crate::test_net::listening(|| {
+        Engine::builder()
+            .inline()
+            .listen("127.0.0.1:0")
+            .peer_key(web(Rights::EMIT))
+            .security_sink(log.clone())
+            .build()
+    })?;
     engine.handler("pack", |_| Ok(()))?;
     engine.pipeline(
         Pipeline::new("orders")
@@ -165,13 +167,15 @@ fn test_remote_define_is_recorded_with_its_key_reported_and_replayed() -> R {
     let dir = TempDir::new("remote-define");
     let log = Arc::new(SecurityLog::new());
     let open = |log: &Arc<SecurityLog>| {
-        Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .listen("127.0.0.1:0")
-            .peer_key(web(Rights::EMIT | Rights::DEFINE))
-            .security_sink(log.clone())
-            .build()
+        crate::test_net::listening(|| {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .listen("127.0.0.1:0")
+                .peer_key(web(Rights::EMIT | Rights::DEFINE))
+                .security_sink(log.clone())
+                .build()
+        })
     };
     let engine = open(&log)?;
     let (tx, rx) = mpsc::channel();
@@ -365,12 +369,14 @@ fn test_an_unknown_key_id_is_reported() -> R {
 /// An inline engine listening on TCP with `orders` and a `jobs` pipeline
 /// whose step fails for good.
 fn operated(log: &Arc<SecurityLog>, rights: Rights) -> Result<Engine, Box<dyn std::error::Error>> {
-    let engine = Engine::builder()
-        .inline()
-        .listen("127.0.0.1:0")
-        .peer_key(web(rights))
-        .security_sink(log.clone())
-        .build()?;
+    let engine = crate::test_net::listening(|| {
+        Engine::builder()
+            .inline()
+            .listen("127.0.0.1:0")
+            .peer_key(web(rights))
+            .security_sink(log.clone())
+            .build()
+    })?;
     failing(&engine)?;
     Ok(engine)
 }
@@ -1448,13 +1454,15 @@ fn test_a_check_needs_the_define_right_and_the_hosts_switch() -> R {
 
     // A key with every right, on an engine that takes no definitions.
     let log = Arc::new(SecurityLog::new());
-    let closed = Engine::builder()
-        .inline()
-        .listen("127.0.0.1:0")
-        .peer_key(web(Rights::ALL))
-        .security_sink(log.clone())
-        .remote_define(false)
-        .build()?;
+    let closed = crate::test_net::listening(|| {
+        Engine::builder()
+            .inline()
+            .listen("127.0.0.1:0")
+            .peer_key(web(Rights::ALL))
+            .security_sink(log.clone())
+            .remote_define(false)
+            .build()
+    })?;
     failing(&closed)?;
     let engine = connected(&closed.listening()[0].to_string())?;
     assert!(matches!(
