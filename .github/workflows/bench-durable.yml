@@ -24,6 +24,7 @@ name: Durable A/B, 0.7.0
 on:
   push:
     branches: [bench/0.7.0-durable-linux]
+    paths: [.github/workflows/bench-durable.yml]
   workflow_dispatch:
 
 env:
