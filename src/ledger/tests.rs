@@ -804,6 +804,24 @@ fn test_linger_ends_by_the_cap_however_the_threads_come_back() {
 }
 
 #[test]
+fn test_linger_never_waits_past_its_ceiling_after_a_stall() {
+    use std::time::{Duration, Instant};
+    // After an 8-second stall an eighth of the write was a second more of
+    // holding ready events back. The wait now ends by a fixed ceiling,
+    // however long the write took.
+    for took in [Duration::from_millis(9), Duration::from_secs(8)] {
+        let begun = Instant::now();
+        let l = Linger::after(2, took).unwrap();
+        assert!(l.until <= Instant::now() + Linger::MAX, "{took:?}");
+        assert!(l.quiet <= Linger::MAX, "{took:?}");
+        assert!(l.over(1, begun, begun + Linger::MAX + Duration::from_micros(50)));
+    }
+    // Below the ceiling it is still a share of the write.
+    let l = Linger::after(2, Duration::from_micros(800)).unwrap();
+    assert_eq!(l.quiet, Duration::from_micros(25));
+}
+
+#[test]
 fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenError> {
     // Each sync takes a millisecond, long enough for a wait after it. One
     // thread committing alone is released alone, so the committer never

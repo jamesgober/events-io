@@ -168,7 +168,9 @@ fn stripe_of_thread(n: usize) -> usize {
     std::thread_local! {
         static MINE: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    MINE.with(|m| *m % n)
+    // Read during this thread's teardown too (an emit from a thread-local
+    // destructor), where any stripe will do.
+    MINE.try_with(|m| *m % n).unwrap_or(0)
 }
 
 impl Stripes {
