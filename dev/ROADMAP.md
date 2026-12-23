@@ -84,7 +84,7 @@ Exit: every target in PLAN 10.1 measured on R1 and R2; the comparison written up
 - [ ] Profiling and tuning; counting-allocator proofs.
 - [ ] `docs/PERFORMANCE.md`.
 - [ ] Apache Kafka in the comparison (PLAN-0.7 D-078), as [`KAFKA-COMPARISON.md`](./KAFKA-COMPARISON.md) designs it; nothing it needs is downloaded until approved.
-- [ ] The multi-emitter emit path: B-3 at 8 emitters is about 160,000 events/s against 1.03 million for one (PLAN-0.7 section 4).
+- [x] The multi-emitter emit path: submitted entries go to stripes (D-081), so eight emitters no longer run slower than one, and 64 durable emitters reach 107,000 events/s on the whole machine (PLAN-0.7 section 4 item 1).
 - [ ] The design note for the readable event log (0.8.0), for review.
 - [ ] Emit-loop placement: with every function aligned, 0.5.0's B-3 one-emitter rate rises 4 to 5% (to about 1.07 million events/s) and 0.6.0's does not (0.6.0 release notes). Find why (where `send` and `accept` land, hot and cold splitting) and whether a code change (cold paths, `#[inline]` choices, the local-or-connected check out of the loop body) gets the plain build there.
 
