@@ -386,6 +386,11 @@ fn test_crash_ledger_many_writers_with_a_failed_write_or_sync_keep_every_ack() {
 /// number on the lower stripe. Each waits for its own run, and the one that
 /// went second leads the next round, so every submit follows the one before
 /// it. The log must hold the runs in that order.
+///
+/// Both runs of a round must be in one cut, or a merge in stripe order
+/// would pass: the thread that goes first stops the committer on a unit of
+/// its own (a cron tick, which the check ignores) before it submits, and
+/// lets it go only once the other has submitted.
 const ROUNDS: u8 = 8;
 
 fn handed_over(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
@@ -403,14 +408,31 @@ fn handed_over(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
                 for k in 0..ROUNDS {
                     let first = k % 2;
                     let run = 2 * k + u8::from(me != first);
-                    if me != first {
+                    let mut held = None;
+                    if me == first {
+                        // The committer, stopped on a unit before this
+                        // round's two, takes both in its next cut.
+                        let hold = ledger.hold();
+                        let armed = hold.armed(super::hold::Point::BeforeWrite);
+                        ledger
+                            .submit(&[Entry::CronTick {
+                                pipeline: "hold",
+                                tick_ms: u64::from(k),
+                            }])
+                            .map_err(|e| e.to_string())?;
+                        hold.wait_held();
+                        held = Some(armed);
+                    } else {
                         hear.recv().map_err(|e| e.to_string())?;
                     }
                     let ticket = ledger
                         .submit(&[run_started(run)])
                         .map_err(|e| e.to_string())?;
-                    if me == first {
-                        tell.send(()).map_err(|e| e.to_string())?;
+                    tell.send(()).map_err(|e| e.to_string())?;
+                    if let Some(armed) = held {
+                        // The other has submitted: let the committer go.
+                        hear.recv().map_err(|e| e.to_string())?;
+                        drop(armed);
                     }
                     ledger.wait(ticket).map_err(|e| e.to_string())?;
                     acks.lock()

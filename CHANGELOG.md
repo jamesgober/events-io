@@ -21,6 +21,10 @@
 - After a long write the committer waits for the threads it released to emit again, and that wait now ends within 1 ms however long the write took; after a disk stall of seconds it could hold ready events back for an eighth as long again. It times the write alone, without a head cut or owner check after it.
 - One application thread emitting to a matched pipeline on a durable engine no longer makes the committer wait after its records. The engine's acknowledger was counted among the threads a record released, so a lone emitter was two.
 - A reopened directory compacts from what its log holds. The ledger opened with its head at 0, while its end counts every byte ever written, so after a restart the log's size read as its whole lifetime and had to double before the next compaction. An engine restarted more often than that never compacted again, and its disk use and replay time grew with every event. The monitor's ledger size read the same way until the first cut. The head is now the position of the first record the log holds. 0.6.0 and earlier have this.
+- One application thread emitting to a matched pipeline on a durable engine no longer makes the committer wait after its records. The engine's acknowledger was counted among the threads a record released, so a lone emitter was two. The follow-ups a step sends and the runs a cron pipeline starts are not counted either: the acknowledger and the timer thread send them, not a caller.
+
+- An event already synced to disk is no longer reported `LedgerError::Failed` when the ledger fails right after it in the same pass: a snapshot or head cut written after the batch, or a later record of a batch too large for one. Its emitter is told it is durable before the ledger ends, so a retry does not write it twice. In standby mode only once the directory is confirmed still the engine's. 0.6.0 and earlier have this.
+- A custom `ledger_store` that panics on the ledger's thread no longer leaves every emit waiting for good: the ledger fails as the thread unwinds, and a standby engine runs its failure hook as for any other failure.
 
 ## [0.6.0] - 2026-12-21
 

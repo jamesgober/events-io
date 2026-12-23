@@ -3314,7 +3314,16 @@ impl Inner {
         drop(dd);
         drop(crons);
         drop(reg);
-        self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
+        // Counted among the threads a record released only when a caller
+        // emitted: a follow-up is sent by the acknowledger and a cron start
+        // by the timer thread, and the committer waits after a record for
+        // emitters coming back, not for these.
+        if source.is_none() && a.cron.is_none() {
+            self.ledger.wait(ticket)
+        } else {
+            self.ledger.wait_uncounted(ticket)
+        }
+        .map_err(EmitError::Ledger)?;
         if let Some(key) = a.key {
             lock(&self.dedupe).settle(key, event_id);
         }
@@ -3379,7 +3388,10 @@ impl Inner {
             self.count(d);
         }
         drop(sh);
-        self.ledger.wait(ticket).map_err(EmitError::Ledger)?;
+        // A follow-up's: not counted (see `accept`).
+        self.ledger
+            .wait_uncounted(ticket)
+            .map_err(EmitError::Ledger)?;
         if let Some((end, _)) = finished {
             self.publish_finished(src.run, RunStatus::of(end));
         }
