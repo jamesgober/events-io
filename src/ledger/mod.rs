@@ -832,6 +832,12 @@ impl Ledger {
         self.shared.lock().cause.clone()
     }
 
+    /// Whether the ledger failed, without its lock: for a check made after
+    /// every finished run. It turns true just after `failure` has a cause.
+    pub(crate) fn failed(&self) -> bool {
+        self.shared.stripes.failed()
+    }
+
     /// Where the freeze tests stop this ledger's committer.
     #[cfg(test)]
     pub(crate) fn hold(&self) -> &hold::Hold {

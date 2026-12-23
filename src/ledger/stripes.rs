@@ -412,6 +412,11 @@ impl Stripes {
         self.wake_all();
     }
 
+    /// Whether the ledger failed: one atomic read, no lock.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// The ledger failed: refuses appends from now on.
     pub(crate) fn fail(&self) {
         self.failed.store(true, Ordering::Release);

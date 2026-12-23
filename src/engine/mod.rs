@@ -4576,7 +4576,9 @@ impl Inner {
     fn maybe_compact(&self) {
         #[cfg(test)]
         self.compact_passes.fetch_add(1, Ordering::Relaxed);
-        if self.ledger.failure().is_some() {
+        // An atomic read: this runs after every finished run, and taking
+        // the ledger's lock for its cause slowed each completion.
+        if self.ledger.failed() {
             return;
         }
         self.reconsider_deferred();
@@ -4663,7 +4665,7 @@ impl Inner {
         if result.is_ok() {
             self.deferred_live.store(usize::MAX, Ordering::Relaxed);
         }
-        if self.ledger.failure().is_none() {
+        if !self.ledger.failed() {
             self.rearm_growth();
         }
         result
