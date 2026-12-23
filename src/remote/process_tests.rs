@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -487,7 +487,7 @@ struct Relay {
 
 impl Relay {
     fn start(to: SocketAddr) -> Res<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listener = crate::test_net::bind_loopback()?;
         let addr = listener.local_addr()?;
         let cut = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
@@ -621,7 +621,7 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
 
 /// A free loopback port (bound, then let go).
 fn free_port() -> Res<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    Ok(crate::test_net::bind_loopback()?.local_addr()?.port())
 }
 
 /// A standby takes over from an owner process that was killed while a

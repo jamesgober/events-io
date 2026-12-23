@@ -1051,7 +1051,7 @@ fn test_crash_engine_a_repeated_cancel_after_a_failed_sync_fails_too() {
 mod email {
     use std::{
         io::{BufRead, BufReader, Write},
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, OnceLock, PoisonError},
         time::Duration,
@@ -1088,7 +1088,7 @@ mod email {
         static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
         LISTENER
             .get_or_init(|| {
-                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
                 let port = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let current = Arc::new(Mutex::new(PathBuf::new()));
                 let at = Arc::clone(&current);
@@ -1372,7 +1372,7 @@ mod email {
 mod http {
     use std::{
         io::{Read, Write},
-        net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+        net::{IpAddr, Ipv4Addr, TcpStream},
         path::{Path, PathBuf},
         sync::{Arc, Mutex, OnceLock, PoisonError},
         time::Duration,
@@ -1402,7 +1402,7 @@ mod http {
         static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
         LISTENER
             .get_or_init(|| {
-                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
                 let port = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let current = Arc::new(Mutex::new(PathBuf::new()));
                 let at = Arc::clone(&current);

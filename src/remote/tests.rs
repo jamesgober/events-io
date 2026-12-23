@@ -1312,7 +1312,7 @@ fn test_a_connected_builder_refuses_the_owners_calls() -> R {
 #[test]
 fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
     // A port nothing listens on.
-    let free = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let free = crate::test_net::bind_loopback()?.local_addr()?;
     let engine = Engine::builder()
         .connect(&[&free.to_string()], crate::RemoteKey::new(1, &SECRET))
         .remote_timeout(Duration::from_millis(300))
