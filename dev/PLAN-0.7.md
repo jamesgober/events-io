@@ -10,19 +10,21 @@ R1 (Windows 11, AMD Ryzen 9 9950X3D, NVMe), fat-LTO release builds, pinned, medi
 |---|---|---|---|
 | B-1 emit to durable acknowledgement, 1 emitter | p50 at most flush + 20 us | 394 us p50 beside a 378 us flush on the whole machine; 366 us beside 354 us on one CCD (2026-12-22) | met: 15 to 16 us above the flush |
 | B-2 emit, durable, 64 emitters | 100,000 events/s | 107,000 events/s on the whole machine, 120,000 on one CCD; at 8 emitters 16,800 and 17,500 (2026-12-22) | met |
-| B-3 emit, memory, 1 emitter | (no separate target) | 1,270,000 events/s on the whole machine, 1,191,000 on one CCD, 1,679,000 on one core (2026-12-22, striped submission) | |
-| B-3 emit, memory, 8 emitters | 1,000,000 events/s on 8 cores | 3,709,000 events/s on the whole machine; 4,690,000 on 8 cores of one CCD (2026-12-22). Before: 590,000 and 1,730,000 (0.6.0 build) | **met on both, and no fall past the peak: at 64 emitters 4,886,000 on the whole machine and 5,174,000 on one CCD** |
+| B-3 in-process emit overhead, no subscriber, not durable, 1 emitter | (no separate target) | 1,270,000 events/s on the whole machine, 1,191,000 on one CCD, 1,679,000 on one core (2026-12-22, striped submission; runs of 0.05 to 0.13 s, measured again for 10 s after a warm-up before 0.7.0) | |
+| B-3 in-process emit overhead, no subscriber, not durable, 8 emitters | 1,000,000 events/s on 8 cores | 3,709,000 events/s on the whole machine; 4,690,000 on 8 cores of one CCD (2026-12-22). Before: 590,000 and 1,730,000 (0.6.0 build) | **met on both, and no fall past the peak: at 64 emitters 4,886,000 on the whole machine and 5,174,000 on one CCD** |
 | B-4 engine overhead per step, memory | p50 at most 2 us | one at a time, p50 1.2 to 1.5 us emit and dispatch, 1.2 to 1.7 us completion; p99 2.1 to 3.3 us and 1.6 to 2.9 us (one core to the whole machine, 2026-12-22) | met |
 | B-5 durable completions | 50,000/s | 739,000/s (2026-12-21) | met |
 | B-6 heartbeat | at most 20 ns, no allocation, no lock | measured in 0.3.0 | allocation not proven |
 | B-7 checkpoint | one flush share | measured in 0.3.0 | |
-| B-8 3-step pipeline, durable | 30,000 runs/s | 32,300 runs/s on one CCD beside a 324 us flush, 30,800 on the whole machine beside 357 us (2026-12-22, D-082); 16 emitters waiting each for its run, so the rate follows the flush | met on both |
+| B-8 3-step pipeline runs, durable | 30,000 runs/s | 30,800 runs/s on the whole machine beside a 357 us flush, 32,300 on one CCD beside 324 us (2026-12-22, D-082; runs of about 0.6 s with the clock stopped when the last handler ran, void rounds not recorded; measured again for 10 s after a warm-up, the clock stopped when the last completion is durable, before 0.7.0); 16 emitters waiting each for its run, so the rate follows the flush | met on both |
 | R-1 open and replay | at most 1 s per 1,000,000 entries; first task within 50 ms | 865 ms for 333,334 runs (about 1,000,000 entries), first task 33 to 98 us after the open (2026-12-21) | met |
 | R-2, R-3, C-1, C-2 | as PLAN 10.1 | measured in 0.3.0 to 0.6.0 | |
 | I-1 idle wake-ups | 0 per minute | 0 per minute over 8 engine threads, memory and durable (Linux CI; a control thread sleeping 100 ms reads 588 of 600) | met |
 | M-1 memory per run in flight | at most 1 KiB plus data | 1,052 bytes a run besides an 8-byte payload; 2,377 besides a 1 KiB payload (2026-12-21) | 28 bytes over with a small payload; with 1 KiB about one more copy of the payload |
 
-Eight emitters run six times slower than one. That is contention in the emit path, and it is the first thing 0.7.0 is for: an event-distribution system has many producers, and it is where Kafka is strongest.
+When this plan was written, on 0.6.0, eight emitters ran six times slower than one. That was contention in the emit path, and it was the first thing 0.7.0 was for: an event-distribution system has many producers, and it is where Kafka is strongest. Striped submission (D-081) removed it; the table has the figures since.
+
+B-3 measures the in-process cost of an emit: nothing is delivered, handled or made durable. It appears only under that name, never as a headline and never beside a broker's figure. Event rates lead with the durable figure and its flush.
 
 ## 2. What 0.7.0 delivers
 
@@ -44,6 +46,11 @@ What the 0.6.0 release gate settled on becomes the standard for every comparison
 - **A durable rate is read beside its disk.** A durable figure whose emitters wait for their acknowledgement follows the device's flush, and a shared machine's disk slows for minutes at a time when another program writes: B-8 measured 22,000 runs/s at a 330 us flush and 4,000 at 2.2 ms, the same code. So B-8 prints the flush measured in its directory just before and just after its run (median and p99), and a run whose flush median is more than 1.5 times a quiet disk's flush (R1: 340 us) is void: its round runs again and replaces it, never averaged in, at most twice, and a job where more than half the rounds are void does not count (`benches/ab`, `FLUSH`, `FLUSH_QUIET`). The reference is fixed because a disk slowed for a whole job moves any median taken from it: one gate ran every round at 2 ms. `docs/PERFORMANCE.md` gives the flush next to every durable result, so a reader can see what the disk set.
 - **Layout is checked, not assumed.** A result that may come from code placement is confirmed by moving the code (padding a function off the path) and showing how far the baseline itself swings. A fix may not rely on the library's own profile settings (alignment flags, codegen units): they do not reach an application that depends on the crate.
 - **Latency is open-loop.** Requests go out on a schedule, and each latency is measured from when it should have been sent, so a stall is not hidden (coordinated omission). Histograms keep p50, p99, p99.9 and the maximum.
+- **Long enough to mean something.** B-1 to B-4 and B-8 run for a time, not a count: a warm-up of 2 s whose figures are dropped, then at least 10 s counted (`EVENTS_IO_BENCH_SECS`, `EVENTS_IO_BENCH_WARMUP_SECS`). A figure for publication runs 300 s. The 0.6.0 and early 0.7.0 runs lasted 0.05 to 0.6 s, with no warm-up, on a new ledger that never compacted; their figures are measured again.
+- **Both builds run the same bench source.** In an A/B the old build's tree gets the new `benches/engine.rs`, which uses only the public API, so a change to the measurement never reads as a change to the engine.
+- **Nothing is dropped quietly.** A run that exits with an error is marked in its log, and a metric that one build printed and the other did not is counted: either makes the result not count (`ab.sh` exits 4). The report states how many rounds were void and ran again.
+- **What a figure is called.** B-3 is the in-process cost of an emit, with no subscriber and nothing durable: it appears only under that name, never as a headline and never beside a broker's figure. B-8 counts 3-step pipeline runs, its clock stopped when the last completion is durable; its whole-machine figure comes first, with its flush and its void rounds.
+- **The raw logs are kept.** Every published figure has its `ab.sh` logs and report committed under `benches/results/`, so a reader can check it.
 - The script lives in `benches/ab/` (a shell script and a small analysis program in Rust, no Python), run by hand; CI keeps running the bench smoke test only.
 
 ## 4. Tuning, in order

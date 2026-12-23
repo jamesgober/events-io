@@ -34,6 +34,10 @@
 #             slowed for the whole job moves with it)
 #   BUDGET    percent: the report exits 1 when a metric got worse by more
 #
+# Exit codes: 0 the result counts; 1 over BUDGET; 2 a tool failed; 3 void
+# repeats or slowed-disk rounds remain; 4 a run crashed or printed a figure
+# only one build printed, so the result does not count.
+#
 # Build the binaries first, each in its own target directory, for example
 # `cargo bench --bench engine --no-run` in two checkouts; the path cargo
 # prints after "Executable" is the binary.
@@ -75,16 +79,25 @@ busy() {
   fi
 }
 
-# One build, one round: its bench lines under a marker.
+# One build, one round: its bench lines under a marker. A run that exits
+# with an error gets a "== crash" line, with the last lines it printed, and
+# the report then says the result does not count.
 run_one() {
   echo "== $1 round $3"
+  local out code
   if [ $os = windows ]; then
     local w
     w=$(cygpath -w "$2" 2>/dev/null || echo "$2" | sed 's#/#\\#g')
-    EVENTS_IO_BENCH_ONLY=$ONLY cmd //c "start /high /affinity $CORES /wait /b $w --bench" 2>&1
+    out=$(EVENTS_IO_BENCH_ONLY=$ONLY cmd //c "start /high /affinity $CORES /wait /b $w --bench" 2>&1)
   else
-    EVENTS_IO_BENCH_ONLY=$ONLY nice -n "${NICE:-0}" taskset -c "$CORES" "$2" --bench 2>&1
-  fi | grep -E '^[A-Z]-[0-9]+ '
+    out=$(EVENTS_IO_BENCH_ONLY=$ONLY nice -n "${NICE:-0}" taskset -c "$CORES" "$2" --bench 2>&1)
+  fi
+  code=$?
+  printf '%s\n' "$out" | grep -E '^[A-Z]-[0-9]+ '
+  if [ $code != 0 ]; then
+    echo "== crash $1 round $3: exit $code"
+    printf '%s\n' "$out" | grep -vE '^[A-Z]-[0-9]+ ' | tail -n 5 | sed 's/^/== crash output: /'
+  fi
 }
 
 # One repeat into $OUT/repeat-$1.log.
@@ -151,5 +164,13 @@ fi
 
 args=(report)
 [ -n "${BUDGET:-}" ] && args+=(--budget "$BUDGET")
-"$ab_bin" "${args[@]}" "${live[@]}" | tee "$OUT/report.txt"
+{
+  "$ab_bin" "${args[@]}" "${live[@]}"; code=$?
+  # Every round that ran on a slowed disk and ran again, stated with the
+  # result (PLAN-0.7 section 3).
+  void=$(cat "${live[@]}" | grep -c '^== rerun of round')
+  echo "void rounds (slowed disk, run again): $void of $((ROUNDS * ${#live[@]}))"
+  [ $code = 4 ] && echo "== a run crashed or stopped before printing a figure: the result does not count"
+  exit $code
+} | tee "$OUT/report.txt"
 exit "${PIPESTATUS[0]}"
