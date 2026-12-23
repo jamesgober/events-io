@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A reopened directory compacts from what its log holds. The ledger opened with its head at 0, while its end counts every byte ever written, so after a restart the log's size read as its whole lifetime and had to double before the next compaction. An engine restarted more often than that never compacted again, and its disk use and replay time grew with every event. The monitor's ledger size read the same way until the first cut. The head is now the position of the first record the log holds. 0.6.0 and earlier have this.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

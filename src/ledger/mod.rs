@@ -479,9 +479,13 @@ impl Ledger {
             .ok_or(OpenError::Ledger(LedgerError::EpochsExhausted))?;
         recovered.epoch = epoch;
 
+        // The head is where the log's first record is now: positions are
+        // never renumbered, so after a cut `end` alone counts everything ever
+        // written, and the size (end less head) must not.
+        let end = wal.len();
         let stats = LedgerStats {
-            end: wal.len(),
-            head: 0,
+            end,
+            head: current.first.unwrap_or(end),
             records: 0,
             flushes: 0,
         };
@@ -802,6 +806,8 @@ fn map_decode(e: codec::DecodeError, lsn: u64) -> OpenError {
 struct Scan {
     max_epoch: u32,
     last_complete: Option<u64>,
+    /// The position of the first record the log still holds.
+    first: Option<u64>,
 }
 
 /// Pass 1 over one log: the highest epoch, and where its last complete
@@ -811,9 +817,11 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     let mut max_epoch: u32 = 0;
     let mut begins: Vec<u64> = Vec::new();
     let mut last_complete: Option<u64> = None;
+    let mut first: Option<u64> = None;
     for record in wal.iter().map_err(|e| open_error(e, "read the log"))? {
         let record = record.map_err(|e| open_error(e, "read the log"))?;
         let lsn = record.lsn().get();
+        first.get_or_insert(lsn);
         for (i, item) in decoder(&record, lsn)?.enumerate() {
             match item? {
                 Entry::Epoch { epoch } => max_epoch = max_epoch.max(epoch),
@@ -835,6 +843,7 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     Ok(Scan {
         max_epoch,
         last_complete,
+        first,
     })
 }
 
