@@ -1445,7 +1445,16 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
     far::finish(&engine, &mut worker, &done)?;
     engine.run_until_idle().map_err(|e| fail(e.to_string()))?;
     check(&engine, &store, &done)?;
-    prop_assert_eq!(engine.inner().counts().0, 0, "runs left unfinished");
+    prop_assert_eq!(
+        engine.inner().counts().0,
+        0,
+        "runs left unfinished: {:?}",
+        summary(&engine, now_ms())
+            .runs
+            .values()
+            .filter(|r| r.contains("dead=false"))
+            .collect::<Vec<_>>()
+    );
     // Every run the reference knows is dead-lettered exactly when its plan
     // says so (unless discarded); every other one finished.
     let dead: Vec<RunId> = engine
