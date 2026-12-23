@@ -18,7 +18,8 @@ name: Durable A/B, 0.7.0
 #
 # The rule, set before any result: the budget is 5%. A metric more than 5%
 # worse in all three repeats fails. A metric over in one or two repeats gets
-# one more set of three repeats, and that set decides by the same rule.
+# one more set of three repeats. That second set is the last: a metric more
+# than 5% worse in all three of its repeats fails, and otherwise it passes.
 
 on:
   push:
@@ -142,7 +143,9 @@ jobs:
           WAIT: "1"
           MEMCAP_GB: "12"
         run: |
-          set -u
+          # The step's shell stops at the first failing command; ab.sh's own
+          # exit code is the result, so it is read, not stopped at.
+          set +e -u
           export EVENTS_IO_BENCH_DIR="$RUNNER_TEMP/bench"
           export CORES="0-$(($(nproc) - 1))"
           export OUT="$GITHUB_WORKSPACE/out/ab"
