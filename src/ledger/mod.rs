@@ -73,7 +73,8 @@ pub(crate) struct LedgerConfig {
     /// byte; the committer splits a larger batch into several records.
     pub(crate) max_record: usize,
     /// Bytes of entries waiting for the committer before `submit` waits for
-    /// room.
+    /// room, over all stripes: each takes its share, and may go over it by
+    /// one unit.
     pub(crate) pending_limit: usize,
 }
 
@@ -541,7 +542,11 @@ impl Ledger {
             stripes: {
                 let n = std::thread::available_parallelism().map_or(1, usize::from);
                 let n = n.min(stripes::STRIPES_MAX);
-                stripes::Stripes::new(n, (cfg.pending_limit / n).max(cfg.max_record))
+                // Each stripe's share of the limit. A stripe takes a unit
+                // whenever what it holds is within its share, so an empty
+                // stripe takes a unit of any size: the total waiting is at
+                // most `pending_limit` and one unit a stripe.
+                stripes::Stripes::new(n, cfg.pending_limit / n)
             },
             max_record: cfg.max_record.max(64),
             sealer,
