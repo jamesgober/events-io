@@ -687,6 +687,73 @@ fn test_a_compaction_that_fails_waits_for_the_log_to_double() -> R {
 }
 
 #[test]
+fn test_a_reopened_directory_compacts_from_what_it_holds() -> R {
+    // The ledger opened with its head at 0, while its end counts every byte
+    // ever written, so a reopened directory's size read as its whole
+    // lifetime and had to double before it compacted again. One restarted
+    // more often than that never compacted again.
+    const LIMIT: u64 = 64 * 1024;
+    let dir = TempDir::new("eng-reopen-cut");
+    let open = || {
+        let mut b = Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .compact_after(LIMIT)
+            .history(10);
+        // Small segments, so a cut frees whole ones.
+        b.ledger.segment_size = 4 * LIMIT;
+        b.build()
+    };
+    let fill = |engine: &Engine, from: u64, bytes: u64| -> R {
+        let start = engine.inner().ledger.stats().end;
+        // A kilobyte an event, so the sizes are reached in few emits, each
+        // of them flushed.
+        let mut payload = [0u8; 1024];
+        let mut i = from;
+        while engine.inner().ledger.stats().end - start < bytes {
+            for _ in 0..20 {
+                payload[..8].copy_from_slice(&i.to_le_bytes());
+                engine.emit("reopen.cut", &payload)?;
+                i += 1;
+            }
+            engine.run_until_idle()?;
+        }
+        Ok(())
+    };
+    {
+        let engine = open()?;
+        engine.on("reopen.cut", |_ctx| Ok(()))?;
+        // Many times the compaction size over its life.
+        fill(&engine, 0, 80 * LIMIT)?;
+        engine.inner().compact()?;
+        let stats = engine.inner().ledger.stats();
+        assert!(stats.head > 0, "the first open never cut its log");
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    let engine = open()?;
+    engine.on("reopen.cut", |_ctx| Ok(()))?;
+    let opened = engine.inner().ledger.stats();
+    assert!(
+        opened.head > 0 && opened.end - opened.head < 16 * LIMIT,
+        "reopened, the log reads {} bytes, from {}",
+        opened.end - opened.head,
+        opened.head
+    );
+    // Past the compaction size again, by much less than the lifetime.
+    fill(&engine, 1 << 32, 24 * LIMIT)?;
+    let after = engine.inner().ledger.stats();
+    assert!(
+        after.head > opened.head,
+        "no cut after {} more bytes: head {} to {}, end {}",
+        after.end - opened.end,
+        opened.head,
+        after.head,
+        after.end
+    );
+    Ok(())
+}
+
+#[test]
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {
