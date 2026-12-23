@@ -85,6 +85,8 @@ use proptest::prelude::*;
 use wal_db::WalStore;
 
 use super::{Engine, Policy, RunStatus, StepError, Verdict, now_ms};
+#[cfg(feature = "remote")]
+use crate::remote::sim::{Fault, Sim};
 use crate::{
     core::StepState,
     id::RunId,
@@ -465,8 +467,23 @@ const VERDICTS: [Verdict; 6] = [
 #[cfg(feature = "seal")]
 const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
 
-/// A connected engine over the simulated network to `engine`, whose first
-/// connection has fault `fault` (D-071), and the network, which counts the
+/// The first connection's fault for a link operation chosen by `fault`.
+/// Client frames: hello, proving ping, request; engine frames: hello reply,
+/// welcome, pong, reply.
+#[cfg(feature = "remote")]
+fn faults_of(fault: u8) -> Vec<Fault> {
+    match fault % 6 {
+        0 => vec![Fault::None],
+        1 => vec![Fault::CutUp(2)],
+        2 => vec![Fault::CutUp(3)],
+        3 => vec![Fault::CutDown(4)],
+        4 => vec![Fault::HoldDown(3)],
+        _ => vec![Fault::Refuse],
+    }
+}
+
+/// A connected engine over the simulated network to `engine`, whose
+/// connections have `faults` in order (D-071), and the network, which counts the
 /// connections that carried more than the handshake: a request that went
 /// out on more than one may have reached the engine twice, so its resend is
 /// answered as a copy. That is not only the faults' doing: the link
@@ -474,27 +491,14 @@ const SEAL: [u8; crate::SEAL_KEY_LEN] = [5; crate::SEAL_KEY_LEN];
 /// them (a slow durable write, a loaded machine) reconnects and sends its
 /// pending requests again.
 #[cfg(feature = "remote")]
-fn linked(
-    engine: &Engine,
-    fault: u8,
-) -> Result<(Engine, Arc<crate::remote::sim::Sim>), TestCaseError> {
+fn linked(engine: &Engine, faults: Vec<Fault>) -> Result<(Engine, Arc<Sim>), TestCaseError> {
     use crate::remote::{
         door::DoorConfig,
         keys::{PeerKey, RemoteKey, Rights},
         listen::{Config, Hosted},
-        sim::{Fault, Script, Sim},
+        sim::Script,
     };
     const SECRET: [u8; 32] = [3; 32];
-    // Client frames: hello, proving ping, request; engine frames: hello
-    // reply, welcome, pong, reply.
-    let faults = match fault % 6 {
-        0 => vec![Fault::None],
-        1 => vec![Fault::CutUp(2)],
-        2 => vec![Fault::CutUp(3)],
-        3 => vec![Fault::CutDown(4)],
-        4 => vec![Fault::HoldDown(3)],
-        _ => vec![Fault::Refuse],
-    };
     let config = Config {
         addr: String::new(),
         keys: vec![Arc::new(
@@ -535,7 +539,28 @@ fn remote_emit(
     tenant: Option<&[u8]>,
     fault: u8,
 ) -> Result<(super::Emitted, usize), TestCaseError> {
-    let (connected, sim) = linked(engine, fault)?;
+    let (em, carried, _) = link_emit(engine, topic, payload, key, tenant, faults_of(fault))?;
+    Ok((em, carried))
+}
+
+/// [`remote_emit`] over connections with `faults`, and the network, every
+/// connection of which has stopped. A client that heard nothing for three
+/// heartbeats answers from its resend on the next connection while the one
+/// it gave up on may still be running the request: an emit answered there
+/// as a copy, as soon as the first one's record is durable, leaves that
+/// first one still to start its runs' steps, and a timer step records its
+/// deadline then. The model reads the live state and copies the ledger
+/// after this returns, so that has to be over first.
+#[cfg(feature = "remote")]
+fn link_emit(
+    engine: &Engine,
+    topic: &str,
+    payload: &[u8],
+    key: Option<&[u8]>,
+    tenant: Option<&[u8]>,
+    faults: Vec<Fault>,
+) -> Result<(super::Emitted, usize, Arc<Sim>), TestCaseError> {
+    let (connected, sim) = linked(engine, faults)?;
     let mut b = connected.emit_with(topic, payload);
     if let Some(k) = key {
         b = b.key(k);
@@ -548,7 +573,43 @@ fn remote_emit(
         .map_err(|e| TestCaseError::fail(format!("remote emit: {e}")));
     let carried = sim.carried();
     let _ = connected.shutdown(Duration::from_secs(1));
-    Ok((sent?, carried))
+    sim.finish();
+    Ok((sent?, carried, sim))
+}
+
+/// A link emit is over on every connection when [`link_emit`] returns,
+/// also on one the client gave up on while it still had the request to
+/// run, here for 1.5 s while the client resends on the next.
+#[cfg(feature = "remote")]
+#[test]
+fn test_model_a_link_emit_is_over_on_every_connection_when_it_returns() -> Result<(), String> {
+    let engine = open(&Store::Mem(Shared::default()), None)?;
+    engine
+        .pipeline(
+            Pipeline::new("timed")
+                .on("t.wait")
+                .step(Step::delay("d", Duration::ZERO)),
+        )
+        .map_err(|e| e.to_string())?;
+    let (em, carried, sim) = link_emit(
+        &engine,
+        "t.wait",
+        &[1],
+        None,
+        None,
+        vec![Fault::Slow(Duration::from_millis(1500))],
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        carried, 2,
+        "the request was not resent on a second connection"
+    );
+    assert_eq!(em.runs.len(), 1, "{em:?}");
+    assert_eq!(sim.running(), 0, "a connection still runs the request");
+    engine
+        .shutdown(Duration::from_secs(1))
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// What the model operates on a run with.
@@ -564,19 +625,21 @@ enum Operating {
 /// `via` (D-070, D-071).
 fn operate(engine: &Engine, what: Operating, run: RunId, via: u8) -> Result<(), TestCaseError> {
     #[cfg(feature = "remote")]
-    let linked_engine;
-    #[cfg(feature = "remote")]
-    let on = if via >= 128 {
-        linked_engine = linked(engine, via)?.0;
-        &linked_engine
-    } else {
-        engine
-    };
-    #[cfg(not(feature = "remote"))]
-    let on = {
-        let _ = via;
-        engine
-    };
+    if via >= 128 {
+        let (on, sim) = linked(engine, faults_of(via))?;
+        let done = operate_on(&on, what, run);
+        // Over on every connection before the state is read, as for
+        // `link_emit`.
+        let _ = on.shutdown(Duration::from_secs(1));
+        sim.finish();
+        return done;
+    }
+    let _ = via;
+    operate_on(engine, what, run)
+}
+
+/// Operates on `run` through `on`.
+fn operate_on(on: &Engine, what: Operating, run: RunId) -> Result<(), TestCaseError> {
     let fail = |e: String| TestCaseError::fail(format!("{what:?}: {e}"));
     match what {
         Operating::Cancel => on.cancel(run).map_err(|e| fail(e.to_string())),

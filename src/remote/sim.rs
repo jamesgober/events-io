@@ -42,6 +42,11 @@ pub(crate) enum Fault {
     /// Stop delivering the engine's frames after this many, without
     /// closing: the client must notice the silence.
     HoldDown(usize),
+    /// The engine takes this long before it runs the client's request (its
+    /// third frame), sending nothing meanwhile: the client gives up on the
+    /// silence and resends on the next connection while this one still has
+    /// the request to run.
+    Slow(Duration),
     /// The dial fails.
     Refuse,
 }
@@ -177,6 +182,8 @@ pub(crate) struct Sim {
     open: Mutex<Vec<(Arc<Pipe>, Arc<Pipe>)>>,
     /// How many connections carried a frame past the handshake.
     carried: Arc<AtomicUsize>,
+    /// The threads carrying the connections, to wait for in [`Sim::finish`].
+    pumps: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Sim {
@@ -188,6 +195,7 @@ impl Sim {
             split: Arc::new(AtomicBool::new(false)),
             open: Mutex::new(Vec::new()),
             carried: Arc::new(AtomicUsize::new(0)),
+            pumps: Mutex::new(Vec::new()),
         }
     }
 
@@ -199,6 +207,29 @@ impl Sim {
     /// can say twice when it was once, never the other way.
     pub(crate) fn carried(&self) -> usize {
         self.carried.load(Ordering::Acquire)
+    }
+
+    /// How many connections are still being carried.
+    pub(crate) fn running(&self) -> usize {
+        lock(&self.pumps)
+            .iter()
+            .filter(|p| !p.is_finished())
+            .count()
+    }
+
+    /// Closes every connection and waits until none is carried any more.
+    /// A client that has its answer may have given up on a connection that
+    /// still runs its request in the engine; once this returns, that request
+    /// is over too, and the engine's state no longer changes on its account.
+    pub(crate) fn finish(&self) {
+        for (up, down) in lock(&self.open).drain(..) {
+            up.close();
+            down.close();
+        }
+        let pumps = std::mem::take(&mut *lock(&self.pumps));
+        for p in pumps {
+            let _ = p.join();
+        }
     }
 
     /// Splits the network (`true`) or heals it.
@@ -248,9 +279,10 @@ impl Dialer for Sim {
         let (u, d) = (Arc::clone(&up), Arc::clone(&down));
         let split = Arc::clone(&self.split);
         let carried = Arc::clone(&self.carried);
-        std::thread::Builder::new()
+        let pump = std::thread::Builder::new()
             .name("events-io-sim".to_owned())
             .spawn(move || pump(line, &u, &d, &woken, fault, &split, &carried))?;
+        lock(&self.pumps).push(pump);
         Ok((
             Box::new(ClientRead(Arc::clone(&down))),
             Box::new(ClientWrite { up, down }),
@@ -298,6 +330,9 @@ fn pump(
             // up and its copy is answered on the next connection.
             if sent_up == 3 {
                 let _ = carried.fetch_add(1, Ordering::AcqRel);
+                if let Fault::Slow(d) = fault {
+                    std::thread::sleep(d);
+                }
             }
             next = line.input(&f);
             if next != Next::Go {
