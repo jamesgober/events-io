@@ -3636,3 +3636,70 @@ mod quota {
         Ok(())
     }
 }
+
+#[test]
+fn test_an_emit_from_a_thread_local_destructor_is_accepted() -> R {
+    // What a per-thread telemetry buffer does when its thread ends: it
+    // emits what it held. That runs while the thread's thread-locals are
+    // destroyed, where the ledger's encode buffer is gone; reaching for it
+    // panicked, and a panic in a thread-local destructor aborts the process.
+    struct OnExit {
+        engine: Arc<Engine>,
+        sent: Arc<Mutex<Option<bool>>>,
+    }
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            let ok = self.engine.emit("tls.bye", b"left over").is_ok();
+            if let Ok(mut s) = self.sent.lock() {
+                *s = Some(ok);
+            }
+        }
+    }
+    std::thread_local! {
+        static EXIT: std::cell::RefCell<Option<OnExit>> = const { std::cell::RefCell::new(None) };
+    }
+    let engine = Arc::new(Engine::builder().workers(1).build()?);
+    let sent = Arc::new(Mutex::new(None));
+    let (e, s) = (Arc::clone(&engine), Arc::clone(&sent));
+    std::thread::spawn(move || -> Result<(), EmitError> {
+        // This thread-local first and the engine's after it: they are
+        // destroyed last first, so the engine's are gone when this one's
+        // destructor emits.
+        EXIT.with(|x| {
+            *x.borrow_mut() = Some(OnExit {
+                engine: Arc::clone(&e),
+                sent: s,
+            });
+        });
+        e.emit("tls.hello", b"x")?;
+        Ok(())
+    })
+    .join()
+    .map_err(|_| "the thread panicked")??;
+    assert_eq!(*sent.lock().map_err(|_| "poisoned")?, Some(true));
+    Ok(())
+}
+
+#[test]
+fn test_a_lone_emitter_causes_no_wait_after_its_records_when_a_pipeline_matches() -> R {
+    // The committer waits after a long write for the threads it released
+    // to come back (D-082). One application thread emitting alone should
+    // cost no such wait. The engine's acknowledger waits on every run's
+    // records too, and while it was counted one emitter was two threads:
+    // 497 waits in 504 records once a pipeline matched.
+    for matched in [false, true] {
+        let dir = TempDir::new("lone-linger");
+        let engine = Engine::builder().workers(4).dir(dir.path()).build()?;
+        engine.on("lone.yes", |_ctx| Ok(()))?;
+        let lingers = engine.inner().ledger.lingers();
+        let records = engine.inner().ledger.stats().records;
+        for i in 0..500u32 {
+            let topic = if matched { "lone.yes" } else { "lone.no" };
+            engine.emit(topic, &i.to_le_bytes())?;
+        }
+        let n = engine.inner().ledger.lingers() - lingers;
+        let r = engine.inner().ledger.stats().records - records;
+        assert_eq!(n, 0, "matched {matched}: {n} waits after {r} records");
+    }
+    Ok(())
+}

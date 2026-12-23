@@ -4644,7 +4644,9 @@ impl Inner {
 
     fn acknowledger(self: Arc<Self>) {
         while let Some(act) = self.acts.pop() {
-            if self.ledger.wait(act.ticket).is_ok() {
+            // Not counted among the threads a record released: the committer
+            // waits after a record for emitters coming back, not for this.
+            if self.ledger.wait_uncounted(act.ticket).is_ok() {
                 self.act(act);
             }
             self.acts.done();

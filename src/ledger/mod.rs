@@ -544,30 +544,56 @@ impl Ledger {
             /// Where a submit encodes, and seals, before it takes the lock.
             static UNIT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
+        // The buffer is gone while this thread's thread-locals are being
+        // destroyed, as when a thread-local's destructor emits what it held:
+        // a panic there would abort the process, so such a submit encodes
+        // into a buffer of its own. So does one that finds the buffer in use.
+        match UNIT.try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut unit| self.encode_and_append(entries, &mut unit))
+        }) {
+            Ok(Ok(out)) => out,
+            Ok(Err(_)) | Err(_) => self.submit_unbuffered(entries),
+        }
+    }
+
+    /// A submit without this thread's buffer. Out of line: it happens only
+    /// as a thread ends.
+    #[cold]
+    #[inline(never)]
+    fn submit_unbuffered(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
+        self.encode_and_append(entries, &mut Vec::new())
+    }
+
+    /// Encodes `entries` into `unit`, seals them, and appends them.
+    #[inline]
+    fn encode_and_append(
+        &self,
+        entries: &[Entry<'_>],
+        unit: &mut Vec<u8>,
+    ) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
-        UNIT.with_borrow_mut(|unit| {
-            unit.clear();
-            let encoded = encode_unit(shared, entries, unit);
-            let out = match encoded {
-                Ok(()) => self.append(unit),
-                Err(e) => {
-                    // A ledger that cannot take anything says so first, as
-                    // when the encoding was done under its lock.
-                    let st = shared.lock();
-                    if st.failed {
-                        Err(LedgerError::Failed)
-                    } else if st.closing {
-                        Err(LedgerError::Closed)
-                    } else {
-                        Err(e)
-                    }
+        unit.clear();
+        let encoded = encode_unit(shared, entries, unit);
+        let out = match encoded {
+            Ok(()) => self.append(unit),
+            Err(e) => {
+                // A ledger that cannot take anything says so first, as
+                // when the encoding was done under its lock.
+                let st = shared.lock();
+                if st.failed {
+                    Err(LedgerError::Failed)
+                } else if st.closing {
+                    Err(LedgerError::Closed)
+                } else {
+                    Err(e)
                 }
-            };
-            if unit.capacity() > UNIT_KEPT {
-                *unit = Vec::new();
             }
-            out
-        })
+        };
+        if unit.capacity() > UNIT_KEPT {
+            *unit = Vec::new();
+        }
+        out
     }
 
     /// Appends one encoded unit to this thread's stripe and hands out its
@@ -595,7 +621,18 @@ impl Ledger {
 
     /// Waits until everything up to `ticket` is on stable storage.
     pub(crate) fn wait(&self, ticket: Ticket) -> Result<(), LedgerError> {
-        match self.shared.durable.wait(ticket.0) {
+        self.woke(self.shared.durable.wait(ticket.0))
+    }
+
+    /// As [`Ledger::wait`], for a thread the committer should not wait for
+    /// after a record: the engine's acknowledger, which waits on every
+    /// run's records and would otherwise make one emitter two threads.
+    pub(crate) fn wait_uncounted(&self, ticket: Ticket) -> Result<(), LedgerError> {
+        self.woke(self.shared.durable.wait_uncounted(ticket.0))
+    }
+
+    fn woke(&self, woke: waiters::Woke) -> Result<(), LedgerError> {
+        match woke {
             waiters::Woke::Durable => Ok(()),
             waiters::Woke::Ended => {
                 if self.shared.lock().failed {
@@ -605,6 +642,12 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    /// How many times the committer waited after a record.
+    #[cfg(test)]
+    pub(crate) fn lingers(&self) -> u64 {
+        self.shared.lingers.load(Ordering::Relaxed)
     }
 
     /// Submits `entries` and waits until they are durable.
@@ -981,8 +1024,9 @@ fn encode_unit(
 /// first to submit again would otherwise start the next record with only
 /// the few that were awake by then: at 8 emitters on a durable engine, 5
 /// units a record where 8 were waiting. Waiting for them fills the record,
-/// and costs at most a share of the write just done: up to `until`, and
-/// only while units keep coming, at most `quiet` apart.
+/// and costs at most a share of the write just done, and never more than
+/// [`Linger::MAX`]: up to `until`, and only while units keep coming, at
+/// most `quiet` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Linger {
     /// Waits begun once every released thread has submitted again.
@@ -994,6 +1038,10 @@ struct Linger {
 impl Linger {
     /// The longest wait, as a share of the write: an eighth.
     const SHARE: u32 = 8;
+    /// The longest wait whatever the write took. A flush takes well under a
+    /// millisecond on the disks the share is for; after a stall of seconds,
+    /// an eighth of it would hold ready events back for as long again.
+    const MAX: Duration = Duration::from_millis(1);
     /// The longest gap between two threads coming back, as a share of the
     /// write.
     const QUIET_SHARE: u32 = 32;
@@ -1021,8 +1069,8 @@ impl Linger {
         let quiet = took / Self::QUIET_SHARE;
         (released > 1 && quiet >= Self::QUIET_MIN).then(|| Self {
             expect: u64::try_from(released).unwrap_or(u64::MAX),
-            until: Instant::now() + took / Self::SHARE,
-            quiet,
+            until: Instant::now() + (took / Self::SHARE).min(Self::MAX),
+            quiet: quiet.min(Self::MAX),
         })
     }
 }
@@ -1126,6 +1174,9 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             &mut record,
             &mut written,
         );
+        // The write alone: a head cut or an owner check after it says
+        // nothing about how long the next flush will take.
+        let took = write_start.elapsed();
         let mut command_result = None;
         if result.is_ok()
             && let Some(cmd) = command
@@ -1144,7 +1195,6 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
         }
 
-        let took = write_start.elapsed();
         let mut st = shared.lock();
         st.stats.records += written.0;
         st.stats.flushes += written.1;

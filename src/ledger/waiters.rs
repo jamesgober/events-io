@@ -92,6 +92,12 @@ struct Slot {
     /// Whether the slot is on `parked` or `handoff`. Read and written only
     /// under the lock.
     listed: AtomicBool,
+    /// Whether the committer's wait after a record counts this thread among
+    /// those a record released (D-082). The engine's acknowledger is not
+    /// counted: it waits on every run's step, so with it counted one
+    /// emitter was two threads, and the committer waited after its records
+    /// for nobody.
+    counted: bool,
 }
 
 /// The lists, under one lock.
@@ -227,7 +233,18 @@ impl Waiters {
     /// Blocks until `ticket` is durable or the ledger ended. A ticket that
     /// became durable before the ledger ended is reported durable.
     pub(crate) fn wait(&self, ticket: u64) -> Woke {
-        if self.counts.load(Ordering::Relaxed) {
+        self.wait_as::<true>(ticket)
+    }
+
+    /// As [`Waiters::wait`], for a thread the committer does not wait for
+    /// after a record: its waits are not counted back, and a publish that
+    /// releases it does not count it.
+    pub(crate) fn wait_uncounted(&self, ticket: u64) -> Woke {
+        self.wait_as::<false>(ticket)
+    }
+
+    fn wait_as<const COUNTED: bool>(&self, ticket: u64) -> Woke {
+        if COUNTED && self.counts.load(Ordering::Relaxed) {
             self.count_back(ticket);
         }
         for round in 0..SPINS {
@@ -247,6 +264,7 @@ impl Waiters {
         let slot = Arc::new(Slot {
             thread: thread::current(),
             listed: AtomicBool::new(true),
+            counted: COUNTED,
         });
         {
             let mut lists = self.lock();
@@ -294,10 +312,6 @@ impl Waiters {
         woke
     }
 
-    /// Everything up to `upto` is durable: moves the threads that waited for
-    /// it to the hand-off list and unparks some of them, who unpark the
-    /// rest. `took` is how long the record's write took (see
-    /// [`WAKE_COST`]). Returns how many parked threads it released.
     /// Counts a wait for a ticket not yet durable while the committer
     /// lingers, so no wait writes `back` otherwise. Acquire pairs with
     /// `linger_begin`: a wait that sees the flag counts after its reset.
@@ -331,26 +345,29 @@ impl Waiters {
         self.back.lingering.store(false, Ordering::Relaxed);
     }
 
+    /// Everything up to `upto` is durable: moves the threads that waited for
+    /// it to the hand-off list and unparks some of them, who unpark the
+    /// rest. `took` is how long the record's write took (see
+    /// [`WAKE_COST`]). Returns how many counted parked threads it released.
     pub(crate) fn publish(&self, upto: u64, took: std::time::Duration) -> usize {
         self.durable.store(upto, Ordering::Release);
         let direct = usize::try_from(took.as_nanos() / WAKE_COST.as_nanos()).unwrap_or(usize::MAX);
         // More than the fan only after a long write, where this allocation
         // is a small share of it.
         let mut more = Vec::new();
-        let released;
+        let mut released = 0;
         let fan = {
             let mut lists = self.lock();
             let Lists { parked, handoff } = &mut *lists;
-            let before = handoff.len();
             parked.retain(|(ticket, s)| {
                 if *ticket <= upto {
+                    released += usize::from(s.counted);
                     handoff.push(Arc::clone(s));
                     false
                 } else {
                     true
                 }
             });
-            released = lists.handoff.len() - before;
             if direct > WAKE_FAN {
                 let from = lists.handoff.len().saturating_sub(direct);
                 more.extend(lists.handoff.drain(from..).map(|s| {
