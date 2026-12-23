@@ -32,7 +32,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: remote mode (<code>0.6.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine. Optimisation and published benchmarks come in <code>0.7.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: optimisation and benchmarks (<code>0.7.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -105,7 +105,7 @@ The default build is pure Rust. The `email` and `http` features bring in TLS (tl
 
 ```toml
 [dependencies]
-events-io = { version = "0.6", features = ["email", "http", "prebuilt-nasm"] }
+events-io = { version = "0.7", features = ["email", "http", "prebuilt-nasm"] }
 ```
 
 | Feature | Default | Adds |
@@ -120,7 +120,14 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 <br>
 
-## What ships in 0.6.0
+## What ships in 0.7.0
+
+- **A commit path for many threads:** durable waits wake only their own waiters, submitted entries go to stripes with a lock each, and after a long write the committer waits for the threads it released. Eight emitters no longer run slower than one.
+- **Fixes:** a memory engine frees what compaction cuts, a reopened directory compacts again, emits that start no run lead to compaction, and an event already synced is reported durable when the ledger fails right after it.
+- **The measuring method:** `benches/ab/ab.sh` compares two builds alternately and pinned, voids drifting repeats and slowed-disk rounds, and counts a crashed run. The raw logs of every published figure are in `benches/results/`.
+- **Measurements:** see the [0.7.0 release notes](./docs/release/v0.7.0.md), with the conditions beside every figure.
+
+## What shipped in 0.6.0
 
 - **Remote mode** (feature `remote`): an engine that owns its ledger listens with `Builder::listen`, and any other process builds an `Engine` with `Builder::connect(addrs, key)` in place of `dir`. That one builder line is the whole change for a local application: emits, pipelines, the monitor, cancels and dead letters go over the link, each answered once durable, and a resend after a lost connection is answered as a duplicate.
 - **Remote workers:** a connected process that registers a handler serves it. The engine pushes that handler's tasks to the connections serving it, judges them as it judges local workers (probes, `Frozen`, `Stalled`, `Lost`, `Dead`), sends a `Cancel` for every task it takes away, and quarantines a worker whose failures keep succeeding elsewhere.
