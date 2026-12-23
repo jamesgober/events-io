@@ -10,7 +10,7 @@ The cause was an extra lock. A check added to `maybe_compact`, which runs after 
 - **Machine:** R1, AMD Ryzen 9 9950X3D (16 cores, 32 threads), Windows 11. A shared machine: other programs were stopped or held to the other cores, and no cargo or rustc ran during the job.
 - **Cores:** affinity 0x3 (two logical processors of one core), high priority.
 - **Method:**
-  - `benches/ab/ab.sh`: 9 alternating rounds, 3 repeats and 10 s between rounds.
+  - `benches/ab/ab.sh`: 9 alternating rounds and 3 repeats, waiting up to 10 minutes before each repeat for other cargo or rustc processes (none were left).
   - `ONLY=b3,b4`, `BASELINE="1 emitter(s)"`, `BUDGET=3` and `MEMCAP_GB=16`.
   - `EVENTS_IO_BENCH_SECS` was left at its default: 10 s counted after a 2 s warm-up.
 - **When:** 2026-12-23, 11:48 to 12:44 UTC.

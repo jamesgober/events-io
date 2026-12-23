@@ -1,0 +1,1 @@
+ab.sh exit 1 (over budget, see report.txt). The workflow's first version stopped at that exit before writing this file; the second version reads it.

@@ -1,0 +1,93 @@
+old=engine-old new=engine-new only=b1,b2,b8 cores=0-3
+== repeat 1 start 2026-12-23T19:06Z, load average 0.85 1.41 1.02, other cargo or rustc processes: 0
+== old round 1
+B-1 emit to durable ack, 1 emitter: p50 213.692µs, p99 507.506µs, device flush p50 199.191µs, above the flush 14.501µs
+B-2 emit, durable, 8 emitters:        31663 events/s
+B-2 emit, durable, 64 emitters:       143077 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     33626 runs/s, device flush p50 206.982µs, device flush p99 332.3µs
+== new round 1
+B-1 emit to durable ack, 1 emitter: p50 209.164µs, p99 368.325µs, device flush p50 208.433µs, above the flush 731ns
+B-2 emit, durable, 8 emitters:        30000 events/s
+B-2 emit, durable, 64 emitters:       147149 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     34963 runs/s, device flush p50 210.527µs, device flush p99 384.138µs
+== new round 2
+B-1 emit to durable ack, 1 emitter: p50 211.549µs, p99 293.733µs, device flush p50 202.946µs, above the flush 8.603µs
+B-2 emit, durable, 8 emitters:        30704 events/s
+B-2 emit, durable, 64 emitters:       158015 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36961 runs/s, device flush p50 186.981µs, device flush p99 250.608µs
+== old round 2
+B-1 emit to durable ack, 1 emitter: p50 202.615µs, p99 259.411µs, device flush p50 190.657µs, above the flush 11.958µs
+B-2 emit, durable, 8 emitters:        31077 events/s
+B-2 emit, durable, 64 emitters:       147590 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36626 runs/s, device flush p50 190.877µs, device flush p99 269.386µs
+== old round 3
+B-1 emit to durable ack, 1 emitter: p50 209.225µs, p99 369.726µs, device flush p50 191.558µs, above the flush 17.667µs
+B-2 emit, durable, 8 emitters:        32797 events/s
+B-2 emit, durable, 64 emitters:       148596 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     35910 runs/s, device flush p50 199.59µs, device flush p99 375.876µs
+== new round 3
+B-1 emit to durable ack, 1 emitter: p50 209.205µs, p99 702.528µs, device flush p50 196.515µs, above the flush 12.69µs
+B-2 emit, durable, 8 emitters:        30157 events/s
+B-2 emit, durable, 64 emitters:       158375 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     37667 runs/s, device flush p50 184.137µs, device flush p99 386.822µs
+== new round 4
+B-1 emit to durable ack, 1 emitter: p50 208.714µs, p99 409.847µs, device flush p50 181.994µs, above the flush 26.72µs
+B-2 emit, durable, 8 emitters:        30453 events/s
+B-2 emit, durable, 64 emitters:       153015 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     34383 runs/s, device flush p50 193.481µs, device flush p99 539.633µs
+== old round 4
+B-1 emit to durable ack, 1 emitter: p50 208.744µs, p99 360.904µs, device flush p50 198.469µs, above the flush 10.275µs
+B-2 emit, durable, 8 emitters:        29207 events/s
+B-2 emit, durable, 64 emitters:       140979 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     29553 runs/s, device flush p50 195.435µs, device flush p99 14.895583ms
+== old round 5
+B-1 emit to durable ack, 1 emitter: p50 208.704µs, p99 530.669µs, device flush p50 201.203µs, above the flush 7.501µs
+B-2 emit, durable, 8 emitters:        31222 events/s
+B-2 emit, durable, 64 emitters:       158892 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36037 runs/s, device flush p50 196.505µs, device flush p99 1.021859ms
+== new round 5
+B-1 emit to durable ack, 1 emitter: p50 206.822µs, p99 377.769µs, device flush p50 202.244µs, above the flush 4.578µs
+B-2 emit, durable, 8 emitters:        30972 events/s
+B-2 emit, durable, 64 emitters:       155749 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36692 runs/s, device flush p50 204.148µs, device flush p99 273.551µs
+== new round 6
+B-1 emit to durable ack, 1 emitter: p50 209.906µs, p99 297.708µs, device flush p50 204.508µs, above the flush 5.398µs
+B-2 emit, durable, 8 emitters:        30963 events/s
+B-2 emit, durable, 64 emitters:       153725 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     35090 runs/s, device flush p50 201.653µs, device flush p99 13.705027ms
+== old round 6
+B-1 emit to durable ack, 1 emitter: p50 211.929µs, p99 463.628µs, device flush p50 198.479µs, above the flush 13.45µs
+B-2 emit, durable, 8 emitters:        29149 events/s
+B-2 emit, durable, 64 emitters:       149378 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36631 runs/s, device flush p50 189.035µs, device flush p99 374.203µs
+== old round 7
+B-1 emit to durable ack, 1 emitter: p50 212.67µs, p99 778.312µs, device flush p50 199.43µs, above the flush 13.24µs
+B-2 emit, durable, 8 emitters:        28928 events/s
+B-2 emit, durable, 64 emitters:       149834 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36425 runs/s, device flush p50 196.275µs, device flush p99 269.005µs
+== new round 7
+B-1 emit to durable ack, 1 emitter: p50 210.727µs, p99 402.386µs, device flush p50 195.084µs, above the flush 15.643µs
+B-2 emit, durable, 8 emitters:        30163 events/s
+B-2 emit, durable, 64 emitters:       145424 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     35147 runs/s, device flush p50 198.509µs, device flush p99 340.622µs
+== new round 8
+B-1 emit to durable ack, 1 emitter: p50 209.686µs, p99 349.296µs, device flush p50 193.361µs, above the flush 16.325µs
+B-2 emit, durable, 8 emitters:        31661 events/s
+B-2 emit, durable, 64 emitters:       150681 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     35189 runs/s, device flush p50 199.801µs, device flush p99 287.813µs
+== old round 8
+B-1 emit to durable ack, 1 emitter: p50 205.51µs, p99 361.874µs, device flush p50 199.681µs, above the flush 5.829µs
+B-2 emit, durable, 8 emitters:        31532 events/s
+B-2 emit, durable, 64 emitters:       160746 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     36323 runs/s, device flush p50 193.872µs, device flush p99 426.252µs
+== old round 9
+B-1 emit to durable ack, 1 emitter: p50 201.954µs, p99 340.472µs, device flush p50 193.792µs, above the flush 8.162µs
+B-2 emit, durable, 8 emitters:        31331 events/s
+B-2 emit, durable, 64 emitters:       152606 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     37015 runs/s, device flush p50 195.254µs, device flush p99 333.602µs
+== new round 9
+B-1 emit to durable ack, 1 emitter: p50 210.116µs, p99 342.306µs, device flush p50 200.692µs, above the flush 9.424µs
+B-2 emit, durable, 8 emitters:        32234 events/s
+B-2 emit, durable, 64 emitters:       160106 events/s
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters:     32724 runs/s, device flush p50 203.146µs, device flush p99 14.113488ms
+== repeat 1 end 2026-12-23T19:20Z, load average 19.02 14.89 9.85

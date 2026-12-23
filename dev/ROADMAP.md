@@ -97,6 +97,7 @@ Exit: no open finding.
 - [ ] `docs/PLATFORM-NOTES.md`.
 - [ ] A readable event log that a subscriber can read again from an offset (PLAN-0.7 O-7): retention, offsets per subscriber, compaction, beside the ledger. Design note written in 0.7.0.
 - [ ] The same-host link (net-io `local`) and TLS under the link (tls-net), moved from 0.6.0 (PLAN D-077). TLS is a compliance item: audits often require standard TLS whatever the link's own sealing.
+- [ ] Win back B-4's completion on a memory engine. In 0.7.0 it costs 1.72% more than before 0.7.0's fixes, slower in 27 of 27 rounds on one core (`benches/results/2026-12-23-gate-0.7.0-b3-b4-one-core`).
 
 ## v0.9.0 - Beta
 Exit: API frozen; audit recorded; 7-day soak passed. Stop here; 1.0 is my call.

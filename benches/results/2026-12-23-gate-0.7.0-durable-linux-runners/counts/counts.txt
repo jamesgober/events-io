@@ -1,0 +1,126 @@
+Ledger locks and records per item, durable, from a test-only patch (counting-old.patch on f6e8580, counting-new.patch on fff02b0).
+Every record is one flush. Machine: R1, Windows 11; cargo test --release --lib, default features.
+
+Run 1: lock counter only (the patch's first part)
+== old
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 2.999, flushes 1.0000, records 1.0000 (n 3000)
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 2.495, flushes 0.0626, records 0.0626 (n 8000)
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 561.181, flushes 5.0220, records 5.0220 (n 1000)
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 36.970, flushes 0.0647, records 0.0647 (n 3200)
+== exp
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 2.998, flushes 1.0000, records 1.0000 (n 3000)
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 2.730, flushes 0.0628, records 0.0628 (n 8000)
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 15.973, flushes 5.9840, records 5.9840 (n 1000)
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 11.212, flushes 0.0656, records 0.0656 (n 3200)
+
+Run 2: with the compaction counter
+== old
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 2.999, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 2.793, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 534.269, flushes 5.0030, records 5.0030 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 33.535, flushes 0.0647, records 0.0647 (n 3200), compactions so far 0
+== exp
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 2.998, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 1.915, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 15.981, flushes 5.9980, records 5.9980 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 6.626, flushes 0.0669, records 0.0669 (n 3200), compactions so far 0
+
+Run 3: with the count of submissions by entry kind
+== old
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 3.768, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT   1 emitter, one at a time: submit: EventAccepted+RunStarted 1000
+COUNT   1 emitter, one at a time: submit: StepCompleted 2000
+COUNT   1 emitter, one at a time: submit: StepCompleted+RunFinished 1000
+COUNT   1 emitter, one at a time: submit: TaskStarted 3000
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 613.685, flushes 5.0150, records 5.0150 (n 1000), compactions so far 0
+COUNT   16 emitters: submit: EventAccepted+RunStarted 3200
+COUNT   16 emitters: submit: StepCompleted 6400
+COUNT   16 emitters: submit: StepCompleted+RunFinished 3200
+COUNT   16 emitters: submit: TaskStarted 9600
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 39.085, flushes 0.0644, records 0.0644 (n 3200), compactions so far 0
+== exp
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 3.629, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT   1 emitter, one at a time: submit: EventAccepted+RunStarted 1000
+COUNT   1 emitter, one at a time: submit: StepCompleted 2000
+COUNT   1 emitter, one at a time: submit: StepCompleted+RunFinished 1000
+COUNT   1 emitter, one at a time: submit: TaskStarted 3000
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 15.997, flushes 5.9970, records 5.9970 (n 1000), compactions so far 0
+COUNT   16 emitters: submit: EventAccepted+RunStarted 3200
+COUNT   16 emitters: submit: StepCompleted 6400
+COUNT   16 emitters: submit: StepCompleted+RunFinished 3200
+COUNT   16 emitters: submit: TaskStarted 9600
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 17.770, flushes 0.0647, records 0.0647 (n 3200), compactions so far 0
+
+Runs 4 and 5: the whole patch
+== old run 1
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 3.828, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 510.339, flushes 5.0220, records 5.0220 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 44.288, flushes 0.0644, records 0.0644 (n 3200), compactions so far 0
+== exp run 1
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 3.526, flushes 0.0628, records 0.0628 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 15.999, flushes 5.9960, records 5.9960 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 17.690, flushes 0.0650, records 0.0650 (n 3200), compactions so far 0
+== old run 2
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 3.917, flushes 0.0629, records 0.0629 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 642.931, flushes 5.0150, records 5.0150 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 42.679, flushes 0.0647, records 0.0647 (n 3200), compactions so far 0
+== exp run 2
+COUNT emit to durable ack, no run, 1 emitter(s): per item locks 3.000, flushes 1.0000, records 1.0000 (n 3000), compactions so far 0
+COUNT emit to durable ack, no run, 16 emitter(s): per item locks 4.125, flushes 0.0626, records 0.0626 (n 8000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 1 emitter, one at a time: per item locks 15.982, flushes 5.9910, records 5.9910 (n 1000), compactions so far 0
+COUNT 3-step run, durable, 8 workers, 16 emitters: per item locks 18.457, flushes 0.0647, records 0.0647 (n 3200), compactions so far 0
+
+The last 22 submissions and records of the one-at-a-time case (a | line is a record written and flushed, with its units)
+== old
+SEQ submit: TaskStarted
+SEQ submit: StepCompleted
+SEQ | (2 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted+RunFinished
+SEQ submit: EventAccepted+RunStarted
+SEQ | (2 units)
+SEQ submit: TaskStarted
+SEQ submit: StepCompleted
+SEQ | (2 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted+RunFinished
+SEQ | (1 units)
+== exp
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted+RunFinished
+SEQ submit: EventAccepted+RunStarted
+SEQ | (2 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted
+SEQ | (1 units)
+SEQ submit: TaskStarted
+SEQ | (1 units)
+SEQ submit: StepCompleted+RunFinished
+SEQ | (1 units)
