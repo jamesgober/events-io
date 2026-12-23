@@ -163,8 +163,8 @@ struct Shared {
 
 /// The committer's signal that the log grew past a size: whatever writes
 /// to the ledger, an emit that starts no run included, a compaction is
-/// considered once the log is large enough (N-5 of the 0.7 review is the
-/// case it closes: emits that matched no pipeline never asked).
+/// considered once the log is large enough. Before it, only a run that
+/// finished asked, so emits that matched no pipeline never did.
 struct Growth {
     /// Signal once the log (end less head) is larger than this; `u64::MAX`
     /// for never.

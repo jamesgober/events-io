@@ -1551,6 +1551,9 @@ pub(crate) struct Inner {
     deferred_live: AtomicUsize,
     compact_wanted: AtomicBool,
     compacting: Mutex<()>,
+    /// How many times compaction was considered, for the tests.
+    #[cfg(test)]
+    compact_passes: AtomicU64,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor uses.
     epoch: Instant,
@@ -2684,6 +2687,8 @@ impl Inner {
             // A standby takeover leaves the fenced logs until a compaction
             // (D-076): ask for one now, so the next takeover replays less.
             compact_wanted: AtomicBool::new(recovered.fenced_logs > 0),
+            #[cfg(test)]
+            compact_passes: AtomicU64::new(0),
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
@@ -4552,7 +4557,16 @@ impl Inner {
     /// Called when a run finishes or is cancelled, and when the ledger's
     /// committer signals that the log outgrew [`Inner::compact_at`]. Each
     /// call arms that signal again at the size it leaves.
+    ///
+    /// A failed ledger takes no more records, so there is nothing to
+    /// compact and no signal to arm: without this check the signal, still
+    /// set, sent the timer thread round again at once, for good.
     fn maybe_compact(&self) {
+        #[cfg(test)]
+        self.compact_passes.fetch_add(1, Ordering::Relaxed);
+        if self.ledger.failure().is_some() {
+            return;
+        }
         self.reconsider_deferred();
         self.consider_compaction();
         self.rearm_growth();
@@ -4622,9 +4636,30 @@ impl Inner {
     /// (D-006, D-018): `SnapshotBegin`, every pipeline version and dedupe
     /// key, every live and dead run restated under its shard's lock, then
     /// `SnapshotEnd` and the cut.
+    ///
+    /// However it ends, the threshold is set from what the log holds now,
+    /// and the growth signal is armed at it: a compaction that failed is
+    /// tried again only once the log has doubled, never at once, and one
+    /// that ended the ledger is not tried again at all.
     pub(crate) fn compact(&self) -> Result<(), LedgerError> {
         let _one = lock(&self.compacting);
         self.compact_wanted.store(false, Ordering::Release);
+        let result = self.write_snapshot();
+        let stats = self.ledger.stats();
+        self.compacted_size
+            .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
+        if result.is_ok() {
+            self.deferred_live.store(usize::MAX, Ordering::Relaxed);
+        }
+        if self.ledger.failure().is_none() {
+            self.rearm_growth();
+        }
+        result
+    }
+
+    /// The snapshot and the cut, for [`Inner::compact`], which holds the
+    /// compaction lock.
+    fn write_snapshot(&self) -> Result<(), LedgerError> {
         let snap = self.ledger.begin_snapshot()?;
         {
             let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
@@ -4683,24 +4718,11 @@ impl Inner {
                 // Sealed as the pipeline is now: a pipeline sealed since the
                 // run started has it sealed from this snapshot on, and one
                 // unsealed has it in plaintext (D-062).
-                if let Err(e) = self
-                    .ledger
-                    .submit(&r.restate(self.sealed_now(&r.spec.name)))
-                {
-                    let stats = self.ledger.stats();
-                    self.compacted_size
-                        .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
-                    self.rearm_growth();
-                    return Err(e);
-                }
+                self.ledger
+                    .submit(&r.restate(self.sealed_now(&r.spec.name)))?;
             }
         }
         snap.finish()?;
-        let stats = self.ledger.stats();
-        self.compacted_size
-            .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
-        self.deferred_live.store(usize::MAX, Ordering::Relaxed);
-        self.rearm_growth();
         Ok(())
     }
 
