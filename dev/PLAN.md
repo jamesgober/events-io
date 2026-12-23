@@ -809,6 +809,7 @@ Raised with each crate; events-io does not edit them.
 |---|---|---|---|
 | G-W1 | no outage seam: dependents cannot crash-test through the real `FileStore` and `SegmentedStore` (outage's own case patches wal-db with a 74-line diff to do it) | under `cfg(outage)`, route `std::fs` through `outage::fs`, as in `outage/cases/wal-db/seam-1.6.1.diff`, refreshed for 1.7 | closed in wal-db 1.8.0 (`--cfg outage`); since events-io 0.2.0 both crash suites run on the real `SegmentedStore` through `Engine::open` and `Ledger::open_dir` (D-031) |
 | G-W2 | nothing stops two processes opening one log, which corrupts it | an exclusive lock at open, for example `WalConfig::with_lock(true)` returning `WalError::Locked` | closed in wal-db 1.8.0 (`WalConfig::with_lock`); events-io turns it on for its log directory as well as its own lock (D-031) |
+| G-W3 | `MemStore` cannot drop a prefix: `truncate_before` keeps every byte, so a log over it grows for as long as it runs, compaction or not | `MemStore::truncate_before` that frees the bytes below the cut and keeps offsets, as `SegmentedStore` does by whole segments | not blocking: since 0.7.0 a memory engine uses events-io's own `ledger::mem::MemLog`, which does this. `Builder::ledger_store(MemStore::new())` still keeps every record, and its docs say so |
 
 ### mod-events
 
