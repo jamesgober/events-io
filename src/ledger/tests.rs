@@ -856,18 +856,30 @@ fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenErr
     }
     assert_eq!(ledger.shared.lingers.load(Ordering::Relaxed), 0);
     // Several threads at once: then it does wait, so the count above is
-    // not zero for want of counting.
+    // not zero for want of counting. They start together, and a slow
+    // machine gets a few rounds: there a thread could finish its commits
+    // before the next one started, and none of them would share a record.
     let ledger = Arc::new(ledger);
-    let handles: Vec<_> = (0..4u8)
-        .map(|t| {
-            let l = Arc::clone(&ledger);
-            std::thread::spawn(move || {
-                (0..10u8).all(|i| l.commit(&[run_started(100 + t * 10 + i)]).is_ok())
+    for round in 0..5u8 {
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4u8)
+            .map(|t| {
+                let (l, start) = (Arc::clone(&ledger), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..10u8).all(|i| {
+                        l.commit(&[run_started(100 + round * 40 + t * 10 + i)])
+                            .is_ok()
+                    })
+                })
             })
-        })
-        .collect();
-    for h in handles {
-        assert!(h.join().unwrap_or(false));
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap_or(false));
+        }
+        if ledger.shared.lingers.load(Ordering::Relaxed) > 0 {
+            break;
+        }
     }
     assert!(ledger.shared.lingers.load(Ordering::Relaxed) > 0);
     Ok(())
