@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A memory engine's memory no longer grows with every event. Its log was wal-db's `MemStore`, which cannot drop a prefix, so compaction freed nothing: two million finished one-step runs held 838 MB. A memory engine now uses a log that frees what compaction cuts, and the same two million runs hold 5 to 7 MB. `Builder::ledger_store` documents that a store that cannot drop a prefix keeps every record.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

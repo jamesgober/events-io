@@ -481,6 +481,38 @@ fn test_a_stale_attempt_is_fenced() -> R {
 }
 
 #[test]
+fn test_a_memory_engine_frees_what_compaction_cuts() -> R {
+    // A memory engine's log is cut by compaction like a directory's, so
+    // finished runs do not hold memory for as long as the engine runs.
+    let engine = Engine::builder()
+        .inline()
+        .compact_after(64 * 1024)
+        .build()?;
+    engine.on("mem.cut", |_ctx| Ok(()))?;
+    for round in 0..20u64 {
+        for i in 0..1_000u64 {
+            engine.emit("mem.cut", &(round * 1_000 + i).to_le_bytes())?;
+        }
+        assert_eq!(engine.run_until_idle()?, 1_000);
+    }
+    engine.inner().compact()?;
+    let stats = engine.inner().ledger.stats();
+    let held = stats.end - stats.head;
+    assert!(
+        stats.head > 0 && held < stats.end / 4,
+        "20,000 finished runs: the log holds {held} of the {} bytes written, from {}",
+        stats.end,
+        stats.head
+    );
+    // And it keeps working from the cut.
+    let sent = engine.emit("mem.cut", b"after")?;
+    assert_eq!(engine.run_until_idle()?, 1);
+    let run = engine.monitor().run(sent.runs[0])?.ok_or("no run")?;
+    assert_eq!(run.status, RunStatus::Completed);
+    Ok(())
+}
+
+#[test]
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {

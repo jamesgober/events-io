@@ -35,6 +35,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod entry;
+pub(crate) mod mem;
 pub(crate) mod owner;
 mod stripes;
 mod waiters;

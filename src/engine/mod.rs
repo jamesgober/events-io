@@ -526,6 +526,11 @@ impl Builder {
     /// replicated log). No directory lock is taken: the store must not be
     /// shared with another engine.
     ///
+    /// Compaction frees the log's head only in a store that can drop a
+    /// prefix (`WalStore::truncate_before`). wal-db's `MemStore` cannot, so
+    /// an engine on it keeps every record it ever wrote in memory; a memory
+    /// engine ([`Builder::memory`], the default) uses a store that can.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2588,9 +2593,12 @@ impl Inner {
             Backend::Dir(dir) if b.standby => {
                 Ledger::open_dir_standby(&dir, cfg, sealer.clone(), hook, &mut apply)?
             }
-            Backend::Memory => {
-                Ledger::open_store_sealed(wal_db::MemStore::new(), cfg, sealer.clone(), &mut apply)?
-            }
+            Backend::Memory => Ledger::open_store_sealed(
+                crate::ledger::mem::MemLog::new(),
+                cfg,
+                sealer.clone(),
+                &mut apply,
+            )?,
             Backend::Dir(dir) => Ledger::open_dir_sealed(&dir, cfg, sealer.clone(), &mut apply)?,
             Backend::Store(open) => open(cfg, sealer.clone(), &mut apply)?,
         };
