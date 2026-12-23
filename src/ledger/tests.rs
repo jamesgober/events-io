@@ -744,3 +744,80 @@ fn test_ledger_dir_many_committers_each_entry_once_in_their_order() -> Result<()
     assert_eq!(next, [25; 8]);
     Ok(())
 }
+
+#[test]
+fn test_ledger_pending_limit_bounds_the_total_over_all_stripes() -> Result<(), OpenError> {
+    // The committer is held before its write, so nothing is cut, and 64
+    // threads submit 64 KiB units until every one waits for room. What got
+    // in must stay within the limit and one unit a stripe. With each
+    // stripe's share raised to `max_record`, 1 MiB became 32 MiB on 32
+    // threads.
+    const MIB: usize = 1 << 20;
+    const UNIT: usize = 64 * 1024;
+    let cfg = LedgerConfig {
+        pending_limit: MIB,
+        max_record: MIB,
+        ..LedgerConfig::default()
+    };
+    let (ledger, _) = Ledger::open_store(SharedMem::default(), cfg, &mut |_| Ok(()))?;
+    let ledger = Arc::new(ledger);
+    let held = ledger.hold().armed(hold::Point::BeforeWrite);
+    let first = ledger.submit(&[run_started(1)]);
+    assert!(first.is_ok());
+    ledger.hold().wait_held();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let payload = vec![7u8; UNIT];
+    let threads: Vec<_> = (0..64)
+        .map(|_| {
+            let (l, b, stop, payload) = (
+                Arc::clone(&ledger),
+                Arc::clone(&bytes),
+                Arc::clone(&stop),
+                payload.clone(),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let e = Entry::EventAccepted {
+                        id: EventId::from_bytes([1; 16]),
+                        at_ms: 1,
+                        topic: "t",
+                        key: None,
+                        headers: Vec::new(),
+                        payload: &payload,
+                        sealed: false,
+                    };
+                    if l.submit(&[e]).is_err() {
+                        return;
+                    }
+                    b.fetch_add(UNIT as u64, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    // Until nothing more gets in.
+    let mut last = u64::MAX;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = bytes.load(Ordering::Relaxed);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    stop.store(true, Ordering::Relaxed);
+    drop(held);
+    for t in threads {
+        let _ = t.join();
+    }
+    let stripes = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(stripes::STRIPES_MAX);
+    // Each unit is a little larger than its payload once encoded.
+    let bound = (MIB + stripes * (UNIT + 256)) as u64;
+    assert!(
+        last <= bound,
+        "{last} bytes waited past a limit of {MIB} on {stripes} stripes (bound {bound})"
+    );
+    Ok(())
+}

@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The ledger's limit on entries waiting for its committer, 64 MiB, bounds the total again. Since entries went to stripes, each stripe's share was raised to the largest record, 32 MiB, so about 1 GiB could wait on a 32-thread machine before an emit waited for room, for example while a disk stalled. Each stripe now takes its share of the limit and may go over it by one entry. 0.6.0 does not have this.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
