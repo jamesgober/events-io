@@ -856,9 +856,14 @@ fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenErr
     }
     assert_eq!(ledger.shared.lingers.load(Ordering::Relaxed), 0);
     // Several threads at once: then it does wait, so the count above is
-    // not zero for want of counting. They start together, and a slow
-    // machine gets a few rounds: there a thread could finish its commits
-    // before the next one started, and none of them would share a record.
+    // not zero for want of counting. A record releases only threads that
+    // parked, and a waiter spins and yields before it parks. On a busy
+    // machine, with the other tests running beside this one, a yield can
+    // last a whole time slice, so waiters outlasted a 1 ms write and found
+    // their tickets durable without parking. Writes of 50 ms leave time to
+    // park. The threads start together, with a few rounds for a slow
+    // machine.
+    store.sync_us.store(50_000, Ordering::Relaxed);
     let ledger = Arc::new(ledger);
     // Ids 40 to 239, past the first half's and within a u8.
     for round in 0..5u8 {
