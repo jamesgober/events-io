@@ -481,6 +481,279 @@ fn test_a_stale_attempt_is_fenced() -> R {
 }
 
 #[test]
+fn test_a_memory_engine_frees_what_compaction_cuts() -> R {
+    // A memory engine's log is cut by compaction like a directory's, so
+    // finished runs do not hold memory for as long as the engine runs.
+    let engine = Engine::builder()
+        .inline()
+        .compact_after(64 * 1024)
+        .build()?;
+    engine.on("mem.cut", |_ctx| Ok(()))?;
+    for round in 0..20u64 {
+        for i in 0..1_000u64 {
+            engine.emit("mem.cut", &(round * 1_000 + i).to_le_bytes())?;
+        }
+        assert_eq!(engine.run_until_idle()?, 1_000);
+    }
+    engine.inner().compact()?;
+    let stats = engine.inner().ledger.stats();
+    let held = stats.end - stats.head;
+    assert!(
+        stats.head > 0 && held < stats.end / 4,
+        "20,000 finished runs: the log holds {held} of the {} bytes written, from {}",
+        stats.end,
+        stats.head
+    );
+    // And it keeps working from the cut.
+    let sent = engine.emit("mem.cut", b"after")?;
+    assert_eq!(engine.run_until_idle()?, 1);
+    let run = engine.monitor().run(sent.runs[0])?.ok_or("no run")?;
+    assert_eq!(run.status, RunStatus::Completed);
+    Ok(())
+}
+
+#[test]
+fn test_the_ledger_stays_bounded_whether_or_not_emits_start_runs() -> R {
+    // Compaction used to be considered only when a run finished, so emits
+    // that matched no pipeline grew the ledger for as long as they came, in
+    // memory and on disk. The committer now signals when the log outgrows
+    // the compaction size, whatever wrote to it.
+    const LIMIT: u64 = 64 * 1024;
+    for durable in [false, true] {
+        for matched in [false, true] {
+            let dir = TempDir::new("bounded");
+            let b = Engine::builder()
+                .workers(2)
+                .compact_after(LIMIT)
+                .history(10);
+            let engine = Arc::new(if durable {
+                b.dir(dir.path()).build()?
+            } else {
+                b.build()?
+            });
+            engine.on("bounded.yes", |_ctx| Ok(()))?;
+            let topic = if matched { "bounded.yes" } else { "bounded.no" };
+            let per_thread: u64 = if durable { 5_000 } else { 25_000 };
+            let threads: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let engine = Arc::clone(&engine);
+                    std::thread::spawn(move || -> Result<(), EmitError> {
+                        for i in 0..per_thread {
+                            loop {
+                                match engine.emit(topic, &(t * per_thread + i).to_le_bytes()) {
+                                    Ok(_) => break,
+                                    Err(EmitError::Busy { .. }) => std::thread::yield_now(),
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().map_err(|_| "an emitter panicked")??;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let stats = engine.inner().ledger.stats();
+                let size = stats.end - stats.head;
+                if stats.head > 0 && size <= stats.end / 4 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "durable {durable}, matched {matched}: the log holds {size} of the {} bytes \
+                     written, from {}, 30 s after the last emit",
+                    stats.end,
+                    stats.head
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A memory log whose head cut always fails, as on a full or broken disk.
+struct CutFails(crate::ledger::mem::MemLog);
+
+impl wal_db::WalStore for CutFails {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> wal_db::Result<()> {
+        self.0.write_at(offset, bytes)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.0.truncate(len)
+    }
+    fn sync(&self) -> wal_db::Result<()> {
+        self.0.sync()
+    }
+    fn len(&self) -> wal_db::Result<u64> {
+        self.0.len()
+    }
+    fn head(&self) -> wal_db::Result<u64> {
+        self.0.head()
+    }
+    fn truncate_before(&self, _offset: u64) -> wal_db::Result<u64> {
+        Err(wal_db::WalError::Io {
+            context: "cut the log's head",
+            source: std::io::Error::other("no space left on the device"),
+        })
+    }
+}
+
+#[test]
+fn test_a_compaction_that_ends_the_ledger_is_not_tried_again() -> R {
+    // A failed head cut ends the ledger. The growth signal used to stay set,
+    // so the timer thread considered a compaction, found the log still past
+    // its size, poked itself and went round again at once, until shutdown,
+    // locking every shard each time.
+    let engine = Engine::builder()
+        .workers(1)
+        .compact_after(16 * 1024)
+        .ledger_store(CutFails(crate::ledger::mem::MemLog::new()))
+        .build()?;
+    let started = std::time::Instant::now();
+    let mut i = 0u64;
+    while engine.inner().ledger.failure().is_none() {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err("the ledger never failed: no compaction reached the head cut".into());
+        }
+        if engine.emit("nobody.listens", &i.to_le_bytes()).is_err() {
+            break;
+        }
+        i += 1;
+    }
+    // Let anything already in flight settle, then count.
+    std::thread::sleep(Duration::from_millis(100));
+    let before = engine.inner().compact_passes.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
+    let passes = engine.inner().compact_passes.load(Ordering::Relaxed) - before;
+    assert!(
+        passes <= 2,
+        "{passes} compaction passes in 500 ms after the ledger failed"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_compaction_that_fails_waits_for_the_log_to_double() -> R {
+    // On a ledger that still works, a compaction that fails is tried again
+    // only once the log has doubled, never at once. Here each compaction
+    // stops at a live run too large to restate in one record: its input and
+    // its first step's output fit one record each, not together.
+    let mut b = Engine::builder().inline().compact_after(16 * 1024);
+    b.ledger.max_record = 64 * 1024;
+    let engine = b.build()?;
+    engine.handler("grow", |ctx| {
+        ctx.set_output(&[1u8; 40 * 1024])?;
+        Ok(())
+    })?;
+    engine.handler("stall", |_ctx| Err(StepError::retry("later")))?;
+    engine.pipeline(
+        Pipeline::new("big")
+            .on("big.input")
+            .step(Step::new("grow").run("grow"))
+            .step(Step::new("stall").run("stall").after(["grow"]).retries(
+                Retry::attempts(10).backoff(Duration::from_secs(3_600), Duration::from_secs(3_600)),
+            )),
+    )?;
+    engine.emit("big.input", &[7u8; 40 * 1024])?;
+    let mut failures = 0usize;
+    for i in 0..30_000u64 {
+        engine.emit("nobody.listens", &i.to_le_bytes())?;
+        if engine.run_until_idle().is_err() {
+            failures += 1;
+        }
+    }
+    let stats = engine.inner().ledger.stats();
+    assert!(engine.inner().ledger.failure().is_none());
+    assert!(
+        failures > 0,
+        "no compaction was tried in {} bytes",
+        stats.end
+    );
+    // From 16 KiB to the end, one try for each doubling at most.
+    let doublings = (stats.end / (16 * 1024)).max(1).ilog2() as usize + 1;
+    assert!(
+        failures <= doublings,
+        "{failures} failed compactions while the log grew to {} bytes",
+        stats.end
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_reopened_directory_compacts_from_what_it_holds() -> R {
+    // The ledger opened with its head at 0, while its end counts every byte
+    // ever written, so a reopened directory's size read as its whole
+    // lifetime and had to double before it compacted again. One restarted
+    // more often than that never compacted again.
+    const LIMIT: u64 = 64 * 1024;
+    let dir = TempDir::new("eng-reopen-cut");
+    let open = || {
+        let mut b = Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .compact_after(LIMIT)
+            .history(10);
+        // Small segments, so a cut frees whole ones.
+        b.ledger.segment_size = 4 * LIMIT;
+        b.build()
+    };
+    let fill = |engine: &Engine, from: u64, bytes: u64| -> R {
+        let start = engine.inner().ledger.stats().end;
+        // A kilobyte an event, so the sizes are reached in few emits, each
+        // of them flushed.
+        let mut payload = [0u8; 1024];
+        let mut i = from;
+        while engine.inner().ledger.stats().end - start < bytes {
+            for _ in 0..20 {
+                payload[..8].copy_from_slice(&i.to_le_bytes());
+                engine.emit("reopen.cut", &payload)?;
+                i += 1;
+            }
+            engine.run_until_idle()?;
+        }
+        Ok(())
+    };
+    {
+        let engine = open()?;
+        engine.on("reopen.cut", |_ctx| Ok(()))?;
+        // Many times the compaction size over its life.
+        fill(&engine, 0, 80 * LIMIT)?;
+        engine.inner().compact()?;
+        let stats = engine.inner().ledger.stats();
+        assert!(stats.head > 0, "the first open never cut its log");
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    let engine = open()?;
+    engine.on("reopen.cut", |_ctx| Ok(()))?;
+    let opened = engine.inner().ledger.stats();
+    assert!(
+        opened.head > 0 && opened.end - opened.head < 16 * LIMIT,
+        "reopened, the log reads {} bytes, from {}",
+        opened.end - opened.head,
+        opened.head
+    );
+    // Past the compaction size again, by much less than the lifetime.
+    fill(&engine, 1 << 32, 24 * LIMIT)?;
+    let after = engine.inner().ledger.stats();
+    assert!(
+        after.head > opened.head,
+        "no cut after {} more bytes: head {} to {}, end {}",
+        after.end - opened.end,
+        opened.head,
+        after.head,
+        after.end
+    );
+    Ok(())
+}
+
+#[test]
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {
@@ -2300,7 +2573,7 @@ mod http {
     use std::{
         collections::VecDeque,
         io::{Read, Write},
-        net::{IpAddr, Ipv4Addr, TcpListener},
+        net::{IpAddr, Ipv4Addr},
         sync::mpsc,
         time::Instant,
     };
@@ -2373,7 +2646,7 @@ mod http {
 
     impl Server {
         fn start(tls: bool, script: Vec<Act>) -> Result<Self, Box<dyn std::error::Error>> {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let listener = crate::test_net::bind_loopback()?;
             let port = listener.local_addr()?.port();
             let shared = Arc::new(Shared {
                 script: Mutex::new(script.into()),
@@ -3635,4 +3908,76 @@ mod quota {
         ));
         Ok(())
     }
+}
+
+#[test]
+fn test_an_emit_from_a_thread_local_destructor_is_accepted() -> R {
+    // What a per-thread telemetry buffer does when its thread ends: it
+    // emits what it held. That runs while the thread's thread-locals are
+    // destroyed, where the ledger's encode buffer is gone; reaching for it
+    // panicked, and a panic in a thread-local destructor aborts the process.
+    struct OnExit {
+        engine: Arc<Engine>,
+        sent: Arc<Mutex<Option<bool>>>,
+    }
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            let ok = self.engine.emit("tls.bye", b"left over").is_ok();
+            if let Ok(mut s) = self.sent.lock() {
+                *s = Some(ok);
+            }
+        }
+    }
+    std::thread_local! {
+        static EXIT: std::cell::RefCell<Option<OnExit>> = const { std::cell::RefCell::new(None) };
+    }
+    let engine = Arc::new(Engine::builder().workers(1).build()?);
+    let sent = Arc::new(Mutex::new(None));
+    let (e, s) = (Arc::clone(&engine), Arc::clone(&sent));
+    std::thread::spawn(move || -> Result<(), EmitError> {
+        // This thread-local first and the engine's after it: they are
+        // destroyed last first, so the engine's are gone when this one's
+        // destructor emits.
+        EXIT.with(|x| {
+            *x.borrow_mut() = Some(OnExit {
+                engine: Arc::clone(&e),
+                sent: s,
+            });
+        });
+        e.emit("tls.hello", b"x")?;
+        Ok(())
+    })
+    .join()
+    .map_err(|_| "the thread panicked")??;
+    assert_eq!(*sent.lock().map_err(|_| "poisoned")?, Some(true));
+    Ok(())
+}
+
+#[test]
+fn test_a_lone_emitter_causes_no_wait_after_its_records_when_a_pipeline_matches() -> R {
+    // The committer waits after a long write for the threads it released
+    // to come back (D-082). One application thread emitting alone should
+    // cost no such wait. The engine's acknowledger waits on every run's
+    // records too, and while it was counted one emitter was two threads:
+    // 497 waits in 504 records once a pipeline matched. A step's follow-ups
+    // are sent by the acknowledger as well, and are not counted either.
+    for topic in ["lone.no", "lone.yes", "lone.follow"] {
+        let dir = TempDir::new("lone-linger");
+        let engine = Engine::builder().workers(4).dir(dir.path()).build()?;
+        engine.on("lone.yes", |_ctx| Ok(()))?;
+        engine.on("lone.follow", |ctx| {
+            ctx.emit("lone.followed", b"x")?;
+            Ok(())
+        })?;
+        engine.on("lone.followed", |_ctx| Ok(()))?;
+        let lingers = engine.inner().ledger.lingers();
+        let records = engine.inner().ledger.stats().records;
+        for i in 0..500u32 {
+            engine.emit(topic, &i.to_le_bytes())?;
+        }
+        let n = engine.inner().ledger.lingers() - lingers;
+        let r = engine.inner().ledger.stats().records - records;
+        assert_eq!(n, 0, "{topic}: {n} waits after {r} records");
+    }
+    Ok(())
 }

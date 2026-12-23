@@ -1,0 +1,15 @@
+runner: GitHub Actions 1000097332, image ubuntu24 20261129.29.1
+Linux 7.0.0-1018-aws x86_64
+model name	: Intel(R) Xeon(R) 6975P-C
+logical processors: 4
+               total        used        free      shared  buff/cache   available
+Mem:              15           1          12           0           2          14
+NAME    MODEL                              SIZE ROTA
+loop0                                       74M    0
+loop1                                     32.5M    0
+zram0                                        3G    0
+nvme0n1 Amazon Elastic Block Store         150G    0
+nvme1n1 Amazon EC2 NVMe Instance Storage 220.7G    0
+TARGET SOURCE               FSTYPE OPTIONS
+/      /dev/mapper/cow-root ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+rustc 1.95.0 (59807616e 2026-04-14)

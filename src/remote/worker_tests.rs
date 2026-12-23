@@ -25,16 +25,23 @@ const SECRET: [u8; 32] = [7; 32];
 
 /// An engine listening on the loopback, with one key of `rights`, its
 /// health checked often and its probes answered within 200 ms.
-fn owner(log: &Arc<SecurityLog>, key: PeerKey) -> Result<Engine, Box<dyn std::error::Error>> {
-    Ok(Engine::builder()
-        .memory()
-        .workers(2)
-        .health_every(Duration::from_millis(20))
-        .probe_timeout(Duration::from_millis(200))
-        .listen("127.0.0.1:0")
-        .peer_key(key)
-        .security_sink(log.clone())
-        .build()?)
+/// An owner listening on loopback. `key` makes its peer key, once for each
+/// listen tried (`test_net::listening`).
+fn owner(
+    log: &Arc<SecurityLog>,
+    key: impl Fn() -> PeerKey,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(crate::test_net::listening(|| {
+        Engine::builder()
+            .memory()
+            .workers(2)
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_millis(200))
+            .listen("127.0.0.1:0")
+            .peer_key(key())
+            .security_sink(log.clone())
+            .build()
+    })?)
 }
 
 fn worker_key() -> PeerKey {
@@ -91,7 +98,7 @@ fn wait(what: &str, f: impl Fn() -> bool) -> R {
 #[test]
 fn test_a_remote_worker_runs_a_step_with_checkpoints_sub_tasks_and_follow_ups() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     // The pipeline names a handler only a worker serves: the key may serve
     // any handler, so the engine takes it before any worker connects.
     owner.pipeline(
@@ -169,7 +176,7 @@ fn test_a_remote_worker_runs_a_step_with_checkpoints_sub_tasks_and_follow_ups() 
 #[test]
 fn test_a_remote_failure_is_retried_and_a_permanent_one_dead_letters() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("flaky")
             .on("flaky.in")
@@ -219,7 +226,7 @@ fn test_a_remote_failure_is_retried_and_a_permanent_one_dead_letters() -> R {
 #[test]
 fn test_a_remote_compensation_runs_on_the_worker() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("trip")
             .on("trip.booked")
@@ -255,7 +262,7 @@ fn test_a_remote_compensation_runs_on_the_worker() -> R {
 #[test]
 fn test_a_files_node_mode_is_checked_on_each_side_of_a_link() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     let w = worker(&owner, 1)?;
     let file = |mode: &str| format!("[node]\nmode = \"{mode}\"\n");
     assert!(owner.load_str(&file("engine"))?.is_empty());
@@ -279,7 +286,7 @@ fn test_a_files_node_mode_is_checked_on_each_side_of_a_link() -> R {
 #[test]
 fn test_an_at_most_once_step_runs_after_its_effect_is_recorded() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("charge")
             .on("charge.in")
@@ -388,7 +395,7 @@ fn status(r: Result<Reply, super::client::ClientError>) -> Result<Status, String
 #[test]
 fn test_a_result_with_another_secret_is_refused_and_reported() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
     let c = raw(&owner, 1)?;
     let catch = Arc::new(Catch::default());
@@ -418,8 +425,9 @@ fn test_a_result_with_another_secret_is_refused_and_reported() -> R {
 #[test]
 fn test_task_messages_need_the_serve_right_and_the_keys_handlers() -> R {
     let log = Arc::new(SecurityLog::new());
-    let key = PeerKey::new("web", 1, &SECRET).rights(Rights::EMIT);
-    let first = owner(&log, key)?;
+    let first = owner(&log, || {
+        PeerKey::new("web", 1, &SECRET).rights(Rights::EMIT)
+    })?;
     let c = raw(&first, 1)?;
     let task = TaskRef {
         run: RunId::from_bytes([1; 16]),
@@ -435,10 +443,11 @@ fn test_task_messages_need_the_serve_right_and_the_keys_handlers() -> R {
 
     // A key limited to some handlers may not serve another.
     let log = Arc::new(SecurityLog::new());
-    let key = PeerKey::new("mail", 1, &SECRET)
-        .rights(Rights::SERVE)
-        .serve_only(["send_email"]);
-    let owner = owner(&log, key)?;
+    let owner = owner(&log, || {
+        PeerKey::new("mail", 1, &SECRET)
+            .rights(Rights::SERVE)
+            .serve_only(["send_email"])
+    })?;
     let c = raw(&owner, 1)?;
     c.serve(
         1,
@@ -455,7 +464,7 @@ fn test_task_messages_need_the_serve_right_and_the_keys_handlers() -> R {
 #[test]
 fn test_a_silent_remote_task_is_judged_dead_and_its_late_result_refused() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -493,7 +502,7 @@ fn test_a_silent_remote_task_is_judged_dead_and_its_late_result_refused() -> R {
 #[test]
 fn test_a_heartbeating_remote_task_keeps_its_lease_past_the_timeout() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -522,7 +531,7 @@ fn test_a_heartbeating_remote_task_keeps_its_lease_past_the_timeout() -> R {
 #[test]
 fn test_a_fail_carries_its_kind() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -596,7 +605,7 @@ fn sim_owner(
     log: &Arc<SecurityLog>,
     heartbeat: Duration,
 ) -> Result<(Engine, Seen), Box<dyn std::error::Error>> {
-    let owner = owner(log, worker_key())?;
+    let owner = owner(log, worker_key)?;
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let s = Arc::clone(&seen);
     owner.handler("record", move |ctx| {
@@ -871,14 +880,16 @@ fn durable(
     dir: &std::path::Path,
     log: &Arc<SecurityLog>,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
-    let owner = Engine::builder()
-        .dir(dir)
-        .workers(1)
-        .health_every(Duration::from_millis(20))
-        .listen("127.0.0.1:0")
-        .peer_key(worker_key())
-        .security_sink(log.clone())
-        .build()?;
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .dir(dir)
+            .workers(1)
+            .health_every(Duration::from_millis(20))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
     owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
     Ok(owner)
 }
@@ -1205,7 +1216,7 @@ fn verdicts_of(
 #[test]
 fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -1263,7 +1274,7 @@ fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
 #[test]
 fn test_a_frozen_remote_handler_is_judged_frozen_and_its_step_runs_again() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -1315,7 +1326,7 @@ fn test_a_frozen_remote_handler_is_judged_frozen_and_its_step_runs_again() -> R 
 #[test]
 fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p").on("p.in").step(
             Step::new("spin")
@@ -1354,7 +1365,7 @@ fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
 #[test]
 fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -1389,7 +1400,7 @@ fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
 #[test]
 fn test_a_cancelled_run_tells_its_remote_worker_to_stop() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -1432,7 +1443,7 @@ fn test_a_cancelled_run_tells_its_remote_worker_to_stop() -> R {
 #[test]
 fn test_a_remote_worker_whose_failures_succeed_elsewhere_is_quarantined() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h").retries(
         Retry::attempts(50).backoff(Duration::from_millis(1), Duration::from_millis(1)),
     )))?;
@@ -1491,7 +1502,7 @@ fn test_a_remote_worker_whose_failures_succeed_elsewhere_is_quarantined() -> R {
 #[test]
 fn test_a_serving_connection_is_reported_joining_and_leaving_and_listed_in_the_snapshot() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = owner(&log, worker_key())?;
+    let owner = owner(&log, worker_key)?;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = Arc::clone(&seen);
     let _watch = owner.monitor().watch(move |e: &crate::MonitorEvent| {

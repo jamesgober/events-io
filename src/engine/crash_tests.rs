@@ -1051,7 +1051,7 @@ fn test_crash_engine_a_repeated_cancel_after_a_failed_sync_fails_too() {
 mod email {
     use std::{
         io::{BufRead, BufReader, Write},
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, OnceLock, PoisonError},
         time::Duration,
@@ -1088,7 +1088,7 @@ mod email {
         static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
         LISTENER
             .get_or_init(|| {
-                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
                 let port = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let current = Arc::new(Mutex::new(PathBuf::new()));
                 let at = Arc::clone(&current);
@@ -1372,7 +1372,7 @@ mod email {
 mod http {
     use std::{
         io::{Read, Write},
-        net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+        net::{IpAddr, Ipv4Addr, TcpStream},
         path::{Path, PathBuf},
         sync::{Arc, Mutex, OnceLock, PoisonError},
         time::Duration,
@@ -1402,7 +1402,7 @@ mod http {
         static LISTENER: OnceLock<Result<Listener, String>> = OnceLock::new();
         LISTENER
             .get_or_init(|| {
-                let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
                 let port = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let current = Arc::new(Mutex::new(PathBuf::new()));
                 let at = Arc::clone(&current);
@@ -2321,19 +2321,22 @@ mod remote_workers {
     /// handlers) and defines the pipelines. The check opens it without:
     /// recovery restores the pipelines, and their steps wait.
     fn open(dir: &Path, serving: bool) -> Result<Engine, String> {
-        let mut b = Engine::builder()
-            .dir(dir)
-            .segment_size(SEGMENT)
-            .workers(1)
-            .health_every(Duration::from_millis(20))
-            .probe_timeout(Duration::from_millis(100));
-        if serving {
-            b = b
-                .listen("127.0.0.1:0")
-                .peer_key(key())
-                .security_sink(Arc::new(SecurityLog::new()));
-        }
-        let engine = b.build().map_err(|e| format!("open: {e}"))?;
+        let engine = crate::test_net::listening(|| {
+            let mut b = Engine::builder()
+                .dir(dir)
+                .segment_size(SEGMENT)
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .probe_timeout(Duration::from_millis(100));
+            if serving {
+                b = b
+                    .listen("127.0.0.1:0")
+                    .peer_key(key())
+                    .security_sink(Arc::new(SecurityLog::new()));
+            }
+            b.build()
+        })
+        .map_err(|e| format!("open: {e}"))?;
         if serving {
             let watch = |s: Step| s.heartbeat_timeout(Duration::from_millis(150));
             engine

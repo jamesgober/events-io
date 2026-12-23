@@ -33,6 +33,13 @@
 #             reference (without it, the median of every run, which a disk
 #             slowed for the whole job moves with it)
 #   BUDGET    percent: the report exits 1 when a metric got worse by more
+#   MEMCAP_GB a run whose private memory passes this many GiB is killed and
+#             counted as a crash (default 16), so an older build that keeps
+#             every event in memory never fills the machine
+#
+# Exit codes: 0 the result counts; 1 over BUDGET; 2 a tool failed; 3 void
+# repeats or slowed-disk rounds remain; 4 a run crashed or printed a figure
+# only one build printed, so the result does not count.
 #
 # Build the binaries first, each in its own target directory, for example
 # `cargo bench --bench engine --no-run` in two checkouts; the path cargo
@@ -47,6 +54,7 @@ ROUNDS=${ROUNDS:-9}
 REPEATS=${REPEATS:-3}
 BASELINE=${BASELINE:-1 emitter(s)}
 WAIT=${WAIT:-30}
+MEMCAP_GB=${MEMCAP_GB:-16}
 mkdir -p "$OUT"
 
 case "$(uname -s)" in
@@ -75,16 +83,66 @@ busy() {
   fi
 }
 
-# One build, one round: its bench lines under a marker.
+# Windows: kills the run of program $1, at Windows path $2, by its process id
+# once its private memory passes MEMCAP_GB, and says so in file $3. Looks
+# once a second; ends when the run has ended, or after 60 s if it never
+# started.
+watch_memory() {
+  local name cap
+  name=$(basename "$1" .exe)
+  shift
+  cap=$((MEMCAP_GB * 1024 * 1024 * 1024))
+  powershell -NoProfile -Command "
+    \$seen = \$false; \$t0 = Get-Date
+    while (\$true) {
+      \$p = @(Get-Process -Name '$name' -ErrorAction SilentlyContinue | Where-Object { \$_.Path -eq '$1' })
+      if (\$p.Count -eq 0) { if (\$seen -or ((Get-Date) - \$t0).TotalSeconds -gt 60) { exit 0 } }
+      else {
+        \$seen = \$true
+        foreach (\$q in \$p) {
+          if (\$q.PrivateMemorySize64 -gt $cap) {
+            Stop-Process -Id \$q.Id -Force
+            Set-Content -Path '$2' -Value (\$q.PrivateMemorySize64)
+          }
+        }
+      }
+      Start-Sleep -Milliseconds 1000
+    }" >/dev/null 2>&1
+}
+
+# One build, one round: its bench lines under a marker. A run that exits
+# with an error, or is killed past the memory cap, gets a "== crash" line,
+# with the last lines it printed, and the report then says the result does
+# not count.
 run_one() {
   echo "== $1 round $3"
+  local out code killed="$OUT/.killed"
+  rm -f "$killed"
   if [ $os = windows ]; then
-    local w
+    local w wd
     w=$(cygpath -w "$2" 2>/dev/null || echo "$2" | sed 's#/#\\#g')
-    EVENTS_IO_BENCH_ONLY=$ONLY cmd //c "start /high /affinity $CORES /wait /b $w --bench" 2>&1
+    watch_memory "$2" "$w" "$(cygpath -w "$killed" 2>/dev/null || echo "$killed")" &
+    wd=$!
+    # `start /wait` alone returns 0 whatever the program returned; the
+    # program's own code is ERRORLEVEL after it, read late (`!`, with /v:on).
+    out=$(EVENTS_IO_BENCH_ONLY=$ONLY cmd //v:on //c "start /high /affinity $CORES /wait /b $w --bench & exit !ERRORLEVEL!" 2>&1)
+    code=$?
+    wait "$wd"
   else
-    EVENTS_IO_BENCH_ONLY=$ONLY nice -n "${NICE:-0}" taskset -c "$CORES" "$2" --bench 2>&1
-  fi | grep -E '^[A-Z]-[0-9]+ '
+    out=$(EVENTS_IO_BENCH_ONLY=$ONLY nice -n "${NICE:-0}" taskset -c "$CORES" \
+      bash -c 'ulimit -v "$1" && exec "$2" --bench' _ $((MEMCAP_GB * 1024 * 1024)) "$2" 2>&1)
+    code=$?
+  fi
+  printf '%s\n' "$out" | grep -E '^[A-Z]-[0-9]+ '
+  if [ -f "$killed" ]; then
+    echo "== crash $1 round $3: killed past the memory cap of $MEMCAP_GB GiB ($(tr -d '\r' < "$killed") bytes)"
+    [ "$code" = 0 ] && code=137
+  elif [ $code != 0 ]; then
+    echo "== crash $1 round $3: exit $code"
+  fi
+  if [ $code != 0 ]; then
+    printf '%s\n' "$out" | grep -vE '^[A-Z]-[0-9]+ ' | tail -n 5 | sed 's/^/== crash output: /'
+  fi
 }
 
 # One repeat into $OUT/repeat-$1.log.
@@ -151,5 +209,13 @@ fi
 
 args=(report)
 [ -n "${BUDGET:-}" ] && args+=(--budget "$BUDGET")
-"$ab_bin" "${args[@]}" "${live[@]}" | tee "$OUT/report.txt"
+{
+  "$ab_bin" "${args[@]}" "${live[@]}"; code=$?
+  # Every round that ran on a slowed disk and ran again, stated with the
+  # result (PLAN-0.7 section 3).
+  void=$(cat "${live[@]}" | grep -c '^== rerun of round')
+  echo "void rounds (slowed disk, run again): $void of $((ROUNDS * ${#live[@]}))"
+  [ $code = 4 ] && echo "== a run crashed or stopped before printing a figure: the result does not count"
+  exit $code
+} | tee "$OUT/report.txt"
 exit "${PIPESTATUS[0]}"

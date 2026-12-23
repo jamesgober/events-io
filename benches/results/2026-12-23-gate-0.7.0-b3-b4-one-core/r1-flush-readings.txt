@@ -1,0 +1,17 @@
+Five readings with the disk idle: B-1 for 3 s each, 140 s apart, new build. After each, the machine's disk writes in MB/s and any cargo, rustc or fuzz process (none).
+reading 1 17:41:07Z flush 418.4µs | 17:41:00Z writes 193.8 MB/s; no cargo, rustc or fuzz process
+reading 2 17:43:46Z flush 2.1351ms | 17:43:40Z writes 192 MB/s; no cargo, rustc or fuzz process
+reading 3 17:46:28Z flush 4.1494ms | 17:46:21Z writes 0.3 MB/s; no cargo, rustc or fuzz process
+reading 4 17:49:07Z flush 1.4185ms | 17:49:01Z writes 1.73 MB/s; no cargo, rustc or fuzz process
+reading 5 17:51:46Z flush 1.4712ms | 17:51:40Z writes 0.35 MB/s; no cargo, rustc or fuzz process
+under 510 us: 1 of 5
+
+Under load: B-1 for 14 s each, eight runs back to back, new build.
+load 1 17:52:54Z flush 309.1µs
+load 2 17:53:40Z flush 2.2018ms
+load 3 17:54:26Z flush 2.1505ms
+load 4 17:55:12Z flush 2.012ms
+load 5 17:55:59Z flush 2.0019ms
+load 6 17:56:45Z flush 1.9766ms
+load 7 17:57:31Z flush 2.1248ms
+load 8 17:58:17Z flush 1.9668ms

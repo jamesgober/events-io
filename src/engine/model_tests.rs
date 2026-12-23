@@ -286,7 +286,7 @@ impl HttpSink {
     fn get() -> Result<&'static Self, String> {
         static SINK: std::sync::OnceLock<Result<HttpSink, String>> = std::sync::OnceLock::new();
         SINK.get_or_init(|| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let keys = Arc::new(Mutex::new(Vec::new()));
             let kept = Arc::clone(&keys);
@@ -369,7 +369,7 @@ impl MailSink {
     fn get() -> Result<&'static Self, String> {
         static SINK: std::sync::OnceLock<Result<MailSink, String>> = std::sync::OnceLock::new();
         SINK.get_or_init(|| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let listener = crate::test_net::bind_loopback().map_err(|e| e.to_string())?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let ids = Arc::new(Mutex::new(Vec::new()));
             let kept = Arc::clone(&ids);

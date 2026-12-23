@@ -1,0 +1,19 @@
+B-1 emit to durable ack, 1 emitter | p50
+  old 208.744 us  new 209.686 us  change -0.01% (better)  IQR [-0.9, +2.0]  new worse in 3/9  per repeat -0.0
+B-1 emit to durable ack, 1 emitter | p99
+  old 369.726 us  new 368.325 us  change -3.48% (better)  IQR [-28.8, +13.2]  new worse in 4/9  per repeat -3.5
+B-1 emit to durable ack, 1 emitter | device flush p50
+  old 198.479 us  new 200.692 us  change +2.59% (worse)  IQR [-2.2, +3.6]  new worse in 6/9  per repeat +2.6
+B-1 emit to durable ack, 1 emitter | above the flush
+  old 11.958 us  new 9.424 us  change -28.06% (better)  IQR [-39.0, +18.1]  new worse in 4/9  per repeat -28.1
+B-2 emit, durable, 8 emitters
+  old 31222/s  new 30704/s  change +0.41% (better)  IQR [-1.2, +4.3]  new worse in 4/9  per repeat +0.4
+B-2 emit, durable, 64 emitters
+  old 149378/s  new 153725/s  change +2.91% (better)  IQR [-2.0, +6.6]  new worse in 3/9  per repeat +2.9
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters
+  old 36323/s  new 35147/s  change +0.91% (better)  IQR [-3.5, +4.0]  new worse in 4/9  per repeat +0.9
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters | device flush p50
+  old 195.435 us  new 199.801 us  change +1.71% (worse)  IQR [-1.0, +3.9]  new worse in 6/9  per repeat +1.7
+B-8 3-step pipeline runs, durable, 8 workers, 16 emitters | device flush p99
+  old 374.203 us  new 384.138 us  change +2.91% (worse)  IQR [-32.5, +26.6]  new worse in 5/9  per repeat +2.9
+void rounds (slowed disk, run again): 0 of 9

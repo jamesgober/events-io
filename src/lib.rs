@@ -181,6 +181,54 @@ pub mod fuzzing {
 /// ```
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Sockets for tests.
+#[cfg(test)]
+pub(crate) mod test_net {
+    use std::{io, net::TcpListener, time::Duration};
+
+    /// A listener on a free loopback port. A shared machine can run short of
+    /// socket buffers or ports for a moment (Windows: error 10055, "the
+    /// system lacked sufficient buffer space"), and a test's own server then
+    /// fails to start although nothing under test is wrong; so the bind is
+    /// tried again for up to 2 s before its error is returned. Only the
+    /// tests of features `http` and `remote` open sockets.
+    #[cfg_attr(not(any(feature = "http", feature = "remote")), allow(dead_code))]
+    pub(crate) fn bind_loopback() -> io::Result<TcpListener> {
+        let mut tries = 0;
+        loop {
+            match TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => return Ok(l),
+                Err(e) if tries >= 100 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    /// An engine from `build`, built again while its listen fails, for up
+    /// to 2 s, for the reason `bind_loopback` gives: a test's engine that
+    /// listens on a free loopback port. A build whose listen failed has
+    /// closed what it opened, its directory included, so the next try can
+    /// open the same one.
+    #[cfg(feature = "remote")]
+    pub(crate) fn listening(
+        build: impl Fn() -> Result<crate::Engine, crate::OpenError>,
+    ) -> Result<crate::Engine, crate::OpenError> {
+        let mut tries = 0;
+        loop {
+            match build() {
+                Err(crate::OpenError::InvalidConfig { what: "listen", .. }) if tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                built => return built,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

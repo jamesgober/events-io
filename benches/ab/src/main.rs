@@ -153,6 +153,8 @@ type Side = BTreeMap<String, (f64, Kind)>;
 struct Log {
     rounds: BTreeMap<u32, (Side, Side)>,
     order: Vec<String>,
+    /// The runs ab.sh saw exit with an error (its `== crash` lines).
+    crashes: Vec<String>,
 }
 
 /// Reads a log's text.
@@ -161,6 +163,9 @@ fn parse_log(text: &str) -> Log {
     let mut at: Option<(u32, bool)> = None;
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("== ") {
+            if rest.starts_with("crash ") {
+                log.crashes.push(rest.to_owned());
+            }
             let words: Vec<&str> = rest.split_whitespace().collect();
             at = match words.as_slice() {
                 [side @ ("old" | "new"), "round", n, ..] => {
@@ -215,6 +220,9 @@ struct Change {
     q3: f64,
     worse: usize,
     rounds: usize,
+    /// Rounds where one build printed the metric and the other did not: a
+    /// run that stopped early. Any makes the result not count.
+    missing: usize,
     /// The same median, per log.
     per_log: Vec<f64>,
 }
@@ -248,16 +256,19 @@ fn compare(logs: &[Log]) -> Vec<Change> {
     for name in order {
         let (mut ratios, mut olds, mut news, mut per_log) = (vec![], vec![], vec![], vec![]);
         let mut kind = Kind::Rate;
+        let mut missing = 0;
         for log in logs {
             let mut mine = Vec::new();
             for (old, new) in log.rounds.values() {
-                if let (Some(&(o, k)), Some(&(n, _))) = (old.get(&name), new.get(&name))
-                    && o > 0.0
-                {
-                    kind = k;
-                    mine.push(n / o);
-                    olds.push(o);
-                    news.push(n);
+                match (old.get(&name), new.get(&name)) {
+                    (Some(&(o, k)), Some(&(n, _))) if o > 0.0 => {
+                        kind = k;
+                        mine.push(n / o);
+                        olds.push(o);
+                        news.push(n);
+                    }
+                    (Some(_), None) | (None, Some(_)) => missing += 1,
+                    _ => {}
                 }
             }
             if !mine.is_empty() {
@@ -266,6 +277,23 @@ fn compare(logs: &[Log]) -> Vec<Change> {
             }
         }
         if ratios.is_empty() {
+            if missing > 0 {
+                // Printed by one build only, in every round: kept, so the
+                // report says so.
+                out.push(Change {
+                    kind,
+                    old: f64::NAN,
+                    new: f64::NAN,
+                    change: f64::NAN,
+                    q1: f64::NAN,
+                    q3: f64::NAN,
+                    worse: 0,
+                    rounds: 0,
+                    missing,
+                    per_log,
+                    name,
+                });
+            }
             continue;
         }
         ratios.sort_by(f64::total_cmp);
@@ -288,6 +316,7 @@ fn compare(logs: &[Log]) -> Vec<Change> {
             q3: pct(quantile(&ratios, 0.75)),
             worse,
             rounds: ratios.len(),
+            missing,
             per_log,
             name,
         });
@@ -307,7 +336,7 @@ fn show(value: f64, kind: Kind) -> String {
 
 fn render(changes: &[Change]) -> String {
     let mut s = String::new();
-    for c in changes {
+    for c in changes.iter().filter(|c| c.rounds > 0) {
         let word = if c.gain() >= 0.0 { "better" } else { "worse" };
         let reps: Vec<String> = c.per_log.iter().map(|p| format!("{p:+.1}")).collect();
         let _ = writeln!(
@@ -463,6 +492,25 @@ fn run(args: &[String]) -> Result<u8, String> {
         "report" => {
             let changes = compare(&logs);
             print!("{}", render(&changes));
+            // A run that crashed, or stopped before printing a figure, is
+            // never dropped quietly: the result does not count.
+            let mut incomplete = false;
+            for (f, log) in files.iter().zip(&logs) {
+                for c in &log.crashes {
+                    println!("INCOMPLETE: {f}: {c}");
+                    incomplete = true;
+                }
+            }
+            for c in changes.iter().filter(|c| c.missing > 0) {
+                println!(
+                    "INCOMPLETE: {}: printed by one build only in {} round(s)",
+                    c.name, c.missing
+                );
+                incomplete = true;
+            }
+            if incomplete {
+                return Ok(4);
+            }
             let Some(budget) = number(&opts, "budget")? else {
                 return Ok(0);
             };
@@ -605,6 +653,30 @@ B-3 emit, 1 emitter(s): 1000 events/s
 B-4 run: emit 2µs/run
 == done
 ";
+
+    #[test]
+    fn test_a_crash_or_a_figure_printed_by_one_build_only_is_counted() {
+        let log = parse_log(
+            "== old round 1
+B-3 emit, 1 emitter(s): 1000 events/s
+B-4 run: emit 2µs/run
+== new round 1
+B-3 emit, 1 emitter(s): 1100 events/s
+== crash new round 1: exit 3
+",
+        );
+        assert_eq!(log.crashes, ["crash new round 1: exit 3"]);
+        let changes = compare(&[log]);
+        let b4 = changes.iter().find(|c| c.name == "B-4 run | emit");
+        assert_eq!(b4.map(|c| (c.rounds, c.missing)), Some((0, 1)));
+        let b3 = changes.iter().find(|c| c.name == "B-3 emit, 1 emitter(s)");
+        assert_eq!(b3.map(|c| c.missing), Some(0));
+        let log = parse_log(LOG.replace("B-4 run: emit 1µs/run\n", "").as_str());
+        let b4 = compare(&[log])
+            .into_iter()
+            .find(|c| c.name == "B-4 run | emit");
+        assert_eq!(b4.map(|c| c.missing), Some(1));
+    }
 
     #[test]
     fn test_rounds_pair_each_side_whatever_order_they_ran_in() {

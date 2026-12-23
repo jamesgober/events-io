@@ -19,6 +19,12 @@ use crate::id::{EventId, RunId};
 pub(crate) struct SharedMem {
     bytes: Arc<Mutex<Vec<u8>>>,
     fail_sync: Arc<AtomicBool>,
+    /// Fail every sync from this count of syncs on (0: never).
+    fail_from_sync: Arc<AtomicU64>,
+    /// Fail every head cut.
+    fail_cut: Arc<AtomicBool>,
+    /// Panic in every write, as a broken custom store might.
+    panic_write: Arc<AtomicBool>,
     syncs: Arc<AtomicU64>,
     /// Microseconds each sync takes, standing in for a device flush.
     sync_us: Arc<AtomicU64>,
@@ -34,6 +40,10 @@ impl SharedMem {
 
 impl WalStore for SharedMem {
     fn write_at(&self, offset: u64, data: &[u8]) -> wal_db::Result<()> {
+        assert!(
+            !self.panic_write.load(Ordering::Relaxed),
+            "injected panic in a write"
+        );
         let mut b = self.bytes();
         let start = offset as usize;
         let end = start + data.len();
@@ -63,7 +73,10 @@ impl WalStore for SharedMem {
         if us > 0 {
             std::thread::sleep(std::time::Duration::from_micros(us));
         }
-        if self.fail_sync.load(Ordering::Relaxed) {
+        let from = self.fail_from_sync.load(Ordering::Relaxed);
+        if self.fail_sync.load(Ordering::Relaxed)
+            || (from > 0 && self.syncs.load(Ordering::Relaxed) >= from)
+        {
             return Err(wal_db::WalError::from(std::io::Error::other(
                 "injected sync failure",
             )));
@@ -73,6 +86,15 @@ impl WalStore for SharedMem {
 
     fn len(&self) -> wal_db::Result<u64> {
         Ok(self.bytes().len() as u64)
+    }
+
+    fn truncate_before(&self, _offset: u64) -> wal_db::Result<u64> {
+        if self.fail_cut.load(Ordering::Relaxed) {
+            return Err(wal_db::WalError::from(std::io::Error::other(
+                "injected head cut failure",
+            )));
+        }
+        Ok(0)
     }
 }
 
@@ -190,6 +212,47 @@ fn test_ledger_submitted_entries_are_written_by_close() -> Result<(), OpenError>
     }
     let (_l, _, log) = open_mem(&store)?;
     assert_eq!(runs(&log), (0..50).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn test_ledger_growth_signals_once_for_each_arming() -> Result<(), Box<dyn std::error::Error>> {
+    let (ledger, _, _) = open_mem(&SharedMem::default())?;
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&calls);
+    let base = ledger.stats().end;
+    ledger.on_growth(
+        base + 100,
+        Box::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let write =
+        |n: u8| -> Result<(), LedgerError> { ledger.wait(ledger.submit(&[run_started(n)])?) };
+    write(1)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "under the size");
+    assert!(!ledger.grown());
+    for n in 2..20 {
+        write(n)?;
+    }
+    assert!(ledger.stats().end - ledger.stats().head > base + 100);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "once past it, however many records"
+    );
+    assert!(ledger.grown());
+    // Armed again at the same size: the log is past it, so it signals at once.
+    ledger.rearm_growth(base + 100);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // Armed higher: nothing until the log gets there.
+    ledger.rearm_growth(u64::MAX - 1);
+    assert!(!ledger.grown());
+    write(30)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // Armed where it already is and not signalled: no change, no signal.
+    ledger.rearm_growth(u64::MAX - 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     Ok(())
 }
 
@@ -456,6 +519,90 @@ fn test_ledger_unsupported_format_is_refused() -> Result<(), OpenError> {
     Ok(())
 }
 
+/// Every file under `dir` with its bytes, sorted by path, except wal-db's
+/// `synced` mark: wal-db's open writes it, before any record is read, to
+/// say how far the log is on the disk, so it moves on every open and holds
+/// no record.
+fn dir_bytes(dir: &std::path::Path) -> Result<Vec<(PathBuf, Vec<u8>)>, OpenError> {
+    let io = |source| OpenError::Io {
+        context: "test",
+        source,
+    };
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).map_err(io)? {
+            let path = e.map_err(io)?.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.file_name().is_some_and(|n| n != "synced") {
+                let bytes = std::fs::read(&path).map_err(io)?;
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[test]
+fn test_ledger_dir_of_a_newer_version_is_refused_untouched() -> Result<(), OpenError> {
+    // A ledger this version wrote, then records in the next format, as a
+    // newer events-io opening the same directory would append them.
+    let dir = TempDir::new("newer");
+    let cfg = LedgerConfig::default();
+    {
+        let (ledger, _) = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()))?;
+        ledger.commit(&[run_started(1)])?;
+        ledger.commit(&[run_started(2)])?;
+        ledger.close()?;
+    }
+    let newer = codec::FORMAT + 1;
+    {
+        let wal =
+            Wal::open_segmented_with(dir.path().join("log"), cfg.segment_size, wal_config(&cfg))
+                .map_err(|e| open_error(e, "test"))?;
+        for body in [[newer, 200, 1, 2], [newer, 201, 3, 4]] {
+            let _lsn = wal
+                .append_and_sync(&body)
+                .map_err(|e| open_error(e, "test"))?;
+        }
+    }
+    let before = dir_bytes(dir.path())?;
+    assert!(
+        before
+            .iter()
+            .any(|(p, _)| p.extension().is_some_and(|x| x == "wal")),
+        "the segments are among the files compared"
+    );
+    // Twice: a refused open must not cut the records it cannot read, or the
+    // second open would succeed on what was left.
+    for _ in 0..2 {
+        let r = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()));
+        let err = r.err();
+        assert!(
+            matches!(err, Some(OpenError::Unsupported { version }) if version == newer),
+            "a newer format is refused by name, not read as damage: {err:?}"
+        );
+        assert!(
+            err.is_some_and(|e| e.to_string().contains("upgrade events-io")),
+            "the refusal says what to do"
+        );
+        let after = dir_bytes(dir.path())?;
+        let changed: Vec<_> = before
+            .iter()
+            .zip(&after)
+            .filter(|(b, a)| b != a)
+            .map(|(b, _)| b.0.display().to_string())
+            .collect();
+        assert!(
+            before.len() == after.len() && changed.is_empty(),
+            "a refused open cuts and rewrites no record: {changed:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_ledger_malformed_record_is_refused_as_corrupt() -> Result<(), OpenError> {
     let store = SharedMem::default();
@@ -679,6 +826,24 @@ fn test_linger_ends_by_the_cap_however_the_threads_come_back() {
 }
 
 #[test]
+fn test_linger_never_waits_past_its_ceiling_after_a_stall() {
+    use std::time::{Duration, Instant};
+    // After an 8-second stall an eighth of the write was a second more of
+    // holding ready events back. The wait now ends by a fixed ceiling,
+    // however long the write took.
+    for took in [Duration::from_millis(9), Duration::from_secs(8)] {
+        let begun = Instant::now();
+        let l = Linger::after(2, took).unwrap();
+        assert!(l.until <= Instant::now() + Linger::MAX, "{took:?}");
+        assert!(l.quiet <= Linger::MAX, "{took:?}");
+        assert!(l.over(1, begun, begun + Linger::MAX + Duration::from_micros(50)));
+    }
+    // Below the ceiling it is still a share of the write.
+    let l = Linger::after(2, Duration::from_micros(800)).unwrap();
+    assert_eq!(l.quiet, Duration::from_micros(25));
+}
+
+#[test]
 fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenError> {
     // Each sync takes a millisecond, long enough for a wait after it. One
     // thread committing alone is released alone, so the committer never
@@ -691,18 +856,36 @@ fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenErr
     }
     assert_eq!(ledger.shared.lingers.load(Ordering::Relaxed), 0);
     // Several threads at once: then it does wait, so the count above is
-    // not zero for want of counting.
+    // not zero for want of counting. A record releases only threads that
+    // parked, and a waiter spins and yields before it parks. On a busy
+    // machine, with the other tests running beside this one, a yield can
+    // last a whole time slice, so waiters outlasted a 1 ms write and found
+    // their tickets durable without parking. Writes of 50 ms leave time to
+    // park. The threads start together, with a few rounds for a slow
+    // machine.
+    store.sync_us.store(50_000, Ordering::Relaxed);
     let ledger = Arc::new(ledger);
-    let handles: Vec<_> = (0..4u8)
-        .map(|t| {
-            let l = Arc::clone(&ledger);
-            std::thread::spawn(move || {
-                (0..10u8).all(|i| l.commit(&[run_started(100 + t * 10 + i)]).is_ok())
+    // Ids 40 to 239, past the first half's and within a u8.
+    for round in 0..5u8 {
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4u8)
+            .map(|t| {
+                let (l, start) = (Arc::clone(&ledger), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..10u8).all(|i| {
+                        l.commit(&[run_started(40 + round * 40 + t * 10 + i)])
+                            .is_ok()
+                    })
+                })
             })
-        })
-        .collect();
-    for h in handles {
-        assert!(h.join().unwrap_or(false));
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap_or(false));
+        }
+        if ledger.shared.lingers.load(Ordering::Relaxed) > 0 {
+            break;
+        }
     }
     assert!(ledger.shared.lingers.load(Ordering::Relaxed) > 0);
     Ok(())
@@ -742,5 +925,192 @@ fn test_ledger_dir_many_committers_each_entry_once_in_their_order() -> Result<()
         next[t] += 1;
     }
     assert_eq!(next, [25; 8]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_pending_limit_bounds_the_total_over_all_stripes() -> Result<(), OpenError> {
+    // The committer is held before its write, so nothing is cut, and 64
+    // threads submit 64 KiB units until every one waits for room. What got
+    // in must stay within the limit and one unit a stripe. With each
+    // stripe's share raised to `max_record`, 1 MiB became 32 MiB on 32
+    // threads.
+    const MIB: usize = 1 << 20;
+    const UNIT: usize = 64 * 1024;
+    let cfg = LedgerConfig {
+        pending_limit: MIB,
+        max_record: MIB,
+        ..LedgerConfig::default()
+    };
+    let (ledger, _) = Ledger::open_store(SharedMem::default(), cfg, &mut |_| Ok(()))?;
+    let ledger = Arc::new(ledger);
+    let held = ledger.hold().armed(hold::Point::BeforeWrite);
+    let first = ledger.submit(&[run_started(1)]);
+    assert!(first.is_ok());
+    ledger.hold().wait_held();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let payload = vec![7u8; UNIT];
+    let threads: Vec<_> = (0..64)
+        .map(|_| {
+            let (l, b, stop, payload) = (
+                Arc::clone(&ledger),
+                Arc::clone(&bytes),
+                Arc::clone(&stop),
+                payload.clone(),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let e = Entry::EventAccepted {
+                        id: EventId::from_bytes([1; 16]),
+                        at_ms: 1,
+                        topic: "t",
+                        key: None,
+                        headers: Vec::new(),
+                        payload: &payload,
+                        sealed: false,
+                    };
+                    if l.submit(&[e]).is_err() {
+                        return;
+                    }
+                    b.fetch_add(UNIT as u64, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    // Until nothing more gets in.
+    let mut last = u64::MAX;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = bytes.load(Ordering::Relaxed);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    stop.store(true, Ordering::Relaxed);
+    drop(held);
+    for t in threads {
+        let _ = t.join();
+    }
+    let stripes = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(stripes::STRIPES_MAX);
+    // Each unit is a little larger than its payload once encoded.
+    let bound = (MIB + stripes * (UNIT + 256)) as u64;
+    assert!(
+        last <= bound,
+        "{last} bytes waited past a limit of {MIB} on {stripes} stripes (bound {bound})"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_unit_synced_before_a_failed_head_cut_is_durable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A unit written and synced in the same pass as a head cut that then
+    // fails is on disk. Its waiter is told so before the ledger ends, so a
+    // retry does not write it twice.
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    store.fail_cut.store(true, Ordering::Relaxed);
+    let hold = ledger.hold();
+    let armed = hold.armed(hold::Point::BeforeWrite);
+    let (first, cut, second) = std::thread::scope(|s| {
+        let first = s.spawn(|| ledger.commit(&[run_started(1)]));
+        hold.wait_held();
+        // While the committer holds the first unit: the second unit, then
+        // the head cut, both for its next pass.
+        let ticket = ledger.submit(&[run_started(2)]);
+        // At 0, so wal-db hands the cut to the store, which fails it.
+        let cut = s.spawn(|| ledger.run_command(Command::Truncate { at: 0 }));
+        while ledger.shared.lock().command.is_none() {
+            std::thread::yield_now();
+        }
+        drop(armed);
+        let second = ticket.and_then(|t| ledger.wait(t));
+        (first.join(), cut.join(), second)
+    });
+    assert!(matches!(first, Ok(Ok(()))));
+    assert!(matches!(cut, Ok(Err(LedgerError::Failed))), "{cut:?}");
+    assert!(
+        second.is_ok(),
+        "a synced unit was reported {second:?} when the head cut after it failed"
+    );
+    assert!(ledger.failure().is_some_and(|c| c.contains("head cut")));
+    // And it is there when the store is opened again.
+    drop(ledger);
+    store.fail_cut.store(false, Ordering::Relaxed);
+    let (_l, _, log) = open_mem(&store)?;
+    assert_eq!(runs(&log), vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_records_synced_before_a_later_record_fails_are_durable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A batch too large for one record is written as several, each synced
+    // before the next. When a later one fails, the units of the earlier ones
+    // are on disk and their waiters are told so; the rest fail.
+    let store = SharedMem::default();
+    let mut unit = vec![codec::FORMAT];
+    let _ = codec::encode(&run_started(2), &mut unit, codec::Sealing::Off);
+    // Room for one unit in a record, not two.
+    let cfg = LedgerConfig {
+        max_record: unit.len() * 3 / 2,
+        ..LedgerConfig::default()
+    };
+    // The ledger takes at least 64 bytes a record.
+    assert!(2 * unit.len() - 1 > cfg.max_record.max(64));
+    let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+    let hold = ledger.hold();
+    let armed = hold.armed(hold::Point::BeforeWrite);
+    let (first, second, third) = std::thread::scope(|s| {
+        let first = s.spawn(|| ledger.commit(&[run_started(1)]));
+        hold.wait_held();
+        let second = ledger.submit(&[run_started(2)]);
+        let third = ledger.submit(&[run_started(3)]);
+        // The first unit's sync, then the second's; the third's fails.
+        store
+            .fail_from_sync
+            .store(store.syncs.load(Ordering::Relaxed) + 3, Ordering::Relaxed);
+        drop(armed);
+        (
+            first.join(),
+            second.and_then(|t| ledger.wait(t)),
+            third.and_then(|t| ledger.wait(t)),
+        )
+    });
+    assert!(matches!(first, Ok(Ok(()))));
+    assert!(
+        second.is_ok(),
+        "a unit in a synced record was reported {second:?} when a later record failed"
+    );
+    assert!(third.is_err(), "the unit whose record failed: {third:?}");
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_committer_that_panics_fails_its_waiters() -> Result<(), Box<dyn std::error::Error>>
+{
+    // A store that panics on the committer's thread used to leave every
+    // waiter blocked for good. The ledger now ends as it unwinds.
+    let store = SharedMem::default();
+    let (ledger, _, _) = open_mem(&store)?;
+    ledger.commit(&[run_started(1)])?;
+    store.panic_write.store(true, Ordering::Relaxed);
+    // Detached, so a waiter left blocked fails the test instead of hanging it.
+    let ledger: &'static Ledger = Box::leak(Box::new(ledger));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(ledger.commit(&[run_started(2)]));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30));
+    assert!(
+        matches!(got, Ok(Err(LedgerError::Failed))),
+        "a waiter after the committer panicked: {got:?}"
+    );
+    assert!(ledger.failure().is_some_and(|c| c.contains("panicked")));
+    assert!(ledger.submit(&[run_started(3)]).is_err());
     Ok(())
 }

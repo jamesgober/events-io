@@ -35,6 +35,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod entry;
+pub(crate) mod mem;
 pub(crate) mod owner;
 mod stripes;
 mod waiters;
@@ -47,8 +48,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -72,7 +73,8 @@ pub(crate) struct LedgerConfig {
     /// byte; the committer splits a larger batch into several records.
     pub(crate) max_record: usize,
     /// Bytes of entries waiting for the committer before `submit` waits for
-    /// room.
+    /// room, over all stripes: each takes its share, and may go over it by
+    /// one unit.
     pub(crate) pending_limit: usize,
 }
 
@@ -150,12 +152,51 @@ struct Shared {
     max_record: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
     sealer: Option<Arc<Sealer>>,
+    /// Tells the engine when the log has grown past its compaction size.
+    growth: Growth,
     /// Where the freeze tests stop the committer.
     #[cfg(test)]
     hold: hold::Hold,
     /// How many times the committer waited after a record, for the tests.
     #[cfg(test)]
     lingers: std::sync::atomic::AtomicU64,
+}
+
+/// The committer's signal that the log grew past a size: whatever writes
+/// to the ledger, an emit that starts no run included, a compaction is
+/// considered once the log is large enough. Before it, only a run that
+/// finished asked, so emits that matched no pipeline never did.
+struct Growth {
+    /// Signal once the log (end less head) is larger than this; `u64::MAX`
+    /// for never.
+    at: AtomicU64,
+    /// Set by the committer when it signals; cleared by `rearm`. One signal
+    /// for each arming, so the hook runs at most once between two looks.
+    signalled: AtomicBool,
+    /// What a signal calls: it must only flag and wake, never wait on a
+    /// lock an emitter may hold while it waits for the committer.
+    hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Growth {
+    fn new() -> Self {
+        Self {
+            at: AtomicU64::new(u64::MAX),
+            signalled: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        }
+    }
+
+    /// After a record: signals if the log is past the size and this arming
+    /// has not signalled yet. One load and a compare when it has nothing to do.
+    fn check(&self, size: u64) {
+        if size > self.at.load(Ordering::Relaxed)
+            && !self.signalled.swap(true, Ordering::AcqRel)
+            && let Some(hook) = self.hook.get()
+        {
+            hook();
+        }
+    }
 }
 
 impl Shared {
@@ -479,9 +520,13 @@ impl Ledger {
             .ok_or(OpenError::Ledger(LedgerError::EpochsExhausted))?;
         recovered.epoch = epoch;
 
+        // The head is where the log's first record is now: positions are
+        // never renumbered, so after a cut `end` alone counts everything ever
+        // written, and the size (end less head) must not.
+        let end = wal.len();
         let stats = LedgerStats {
-            end: wal.len(),
-            head: 0,
+            end,
+            head: current.first.unwrap_or(end),
             records: 0,
             flushes: 0,
         };
@@ -501,10 +546,15 @@ impl Ledger {
             stripes: {
                 let n = std::thread::available_parallelism().map_or(1, usize::from);
                 let n = n.min(stripes::STRIPES_MAX);
-                stripes::Stripes::new(n, (cfg.pending_limit / n).max(cfg.max_record))
+                // Each stripe's share of the limit. A stripe takes a unit
+                // whenever what it holds is within its share, so an empty
+                // stripe takes a unit of any size: the total waiting is at
+                // most `pending_limit` and one unit a stripe.
+                stripes::Stripes::new(n, cfg.pending_limit / n)
             },
             max_record: cfg.max_record.max(64),
             sealer,
+            growth: Growth::new(),
             #[cfg(test)]
             hold: hold::Hold::default(),
             #[cfg(test)]
@@ -544,30 +594,56 @@ impl Ledger {
             /// Where a submit encodes, and seals, before it takes the lock.
             static UNIT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
+        // The buffer is gone while this thread's thread-locals are being
+        // destroyed, as when a thread-local's destructor emits what it held:
+        // a panic there would abort the process, so such a submit encodes
+        // into a buffer of its own. So does one that finds the buffer in use.
+        match UNIT.try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut unit| self.encode_and_append(entries, &mut unit))
+        }) {
+            Ok(Ok(out)) => out,
+            Ok(Err(_)) | Err(_) => self.submit_unbuffered(entries),
+        }
+    }
+
+    /// A submit without this thread's buffer. Out of line: it happens only
+    /// as a thread ends.
+    #[cold]
+    #[inline(never)]
+    fn submit_unbuffered(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
+        self.encode_and_append(entries, &mut Vec::new())
+    }
+
+    /// Encodes `entries` into `unit`, seals them, and appends them.
+    #[inline]
+    fn encode_and_append(
+        &self,
+        entries: &[Entry<'_>],
+        unit: &mut Vec<u8>,
+    ) -> Result<Ticket, LedgerError> {
         let shared = &*self.shared;
-        UNIT.with_borrow_mut(|unit| {
-            unit.clear();
-            let encoded = encode_unit(shared, entries, unit);
-            let out = match encoded {
-                Ok(()) => self.append(unit),
-                Err(e) => {
-                    // A ledger that cannot take anything says so first, as
-                    // when the encoding was done under its lock.
-                    let st = shared.lock();
-                    if st.failed {
-                        Err(LedgerError::Failed)
-                    } else if st.closing {
-                        Err(LedgerError::Closed)
-                    } else {
-                        Err(e)
-                    }
+        unit.clear();
+        let encoded = encode_unit(shared, entries, unit);
+        let out = match encoded {
+            Ok(()) => self.append(unit),
+            Err(e) => {
+                // A ledger that cannot take anything says so first, as
+                // when the encoding was done under its lock.
+                let st = shared.lock();
+                if st.failed {
+                    Err(LedgerError::Failed)
+                } else if st.closing {
+                    Err(LedgerError::Closed)
+                } else {
+                    Err(e)
                 }
-            };
-            if unit.capacity() > UNIT_KEPT {
-                *unit = Vec::new();
             }
-            out
-        })
+        };
+        if unit.capacity() > UNIT_KEPT {
+            *unit = Vec::new();
+        }
+        out
     }
 
     /// Appends one encoded unit to this thread's stripe and hands out its
@@ -595,7 +671,18 @@ impl Ledger {
 
     /// Waits until everything up to `ticket` is on stable storage.
     pub(crate) fn wait(&self, ticket: Ticket) -> Result<(), LedgerError> {
-        match self.shared.durable.wait(ticket.0) {
+        self.woke(self.shared.durable.wait(ticket.0))
+    }
+
+    /// As [`Ledger::wait`], for a thread the committer should not wait for
+    /// after a record: the engine's acknowledger, which waits on every
+    /// run's records and would otherwise make one emitter two threads.
+    pub(crate) fn wait_uncounted(&self, ticket: Ticket) -> Result<(), LedgerError> {
+        self.woke(self.shared.durable.wait_uncounted(ticket.0))
+    }
+
+    fn woke(&self, woke: waiters::Woke) -> Result<(), LedgerError> {
+        match woke {
             waiters::Woke::Durable => Ok(()),
             waiters::Woke::Ended => {
                 if self.shared.lock().failed {
@@ -605,6 +692,12 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    /// How many times the committer waited after a record.
+    #[cfg(test)]
+    pub(crate) fn lingers(&self) -> u64 {
+        self.shared.lingers.load(Ordering::Relaxed)
     }
 
     /// Submits `entries` and waits until they are durable.
@@ -703,9 +796,46 @@ impl Ledger {
         self.shared.lock().stats
     }
 
+    /// Calls `hook` from the committer once the log (end less head) grows
+    /// past `at`, once for each arming. `hook` runs on the committer's
+    /// thread: it must only flag and wake, never wait on a lock that an
+    /// emitter may hold while it waits for the committer. Set once.
+    pub(crate) fn on_growth(&self, at: u64, hook: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.shared.growth.hook.set(hook);
+        self.rearm_growth(at);
+    }
+
+    /// Whether the log grew past the armed size since the last `rearm_growth`.
+    pub(crate) fn grown(&self) -> bool {
+        self.shared.growth.signalled.load(Ordering::Acquire)
+    }
+
+    /// Arms the growth signal again, at `at`. The size goes first, so the
+    /// committer that sees the flag clear compares against the new size.
+    /// Nothing to do, and no write, when it is armed at `at` and has not
+    /// signalled: the engine calls this after every finished run.
+    pub(crate) fn rearm_growth(&self, at: u64) {
+        let g = &self.shared.growth;
+        if g.at.load(Ordering::Relaxed) == at && !g.signalled.load(Ordering::Acquire) {
+            return;
+        }
+        g.at.store(at, Ordering::Relaxed);
+        g.signalled.store(false, Ordering::Release);
+        // A log already past `at` signals on its next record; check now so
+        // that an idle ledger signals too.
+        let st = self.shared.lock().stats;
+        g.check(st.end.saturating_sub(st.head));
+    }
+
     /// What made the ledger fail, if it failed.
     pub(crate) fn failure(&self) -> Option<String> {
         self.shared.lock().cause.clone()
+    }
+
+    /// Whether the ledger failed, without its lock: for a check made after
+    /// every finished run. It turns true just after `failure` has a cause.
+    pub(crate) fn failed(&self) -> bool {
+        self.shared.stripes.failed()
     }
 
     /// Where the freeze tests stop this ledger's committer.
@@ -802,6 +932,8 @@ fn map_decode(e: codec::DecodeError, lsn: u64) -> OpenError {
 struct Scan {
     max_epoch: u32,
     last_complete: Option<u64>,
+    /// The position of the first record the log still holds.
+    first: Option<u64>,
 }
 
 /// Pass 1 over one log: the highest epoch, and where its last complete
@@ -811,9 +943,11 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     let mut max_epoch: u32 = 0;
     let mut begins: Vec<u64> = Vec::new();
     let mut last_complete: Option<u64> = None;
+    let mut first: Option<u64> = None;
     for record in wal.iter().map_err(|e| open_error(e, "read the log"))? {
         let record = record.map_err(|e| open_error(e, "read the log"))?;
         let lsn = record.lsn().get();
+        first.get_or_insert(lsn);
         for (i, item) in decoder(&record, lsn)?.enumerate() {
             match item? {
                 Entry::Epoch { epoch } => max_epoch = max_epoch.max(epoch),
@@ -835,6 +969,7 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     Ok(Scan {
         max_epoch,
         last_complete,
+        first,
     })
 }
 
@@ -981,8 +1116,9 @@ fn encode_unit(
 /// first to submit again would otherwise start the next record with only
 /// the few that were awake by then: at 8 emitters on a durable engine, 5
 /// units a record where 8 were waiting. Waiting for them fills the record,
-/// and costs at most a share of the write just done: up to `until`, and
-/// only while units keep coming, at most `quiet` apart.
+/// and costs at most a share of the write just done, and never more than
+/// [`Linger::MAX`]: up to `until`, and only while units keep coming, at
+/// most `quiet` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Linger {
     /// Waits begun once every released thread has submitted again.
@@ -994,6 +1130,10 @@ struct Linger {
 impl Linger {
     /// The longest wait, as a share of the write: an eighth.
     const SHARE: u32 = 8;
+    /// The longest wait whatever the write took. A flush takes well under a
+    /// millisecond on the disks the share is for; after a stall of seconds,
+    /// an eighth of it would hold ready events back for as long again.
+    const MAX: Duration = Duration::from_millis(1);
     /// The longest gap between two threads coming back, as a share of the
     /// write.
     const QUIET_SHARE: u32 = 32;
@@ -1021,8 +1161,8 @@ impl Linger {
         let quiet = took / Self::QUIET_SHARE;
         (released > 1 && quiet >= Self::QUIET_MIN).then(|| Self {
             expect: u64::try_from(released).unwrap_or(u64::MAX),
-            until: Instant::now() + took / Self::SHARE,
-            quiet,
+            until: Instant::now() + (took / Self::SHARE).min(Self::MAX),
+            quiet: quiet.min(Self::MAX),
         })
     }
 }
@@ -1041,7 +1181,62 @@ fn publish_and_linger(shared: &Shared, upto: u64, took: Duration) -> Option<Ling
     linger
 }
 
+/// The ledger is about to fail, after `synced` of the cut's `units` units
+/// reached stable storage: a later record of the cut, or the command after
+/// it, failed. Those units are on disk, so their waiters are told so before
+/// the ledger ends, and a retry does not write them twice. A cut's units are
+/// numbered consecutively up to `upto`, so the first `synced` end at `upto`
+/// less the rest. In standby mode only once the directory is still this
+/// engine's. Out of line: it runs once, as the ledger fails.
+#[cold]
+#[inline(never)]
+fn publish_synced<M: Mode>(
+    shared: &Shared,
+    mode: &mut M,
+    upto: u64,
+    units: usize,
+    synced: usize,
+    took: Duration,
+) {
+    if M::CHECKS && mode.after_durable(false, shared).is_err() {
+        return;
+    }
+    let unsynced = u64::try_from(units.saturating_sub(synced)).unwrap_or(u64::MAX);
+    shared.durable.publish(upto.saturating_sub(unsynced), took);
+}
+
+/// Ends the ledger when the committer's thread unwinds, as a custom store
+/// that panics makes it: every waiter is then told the ledger failed,
+/// instead of waiting for good on a committer that is gone.
+/// A standby ledger's failure hook runs then too, as in [`failed`].
+struct EndOnUnwind<'a>(&'a Shared, Option<FailureHook>);
+
+impl Drop for EndOnUnwind<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut st = self.0.lock();
+        st.failed = true;
+        st.cause = Some("the ledger thread panicked".to_owned());
+        st.closed = true;
+        let hook = self.1.as_ref().and_then(|h| {
+            h.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
+        if let Some(f) = hook {
+            f();
+        }
+        drop(st);
+        self.0.stripes.fail();
+        self.0.durable.end();
+        self.0.done.notify_all();
+    }
+}
+
 fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
+    let _end = EndOnUnwind(shared, mode.failure_hook());
     shared.stripes.register_committer();
     let mut cut = stripes::Cut::default();
     let mut record: Vec<u8> = Vec::new();
@@ -1117,6 +1312,8 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             shared.hold.at(hold::Point::BeforeWrite);
         }
         let mut written = (0u64, 0u64);
+        // Units of this cut on stable storage, from its first.
+        let mut synced = 0usize;
         let write_start = Instant::now();
         let mut result = write_batch(
             &wal,
@@ -1125,7 +1322,11 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             shared.max_record,
             &mut record,
             &mut written,
+            &mut synced,
         );
+        // The write alone: a head cut or an owner check after it says
+        // nothing about how long the next flush will take.
+        let took = write_start.elapsed();
         let mut command_result = None;
         if result.is_ok()
             && let Some(cmd) = command
@@ -1140,11 +1341,15 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
                 Err(e) => result = Err(e),
             }
         }
+        let mut owner_refused = false;
         if M::CHECKS && result.is_ok() {
             result = mode.after_durable(command_result.is_some_and(|(_, t)| t), shared);
+            owner_refused = result.is_err();
+        }
+        if result.is_err() && !owner_refused && synced > 0 {
+            publish_synced(shared, &mut mode, upto, bounds.len(), synced, took);
         }
 
-        let took = write_start.elapsed();
         let mut st = shared.lock();
         st.stats.records += written.0;
         st.stats.flushes += written.1;
@@ -1164,7 +1369,9 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             }
         }
         let command_waiter = command_result.is_some() && st.waiting > 0;
+        let size = st.stats.end.saturating_sub(st.stats.head);
         drop(st);
+        shared.growth.check(size);
         // One compare decides: a memory ledger's write is never long enough,
         // and publishes as it did before the wait counted threads.
         linger = if took >= Linger::MIN_WRITE {
@@ -1188,6 +1395,10 @@ trait Mode: Send + 'static {
     fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError>;
     /// The ledger failed; its state is locked.
     fn on_failed(&mut self) {}
+    /// What runs if the committer's thread unwinds (see [`EndOnUnwind`]).
+    fn failure_hook(&self) -> Option<FailureHook> {
+        None
+    }
 }
 
 /// An engine that owns its directory alone.
@@ -1206,6 +1417,10 @@ impl Mode for Standby {
     #[inline(always)]
     fn after_durable(&mut self, truncated: bool, shared: &Shared) -> Result<(), WalError> {
         fenced(self, truncated, shared)
+    }
+
+    fn failure_hook(&self) -> Option<FailureHook> {
+        Some(Arc::clone(&self.hook))
     }
 
     fn on_failed(&mut self) {
@@ -1281,6 +1496,7 @@ fn write_batch<S: WalStore>(
     max_record: usize,
     record: &mut Vec<u8>,
     written: &mut (u64, u64),
+    synced: &mut usize,
 ) -> Result<(), WalError> {
     if buf.is_empty() {
         return Ok(());
@@ -1294,6 +1510,7 @@ fn write_batch<S: WalStore>(
             let _lsn = wal.append_and_sync(record)?;
             written.0 += 1;
             written.1 += 1;
+            *synced = i;
             record.clear();
             record.push(codec::FORMAT);
         }
@@ -1302,6 +1519,7 @@ fn write_batch<S: WalStore>(
     let _lsn = wal.append_and_sync(record)?;
     written.0 += 1;
     written.1 += 1;
+    *synced = bounds.len();
     Ok(())
 }
 

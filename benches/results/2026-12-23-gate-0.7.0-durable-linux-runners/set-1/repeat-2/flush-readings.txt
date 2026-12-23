@@ -1,0 +1,6 @@
+reading 1 18:19:08Z: B-8 flush p50 195.708µs, B-1 flush p50 223.709µs, 2.50 0.98 0.38
+reading 2 18:21:44Z: B-8 flush p50 173.736µs, B-1 flush p50 176.149µs, 1.61 0.93 0.44
+reading 3 18:24:21Z: B-8 flush p50 176.049µs, B-1 flush p50 181.497µs, 4.81 1.61 0.72
+reading 4 18:26:58Z: B-8 flush p50 176.59µs, B-1 flush p50 170.671µs, 5.69 2.16 1.00
+reading 5 18:29:34Z: B-8 flush p50 171.862µs, B-1 flush p50 178.182µs, 1.53 1.54 0.93
+quiet figure (median of B-8's five flush p50 readings): 176.049 us; void bar at 1.5 times: 264.074 us

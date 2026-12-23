@@ -4,6 +4,11 @@
 //! Run with `cargo bench --bench engine`. Set `EVENTS_IO_BENCH_DIR` to put
 //! the durable cases on a particular disk (default: the system temp dir).
 //! To compare two builds, use `benches/ab/ab.sh` (dev/PLAN-0.7.md section 3).
+//!
+//! B-1 to B-4 and B-8 run for a time, not a count: a warm-up whose figures
+//! are dropped, then the counted part. `EVENTS_IO_BENCH_SECS` sets the
+//! counted part (default 10 s) and `EVENTS_IO_BENCH_WARMUP_SECS` the
+//! warm-up (default 2 s). A figure for publication runs 300 s.
 
 use std::{
     error::Error,
@@ -36,12 +41,169 @@ fn pct(sorted: &[Duration], p: f64) -> Duration {
     sorted[i.min(sorted.len() - 1)]
 }
 
+/// Latencies, in 10 ns buckets up to 1 ms and kept as they are above: a
+/// timed case may take millions of samples, and a list of them all would
+/// hold gigabytes over a 300 s run.
+struct Hist {
+    buckets: Vec<u64>,
+    over: Vec<Duration>,
+    n: u64,
+    sum: Duration,
+}
+
+impl Hist {
+    const STEP_NS: u128 = 10;
+
+    fn new() -> Self {
+        Self {
+            buckets: vec![0; 100_000],
+            over: Vec::new(),
+            n: 0,
+            sum: Duration::ZERO,
+        }
+    }
+
+    fn add(&mut self, d: Duration) {
+        match usize::try_from(d.as_nanos() / Self::STEP_NS)
+            .ok()
+            .and_then(|b| self.buckets.get_mut(b))
+        {
+            Some(c) => *c += 1,
+            None => self.over.push(d),
+        }
+        self.n += 1;
+        self.sum += d;
+    }
+
+    /// As [`pct`] over the sorted samples, to the bucket below.
+    fn pct(&mut self, p: f64) -> Duration {
+        if self.n == 0 {
+            return Duration::ZERO;
+        }
+        let want = ((self.n as f64 - 1.0) * p).round() as u64;
+        let mut seen = 0u64;
+        for (b, &c) in self.buckets.iter().enumerate() {
+            seen += c;
+            if seen > want {
+                return Duration::from_nanos(b as u64 * Self::STEP_NS as u64);
+            }
+        }
+        self.over.sort();
+        let k = usize::try_from(want - seen).unwrap_or(usize::MAX);
+        self.over
+            .get(k)
+            .or(self.over.last())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn mean(&self) -> Duration {
+        self.sum / u32::try_from(self.n.max(1)).unwrap_or(u32::MAX)
+    }
+}
+
 fn rate(n: usize, d: Duration) -> f64 {
     n as f64 / d.as_secs_f64()
 }
 
-/// Emits from `threads` threads at once, `per` each; returns events/s.
-fn emit_throughput(engine: &Arc<Engine>, threads: usize, per: usize, topic: &str) -> R<f64> {
+fn secs_from_env(name: &str, default: u64) -> Duration {
+    Duration::from_secs(
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default),
+    )
+}
+
+/// The warm-up and the counted part of a timed case.
+fn window() -> (Duration, Duration) {
+    (
+        secs_from_env("EVENTS_IO_BENCH_WARMUP_SECS", 2),
+        secs_from_env("EVENTS_IO_BENCH_SECS", 10).max(Duration::from_secs(1)),
+    )
+}
+
+/// Where a timed case is: warming up, counting, or stopping.
+const WARM: u8 = 0;
+const COUNT: u8 = 1;
+const STOP: u8 = 2;
+
+/// Sets the phase of a timed case from this thread: the warm-up, then the
+/// counted part, then the stop. Returns how long the counted part lasted.
+fn drive(phase: &std::sync::atomic::AtomicU8) -> Duration {
+    let (warm, run) = window();
+    thread::sleep(warm);
+    phase.store(COUNT, Ordering::Release);
+    let t = Instant::now();
+    thread::sleep(run);
+    phase.store(STOP, Ordering::Release);
+    t.elapsed()
+}
+
+/// Emits from `threads` threads for the warm-up and the counted part of the
+/// window; returns the counted part's events/s.
+fn emit_throughput(engine: &Arc<Engine>, threads: usize, topic: &str) -> R<f64> {
+    use std::sync::atomic::AtomicU8;
+    let phase = Arc::new(AtomicU8::new(WARM));
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let (e, phase) = (Arc::clone(engine), Arc::clone(&phase));
+            let topic = topic.to_owned();
+            thread::spawn(move || -> Result<usize, String> {
+                let mut counted = 0usize;
+                let mut i = 0u64;
+                loop {
+                    let p = phase.load(Ordering::Acquire);
+                    if p == STOP {
+                        return Ok(counted);
+                    }
+                    e.emit(&topic, &i.to_le_bytes())
+                        .map_err(|x| x.to_string())?;
+                    i += 1;
+                    counted += usize::from(p == COUNT);
+                }
+            })
+        })
+        .collect();
+    let took = drive(&phase);
+    let mut n = 0;
+    for h in handles {
+        n += h.join().map_err(|_| "emitter panicked")??;
+    }
+    Ok(rate(n, took))
+}
+
+/// Emits from `threads` threads for `d`; returns how many events they sent.
+fn emit_for(engine: &Arc<Engine>, threads: usize, topic: &str, d: Duration) -> R<usize> {
+    use std::sync::atomic::AtomicBool;
+    let stop = Arc::new(AtomicBool::new(false));
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let (e, stop) = (Arc::clone(engine), Arc::clone(&stop));
+            let topic = topic.to_owned();
+            thread::spawn(move || -> Result<usize, String> {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    e.emit(&topic, &i.to_le_bytes())
+                        .map_err(|x| x.to_string())?;
+                    i += 1;
+                }
+                usize::try_from(i).map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    thread::sleep(d);
+    stop.store(true, Ordering::Release);
+    let mut n = 0;
+    for h in handles {
+        n += h.join().map_err(|_| "emitter panicked")??;
+    }
+    Ok(n)
+}
+
+/// Emits `per` events from each of `threads` threads at once; returns
+/// events/s. For the cases that fill a queue or are not timed.
+fn emit_n(engine: &Arc<Engine>, threads: usize, per: usize, topic: &str) -> R<f64> {
     let start = Instant::now();
     let handles: Vec<_> = (0..threads)
         .map(|_| {
@@ -102,15 +264,19 @@ fn b0() -> R {
     Ok(())
 }
 
-/// B-3: emit throughput, memory, no pipeline matched (the accept path alone),
-/// at 1, 8 and 64 emitters. Run it on as many cores as emitters, or a
+/// B-3: the in-process cost of an emit, memory, no pipeline matched (the
+/// accept path alone), at 1, 8 and 64 emitters. Nothing is delivered,
+/// handled or made durable: it is never an event rate to set beside a
+/// broker's, only the overhead of the call. Run it on as many cores as emitters, or a
 /// second time on the whole machine: pinned to fewer, it measures the pin
 /// set (dev/PLAN-0.7.md section 3).
 fn b3() -> R {
     let engine = Arc::new(Engine::builder().workers(1).build()?);
-    for (threads, total) in [(1, 200_000), (8, 200_000), (64, 640_000)] {
-        let r = emit_throughput(&engine, threads, total / threads, "bench.none")?;
-        println!("B-3 emit, memory, no pipeline, {threads} emitter(s): {r:>12.0} events/s");
+    for threads in [1, 8, 64] {
+        let r = emit_throughput(&engine, threads, "bench.none")?;
+        println!(
+            "B-3 in-process emit overhead, no subscriber, not durable, {threads} emitter(s): {r:>12.0} events/s"
+        );
     }
     Ok(())
 }
@@ -141,7 +307,7 @@ fn b16() -> R {
             pct(&lat, 0.50),
             pct(&lat, 0.99)
         );
-        let r = emit_throughput(&engine, 64, 1_000, "bench.none")?;
+        let r = emit_n(&engine, 64, 1_000, "bench.none")?;
         println!("B-16 {mode} emit, durable, 64 emitters: {r:>12.0} events/s");
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -157,11 +323,18 @@ fn b1_b2() -> R {
     let dir = bench_dir("emit");
     let flush = pct(&flush_latencies(&dir)?, 0.50);
     let engine = Arc::new(Engine::builder().dir(&dir).workers(1).build()?);
-    let mut lat = Vec::with_capacity(2_000);
-    for i in 0..2_000u64 {
+    let (warm, run) = window();
+    let mut lat = Vec::new();
+    let mut i = 0u64;
+    let start = Instant::now();
+    while start.elapsed() < warm + run {
+        let counted = start.elapsed() >= warm;
         let t = Instant::now();
         engine.emit("bench.none", &i.to_le_bytes())?;
-        lat.push(t.elapsed());
+        if counted {
+            lat.push(t.elapsed());
+        }
+        i += 1;
     }
     lat.sort();
     let p50 = pct(&lat, 0.50);
@@ -171,7 +344,7 @@ fn b1_b2() -> R {
         p50.saturating_sub(flush)
     );
     for threads in [8, 64] {
-        let r = emit_throughput(&engine, threads, 64_000 / threads, "bench.none")?;
+        let r = emit_throughput(&engine, threads, "bench.none")?;
         println!("B-2 emit, durable, {threads} emitters: {r:>12.0} events/s");
     }
     drop(engine);
@@ -185,16 +358,30 @@ fn b1_b2() -> R {
 fn b4() -> R {
     let engine = Engine::builder().inline().build()?;
     engine.on("bench.step", |_ctx| Ok(()))?;
-    let n = 100_000;
-    let t = Instant::now();
-    for i in 0..n as u64 {
-        engine.emit("bench.step", &i.to_le_bytes())?;
+    // Batches of 1,000 runs, emitted, then completed, for the window.
+    let (warm, run) = window();
+    let per: u32 = 1_000;
+    let (mut emitted, mut done, mut n) = (Duration::ZERO, Duration::ZERO, 0usize);
+    let mut i = 0u64;
+    let start = Instant::now();
+    while start.elapsed() < warm + run {
+        let counted = start.elapsed() >= warm;
+        let t = Instant::now();
+        for _ in 0..per {
+            engine.emit("bench.step", &i.to_le_bytes())?;
+            i += 1;
+        }
+        let e = t.elapsed();
+        let t = Instant::now();
+        let ran = engine.run_until_idle()?;
+        let d = t.elapsed();
+        assert_eq!(ran, per as usize);
+        if counted {
+            emitted += e;
+            done += d;
+            n += per as usize;
+        }
     }
-    let emitted = t.elapsed();
-    let t = Instant::now();
-    let ran = engine.run_until_idle()?;
-    let done = t.elapsed();
-    assert_eq!(ran, n);
     println!(
         "B-4 one-step run, memory, inline: emit + dispatch {:?}/run, completion {:?}/step, {:.0} runs/s",
         emitted / n as u32,
@@ -203,32 +390,34 @@ fn b4() -> R {
     );
     // One run at a time, each emit and each completion timed alone, for the
     // target's p99 (PLAN 10.1: p50 at most 2 us, p99 at most 20 us).
-    let n = 20_000;
-    let (mut emits, mut steps) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for i in 0..n as u64 {
+    let (mut emits, mut steps) = (Hist::new(), Hist::new());
+    let start = Instant::now();
+    while start.elapsed() < warm + run {
+        let counted = start.elapsed() >= warm;
         let t = Instant::now();
         engine.emit("bench.step", &i.to_le_bytes())?;
-        emits.push(t.elapsed());
+        let e = t.elapsed();
+        i += 1;
         let t = Instant::now();
         let ran = engine.run_until_idle()?;
-        steps.push(t.elapsed());
+        let d = t.elapsed();
         assert_eq!(ran, 1);
+        if counted {
+            emits.add(e);
+            steps.add(d);
+        }
     }
-    emits.sort();
-    steps.sort();
     // The means as well: a clock that counts in 0.1 us steps (Windows) moves
     // a p50 by a whole step for a shift of a few nanoseconds, and a mean of
     // many samples resolves below the step.
-    let mean =
-        |d: &[Duration]| d.iter().sum::<Duration>() / u32::try_from(d.len()).unwrap_or(u32::MAX);
     println!(
         "B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 {:?}, emit + dispatch p99 {:?}, emit + dispatch mean {:?}, completion p50 {:?}, completion p99 {:?}, completion mean {:?}",
-        pct(&emits, 0.50),
-        pct(&emits, 0.99),
-        mean(&emits),
-        pct(&steps, 0.50),
-        pct(&steps, 0.99),
-        mean(&steps)
+        emits.pct(0.50),
+        emits.pct(0.99),
+        emits.mean(),
+        steps.pct(0.50),
+        steps.pct(0.99),
+        steps.mean()
     );
     Ok(())
 }
@@ -252,7 +441,7 @@ fn b5() -> R {
         Ok(())
     })?;
     let n = 40_000;
-    emit_throughput(&engine, 64, n / 64, "bench.done")?;
+    emit_n(&engine, 64, n / 64, "bench.done")?;
     let start = Instant::now();
     open.store(true, Ordering::Release);
     let deadline = start + Duration::from_secs(120);
@@ -694,11 +883,15 @@ fn c1() -> R {
     Ok(())
 }
 
-/// B-8: a three-step ordered pipeline, durable, end to end with workers.
+/// B-8: three-step pipeline runs, durable, end to end with workers.
 /// Sixteen emitters each wait for their run's durable acknowledgement, so
 /// the rate follows the device's flush: the flush is measured in the same
 /// directory just before and just after, and printed with the rate, so a
-/// run on a slowed disk shows as one (benches/ab: `FLUSH`).
+/// run on a slowed disk shows as one (benches/ab: `FLUSH`). The emitters
+/// run for the warm-up and every run it started finishes; then they run for
+/// the counted part, and the clock stops when the last run's completion is
+/// durable: once no run is live, one more emit, whose durable
+/// acknowledgement covers everything the ledger wrote before it.
 fn b8() -> R {
     let dir = bench_dir("pipeline");
     let mut flush = flush_probe(&dir, 250)?;
@@ -719,22 +912,30 @@ fn b8() -> R {
             .step(Step::new("two").run("two"))
             .step(Step::new("three").run("three")),
     )?;
-    let n = 20_000;
-    let start = Instant::now();
-    emit_throughput(&engine, 16, n / 16, "bench.run")?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while finished.load(Ordering::Relaxed) < n {
-        if Instant::now() > deadline {
-            return Err("pipeline benchmark timed out".into());
+    let settle = |runs: usize| -> R {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while finished.load(Ordering::Relaxed) < runs || engine.monitor().snapshot()?.live_runs > 0
+        {
+            if Instant::now() > deadline {
+                return Err("pipeline benchmark timed out".into());
+            }
+            thread::sleep(Duration::from_micros(200));
         }
-        thread::sleep(Duration::from_millis(1));
-    }
+        Ok(())
+    };
+    let (warm, run) = window();
+    let warmed = emit_for(&engine, 16, "bench.run", warm)?;
+    settle(warmed)?;
+    let start = Instant::now();
+    let n = emit_for(&engine, 16, "bench.run", run)?;
+    settle(warmed + n)?;
+    engine.emit("bench.none", b"durable")?;
     let r = rate(n, start.elapsed());
     drop(engine);
     flush.extend(flush_probe(&dir, 250)?);
     flush.sort();
     println!(
-        "B-8 3-step ordered pipeline, durable, 8 workers, 16 emitters: {r:>9.0} runs/s, device flush p50 {:?}, device flush p99 {:?}",
+        "B-8 3-step pipeline runs, durable, 8 workers, 16 emitters: {r:>9.0} runs/s, device flush p50 {:?}, device flush p99 {:?}",
         pct(&flush, 0.50),
         pct(&flush, 0.99)
     );
@@ -764,7 +965,7 @@ fn r1_at(n: usize) -> R {
                 .build()?,
         );
         engine.on("bench.live", |_ctx| Ok(()))?;
-        emit_throughput(&engine, 16, n / 16, "bench.live")?;
+        emit_n(&engine, 16, n / 16, "bench.live")?;
         // Dropped with every run still waiting for its step.
     }
     // The fastest of five opens: the first reads the ledger from the disk,

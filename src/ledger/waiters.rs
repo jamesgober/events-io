@@ -92,6 +92,12 @@ struct Slot {
     /// Whether the slot is on `parked` or `handoff`. Read and written only
     /// under the lock.
     listed: AtomicBool,
+    /// Whether the committer's wait after a record counts this thread among
+    /// those a record released (D-082). The engine's acknowledger is not
+    /// counted: it waits on every run's step, so with it counted one
+    /// emitter was two threads, and the committer waited after its records
+    /// for nobody.
+    counted: bool,
 }
 
 /// The lists, under one lock.
@@ -184,11 +190,13 @@ impl Waiters {
         thread::park();
     }
 
+    /// A park that returns at once, as a left-over unpark or an executor's
+    /// waker makes a real one do, for the first `stray_wakes` parks. It
+    /// returns without yielding: a yield would let loom run the other
+    /// threads first and so hide what this thread does between two reads.
     #[cfg(all(test, events_io_loom))]
     fn park(&self, parks: u32) {
-        if parks < self.stray_wakes {
-            thread::yield_now();
-        } else {
+        if parks >= self.stray_wakes {
             thread::park();
         }
     }
@@ -206,10 +214,37 @@ impl Waiters {
         self.durable.load(Ordering::Acquire) >= ticket
     }
 
+    /// How a wait that found `ticket` not yet durable ends, if the ledger
+    /// ended: the mark is read again after the end. The committer publishes
+    /// and then ends, and the end's Release pairs with this Acquire, so a
+    /// ticket published before the end is seen durable here even when the
+    /// first read missed it.
+    fn after_end(&self, ticket: u64) -> Option<Woke> {
+        if !self.ended.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(if self.is_durable(ticket) {
+            Woke::Durable
+        } else {
+            Woke::Ended
+        })
+    }
+
     /// Blocks until `ticket` is durable or the ledger ended. A ticket that
     /// became durable before the ledger ended is reported durable.
     pub(crate) fn wait(&self, ticket: u64) -> Woke {
-        if self.counts.load(Ordering::Relaxed) {
+        self.wait_as::<true>(ticket)
+    }
+
+    /// As [`Waiters::wait`], for a thread the committer does not wait for
+    /// after a record: its waits are not counted back, and a publish that
+    /// releases it does not count it.
+    pub(crate) fn wait_uncounted(&self, ticket: u64) -> Woke {
+        self.wait_as::<false>(ticket)
+    }
+
+    fn wait_as<const COUNTED: bool>(&self, ticket: u64) -> Woke {
+        if COUNTED && self.counts.load(Ordering::Relaxed) {
             self.count_back(ticket);
         }
         for round in 0..SPINS {
@@ -229,14 +264,15 @@ impl Waiters {
         let slot = Arc::new(Slot {
             thread: thread::current(),
             listed: AtomicBool::new(true),
+            counted: COUNTED,
         });
         {
             let mut lists = self.lock();
             if self.is_durable(ticket) {
                 return Woke::Durable;
             }
-            if self.ended.load(Ordering::Acquire) {
-                return Woke::Ended;
+            if let Some(woke) = self.after_end(ticket) {
+                return woke;
             }
             lists.parked.push((ticket, Arc::clone(&slot)));
         }
@@ -248,8 +284,8 @@ impl Waiters {
             if self.is_durable(ticket) {
                 break Woke::Durable;
             }
-            if self.ended.load(Ordering::Acquire) {
-                break Woke::Ended;
+            if let Some(woke) = self.after_end(ticket) {
+                break woke;
             }
         };
         // Then wake the next ones. Every thread moved to the hand-off list
@@ -276,10 +312,6 @@ impl Waiters {
         woke
     }
 
-    /// Everything up to `upto` is durable: moves the threads that waited for
-    /// it to the hand-off list and unparks some of them, who unpark the
-    /// rest. `took` is how long the record's write took (see
-    /// [`WAKE_COST`]). Returns how many parked threads it released.
     /// Counts a wait for a ticket not yet durable while the committer
     /// lingers, so no wait writes `back` otherwise. Acquire pairs with
     /// `linger_begin`: a wait that sees the flag counts after its reset.
@@ -313,26 +345,29 @@ impl Waiters {
         self.back.lingering.store(false, Ordering::Relaxed);
     }
 
+    /// Everything up to `upto` is durable: moves the threads that waited for
+    /// it to the hand-off list and unparks some of them, who unpark the
+    /// rest. `took` is how long the record's write took (see
+    /// [`WAKE_COST`]). Returns how many counted parked threads it released.
     pub(crate) fn publish(&self, upto: u64, took: std::time::Duration) -> usize {
         self.durable.store(upto, Ordering::Release);
         let direct = usize::try_from(took.as_nanos() / WAKE_COST.as_nanos()).unwrap_or(usize::MAX);
         // More than the fan only after a long write, where this allocation
         // is a small share of it.
         let mut more = Vec::new();
-        let released;
+        let mut released = 0;
         let fan = {
             let mut lists = self.lock();
             let Lists { parked, handoff } = &mut *lists;
-            let before = handoff.len();
             parked.retain(|(ticket, s)| {
                 if *ticket <= upto {
+                    released += usize::from(s.counted);
                     handoff.push(Arc::clone(s));
                     false
                 } else {
                     true
                 }
             });
-            released = lists.handoff.len() - before;
             if direct > WAKE_FAN {
                 let from = lists.handoff.len().saturating_sub(direct);
                 more.extend(lists.handoff.drain(from..).map(|s| {
@@ -489,6 +524,26 @@ mod loom_tests {
             assert_eq!(woke, Woke::Durable);
         });
     }
+
+    #[test]
+    fn test_loom_waiters_a_ticket_published_then_ended_after_a_stray_wake_is_durable() {
+        // The park returns early, then the committer publishes the ticket and
+        // ends the ledger between the waiter's read of the mark and its read
+        // of the end. The ticket is durable and must be reported so.
+        loom::model(|| {
+            let mut waiters = Waiters::new();
+            waiters.stray_wakes = 1;
+            let w = Arc::new(waiters);
+            let w2 = Arc::clone(&w);
+            let publisher = thread::spawn(move || {
+                w2.publish(1, Duration::ZERO);
+                w2.end();
+            });
+            let woke = w.wait(1);
+            publisher.join().unwrap();
+            assert_eq!(woke, Woke::Durable);
+        });
+    }
 }
 
 #[cfg(all(test, not(events_io_loom)))]
@@ -509,6 +564,56 @@ mod tests {
         while w.listed() < n {
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn test_waiters_a_ticket_published_then_ended_is_durable_under_stray_unparks() {
+        // Real threads: one sends stray unparks to the waiter all along (as a
+        // late unpark from an earlier wait, or an executor's waker, would),
+        // so its parks return early, while the committer publishes its
+        // ticket and ends the ledger. Before the mark was read again after
+        // the end, about one round in 40,000 reported a durable ticket ended.
+        let rounds = 40_000u32;
+        let ws: Vec<Arc<Waiters>> = (0..rounds).map(|_| Arc::new(Waiters::new())).collect();
+        let round = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stray = {
+            let (me, stop) = (thread::current(), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    me.unpark();
+                }
+            })
+        };
+        let publisher = {
+            let (ws, round) = (ws.clone(), Arc::clone(&round));
+            thread::spawn(move || {
+                for (i, w) in (1..).zip(&ws) {
+                    while round.load(Ordering::Acquire) != i {
+                        std::hint::spin_loop();
+                    }
+                    while w.listed() == 0 {
+                        std::hint::spin_loop();
+                    }
+                    w.publish(1, Duration::ZERO);
+                    w.end();
+                }
+            })
+        };
+        let mut ended = 0u32;
+        for (i, w) in (1..).zip(&ws) {
+            round.store(i, Ordering::Release);
+            if w.wait(1) == Woke::Ended {
+                ended += 1;
+            }
+        }
+        publisher.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        stray.join().unwrap();
+        assert_eq!(
+            ended, 0,
+            "of {rounds} durable tickets, {ended} reported ended"
+        );
     }
 
     #[test]

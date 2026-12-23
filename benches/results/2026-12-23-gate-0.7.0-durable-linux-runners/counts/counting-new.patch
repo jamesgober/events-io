@@ -1,0 +1,214 @@
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index d80620f..d99ab39 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -4656,6 +4656,8 @@ impl Inner {
+     /// tried again only once the log has doubled, never at once, and one
+     /// that ended the ledger is not tried again at all.
+     pub(crate) fn compact(&self) -> Result<(), LedgerError> {
++        #[cfg(test)]
++        COMPACTS.fetch_add(1, Ordering::Relaxed);
+         let _one = lock(&self.compacting);
+         self.compact_wanted.store(false, Ordering::Release);
+         let result = self.write_snapshot();
+@@ -5002,3 +5004,6 @@ mod monitor_tests;
+ mod standby_tests;
+ #[cfg(test)]
+ mod tests;
++
++#[cfg(test)]
++pub(crate) static COMPACTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+diff --git a/src/engine/tests.rs b/src/engine/tests.rs
+index 002260a..33f0c80 100644
+--- a/src/engine/tests.rs
++++ b/src/engine/tests.rs
+@@ -3981,3 +3981,121 @@ fn test_a_lone_emitter_causes_no_wait_after_its_records_when_a_pipeline_matches(
+     }
+     Ok(())
+ }
++
++#[test]
++fn tmp_count_durable() -> R {
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use std::time::{Duration, Instant};
++    use crate::{Pipeline, Step};
++    let locks = || crate::ledger::LOCKS.load(Relaxed);
++    let show = |what: &str, n: u64, l: u64, s0: crate::ledger::LedgerStats, s1: crate::ledger::LedgerStats| {
++        println!(
++            "COUNT {what}: per item locks {:.3}, flushes {:.4}, records {:.4} (n {n}), compactions so far {}",
++            l as f64 / n as f64,
++            (s1.flushes - s0.flushes) as f64 / n as f64,
++            (s1.records - s0.records) as f64 / n as f64,
++            crate::engine::COMPACTS.load(Relaxed)
++        );
++    };
++    for emitters in [1u64, 16] {
++        let dir = TempDir::new("cnt-emit");
++        let engine = Arc::new(Engine::builder().dir(dir.path()).workers(1).build()?);
++        for i in 0..200u64 {
++            engine.emit("bench.none", &i.to_le_bytes())?;
++        }
++        let per = if emitters == 1 { 3_000 } else { 500 };
++        let s0 = engine.inner().ledger.stats();
++        let l0 = locks();
++        let mut hs = Vec::new();
++        for t in 0..emitters {
++            let e = Arc::clone(&engine);
++            hs.push(std::thread::spawn(move || -> Result<(), String> {
++                for i in 0..per {
++                    e.emit("bench.none", &(t * 1_000_000 + i).to_le_bytes()).map_err(|x| x.to_string())?;
++                }
++                Ok(())
++            }));
++        }
++        for h in hs {
++            h.join().map_err(|_| "join")??;
++        }
++        let l1 = locks();
++        let s1 = engine.inner().ledger.stats();
++        show(&format!("emit to durable ack, no run, {emitters} emitter(s)"), emitters * per, l1 - l0, s0, s1);
++    }
++    for emitters in [1u64, 16] {
++        let dir = TempDir::new("cnt-pipe");
++        let engine = Arc::new(Engine::builder().dir(dir.path()).workers(8).build()?);
++        let finished = Arc::new(AtomicUsize::new(0));
++        for name in ["one", "two"] {
++            engine.handler(name, |_ctx| Ok(()))?;
++        }
++        let f = Arc::clone(&finished);
++        engine.handler("three", move |_ctx| {
++            f.fetch_add(1, Relaxed);
++            Ok(())
++        })?;
++        engine.pipeline(
++            Pipeline::new("bench")
++                .on("bench.run")
++                .step(Step::new("one").run("one"))
++                .step(Step::new("two").run("two"))
++                .step(Step::new("three").run("three")),
++        )?;
++        let wait = |target: usize| -> R {
++            let deadline = Instant::now() + Duration::from_secs(120);
++            while finished.load(Relaxed) < target {
++                if Instant::now() > deadline {
++                    return Err("timed out".into());
++                }
++                std::thread::yield_now();
++            }
++            Ok(())
++        };
++        for i in 0..100u64 {
++            engine.emit("bench.run", &i.to_le_bytes())?;
++            wait(i as usize + 1)?;
++        }
++        std::thread::sleep(Duration::from_millis(300));
++        let per: u64 = if emitters == 1 { 1_000 } else { 200 };
++        crate::ledger::KINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
++        let s0 = engine.inner().ledger.stats();
++        let l0 = locks();
++        if emitters == 1 {
++            for i in 0..per {
++                engine.emit("bench.run", &i.to_le_bytes())?;
++                wait(100 + i as usize + 1)?;
++            }
++        } else {
++            let mut hs = Vec::new();
++            for t in 0..emitters {
++                let e = Arc::clone(&engine);
++                hs.push(std::thread::spawn(move || -> Result<(), String> {
++                    for i in 0..per {
++                        e.emit("bench.run", &(t * 1_000_000 + i).to_le_bytes()).map_err(|x| x.to_string())?;
++                    }
++                    Ok(())
++                }));
++            }
++            for h in hs {
++                h.join().map_err(|_| "join")??;
++            }
++            wait(100 + (emitters * per) as usize)?;
++        }
++        std::thread::sleep(Duration::from_millis(300));
++        let l1 = locks();
++        let s1 = engine.inner().ledger.stats();
++        let mode = if emitters == 1 { "1 emitter, one at a time" } else { "16 emitters" };
++        if emitters == 1 {
++            let seq = crate::ledger::SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++            for k in seq.iter().skip(seq.len().saturating_sub(40)) {
++                println!("SEQ {k}");
++            }
++        }
++        for (k, v) in crate::ledger::KINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
++            println!("COUNT   {mode}: {k} {v}");
++        }
++        show(&format!("3-step run, durable, 8 workers, {mode}"), emitters * per, l1 - l0, s0, s1);
++    }
++    Ok(())
++}
+diff --git a/src/ledger/mod.rs b/src/ledger/mod.rs
+index 76853d7..18f2378 100644
+--- a/src/ledger/mod.rs
++++ b/src/ledger/mod.rs
+@@ -201,6 +201,8 @@ impl Growth {
+ 
+ impl Shared {
+     fn lock(&self) -> MutexGuard<'_, State> {
++        #[cfg(test)]
++        LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         // A poisoned lock means a thread panicked while holding it. Nothing
+         // here panics while holding it, and the state stays consistent at
+         // every step, so the data is usable.
+@@ -590,6 +592,8 @@ impl Ledger {
+     /// cannot fit in one record is refused with `TooLarge`. Wait on the
+     /// ticket for durability.
+     pub(crate) fn submit(&self, entries: &[Entry<'_>]) -> Result<Ticket, LedgerError> {
++        #[cfg(test)]
++        kinds("submit", entries);
+         thread_local! {
+             /// Where a submit encodes, and seals, before it takes the lock.
+             static UNIT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -702,6 +706,8 @@ impl Ledger {
+ 
+     /// Submits `entries` and waits until they are durable.
+     pub(crate) fn commit(&self, entries: &[Entry<'_>]) -> Result<(), LedgerError> {
++        #[cfg(test)]
++        kinds("commit", entries);
+         let t = self.submit(entries)?;
+         self.wait(t)
+     }
+@@ -1516,6 +1522,8 @@ fn write_batch<S: WalStore>(
+         }
+         record.extend_from_slice(entry);
+     }
++    #[cfg(test)]
++    SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("| ({} units)", bounds.len()));
+     let _lsn = wal.append_and_sync(record)?;
+     written.0 += 1;
+     written.1 += 1;
+@@ -1632,3 +1640,27 @@ pub(crate) mod hold {
+ mod standby_tests;
+ #[cfg(test)]
+ pub(crate) mod tests;
++
++#[cfg(test)]
++pub(crate) static LOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++#[cfg(test)]
++pub(crate) static KINDS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
++    std::sync::Mutex::new(std::collections::BTreeMap::new());
++
++#[cfg(test)]
++fn kinds(how: &str, entries: &[Entry<'_>]) {
++    let names: Vec<String> = entries
++        .iter()
++        .map(|e| {
++            let d = format!("{e:?}");
++            d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
++        })
++        .collect();
++    let key = format!("{how}: {}", names.join("+"));
++    SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key.clone());
++    *KINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(0) += 1;
++}
++
++#[cfg(test)]
++pub(crate) static SEQ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

@@ -104,20 +104,20 @@ Every result names its tier. Where the two systems cannot be put in the same tie
 
 ## 6. What we expect today, and why
 
-Expectations from what events-io measures now (0.6.0, Windows NVMe) and what Kafka is designed for. The first run replaces this table.
+Expectations from what events-io measured (0.6.0, updated for 0.7.0 where its figures moved; Windows NVMe) and what Kafka is designed for. The first run replaces this table.
 
 | Workload | Expected | Why |
 |---|---|---|
-| W-1 one producer, embedded | events-io far ahead | 1.03 million emits/s in memory with no hop; not like-for-like, so reported apart |
+| W-1 one producer, embedded | not compared | events-io's in-process emit overhead (B-3: no subscriber, not durable) is the cost of a call, not an event rate; not like-for-like, so reported apart and never beside a broker's figure |
 | W-1 one producer, over the network, synchronous | events-io ahead | a remote emit's round trip is 36.5 us (R-2); a synchronous Kafka send waits for a produce request's full round trip and append |
 | W-1 one producer, asynchronous / many in flight | **Kafka ahead, likely by ten times or more** | Kafka's producer batches records per request; events-io's link sends one request per emit, with no batching (PLAN-0.7 section 4 item 4) |
-| W-2 many producers | **Kafka ahead, three to twenty times** | events-io's eight-emitter rate in memory is about 160,000 events/s against 1.03 million for one: contention in the emit path (PLAN-0.7 section 4 item 1). Durable, 64 emitters reach 85,500 events/s. A single Kafka broker takes several hundred thousand to millions of small records per second, batched |
+| W-2 many producers | **Kafka ahead** | durable, 64 emitters reach 107,000 events/s on the whole machine (B-2, 2026-12-22); a single Kafka broker takes several hundred thousand to millions of small records per second, batched. The 0.6.0 contention in the emit path is gone (D-081): the flush is now the limit |
 | W-3 fan-out | **Kafka ahead, more so as groups grow** | Kafka's groups read one log; events-io writes a run per pipeline per event, so writes grow with the number of groups |
 | W-4 durable acknowledgement, one producer | close; events-io may lead | both wait for one flush; events-io's path to it is shorter (no request parsing, no JVM) |
-| W-4 durable, 64 producers | Kafka ahead | its batches fill each flush; events-io's group commit does too, but the emit path in front of it is the bottleneck |
+| W-4 durable, 64 producers | Kafka ahead | both fill each flush with a group; Kafka's records are batched before they reach the broker, events-io's emitters each wait for their own acknowledgement |
 | W-5 replay from an offset | **Kafka; events-io cannot** | no readable event log |
 | W-6 end-to-end latency, rates events-io sustains | events-io ahead at p50 and p99 | handler start follows the durable record directly, with no polling. Kafka's consumer fetches in rounds, and its producer waits up to `linger.ms` |
-| W-6 above events-io's ceiling | Kafka | events-io falls behind first, because of the W-2 contention |
+| W-6 above events-io's ceiling | Kafka | events-io falls behind first: each emitter waits for its flush, where Kafka's producers batch |
 | W-6 p99.9 and maximum | unknown | JVM pauses against events-io's flushes and lock waits under load; measured, not guessed |
 | W-7a one node restarted | events-io likely ahead | recovery replays the ledger (226 ms for 100,000 runs in 0.5.0; target at most 1 s per million entries). Kafka recovers unflushed segments and rebuilds indexes after an unclean stop |
 | W-7b failover | unknown | Kafka elects a new leader in place; events-io's standby takes the directory lock and replays the fenced log. The takeover time has not been measured |

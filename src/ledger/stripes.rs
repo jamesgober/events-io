@@ -159,6 +159,11 @@ pub(crate) struct Stripes {
     closing: AtomicBool,
     failed: AtomicBool,
     committer: Committer,
+    /// The last cut's mark, to check in debug builds that every cut holds
+    /// the units numbered since it, no more and no fewer. Not a loom
+    /// atomic: only the committer touches it.
+    #[cfg(debug_assertions)]
+    last_cut: std::sync::atomic::AtomicU64,
 }
 
 /// Which stripe a thread appends to: handed out in turn as threads first
@@ -168,7 +173,9 @@ fn stripe_of_thread(n: usize) -> usize {
     std::thread_local! {
         static MINE: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    MINE.with(|m| *m % n)
+    // Read during this thread's teardown too (an emit from a thread-local
+    // destructor), where any stripe will do.
+    MINE.try_with(|m| *m % n).unwrap_or(0)
 }
 
 impl Stripes {
@@ -191,7 +198,22 @@ impl Stripes {
             closing: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             committer: Committer::default(),
+            #[cfg(debug_assertions)]
+            last_cut: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Debug builds: `cut` holds exactly the units numbered after the last
+    /// cut's mark, up to its own.
+    #[cfg(debug_assertions)]
+    fn check_numbered(&self, cut: &Cut) {
+        let last = self.last_cut.swap(cut.upto, Ordering::Relaxed);
+        debug_assert_eq!(
+            cut.bounds.len() as u64,
+            cut.upto - last,
+            "a cut to {} after one to {last} must hold every unit numbered between",
+            cut.upto
+        );
     }
 
     fn lock(&self, i: usize) -> MutexGuard<'_, Buffer> {
@@ -276,6 +298,13 @@ impl Stripes {
         }
         // The bit first, then the number: a cut that reads the counter at or
         // past this number then finds the bit (see the module notes).
+        //
+        // A number, once taken, is always pushed: no return between the two
+        // lines below and the push. A cut's units are then numbered without
+        // gaps, from the last cut's mark to its own, and the committer relies
+        // on that when a later record fails: the units it synced end at the
+        // mark less the rest (`publish_synced`). The cut checks it in debug
+        // builds.
         let before = self.counters.mask.fetch_or(1 << i, Ordering::AcqRel);
         let n = self.counters.next.fetch_add(1, Ordering::AcqRel) + 1;
         let start = b.bytes.len();
@@ -307,9 +336,13 @@ impl Stripes {
         let mask = self.counters.mask.swap(0, Ordering::AcqRel) & !ASLEEP;
         cut.upto = upto;
         if mask == 0 {
+            #[cfg(debug_assertions)]
+            self.check_numbered(cut);
             return;
         }
         if mask.is_power_of_two() && self.cut_whole(mask.trailing_zeros() as usize, cut) {
+            #[cfg(debug_assertions)]
+            self.check_numbered(cut);
             return;
         }
         let mut left = 0u64;
@@ -346,6 +379,8 @@ impl Stripes {
             self.counters.mask.fetch_or(left, Ordering::AcqRel);
         }
         merge(cut);
+        #[cfg(debug_assertions)]
+        self.check_numbered(cut);
     }
 
     /// The cut when one stripe holds units and every one of them is numbered
@@ -375,6 +410,11 @@ impl Stripes {
         self.closing.store(true, Ordering::Release);
         drop(guards);
         self.wake_all();
+    }
+
+    /// Whether the ledger failed: one atomic read, no lock.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// The ledger failed: refuses appends from now on.
@@ -581,6 +621,58 @@ mod loom_tests {
                     assert!(cut.bounds.is_empty());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn test_loom_stripes_a_cut_of_several_stripes_frees_a_thread_waiting_for_room() {
+        // Stripe 0 is past its limit, so an append to it waits for room.
+        // Stripe 1 holds a unit too, so the cut takes both (not the one
+        // stripe swap): it must hand the waiter's count to the stripe's new
+        // buffer and signal it, or the appender waits for good.
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]).unwrap());
+            let mut cut = Cut::default();
+            s.cut(&mut cut);
+            let mut seen = numbers(&cut);
+            let n = appender.join().unwrap();
+            assert_eq!(n, 3);
+            s.cut(&mut cut);
+            seen.extend(numbers(&cut));
+            assert_eq!(seen, [0, 1, 2]);
+            assert!(!s.any());
+        });
+    }
+
+    #[test]
+    fn test_loom_stripes_a_failure_frees_a_thread_waiting_for_room() {
+        // Nothing cuts: only the failure can release the appender, which is
+        // then refused.
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]));
+            s.fail();
+            assert_eq!(appender.join().unwrap(), Err(Refused::Failed));
+        });
+    }
+
+    #[test]
+    fn test_loom_stripes_a_close_frees_a_thread_waiting_for_room() {
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]));
+            s.close();
+            assert_eq!(appender.join().unwrap(), Err(Refused::Closing));
         });
     }
 }

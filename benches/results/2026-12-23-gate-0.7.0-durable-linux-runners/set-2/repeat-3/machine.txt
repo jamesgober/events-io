@@ -1,0 +1,11 @@
+runner: GitHub Actions 1000097456, image ubuntu24 20261129.29.1
+Linux 7.0.0-1020-azure x86_64
+model name	: AMD EPYC 9V45 96-Core Processor
+logical processors: 4
+               total        used        free      shared  buff/cache   available
+Mem:              15           1          12           0           2          14
+NAME    MODEL                       SIZE ROTA
+nvme0n1 MSFT NVMe Accelerator v1.0  150G    0
+TARGET SOURCE         FSTYPE OPTIONS
+/      /dev/nvme0n1p1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+rustc 1.95.0 (59807616e 2026-04-14)

@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -253,18 +253,20 @@ fn until(secs: u64, what: &str, mut f: impl FnMut() -> Res<bool>) -> R {
 
 /// An engine listening on the loopback for worker processes.
 fn owner(dir: Option<&Path>) -> Res<Engine> {
-    let b = Engine::builder();
-    let b = match dir {
-        Some(d) => b.dir(d),
-        None => b.memory(),
-    };
-    Ok(b.workers(1)
-        .health_every(Duration::from_millis(20))
-        .probe_timeout(Duration::from_millis(300))
-        .listen("127.0.0.1:0")
-        .peer_key(key())
-        .security_sink(Arc::new(SecurityLog::new()))
-        .build()?)
+    Ok(crate::test_net::listening(|| {
+        let b = Engine::builder();
+        let b = match dir {
+            Some(d) => b.dir(d),
+            None => b.memory(),
+        };
+        b.workers(1)
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_millis(300))
+            .listen("127.0.0.1:0")
+            .peer_key(key())
+            .security_sink(Arc::new(SecurityLog::new()))
+            .build()
+    })?)
 }
 
 fn ended(engine: &Engine, run: RunId, secs: u64) -> Res<RunStatus> {
@@ -487,7 +489,7 @@ struct Relay {
 
 impl Relay {
     fn start(to: SocketAddr) -> Res<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listener = crate::test_net::bind_loopback()?;
         let addr = listener.local_addr()?;
         let cut = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
@@ -621,7 +623,7 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
 
 /// A free loopback port (bound, then let go).
 fn free_port() -> Res<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    Ok(crate::test_net::bind_loopback()?.local_addr()?.port())
 }
 
 /// A standby takes over from an owner process that was killed while a
