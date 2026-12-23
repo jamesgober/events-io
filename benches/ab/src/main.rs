@@ -672,7 +672,9 @@ B-3 emit, 1 emitter(s): 1100 events/s
         let b3 = changes.iter().find(|c| c.name == "B-3 emit, 1 emitter(s)");
         assert_eq!(b3.map(|c| c.missing), Some(0));
         let log = parse_log(LOG.replace("B-4 run: emit 1µs/run\n", "").as_str());
-        let b4 = compare(&[log]).into_iter().find(|c| c.name == "B-4 run | emit");
+        let b4 = compare(&[log])
+            .into_iter()
+            .find(|c| c.name == "B-4 run | emit");
         assert_eq!(b4.map(|c| c.missing), Some(1));
     }
 
