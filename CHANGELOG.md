@@ -14,6 +14,7 @@
 ### Fixed
 
 - A memory engine's memory no longer grows with every event (0.6.0 and earlier have this). Its log was wal-db's `MemStore`, which cannot drop a prefix, so compaction freed nothing: two million finished one-step runs held 838 MB. A memory engine now uses a log that frees what compaction cuts, and the same two million runs hold 5 to 7 MB. `Builder::ledger_store` documents that a store that cannot drop a prefix keeps every record.
+- An emit whose event was already durable could return `LedgerError::Failed` or `Closed` when the ledger ended in the same moment, so a caller that retried without a dedupe key stored the event twice. A wait now reads the durable mark again after it sees the end. The loom model of a park that returns early no longer yields, which had hidden this, and a new model and a real-thread test cover it. 0.6.0 does not have this.
 
 ## [0.6.0] - 2026-12-21
 
