@@ -456,6 +456,90 @@ fn test_ledger_unsupported_format_is_refused() -> Result<(), OpenError> {
     Ok(())
 }
 
+/// Every file under `dir` with its bytes, sorted by path, except wal-db's
+/// `synced` mark: wal-db's open writes it, before any record is read, to
+/// say how far the log is on the disk, so it moves on every open and holds
+/// no record.
+fn dir_bytes(dir: &std::path::Path) -> Result<Vec<(PathBuf, Vec<u8>)>, OpenError> {
+    let io = |source| OpenError::Io {
+        context: "test",
+        source,
+    };
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).map_err(io)? {
+            let path = e.map_err(io)?.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.file_name().is_some_and(|n| n != "synced") {
+                let bytes = std::fs::read(&path).map_err(io)?;
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[test]
+fn test_ledger_dir_of_a_newer_version_is_refused_untouched() -> Result<(), OpenError> {
+    // A ledger this version wrote, then records in the next format, as a
+    // newer events-io opening the same directory would append them.
+    let dir = TempDir::new("newer");
+    let cfg = LedgerConfig::default();
+    {
+        let (ledger, _) = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()))?;
+        ledger.commit(&[run_started(1)])?;
+        ledger.commit(&[run_started(2)])?;
+        ledger.close()?;
+    }
+    let newer = codec::FORMAT + 1;
+    {
+        let wal =
+            Wal::open_segmented_with(dir.path().join("log"), cfg.segment_size, wal_config(&cfg))
+                .map_err(|e| open_error(e, "test"))?;
+        for body in [[newer, 200, 1, 2], [newer, 201, 3, 4]] {
+            let _lsn = wal
+                .append_and_sync(&body)
+                .map_err(|e| open_error(e, "test"))?;
+        }
+    }
+    let before = dir_bytes(dir.path())?;
+    assert!(
+        before
+            .iter()
+            .any(|(p, _)| p.extension().is_some_and(|x| x == "wal")),
+        "the segments are among the files compared"
+    );
+    // Twice: a refused open must not cut the records it cannot read, or the
+    // second open would succeed on what was left.
+    for _ in 0..2 {
+        let r = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()));
+        let err = r.err();
+        assert!(
+            matches!(err, Some(OpenError::Unsupported { version }) if version == newer),
+            "a newer format is refused by name, not read as damage: {err:?}"
+        );
+        assert!(
+            err.is_some_and(|e| e.to_string().contains("upgrade events-io")),
+            "the refusal says what to do"
+        );
+        let after = dir_bytes(dir.path())?;
+        let changed: Vec<_> = before
+            .iter()
+            .zip(&after)
+            .filter(|(b, a)| b != a)
+            .map(|(b, _)| b.0.display().to_string())
+            .collect();
+        assert!(
+            before.len() == after.len() && changed.is_empty(),
+            "a refused open cuts and rewrites no record: {changed:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_ledger_malformed_record_is_refused_as_corrupt() -> Result<(), OpenError> {
     let store = SharedMem::default();
