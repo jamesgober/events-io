@@ -583,6 +583,58 @@ mod loom_tests {
             }
         });
     }
+
+    #[test]
+    fn test_loom_stripes_a_cut_of_several_stripes_frees_a_thread_waiting_for_room() {
+        // Stripe 0 is past its limit, so an append to it waits for room.
+        // Stripe 1 holds a unit too, so the cut takes both (not the one
+        // stripe swap): it must hand the waiter's count to the stripe's new
+        // buffer and signal it, or the appender waits for good.
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]).unwrap());
+            let mut cut = Cut::default();
+            s.cut(&mut cut);
+            let mut seen = numbers(&cut);
+            let n = appender.join().unwrap();
+            assert_eq!(n, 3);
+            s.cut(&mut cut);
+            seen.extend(numbers(&cut));
+            assert_eq!(seen, [0, 1, 2]);
+            assert!(!s.any());
+        });
+    }
+
+    #[test]
+    fn test_loom_stripes_a_failure_frees_a_thread_waiting_for_room() {
+        // Nothing cuts: only the failure can release the appender, which is
+        // then refused.
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]));
+            s.fail();
+            assert_eq!(appender.join().unwrap(), Err(Refused::Failed));
+        });
+    }
+
+    #[test]
+    fn test_loom_stripes_a_close_frees_a_thread_waiting_for_room() {
+        loom::model(|| {
+            let s = Arc::new(Stripes::new(2, 1));
+            s.append_at(0, &[0, 0]).unwrap();
+            s.append_at(1, &[1]).unwrap();
+            let s2 = Arc::clone(&s);
+            let appender = thread::spawn(move || s2.append_at(0, &[2]));
+            s.close();
+            assert_eq!(appender.join().unwrap(), Err(Refused::Closing));
+        });
+    }
 }
 
 #[cfg(all(test, not(events_io_loom)))]
