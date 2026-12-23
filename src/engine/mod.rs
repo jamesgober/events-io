@@ -1532,7 +1532,8 @@ pub(crate) struct Inner {
     queue: Queue<Task>,
     /// Completions and failures waiting for durability before their acts.
     acts: Queue<Act>,
-    timers: Timers,
+    /// Shared with the ledger's growth signal, which pokes it.
+    timers: Arc<Timers>,
     /// Where each cron-triggered pipeline stands (D-052).
     crons: Mutex<BTreeMap<Arc<str>, CronSlot>>,
     /// One cron pass at a time, so the next deadline set is the latest.
@@ -1544,6 +1545,10 @@ pub(crate) struct Inner {
     state: AtomicU8,
     /// Ledger size after the last compaction.
     compacted_size: AtomicU64,
+    /// How many runs were live when a compaction was last put off because
+    /// the ledger was mostly their state; `usize::MAX` for none. Once half
+    /// of them have ended, the threshold goes back to `compact_after`.
+    deferred_live: AtomicUsize,
     compact_wanted: AtomicBool,
     compacting: Mutex<()>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -2666,7 +2671,7 @@ impl Inner {
             servable,
             queue: Queue::new(),
             acts: Queue::new(),
-            timers: Timers::new(),
+            timers: Arc::new(Timers::new()),
             crons: Mutex::new(crons),
             cron_pass: Mutex::new(()),
             ids,
@@ -2675,6 +2680,7 @@ impl Inner {
             dead: AtomicUsize::new(dead),
             state: AtomicU8::new(RUNNING),
             compacted_size: AtomicU64::new(stats.end.saturating_sub(stats.head)),
+            deferred_live: AtomicUsize::new(usize::MAX),
             // A standby takeover leaves the fenced logs until a compaction
             // (D-076): ask for one now, so the next takeover replays less.
             compact_wanted: AtomicBool::new(recovered.fenced_logs > 0),
@@ -2693,6 +2699,15 @@ impl Inner {
             #[cfg(feature = "remote")]
             listening: Mutex::new(None),
         });
+        {
+            // The committer pokes the timer thread when the log outgrows the
+            // compaction size, whatever wrote to it: emits that start no run
+            // ask for compaction too.
+            let timers = Arc::clone(&inner.timers);
+            inner
+                .ledger
+                .on_growth(inner.compact_at(), Box::new(move || timers.poke()));
+        }
         if !b.inline {
             let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
@@ -4533,15 +4548,49 @@ impl Inner {
     /// Asks for a compaction when the ledger has grown past the threshold
     /// and at least half of it is history: the live state, estimated from
     /// what it holds, is under half the ledger's size.
+    ///
+    /// Called when a run finishes or is cancelled, and when the ledger's
+    /// committer signals that the log outgrew [`Inner::compact_at`]. Each
+    /// call arms that signal again at the size it leaves.
     fn maybe_compact(&self) {
-        let stats = self.ledger.stats();
-        let size = stats.end.saturating_sub(stats.head);
-        let threshold = self.compact_after.max(
+        self.reconsider_deferred();
+        self.consider_compaction();
+        self.rearm_growth();
+    }
+
+    /// A compaction put off because the ledger was mostly live runs waits
+    /// for the ledger to double again. Runs that end leave only history
+    /// behind, so once half of those runs have ended the threshold goes back
+    /// to the configured size, and what they left is cut. Without this an
+    /// engine whose emitters ran ahead of its workers kept a ledger of twice
+    /// its busiest moment after every run had finished.
+    fn reconsider_deferred(&self) {
+        let at = self.deferred_live.load(Ordering::Relaxed);
+        if at != usize::MAX && self.live.load(Ordering::Relaxed).saturating_mul(2) <= at {
+            self.deferred_live.store(usize::MAX, Ordering::Relaxed);
+            self.compacted_size.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The size past which the log is considered for compaction: the
+    /// configured size, or twice what the last compaction left.
+    fn compact_at(&self) -> u64 {
+        self.compact_after.max(
             self.compacted_size
                 .load(Ordering::Relaxed)
                 .saturating_mul(2),
-        );
-        if size <= threshold || self.compact_wanted.load(Ordering::Acquire) {
+        )
+    }
+
+    /// Arms the ledger's growth signal at the current compaction size.
+    fn rearm_growth(&self) {
+        self.ledger.rearm_growth(self.compact_at());
+    }
+
+    fn consider_compaction(&self) {
+        let stats = self.ledger.stats();
+        let size = stats.end.saturating_sub(stats.head);
+        if size <= self.compact_at() || self.compact_wanted.load(Ordering::Acquire) {
             return;
         }
         let mut live: u64 = 0;
@@ -4556,8 +4605,12 @@ impl Inner {
                 .sum::<u64>();
         }
         if live.saturating_mul(2) >= size {
-            // Mostly live state: wait until the ledger doubles again.
+            // Mostly live state: wait until the ledger doubles again, or until
+            // half of these runs have ended.
             self.compacted_size.store(size, Ordering::Relaxed);
+            let runs = self.live.load(Ordering::Relaxed);
+            self.deferred_live
+                .store(if runs > 0 { runs } else { usize::MAX }, Ordering::Relaxed);
             return;
         }
         if !self.compact_wanted.swap(true, Ordering::AcqRel) {
@@ -4637,6 +4690,7 @@ impl Inner {
                     let stats = self.ledger.stats();
                     self.compacted_size
                         .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
+                    self.rearm_growth();
                     return Err(e);
                 }
             }
@@ -4645,6 +4699,8 @@ impl Inner {
         let stats = self.ledger.stats();
         self.compacted_size
             .store(stats.end.saturating_sub(stats.head), Ordering::Relaxed);
+        self.deferred_live.store(usize::MAX, Ordering::Relaxed);
+        self.rearm_growth();
         Ok(())
     }
 
@@ -4668,6 +4724,9 @@ impl Inner {
                     self.cron_due(now_ms());
                 }
                 queue::Next::Poked => {
+                    if self.ledger.grown() {
+                        self.maybe_compact();
+                    }
                     if self.compact_wanted.load(Ordering::Acquire) {
                         let _ = self.compact();
                     }
@@ -4691,6 +4750,9 @@ impl Inner {
             }
             if cron {
                 self.cron_due(now);
+            }
+            if self.ledger.grown() {
+                self.maybe_compact();
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;

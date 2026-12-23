@@ -14,6 +14,7 @@
 ### Fixed
 
 - A memory engine's memory no longer grows with every event (0.6.0 and earlier have this). Its log was wal-db's `MemStore`, which cannot drop a prefix, so compaction freed nothing: two million finished one-step runs held 838 MB. A memory engine now uses a log that frees what compaction cuts, and the same two million runs hold 5 to 7 MB. `Builder::ledger_store` documents that a store that cannot drop a prefix keeps every record.
+- Emits that start no run now lead to compaction too, in memory and on disk (0.6.0 and earlier have this). Compaction was considered only when a run finished or was cancelled, so an engine whose emits matched no pipeline grew its ledger for as long as they came: on disk, more space and a longer replay at every open. The ledger's committer now signals when the log outgrows the compaction size, whatever wrote to it. And a compaction put off because the ledger was mostly live runs is considered again once half of them have ended: an engine whose emitters ran ahead of its workers kept a ledger twice its busiest moment, 40 MB after 200,000 runs had finished.
 
 ## [0.6.0] - 2026-12-21
 

@@ -513,6 +513,69 @@ fn test_a_memory_engine_frees_what_compaction_cuts() -> R {
 }
 
 #[test]
+fn test_the_ledger_stays_bounded_whether_or_not_emits_start_runs() -> R {
+    // Compaction used to be considered only when a run finished, so emits
+    // that matched no pipeline grew the ledger for as long as they came, in
+    // memory and on disk. The committer now signals when the log outgrows
+    // the compaction size, whatever wrote to it.
+    const LIMIT: u64 = 64 * 1024;
+    for durable in [false, true] {
+        for matched in [false, true] {
+            let dir = TempDir::new("bounded");
+            let b = Engine::builder()
+                .workers(2)
+                .compact_after(LIMIT)
+                .history(10);
+            let engine = Arc::new(if durable {
+                b.dir(dir.path()).build()?
+            } else {
+                b.build()?
+            });
+            engine.on("bounded.yes", |_ctx| Ok(()))?;
+            let topic = if matched { "bounded.yes" } else { "bounded.no" };
+            let per_thread: u64 = if durable { 5_000 } else { 25_000 };
+            let threads: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let engine = Arc::clone(&engine);
+                    std::thread::spawn(move || -> Result<(), EmitError> {
+                        for i in 0..per_thread {
+                            loop {
+                                match engine.emit(topic, &(t * per_thread + i).to_le_bytes()) {
+                                    Ok(_) => break,
+                                    Err(EmitError::Busy { .. }) => std::thread::yield_now(),
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().map_err(|_| "an emitter panicked")??;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let stats = engine.inner().ledger.stats();
+                let size = stats.end - stats.head;
+                if stats.head > 0 && size <= stats.end / 4 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "durable {durable}, matched {matched}: the log holds {size} of the {} bytes \
+                     written, from {}, 30 s after the last emit",
+                    stats.end,
+                    stats.head
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {
