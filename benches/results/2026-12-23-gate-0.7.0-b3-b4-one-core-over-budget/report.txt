@@ -1,0 +1,26 @@
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s)
+  old 1674334/s  new 1658999/s  change -0.78% (worse)  IQR [-1.2, +0.1]  new worse in 19/27  per repeat -0.8 -0.6 -0.7
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s)
+  old 1728458/s  new 1738753/s  change +0.50% (better)  IQR [-0.1, +0.8]  new worse in 7/27  per repeat +0.7 +0.4 +0.5
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s)
+  old 1733087/s  new 1705620/s  change -1.76% (worse)  IQR [-2.2, -1.0]  new worse in 22/27  per repeat -1.1 -2.0 -2.0
+B-4 one-step run, memory, inline | emit + dispatch
+  old 1.073 us  new 1.069 us  change -0.19% (better)  IQR [-0.9, +0.5]  new worse in 10/27  per repeat -0.8 -0.2 +0.0
+B-4 one-step run, memory, inline | completion
+  old 1.092 us  new 1.129 us  change +3.38% (worse)  IQR [+1.6, +3.9]  new worse in 23/27  per repeat +1.0 +3.6 +3.8
+B-4 one-step run, memory, inline
+  old 461438/s  new 454739/s  change -1.60% (worse)  IQR [-2.0, -1.1]  new worse in 22/27  per repeat -1.0 -1.6 -1.8
+B-4 one-step run, memory, inline, one at a time | emit + dispatch p50
+  old 1.200 us  new 1.200 us  change +0.00% (better)  IQR [+0.0, +0.0]  new worse in 6/27  per repeat +9.1 +0.0 +0.0
+B-4 one-step run, memory, inline, one at a time | emit + dispatch p99
+  old 1.600 us  new 1.600 us  change +0.00% (better)  IQR [-5.9, +0.0]  new worse in 1/27  per repeat -5.9 +0.0 +0.0
+B-4 one-step run, memory, inline, one at a time | emit + dispatch mean
+  old 1.277 us  new 1.247 us  change -2.12% (better)  IQR [-3.9, +2.2]  new worse in 11/27  per repeat -3.9 -2.3 +0.7
+B-4 one-step run, memory, inline, one at a time | completion p50
+  old 1.100 us  new 1.100 us  change +0.00% (better)  IQR [+0.0, +0.0]  new worse in 0/27  per repeat +0.0 +0.0 +0.0
+B-4 one-step run, memory, inline, one at a time | completion p99
+  old 1.400 us  new 1.400 us  change +0.00% (better)  IQR [-6.7, +1.7]  new worse in 7/27  per repeat -4.8 +0.0 +0.0
+B-4 one-step run, memory, inline, one at a time | completion mean
+  old 1.214 us  new 1.207 us  change +1.40% (worse)  IQR [-1.7, +3.5]  new worse in 15/27  per repeat -0.7 +3.5 +1.2
+OVER BUDGET (3%): B-4 one-step run, memory, inline | completion
+void rounds (slowed disk, run again): 0 of 27

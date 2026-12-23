@@ -1,0 +1,111 @@
+old=gate-bin/engine-old-aligned.exe new=gate-bin/engine-final-aligned.exe only=b3,b4 cores=0x3
+== repeat 2 start 2026-12-23T12:07Z, 7% busy, other cargo or rustc processes: 0
+== old round 1
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1690034 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1724397 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1718781 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.072µs/run, completion 1.085µs/step, 463267 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.8µs, emit + dispatch mean 1.281µs, completion p50 1.1µs, completion p99 1.6µs, completion mean 1.167µs
+== new round 1
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1670195 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1738010 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1709597 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.065µs/run, completion 1.117µs/step, 458188 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.25µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.192µs
+== new round 2
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1677296 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1738753 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1699060 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.077µs/run, completion 1.124µs/step, 454109 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.228µs, completion p50 1.1µs, completion p99 1.6µs, completion mean 1.246µs
+== old round 2
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1685384 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1734900 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1733087 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.075µs/run, completion 1.081µs/step, 463482 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.293µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.165µs
+== old round 3
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1683506 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1734805 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1737363 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.072µs/run, completion 1.078µs/step, 464907 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.223µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.214µs
+== new round 3
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1654043 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1741498 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1718785 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.065µs/run, completion 1.131µs/step, 455009 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.25µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.206µs
+== new round 4
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1656285 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1743845 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1718210 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.06µs/run, completion 1.124µs/step, 457608 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.242µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.207µs
+== old round 4
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1666761 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1741305 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1756418 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.076µs/run, completion 1.114µs/step, 456223 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.279µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.165µs
+== old round 5
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1680407 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1726663 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1751229 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.078µs/run, completion 1.088µs/step, 461293 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.287µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.161µs
+== new round 5
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1682282 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1740308 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1703867 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.061µs/run, completion 1.13µs/step, 456290 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.225µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.222µs
+== new round 6
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1683988 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1727072 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1708000 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.065µs/run, completion 1.127µs/step, 455974 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.252µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.195µs
+== old round 6
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1674146 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1733533 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1698336 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.066µs/run, completion 1.082µs/step, 465268 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.277µs, completion p50 1.1µs, completion p99 1.3µs, completion mean 1.155µs
+== old round 7
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1664687 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1747278 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1756488 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.063µs/run, completion 1.083µs/step, 465766 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.275µs, completion p50 1.1µs, completion p99 1.3µs, completion mean 1.157µs
+== new round 7
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1658869 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1743179 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1712088 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.067µs/run, completion 1.122µs/step, 456488 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.246µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.202µs
+== new round 8
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1667261 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1738184 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1703641 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.069µs/run, completion 1.13µs/step, 454668 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.27µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.197µs
+== old round 8
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1681653 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1722682 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1746254 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.071µs/run, completion 1.092µs/step, 462118 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.227µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.219µs
+== old round 9
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1680539 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1730098 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1737185 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.07µs/run, completion 1.094µs/step, 461883 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.231µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.223µs
+== new round 9
+B-3 in-process emit overhead, no subscriber, not durable, 1 emitter(s):      1660940 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 8 emitter(s):      1739631 events/s
+B-3 in-process emit overhead, no subscriber, not durable, 64 emitter(s):      1708168 events/s
+B-4 one-step run, memory, inline: emit + dispatch 1.069µs/run, completion 1.13µs/step, 454489 runs/s
+B-4 one-step run, memory, inline, one at a time: emit + dispatch p50 1.2µs, emit + dispatch p99 1.6µs, emit + dispatch mean 1.243µs, completion p50 1.1µs, completion p99 1.4µs, completion mean 1.202µs
+== repeat 2 end 2026-12-23T12:25Z, 11% busy
