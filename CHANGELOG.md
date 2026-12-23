@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An emit whose event was already durable could return `LedgerError::Failed` or `Closed` when the ledger ended in the same moment, so a caller that retried without a dedupe key stored the event twice. A wait now reads the durable mark again after it sees the end. The loom model of a park that returns early no longer yields, which had hidden this, and a new model and a real-thread test cover it. 0.6.0 does not have this.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
