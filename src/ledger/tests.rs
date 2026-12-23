@@ -860,6 +860,7 @@ fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenErr
     // machine gets a few rounds: there a thread could finish its commits
     // before the next one started, and none of them would share a record.
     let ledger = Arc::new(ledger);
+    // Ids 40 to 239, past the first half's and within a u8.
     for round in 0..5u8 {
         let start = Arc::new(std::sync::Barrier::new(4));
         let handles: Vec<_> = (0..4u8)
@@ -868,7 +869,7 @@ fn test_linger_a_lone_emitter_never_waits_after_a_record() -> Result<(), OpenErr
                 std::thread::spawn(move || {
                     start.wait();
                     (0..10u8).all(|i| {
-                        l.commit(&[run_started(100 + round * 40 + t * 10 + i)])
+                        l.commit(&[run_started(40 + round * 40 + t * 10 + i)])
                             .is_ok()
                     })
                 })
