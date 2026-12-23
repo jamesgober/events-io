@@ -194,6 +194,47 @@ fn test_ledger_submitted_entries_are_written_by_close() -> Result<(), OpenError>
 }
 
 #[test]
+fn test_ledger_growth_signals_once_for_each_arming() -> Result<(), Box<dyn std::error::Error>> {
+    let (ledger, _, _) = open_mem(&SharedMem::default())?;
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&calls);
+    let base = ledger.stats().end;
+    ledger.on_growth(
+        base + 100,
+        Box::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let write =
+        |n: u8| -> Result<(), LedgerError> { ledger.wait(ledger.submit(&[run_started(n)])?) };
+    write(1)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "under the size");
+    assert!(!ledger.grown());
+    for n in 2..20 {
+        write(n)?;
+    }
+    assert!(ledger.stats().end - ledger.stats().head > base + 100);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "once past it, however many records"
+    );
+    assert!(ledger.grown());
+    // Armed again at the same size: the log is past it, so it signals at once.
+    ledger.rearm_growth(base + 100);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // Armed higher: nothing until the log gets there.
+    ledger.rearm_growth(u64::MAX - 1);
+    assert!(!ledger.grown());
+    write(30)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // Armed where it already is and not signalled: no change, no signal.
+    ledger.rearm_growth(u64::MAX - 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
 fn test_ledger_submit_after_close_is_refused() -> Result<(), OpenError> {
     let (ledger, _, _) = open_mem(&SharedMem::default())?;
     ledger.close()?;

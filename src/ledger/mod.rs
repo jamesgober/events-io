@@ -48,8 +48,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -151,12 +151,51 @@ struct Shared {
     max_record: usize,
     /// Seals the payload fields of entries marked sealed (D-062).
     sealer: Option<Arc<Sealer>>,
+    /// Tells the engine when the log has grown past its compaction size.
+    growth: Growth,
     /// Where the freeze tests stop the committer.
     #[cfg(test)]
     hold: hold::Hold,
     /// How many times the committer waited after a record, for the tests.
     #[cfg(test)]
     lingers: std::sync::atomic::AtomicU64,
+}
+
+/// The committer's signal that the log grew past a size: whatever writes
+/// to the ledger, an emit that starts no run included, a compaction is
+/// considered once the log is large enough. Before it, only a run that
+/// finished asked, so emits that matched no pipeline never did.
+struct Growth {
+    /// Signal once the log (end less head) is larger than this; `u64::MAX`
+    /// for never.
+    at: AtomicU64,
+    /// Set by the committer when it signals; cleared by `rearm`. One signal
+    /// for each arming, so the hook runs at most once between two looks.
+    signalled: AtomicBool,
+    /// What a signal calls: it must only flag and wake, never wait on a
+    /// lock an emitter may hold while it waits for the committer.
+    hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Growth {
+    fn new() -> Self {
+        Self {
+            at: AtomicU64::new(u64::MAX),
+            signalled: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        }
+    }
+
+    /// After a record: signals if the log is past the size and this arming
+    /// has not signalled yet. One load and a compare when it has nothing to do.
+    fn check(&self, size: u64) {
+        if size > self.at.load(Ordering::Relaxed)
+            && !self.signalled.swap(true, Ordering::AcqRel)
+            && let Some(hook) = self.hook.get()
+        {
+            hook();
+        }
+    }
 }
 
 impl Shared {
@@ -506,6 +545,7 @@ impl Ledger {
             },
             max_record: cfg.max_record.max(64),
             sealer,
+            growth: Growth::new(),
             #[cfg(test)]
             hold: hold::Hold::default(),
             #[cfg(test)]
@@ -702,6 +742,37 @@ impl Ledger {
     /// Counters for monitoring.
     pub(crate) fn stats(&self) -> LedgerStats {
         self.shared.lock().stats
+    }
+
+    /// Calls `hook` from the committer once the log (end less head) grows
+    /// past `at`, once for each arming. `hook` runs on the committer's
+    /// thread: it must only flag and wake, never wait on a lock that an
+    /// emitter may hold while it waits for the committer. Set once.
+    pub(crate) fn on_growth(&self, at: u64, hook: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.shared.growth.hook.set(hook);
+        self.rearm_growth(at);
+    }
+
+    /// Whether the log grew past the armed size since the last `rearm_growth`.
+    pub(crate) fn grown(&self) -> bool {
+        self.shared.growth.signalled.load(Ordering::Acquire)
+    }
+
+    /// Arms the growth signal again, at `at`. The size goes first, so the
+    /// committer that sees the flag clear compares against the new size.
+    /// Nothing to do, and no write, when it is armed at `at` and has not
+    /// signalled: the engine calls this after every finished run.
+    pub(crate) fn rearm_growth(&self, at: u64) {
+        let g = &self.shared.growth;
+        if g.at.load(Ordering::Relaxed) == at && !g.signalled.load(Ordering::Acquire) {
+            return;
+        }
+        g.at.store(at, Ordering::Relaxed);
+        g.signalled.store(false, Ordering::Release);
+        // A log already past `at` signals on its next record; check now so
+        // that an idle ledger signals too.
+        let st = self.shared.lock().stats;
+        g.check(st.end.saturating_sub(st.head));
     }
 
     /// What made the ledger fail, if it failed.
@@ -1165,7 +1236,9 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             }
         }
         let command_waiter = command_result.is_some() && st.waiting > 0;
+        let size = st.stats.end.saturating_sub(st.stats.head);
         drop(st);
+        shared.growth.check(size);
         // One compare decides: a memory ledger's write is never long enough,
         // and publishes as it did before the wait counted threads.
         linger = if took >= Linger::MIN_WRITE {

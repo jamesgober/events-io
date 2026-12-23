@@ -513,6 +513,180 @@ fn test_a_memory_engine_frees_what_compaction_cuts() -> R {
 }
 
 #[test]
+fn test_the_ledger_stays_bounded_whether_or_not_emits_start_runs() -> R {
+    // Compaction used to be considered only when a run finished, so emits
+    // that matched no pipeline grew the ledger for as long as they came, in
+    // memory and on disk. The committer now signals when the log outgrows
+    // the compaction size, whatever wrote to it.
+    const LIMIT: u64 = 64 * 1024;
+    for durable in [false, true] {
+        for matched in [false, true] {
+            let dir = TempDir::new("bounded");
+            let b = Engine::builder()
+                .workers(2)
+                .compact_after(LIMIT)
+                .history(10);
+            let engine = Arc::new(if durable {
+                b.dir(dir.path()).build()?
+            } else {
+                b.build()?
+            });
+            engine.on("bounded.yes", |_ctx| Ok(()))?;
+            let topic = if matched { "bounded.yes" } else { "bounded.no" };
+            let per_thread: u64 = if durable { 5_000 } else { 25_000 };
+            let threads: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let engine = Arc::clone(&engine);
+                    std::thread::spawn(move || -> Result<(), EmitError> {
+                        for i in 0..per_thread {
+                            loop {
+                                match engine.emit(topic, &(t * per_thread + i).to_le_bytes()) {
+                                    Ok(_) => break,
+                                    Err(EmitError::Busy { .. }) => std::thread::yield_now(),
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().map_err(|_| "an emitter panicked")??;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let stats = engine.inner().ledger.stats();
+                let size = stats.end - stats.head;
+                if stats.head > 0 && size <= stats.end / 4 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "durable {durable}, matched {matched}: the log holds {size} of the {} bytes \
+                     written, from {}, 30 s after the last emit",
+                    stats.end,
+                    stats.head
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A memory log whose head cut always fails, as on a full or broken disk.
+struct CutFails(crate::ledger::mem::MemLog);
+
+impl wal_db::WalStore for CutFails {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> wal_db::Result<()> {
+        self.0.write_at(offset, bytes)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.0.truncate(len)
+    }
+    fn sync(&self) -> wal_db::Result<()> {
+        self.0.sync()
+    }
+    fn len(&self) -> wal_db::Result<u64> {
+        self.0.len()
+    }
+    fn head(&self) -> wal_db::Result<u64> {
+        self.0.head()
+    }
+    fn truncate_before(&self, _offset: u64) -> wal_db::Result<u64> {
+        Err(wal_db::WalError::Io {
+            context: "cut the log's head",
+            source: std::io::Error::other("no space left on the device"),
+        })
+    }
+}
+
+#[test]
+fn test_a_compaction_that_ends_the_ledger_is_not_tried_again() -> R {
+    // A failed head cut ends the ledger. The growth signal used to stay set,
+    // so the timer thread considered a compaction, found the log still past
+    // its size, poked itself and went round again at once, until shutdown,
+    // locking every shard each time.
+    let engine = Engine::builder()
+        .workers(1)
+        .compact_after(16 * 1024)
+        .ledger_store(CutFails(crate::ledger::mem::MemLog::new()))
+        .build()?;
+    let started = std::time::Instant::now();
+    let mut i = 0u64;
+    while engine.inner().ledger.failure().is_none() {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err("the ledger never failed: no compaction reached the head cut".into());
+        }
+        if engine.emit("nobody.listens", &i.to_le_bytes()).is_err() {
+            break;
+        }
+        i += 1;
+    }
+    // Let anything already in flight settle, then count.
+    std::thread::sleep(Duration::from_millis(100));
+    let before = engine.inner().compact_passes.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
+    let passes = engine.inner().compact_passes.load(Ordering::Relaxed) - before;
+    assert!(
+        passes <= 2,
+        "{passes} compaction passes in 500 ms after the ledger failed"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_compaction_that_fails_waits_for_the_log_to_double() -> R {
+    // On a ledger that still works, a compaction that fails is tried again
+    // only once the log has doubled, never at once. Here each compaction
+    // stops at a live run too large to restate in one record: its input and
+    // its first step's output fit one record each, not together.
+    let mut b = Engine::builder().inline().compact_after(16 * 1024);
+    b.ledger.max_record = 64 * 1024;
+    let engine = b.build()?;
+    engine.handler("grow", |ctx| {
+        ctx.set_output(&[1u8; 40 * 1024])?;
+        Ok(())
+    })?;
+    engine.handler("stall", |_ctx| Err(StepError::retry("later")))?;
+    engine.pipeline(
+        Pipeline::new("big")
+            .on("big.input")
+            .step(Step::new("grow").run("grow"))
+            .step(Step::new("stall").run("stall").after(["grow"]).retries(
+                Retry::attempts(10).backoff(Duration::from_secs(3_600), Duration::from_secs(3_600)),
+            )),
+    )?;
+    engine.emit("big.input", &[7u8; 40 * 1024])?;
+    let mut failures = 0usize;
+    for i in 0..30_000u64 {
+        engine.emit("nobody.listens", &i.to_le_bytes())?;
+        if engine.run_until_idle().is_err() {
+            failures += 1;
+        }
+    }
+    let stats = engine.inner().ledger.stats();
+    assert!(engine.inner().ledger.failure().is_none());
+    assert!(
+        failures > 0,
+        "no compaction was tried in {} bytes",
+        stats.end
+    );
+    // From 16 KiB to the end, one try for each doubling at most.
+    let doublings = (stats.end / (16 * 1024)).max(1).ilog2() as usize + 1;
+    assert!(
+        failures <= doublings,
+        "{failures} failed compactions while the log grew to {} bytes",
+        stats.end
+    );
+    Ok(())
+}
+
+#[test]
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {
