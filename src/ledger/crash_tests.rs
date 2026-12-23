@@ -334,6 +334,147 @@ fn test_crash_ledger_writers_on_many_stripes_keep_their_order_and_every_ack() {
 }
 
 #[test]
+fn test_crash_ledger_many_writers_with_a_failed_write_or_sync_keep_every_ack() {
+    // Writes fail as well as syncs, with four writers on their own stripes:
+    // whatever was acknowledged before the failure is there after every
+    // crash, each thread's runs in its order, and nothing after the failure
+    // is acknowledged.
+    let _serial = serial();
+    for point in ["outage.fs.write", "outage.fs.sync"] {
+        let (mut checked, mut tried) = (0u32, 0u32);
+        for nth in (1..=60u64).step_by(3) {
+            let fired = std::cell::Cell::new(false);
+            let report = Outage::new()
+                .model(model())
+                .budget(Budget::new(16, 2_000))
+                .run(
+                    |dir, acks: &mut Acks<Ack>| -> Result<(), String> {
+                        // Armed for the workload only, as above.
+                        let mut scope = failpoint::global_scope();
+                        scope.arm(
+                            point,
+                            When::Nth(nth),
+                            Action::Error(std::io::ErrorKind::Other),
+                        );
+                        let _ = many_writers(dir, acks);
+                        fired.set(scope.hits(point) >= nth);
+                        Ok(())
+                    },
+                    check_many_writers,
+                );
+            if !fired.get() {
+                continue;
+            }
+            tried += 1;
+            match report {
+                Ok(_) => checked += 1,
+                Err(outage::Error::NoAcknowledgement) => {}
+                Err(e) => panic!("{point} {nth} failing: {e}"),
+            }
+        }
+        assert!(
+            tried >= 4 && checked * 2 >= tried,
+            "{point}: {checked} of {tried} failures reached had anything to check"
+        );
+    }
+}
+
+/// Two threads, each on its own stripe. In round `k` one of them submits
+/// run `2k` and then the other submits `2k + 1`, only after that submit
+/// returned; the first goes first in even rounds and the second in odd
+/// ones, so whichever stripes they hold, half the rounds put the later
+/// number on the lower stripe. Each waits for its own run, and the one that
+/// went second leads the next round, so every submit follows the one before
+/// it. The log must hold the runs in that order.
+const ROUNDS: u8 = 8;
+
+fn handed_over(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+    use std::sync::mpsc;
+
+    let (ledger, rec, _) = open(dir)?;
+    acks.push(Ack::Epoch(rec.epoch));
+    let acks = std::sync::Mutex::new(acks);
+    let (to_b, from_a) = mpsc::channel::<()>();
+    let (to_a, from_b) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let side = |me: u8, tell: mpsc::Sender<()>, hear: mpsc::Receiver<()>| {
+            let (ledger, acks) = (&ledger, &acks);
+            scope.spawn(move || -> Result<(), String> {
+                for k in 0..ROUNDS {
+                    let first = k % 2;
+                    let run = 2 * k + u8::from(me != first);
+                    if me != first {
+                        hear.recv().map_err(|e| e.to_string())?;
+                    }
+                    let ticket = ledger
+                        .submit(&[run_started(run)])
+                        .map_err(|e| e.to_string())?;
+                    if me == first {
+                        tell.send(()).map_err(|e| e.to_string())?;
+                    }
+                    ledger.wait(ticket).map_err(|e| e.to_string())?;
+                    acks.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Ack::Run(run));
+                }
+                Ok(())
+            })
+        };
+        let a = side(0, to_b, from_b);
+        let b = side(1, to_a, from_a);
+        [a, b]
+            .into_iter()
+            .try_for_each(|h| h.join().unwrap_or_else(|_| Err("a writer panicked".into())))
+    })?;
+    ledger.close().map_err(|e| e.to_string())
+}
+
+fn check_handed_over(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+    let mut order = Vec::new();
+    let (ledger, rec) = Ledger::open_dir(dir, cfg(), &mut |e| {
+        if let Entry::RunStarted { run, .. } = e {
+            order.push(run.to_bytes()[0]);
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("open: {e}"))?;
+    for a in acked {
+        match a {
+            Ack::Run(n) if !order.contains(n) => {
+                return Err(format!("run {n} was acknowledged and is gone"));
+            }
+            Ack::Epoch(e) if rec.epoch <= *e => {
+                return Err(format!("reopened in epoch {} after epoch {e}", rec.epoch));
+            }
+            _ => {}
+        }
+    }
+    // Submitted one after another, each after the one before it returned:
+    // the log holds a prefix of 0, 1, 2, ... in that order.
+    for (i, &n) in order.iter().enumerate() {
+        if usize::from(n) != i {
+            return Err(format!("replayed {order:?}: run {n} at position {i}"));
+        }
+    }
+    ledger.close().map_err(|e| e.to_string())
+}
+
+#[test]
+fn test_crash_ledger_a_submit_after_another_returned_comes_after_it_across_stripes() {
+    let _serial = serial();
+    let report = Outage::new()
+        .model(model())
+        .run(handed_over, check_handed_over);
+    match report {
+        Ok(r) => {
+            println!("{r}");
+            assert!(r.states_checked > 50, "{r}");
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
 fn test_crash_ledger_failed_sync_is_never_acknowledged() {
     let _serial = serial();
     // The workload's syncs, counted on a run with none failing. How many
