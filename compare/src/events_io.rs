@@ -1,5 +1,7 @@
-//! events-io as a system under test: an embedded engine. A durable engine
-//! flushes before it acknowledges an emit (tier T-2, RULES.md section 2).
+//! events-io as a system under test: an embedded engine, in the load
+//! generator's process. Its figures go in the embedded column, never beside
+//! Kafka's (RULES.md section 1). A durable engine flushes before it
+//! acknowledges an emit (tier T-2, RULES.md section 2).
 //! The workload's key travels in a header named `key`, because events-io's
 //! own event key is a dedupe key (section 3).
 
