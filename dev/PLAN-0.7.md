@@ -77,6 +77,7 @@ Each item starts with a profile (Windows: the `perf`-equivalent ETW sampling thr
 
 - `compare/` is its own workspace, never in events-io's dependency graph (PLAN 10.2), and may use third-party crates (`hdrhistogram`, Kafka's client). Nothing in it ships.
 - One load generator drives every system through a small adapter per system (produce, consume, ack, replay), so every system sees the same schedule, payloads and keys.
+- Every system is measured as a server reached over the network. For events-io that is the connected adapter; the embedded adapter's figures are reported apart, labelled embedded.
 - The servers (Kafka and the PLAN 10.2 servers) run on Linux. On R1 that means a WSL2 distro of its own; published numbers come from R2.
 - **What needs downloading is listed in `KAFKA-COMPARISON.md` section 8 and nothing is downloaded until it is approved.** The PLAN 10.2 servers (Temporal, Restate, NATS JetStream, BullMQ, Sidekiq) need their own list, written once the Kafka run is working.
 
@@ -86,7 +87,7 @@ Each item starts with a profile (Windows: the `perf`-equivalent ETW sampling thr
 2. The unmeasured metrics (section 1), on R1.
 3. Section 4 item 1, the multi-emitter path.
 4. Section 4 items 2 and 3.
-5. `compare/` with the Kafka adapter and events-io's, on R1's Linux distro (after the downloads are approved).
+5. `compare/` with the Kafka adapter and events-io's, on R1's Linux distro (after the downloads are approved). events-io's adapter so far is the embedded one. A connected adapter must come first: the engine in a process of its own, listening, and the load generator reaching it over its link (`compare/RULES.md`). No events-io figure stands beside Kafka's until that adapter exists. Embedded figures go only in their own column.
 6. Section 4 item 4, the link, measured against Kafka's remote producers.
 7. R2: every metric and the Kafka comparison again.
 8. The PLAN 10.2 alternatives, then `docs/PERFORMANCE.md`.
