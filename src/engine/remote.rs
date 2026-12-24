@@ -499,17 +499,25 @@ impl Inner {
         ) {
             let _ = self.serving.renew(token, r.secret, from, now, None);
         }
+        #[cfg(test)]
+        if let Some(f) = lock(&self.serving.after_find).take() {
+            f();
+        }
         // A worker asks to hold a task before its handler runs, but a task
         // that records anything has run whether it asked or not: noted as
-        // started, so it is never taken back without a fence.
+        // started, so it is never taken back without a fence. A lease judged
+        // since it was found may be taken back without one, so the request
+        // is refused, as `Hold` is: nothing is recorded for a task that is
+        // sent again.
         if matches!(
             ask,
             OwnedAsk::EffectStarted
                 | OwnedAsk::Checkpoint(_)
                 | OwnedAsk::SubtaskRecorded(_)
                 | OwnedAsk::SubtaskDone(..)
-        ) {
-            let _ = self.serving.started(token, r.secret);
+        ) && !self.serving.started(token, r.secret)
+        {
+            return (refused(ask), None);
         }
         let slot = standin(&task, now, worker);
         let answer = match ask {
@@ -680,6 +688,9 @@ impl Inner {
             // Never started: no attempt to count, only a task to send again.
             if j.started || !self.withdraw(&lease) {
                 let _ = self.fence(&lease, j.verdict, None);
+                if !self.shard(&lease.run).live.contains_key(&lease.run) {
+                    self.serving.ended(lease.run);
+                }
             }
             if let Some(c) = &j.cancel {
                 send_cancel(c);
@@ -863,6 +874,49 @@ mod tests {
             );
             engine.shutdown(Duration::from_secs(1))?;
         }
+        Ok(())
+    }
+
+    /// A worker that never asked to hold its task marks its start. Between
+    /// the lease being found and the start being noted, the lease lapses and
+    /// is judged lost, not started: it may be taken back without a fence, so
+    /// the mark is refused and nothing is recorded.
+    #[test]
+    fn test_a_mark_whose_lease_is_judged_after_it_was_found_is_refused() -> R {
+        let engine = Engine::builder().memory().inline().serve_any().build()?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("p.in")
+                .step(Step::new("h").effect(crate::Effect::AtMostOnce)),
+        )?;
+        let inner = Arc::clone(engine.inner());
+        let sink = Arc::new(Frames::default());
+        let from = inner.serve_open(1, 1, &["h"], None, sink.clone());
+        greet(&inner, from, &sink)?;
+        let _ = engine.emit("p.in", b"")?;
+        let t = pushed(&sink)?;
+        let token = t.token.get();
+        let judged = Arc::new(Mutex::new(None));
+        let (i, j) = (Arc::clone(&inner), Arc::clone(&judged));
+        *crate::engine::lock(&inner.serving.after_find) = Some(Box::new(move || {
+            let lapsed = i.mono() + 60_000;
+            let probe = i.serving.sweep(lapsed).probes.first().map(|(_, n)| *n);
+            if let Some(nonce) = probe {
+                let _ = i.serving.probed(from, nonce, &[], lapsed);
+            }
+            let sw = i.serving.sweep(lapsed + 1);
+            *j.lock().unwrap_or_else(PoisonError::into_inner) =
+                sw.judged.first().map(|x| (x.verdict, x.started));
+        }));
+        let (answer, forged) = inner.link_task(from, &t, &OwnedAsk::EffectStarted);
+        assert!(forged.is_none());
+        assert_eq!(
+            *judged.lock().unwrap_or_else(PoisonError::into_inner),
+            Some((crate::Verdict::Lost, false))
+        );
+        assert_eq!(status(&answer), Some(Status::Refused));
+        assert!(inner.serving.task(token).is_none());
+        engine.shutdown(Duration::from_secs(1))?;
         Ok(())
     }
 

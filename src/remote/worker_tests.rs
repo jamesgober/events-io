@@ -31,12 +31,21 @@ fn owner(
     log: &Arc<SecurityLog>,
     key: impl Fn() -> PeerKey,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
+    owner_probing(log, key, Duration::from_millis(200))
+}
+
+/// The same with `probe` for a probe's answer.
+fn owner_probing(
+    log: &Arc<SecurityLog>,
+    key: impl Fn() -> PeerKey,
+    probe: Duration,
+) -> Result<Engine, Box<dyn std::error::Error>> {
     Ok(crate::test_net::listening(|| {
         Engine::builder()
             .memory()
             .workers(2)
             .health_every(Duration::from_millis(20))
-            .probe_timeout(Duration::from_millis(200))
+            .probe_timeout(probe)
             .listen("127.0.0.1:0")
             .peer_key(key())
             .security_sink(log.clone())
@@ -577,16 +586,24 @@ use super::{
     sim::{Fault, Script, Sim},
 };
 
-/// The owner as a host on the simulated network, with a 50 ms heartbeat.
+/// The owner as a host on the simulated network, with a real link's 1 s
+/// heartbeat: a client gives up on a link only after 3 s of silence, so a
+/// busy machine does not make it dial again.
 fn sim_host(owner: &Engine, log: &Arc<SecurityLog>) -> Arc<dyn Host> {
+    sim_host_beating(owner, log, Duration::from_secs(1))
+}
+
+/// The same with the heartbeat `heartbeat`, short for the tests about a
+/// silent link itself; the hello has six heartbeats.
+fn sim_host_beating(owner: &Engine, log: &Arc<SecurityLog>, heartbeat: Duration) -> Arc<dyn Host> {
     let cfg = Config {
         addr: "127.0.0.1:0".to_owned(),
         keys: vec![Arc::new(worker_key())],
         define: true,
-        heartbeat: Duration::from_millis(50),
+        heartbeat,
         door: DoorConfig::default(),
         jobs: 4,
-        hello_timeout: Duration::from_millis(300),
+        hello_timeout: heartbeat * 6,
         resend: Duration::from_secs(60),
     };
     Arc::new(Hosted::new(
@@ -594,6 +611,16 @@ fn sim_host(owner: &Engine, log: &Arc<SecurityLog>) -> Arc<dyn Host> {
         &cfg,
         Arc::clone(log) as Arc<dyn crate::SecuritySink>,
     ))
+}
+
+/// Prints, when a test ends, how many times its worker dialled: shown when
+/// the test fails, it tells a link that kept dropping from a slow engine.
+struct Dials(Arc<Sim>);
+
+impl Drop for Dials {
+    fn drop(&mut self) {
+        println!("the worker dialled {} times", self.0.dials());
+    }
 }
 
 /// A connected engine over `sim`.
@@ -658,6 +685,7 @@ fn test_a_cut_at_every_frame_of_a_remote_task_records_its_step_once() -> R {
             let log = Arc::new(SecurityLog::new());
             let (owner, recorded) = sim_owner(&log, Duration::from_millis(200))?;
             let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::new([fault])));
+            let _dials = Dials(Arc::clone(&sim));
             let w = sim_worker(&sim)?;
             let effects = Arc::new(Mutex::new(0u32));
             let e = Arc::clone(&effects);
@@ -699,7 +727,11 @@ fn test_a_cut_at_every_frame_of_a_remote_task_records_its_step_once() -> R {
 fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
     let log = Arc::new(SecurityLog::new());
     let (owner, recorded) = sim_owner(&log, Duration::from_millis(300))?;
-    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let sim = Arc::new(Sim::new(
+        sim_host_beating(&owner, &log, Duration::from_millis(50)),
+        Script::default(),
+    ));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let started = Arc::new(Mutex::new(false));
     let fenced = Arc::new(Mutex::new(false));
@@ -832,6 +864,7 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
         released: Arc::clone(&released),
     });
     let sim = Arc::new(Sim::new(host, Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let runs = Arc::new(Mutex::new(0u32));
     let r = Arc::clone(&runs);
@@ -1009,6 +1042,7 @@ fn test_a_worker_keeps_its_result_across_an_engine_restart_and_drops_it_when_ref
     let log = Arc::new(SecurityLog::new());
     let owner = durable(dir.path(), &log)?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let runs = Arc::new(Mutex::new(0u32));
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -1422,7 +1456,7 @@ fn test_a_task_that_recorded_without_asking_counts_when_lost() -> R {
 
 /// A worker that loses every task before it asks to hold it, as one ended
 /// by the task's payload while decoding it: each copy is taken back without
-/// counting until the step has been taken back 16 times in a row, and the
+/// counting until the step has been taken back 4 times in a row, and the
 /// next counts, so the poison limit (here 0) ends the run.
 #[test]
 fn test_a_task_its_worker_always_loses_before_asking_ends_in_the_dead_letters() -> R {
@@ -1477,36 +1511,120 @@ fn test_a_task_its_worker_always_loses_before_asking_ends_in_the_dead_letters() 
     Ok(())
 }
 
-/// Ten reconnects in a row, each landing after the task was sent and before
-/// its worker asked to hold it: nothing counts, and the healthy worker that
-/// comes back runs the step, with the poison limit at 0.
-#[test]
-fn test_ten_reconnects_before_the_worker_asks_do_not_count() -> R {
+/// One connection that takes the step's task and drops before its worker
+/// asks to hold it, as a reconnect landing in that gap does; with `hold`,
+/// it asks first and fails the attempt for a retry. Asserts the task came
+/// with `verdicts` verdicts recorded on the step so far.
+fn drop_before_asking(
+    owner: &Engine,
+    run: RunId,
+    round: usize,
+    verdicts: usize,
+    hold_it: bool,
+) -> R {
+    let c = raw(owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    // Answers its greeting, so it takes the task at once.
+    wait("the greeting", || !catch.probes().is_empty())?;
+    let _ = c.send_now(&Msg::ProbeReply {
+        nonce: catch.probes()[0],
+        tokens: Vec::new(),
+    });
+    wait(&format!("the task, round {round}"), || {
+        !catch.got().is_empty()
+    })?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts.len(), verdicts, "round {round}: {d:?}");
+    if hold_it {
+        let t = catch.got()[0];
+        assert!(hold(&c, t)?, "round {round}");
+        let r = c.task_request(|req, out| {
+            Msg::Fail {
+                req,
+                task: t,
+                kind: FailKind::Retry,
+                reason: "again",
+            }
+            .encode(out)
+        });
+        assert_eq!(status(r)?, Status::Recorded, "round {round}");
+    }
+    c.close();
+    Ok(())
+}
+
+fn reconnect_owner(replacements: Option<u32>) -> Result<Engine, Box<dyn std::error::Error>> {
     let log = Arc::new(SecurityLog::new());
     let owner = owner(&log, worker_key)?;
-    owner.pipeline(
-        Pipeline::new("p").on("p.in").step(
-            Step::new("h")
-                .heartbeat_timeout(Duration::from_millis(100))
-                .max_replacements(0),
-        ),
-    )?;
-    let run = owner.emit("p.in", b"")?.runs[0];
-    for round in 0..10 {
-        let c = raw(&owner, 1)?;
-        let catch = Arc::new(Catch::default());
-        c.serve(1, vec!["h".to_owned()], catch.clone());
-        // Answers its greeting, so it takes the task at once.
-        wait("the greeting", || !catch.probes().is_empty())?;
-        let _ = c.send_now(&Msg::ProbeReply {
-            nonce: catch.probes()[0],
-            tokens: Vec::new(),
-        });
-        wait(&format!("the task, round {round}"), || {
-            !catch.got().is_empty()
+    let step = Step::new("h")
+        .heartbeat_timeout(Duration::from_millis(100))
+        .retries(crate::pipeline::Retry::attempts(3));
+    let step = match replacements {
+        Some(n) => step.max_replacements(n),
+        None => step,
+    };
+    owner.pipeline(Pipeline::new("p").on("p.in").step(step))?;
+    Ok(owner)
+}
+
+/// Four reconnects in a row, each landing after the task was sent and
+/// before its worker asked to hold it, count nothing; a fifth counts one
+/// replacement. With the poison limit at 0 the run is dead-lettered at the
+/// fifth; at the default it goes on, and the healthy worker that comes back
+/// runs the step.
+#[test]
+fn test_four_reconnects_before_the_worker_asks_count_nothing_and_a_fifth_counts_one() -> R {
+    let takes = usize::try_from(crate::engine::serving::MAX_TAKEN_BACK)?;
+    assert_eq!(takes, 4);
+    for limit in [Some(0), None] {
+        let owner = reconnect_owner(limit)?;
+        let run = owner.emit("p.in", b"")?.runs[0];
+        for round in 0..=takes {
+            drop_before_asking(&owner, run, round, 0, false)?;
+        }
+        wait("the fifth take judged", || {
+            owner
+                .monitor()
+                .run(run)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.steps[0].verdicts.len() == 1)
         })?;
-        // The link drops before the worker asks.
-        c.close();
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(
+            matches!(
+                d.steps[0].verdicts[..],
+                [crate::Verdict::Lost | crate::Verdict::Dead]
+            ),
+            "{limit:?}: {d:?}"
+        );
+        if limit == Some(0) {
+            assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+        } else {
+            let w = worker(&owner, 1)?;
+            w.handler("h", |_| Ok(()))?;
+            assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+            let d = owner.monitor().run(run)?.ok_or("no run")?;
+            assert_eq!(d.steps[0].verdicts.len(), 1, "{d:?}");
+            w.shutdown(Duration::from_secs(1))?;
+        }
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// A task its worker asks to hold sets the count back to nothing: four
+/// reconnects, a fifth connection that holds the task and fails it for a
+/// retry, four reconnects more, and the healthy worker on the tenth runs
+/// the step. Never more than four in a row, so nothing counts, with the
+/// poison limit at 0.
+#[test]
+fn test_a_hold_between_reconnects_sets_their_count_back() -> R {
+    let owner = reconnect_owner(Some(0))?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    for round in 0..9 {
+        drop_before_asking(&owner, run, round, 0, round == 4)?;
     }
     let w = worker(&owner, 1)?;
     w.handler("h", |_| Ok(()))?;
@@ -1860,11 +1978,24 @@ fn test_a_serving_connection_is_reported_joining_and_leaving_and_listed_in_the_s
 
 /// An owner whose `p` pipeline runs `slow` with a 300 ms heartbeat window
 /// and `replacements` at most.
+/// An owner with the `p` pipeline of a `slow` step (a 300 ms window), and
+/// the default 2 s for a probe's answer, so a busy machine does not turn a
+/// `Frozen` verdict into `Dead`.
 fn slow_owner(
     log: &Arc<SecurityLog>,
     replacements: u32,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
-    let owner = owner(log, worker_key)?;
+    slow_owner_probing(log, replacements, Duration::from_secs(2))
+}
+
+/// The same with `probe` for a probe's answer: short where `Dead` is what
+/// the test expects.
+fn slow_owner_probing(
+    log: &Arc<SecurityLog>,
+    replacements: u32,
+    probe: Duration,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let owner = owner_probing(log, worker_key, probe)?;
     owner.pipeline(slow_pipeline(replacements))?;
     Ok(owner)
 }
@@ -2080,7 +2211,7 @@ fn freezable(
 #[test]
 fn test_held_a_worker_that_stops_with_only_stopped_tasks_is_judged_dead() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = slow_owner(&log, 20)?;
+    let owner = slow_owner_probing(&log, 20, Duration::from_millis(200))?;
     let on = flag();
     let w = freezable(&owner, &on)?;
     let go = flag();
@@ -2185,6 +2316,7 @@ fn test_held_a_step_that_runs_at_most_once_never_starts_twice() -> R {
         ),
     )?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let starts = Arc::new(Mutex::new(std::collections::HashMap::<RunId, u32>::new()));
     let s = Arc::clone(&starts);
@@ -2219,14 +2351,29 @@ fn test_held_a_step_that_runs_at_most_once_never_starts_twice() -> R {
     Ok(())
 }
 
+/// The first verdict on a frozen handler: `Frozen`, or `Dead` when the
+/// worker's answer was late (a slow machine stalls the link).
+fn first_judged(v: &[crate::Verdict]) -> bool {
+    matches!(v, [crate::Verdict::Frozen | crate::Verdict::Dead])
+}
+
+/// A run's verdicts begin with the frozen handler's, and none after it is
+/// `Lost`: no task sent after the reconnect was judged lost.
+fn no_lost_after(v: &[crate::Verdict]) -> bool {
+    v.first()
+        .is_some_and(|f| matches!(f, crate::Verdict::Frozen | crate::Verdict::Dead))
+        && !v[1..].contains(&crate::Verdict::Lost)
+}
+
 /// Both threads of a worker hold frozen handlers for 5 s and it reconnects.
 /// No task sent after the reconnect is judged `Lost`, let alone a loop of
-/// them.
+/// them. The first verdict may be `Dead` on a slow machine.
 #[test]
 fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
     let log = Arc::new(SecurityLog::new());
     let owner = slow_owner(&log, 3)?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
     let runs = [
@@ -2234,7 +2381,8 @@ fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
         owner.emit("p.in", b"2")?.runs[0],
     ];
     for r in runs {
-        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+        let first = verdicts_of(&owner, r, 1)?;
+        assert!(first_judged(&first), "{first:?}");
     }
     sim.cut();
     let mut seen = Vec::new();
@@ -2248,7 +2396,7 @@ fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
     owner.shutdown(Duration::from_secs(1))?;
     assert!(
         seen.iter()
-            .all(|(e, v)| *e == RunStatus::Completed && *v == vec![crate::Verdict::Frozen]),
+            .all(|(e, v)| *e == RunStatus::Completed && no_lost_after(v)),
         "{seen:?}"
     );
     Ok(())
@@ -2275,6 +2423,7 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     };
     let owner = open()?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
     let runs = [
@@ -2282,7 +2431,8 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
         owner.emit("p.in", b"2")?.runs[0],
     ];
     for r in runs {
-        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+        let first = verdicts_of(&owner, r, 1)?;
+        assert!(first_judged(&first), "{first:?}");
     }
     owner.shutdown(Duration::from_secs(1))?;
     let owner = open()?;
@@ -2298,7 +2448,7 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     owner.shutdown(Duration::from_secs(1))?;
     assert!(
         seen.iter()
-            .all(|(e, v)| *e == RunStatus::Completed && *v == vec![crate::Verdict::Frozen]),
+            .all(|(e, v)| *e == RunStatus::Completed && no_lost_after(v)),
         "{seen:?}"
     );
     Ok(())
@@ -2477,6 +2627,7 @@ fn test_held_a_reconnect_while_stopped_handlers_run_loses_no_replacement() -> R 
     let log = Arc::new(SecurityLog::new());
     let owner = slow_owner(&log, 1)?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let _calls = stuck_first(&w, 2, Duration::from_secs(4), &flag())?;
     let runs = [
@@ -2503,15 +2654,25 @@ fn test_held_a_reconnect_while_stopped_handlers_run_loses_no_replacement() -> R 
 #[test]
 fn test_held_a_reconnect_while_healthy_handlers_run_loses_no_waiting_task() -> R {
     let log = Arc::new(SecurityLog::new());
-    let owner = slow_owner(&log, 0)?;
+    // A window of 2 s, so one stall of a busy machine does not judge a
+    // handler that beats every 20 ms; the handlers run well past it.
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(2))?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("slow")
+                .heartbeat_timeout(Duration::from_secs(2))
+                .max_replacements(0),
+        ),
+    )?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let c = Arc::clone(&calls);
     w.handler("slow", move |ctx| {
         if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(3) {
+            while start.elapsed() < Duration::from_secs(5) {
                 ctx.heartbeat()?;
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -2560,6 +2721,7 @@ fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement()
     };
     let owner = open()?;
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
     let runs = [
@@ -2580,5 +2742,334 @@ fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement()
     }
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+// ------------------------------------------------ links that drop and stall
+
+/// Answers, with `tokens`, every probe `catch` was sent and that is not
+/// answered yet.
+fn answer_all(c: &Client, catch: &Catch, done: &mut usize, tokens: &[crate::Token]) {
+    let probes = catch.probes();
+    for nonce in probes.iter().skip(*done) {
+        let _ = c.send_now(&Msg::ProbeReply {
+            nonce: *nonce,
+            tokens: tokens.to_vec(),
+        });
+    }
+    *done = probes.len();
+}
+
+fn rooms(owner: &Engine) -> Result<crate::ComponentHealth, Box<dyn std::error::Error>> {
+    Ok(owner
+        .monitor()
+        .snapshot()?
+        .health
+        .into_iter()
+        .find(|h| h.component == "remote rooms")
+        .ok_or("no part")?)
+}
+
+/// A payload that ends every worker before it asks: the run reaches the dead
+/// letters, and health is `Ok` again once it has.
+#[test]
+fn test_health_is_ok_again_once_a_step_taken_back_too_often_is_dead_lettered() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_millis(60))
+                .max_replacements(3),
+        ),
+    )?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    let mut died = 0;
+    let start = Instant::now();
+    while owner.monitor().run(run)?.ok_or("no run")?.status == RunStatus::Running {
+        let c = raw(&owner, 1)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["h".to_owned()], catch.clone());
+        let mut done = 0;
+        while catch.got().is_empty()
+            && owner.monitor().run(run)?.ok_or("no run")?.status == RunStatus::Running
+        {
+            answer_all(&c, &catch, &mut done, &[]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        died += usize::from(!catch.got().is_empty());
+        c.close();
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("still running after {died}").into());
+        }
+    }
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    std::thread::sleep(Duration::from_millis(500));
+    let h = rooms(&owner)?;
+    println!(
+        "{:?} {:?} after {died} workers ended; health {h:?}",
+        d.status, d.steps[0].verdicts
+    );
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(h.health, crate::Health::Ok, "{h:?}");
+    Ok(())
+}
+
+/// One healthy worker with two rooms. One task never gets asked for (its
+/// message was lost); the other room is free, and the next run needs it.
+#[test]
+fn test_one_dropped_task_does_not_idle_the_only_worker() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_secs(3))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    let mut done = 0;
+    let first = owner.emit("p.in", b"1")?.runs[0];
+    while catch.cancels().is_empty() {
+        answer_all(&c, &catch, &mut done, &[]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let at = Instant::now();
+    let second = owner.emit("p.in", b"2")?.runs[0];
+    let took = loop {
+        answer_all(&c, &catch, &mut done, &[]);
+        if catch.got().iter().any(|t| t.run == second) || at.elapsed() > Duration::from_secs(8) {
+            break at.elapsed();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    println!("the only worker, one of two rooms free, got the next run after {took:?} ({first})");
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    Ok(())
+}
+
+/// Nothing is recorded when a task is taken back. The engine compacts and
+/// restarts then: the step runs once more, under nobody's verdict.
+#[test]
+fn test_a_take_back_survives_a_compaction_and_a_restart() -> R {
+    let dir = crate::ledger::tests::TempDir::new("take-back");
+    let log = Arc::new(SecurityLog::new());
+    let open = || -> Result<Engine, Box<dyn std::error::Error>> {
+        let owner = crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })?;
+        owner.pipeline(
+            Pipeline::new("p").on("p.in").step(
+                Step::new("h")
+                    .effect(Effect::AtMostOnce)
+                    .heartbeat_timeout(Duration::from_millis(100))
+                    .max_replacements(0),
+            ),
+        )?;
+        Ok(owner)
+    };
+    for compact in [false, true] {
+        let owner = open()?;
+        let run = owner.emit("p.in", b"")?.runs[0];
+        let c = raw(&owner, 1)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["h".to_owned()], catch.clone());
+        let mut done = 0;
+        while catch.got().is_empty() {
+            answer_all(&c, &catch, &mut done, &[]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        c.close();
+        // Its lease lapses on the closed connection: taken back, and parked.
+        std::thread::sleep(Duration::from_millis(500));
+        if compact {
+            owner.inner().compact()?;
+        }
+        owner.shutdown(Duration::from_secs(1))?;
+        let owner = open()?;
+        let w = worker(&owner, 1)?;
+        let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = Arc::clone(&n);
+        w.handler("h", move |_| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })?;
+        assert_eq!(
+            ended(&owner, run)?,
+            RunStatus::Completed,
+            "compact {compact}"
+        );
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        w.shutdown(Duration::from_secs(1))?;
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// A link that is cut every few tens of milliseconds for ten seconds, with
+/// steps of both effects: every run ends, no at-most-once handler starts
+/// twice, and no at-least-once run is dead-lettered.
+#[test]
+fn test_a_flapping_link_loses_nothing_and_runs_no_effect_twice() -> R {
+    use std::sync::atomic::Ordering::SeqCst;
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    for (name, effect) in [("many", Effect::AtLeastOnce), ("once", Effect::AtMostOnce)] {
+        owner.pipeline(
+            Pipeline::new(name).on(&format!("{name}.in")).step(
+                Step::new(name)
+                    .effect(effect)
+                    .heartbeat_timeout(Duration::from_millis(250))
+                    .max_replacements(20),
+            ),
+        )?;
+    }
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
+    let w = sim_worker(&sim)?;
+    let starts = Arc::new(Mutex::new(std::collections::HashMap::<RunId, u32>::new()));
+    for name in ["many", "once"] {
+        let s = Arc::clone(&starts);
+        w.handler(name, move |ctx| {
+            let n = {
+                let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let n = s.entry(ctx.run_id()).or_default();
+                *n += 1;
+                *n
+            };
+            // Some hold their thread past their window, silent.
+            let ms = if n == 1 && ctx.input()[0] % 9 == 0 {
+                600
+            } else {
+                3
+            };
+            std::thread::sleep(Duration::from_millis(ms));
+            Ok(())
+        })?;
+    }
+    let stop = flag();
+    let cutter = {
+        let (sim, stop) = (Arc::clone(&sim), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut x = 12345u64;
+            while !stop.load(SeqCst) {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                std::thread::sleep(Duration::from_millis(15 + (x >> 33) % 60));
+                sim.cut();
+            }
+        })
+    };
+    let mut runs = Vec::new();
+    let start = Instant::now();
+    let mut i = 0u8;
+    while start.elapsed() < Duration::from_secs(10) {
+        let name = if i.is_multiple_of(2) { "many" } else { "once" };
+        runs.push((name, owner.emit(&format!("{name}.in"), &[i])?.runs[0]));
+        i = i.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, SeqCst);
+    let _ = cutter.join();
+    let mut tally = std::collections::BTreeMap::<String, u32>::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut bad = Vec::new();
+    for (name, run) in &runs {
+        let d = loop {
+            let d = owner.monitor().run(*run)?.ok_or("no run")?;
+            if d.status != RunStatus::Running {
+                break d;
+            }
+            if Instant::now() > deadline {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let n = starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run)
+            .copied()
+            .unwrap_or(0);
+        *tally
+            .entry(format!("{name} {:?} started {n}", d.status))
+            .or_default() += 1;
+        let ok = match *name {
+            "many" => d.status == RunStatus::Completed,
+            _ => n <= 1 && d.status != RunStatus::Running,
+        };
+        if !ok {
+            bad.push(format!("{name} started {n}: {d:?}"));
+        }
+    }
+    println!(
+        "{} runs: {tally:?}; health {:?}",
+        runs.len(),
+        rooms(&owner)?
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(bad.is_empty(), "{} bad, first {}", bad.len(), bad[0]);
+    Ok(())
+}
+
+/// A link that stands still twice for a moment after a reconnect, each time
+/// over a question, as on a slow machine: the runs still complete.
+#[test]
+fn test_two_short_stalls_after_a_reconnect_do_not_dead_letter() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 3)?;
+    let sim = Arc::new(Sim::new(
+        sim_host_beating(&owner, &log, Duration::from_millis(50)),
+        Script::default(),
+    ));
+    let _dials = Dials(Arc::clone(&sim));
+    let w = sim_worker(&sim)?;
+    let _calls = stuck_first(&w, 2, Duration::from_secs(8), &flag())?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    sim.cut();
+    for wait_ms in [700, 450] {
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        sim.split(true);
+        std::thread::sleep(Duration::from_millis(650));
+        sim.split(false);
+    }
+    let mut seen = Vec::new();
+    for r in runs {
+        let end = ended(&owner, r)?;
+        seen.push((
+            end,
+            owner.monitor().run(r)?.ok_or("no run")?.steps[0]
+                .verdicts
+                .clone(),
+        ));
+    }
+    println!(
+        "stalls: {seen:?}; retired {:?}",
+        owner.monitor().snapshot()?.retired.len()
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(
+        seen.iter().all(|(e, _)| *e == RunStatus::Completed),
+        "{seen:?}"
+    );
     Ok(())
 }

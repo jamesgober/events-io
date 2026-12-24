@@ -182,6 +182,8 @@ pub(crate) struct Sim {
     open: Mutex<Vec<(Arc<Pipe>, Arc<Pipe>)>>,
     /// How many connections carried a frame past the handshake.
     carried: Arc<AtomicUsize>,
+    /// How many dials were made, refused ones included.
+    dials: AtomicUsize,
     /// The threads carrying the connections, to wait for in [`Sim::finish`].
     pumps: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -195,8 +197,14 @@ impl Sim {
             split: Arc::new(AtomicBool::new(false)),
             open: Mutex::new(Vec::new()),
             carried: Arc::new(AtomicUsize::new(0)),
+            dials: AtomicUsize::new(0),
             pumps: Mutex::new(Vec::new()),
         }
+    }
+
+    /// How many times a client dialled, refused dials included.
+    pub(crate) fn dials(&self) -> usize {
+        self.dials.load(Ordering::Acquire)
     }
 
     /// How many connections have carried a frame past the handshake (the
@@ -258,6 +266,7 @@ impl Sim {
 
 impl Dialer for Sim {
     fn dial(&self, _addr: &str, _timeout: Duration) -> io::Result<Halves> {
+        self.dials.fetch_add(1, Ordering::AcqRel);
         let fault = self.script.next();
         if fault == Fault::Refuse || self.split.load(Ordering::Acquire) {
             return Err(io::ErrorKind::ConnectionRefused.into());

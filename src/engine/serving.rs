@@ -100,13 +100,17 @@ const UNKNOWN_WINDOW_MS: u64 = 15_000;
 /// before the worker asks (while decoding, say) would then go round the
 /// workers without end. Reconnects and engine restarts take a task back at
 /// most once each, and only when they land between the task being sent and
-/// its worker asking, a few milliseconds on a working link: 16 in a row is
-/// far past what they cause, and few enough that such a payload is stopped
-/// within a few minutes of heartbeat windows.
-pub(crate) const MAX_TAKEN_BACK: u32 = 16;
+/// its worker asking, a few milliseconds on a working link. What 4 costs:
+/// a fifth break in a row inside that gap counts as one replacement, and a
+/// payload that kills its worker before it asks ends 4 workers more than
+/// the poison limit does. Kept low because each such death also counts
+/// against every task that had started on that worker. The engine cannot
+/// tell a reconnect from a new process yet, so reconnects count too.
+pub(crate) const MAX_TAKEN_BACK: u32 = 4;
 
-/// From how many takes in a row the health check names a step.
-const SHOW_TAKEN_BACK: u32 = 4;
+/// From how many takes in a row the health check names a step: more than
+/// one reconnect would cause.
+const SHOW_TAKEN_BACK: u32 = 2;
 
 /// The most steps whose takes are counted at once. Past it a new step's
 /// takes are not counted, as after a restart.
@@ -137,6 +141,10 @@ impl Default for Judging {
 pub(crate) struct Serving {
     table: Mutex<Table>,
     judging: Judging,
+    /// Run by the next request about a task once its lease is found, for
+    /// the tests.
+    #[cfg(test)]
+    pub(crate) after_find: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -226,7 +234,7 @@ pub(crate) struct Rooms {
     /// The connections whose handlers have tasks waiting while some of their
     /// rooms are held by tasks taken away, by worker number.
     pub(crate) held: Vec<HeldRooms>,
-    /// Steps whose tasks were taken back at least 4 times in a row without
+    /// Steps whose tasks were taken back at least 2 times in a row without
     /// their worker asking to hold them: pipeline, step and times.
     pub(crate) taken_back: Vec<(String, String, u32)>,
 }
@@ -367,6 +375,8 @@ impl Serving {
         Self {
             table: Mutex::default(),
             judging,
+            #[cfg(test)]
+            after_find: Mutex::default(),
         }
     }
 
@@ -609,6 +619,11 @@ impl Serving {
             }
             _ => false,
         }
+    }
+
+    /// The run `run` ended: its steps' takes are no longer counted or shown.
+    pub(crate) fn ended(&self, run: RunId) {
+        lock(&self.table).taken_back.retain(|(r, _), _| *r != run);
     }
 
     /// Its result was recorded: frees its connection's room and keeps the
@@ -912,11 +927,18 @@ impl Serving {
             if (dropped || matches!(verdict, Verdict::Frozen | Verdict::Stalled))
                 && let Some(s) = t.servers.get_mut(&l.server)
             {
-                s.suspect_until = now.saturating_add(l.silence_ms).max(1);
+                // A dropped task only sends the next copy elsewhere first: a
+                // short rest does that, and does not idle the only worker.
+                let rest = if dropped {
+                    l.silence_ms.min(ASK_MS)
+                } else {
+                    l.silence_ms
+                };
+                s.suspect_until = now.saturating_add(rest).max(1);
                 earliest(&mut out.next, s.suspect_until);
             }
             let started = l.started
-                || !matches!(verdict, Verdict::Lost | Verdict::Dead)
+                || !matches!(verdict, Verdict::Lost | Verdict::Dead | Verdict::TimedOut)
                 || t.take_back(&l.task) > MAX_TAKEN_BACK;
             out.judged.push(Judged {
                 task: l.task,
@@ -991,7 +1013,14 @@ impl Serving {
         let known: HashSet<u64> = answered
             .iter()
             .copied()
-            .filter(|k| t.leases.contains_key(k))
+            // Leased elsewhere and listed here: it runs here (the old
+            // connection is gone, though the engine does not know yet), so
+            // it holds a room here too, until its lease moves.
+            .filter(|k| {
+                t.leases
+                    .get(k)
+                    .is_some_and(|l| l.settled || l.server == from)
+            })
             .collect();
         let Some(s) = t.servers.get_mut(&from) else {
             return out;
@@ -1218,7 +1247,11 @@ impl Table {
             l.server = to;
         }
         self.free(from);
-        if let Some(s) = self.servers.get_mut(&to) {
+        // A room it held there already, listed before its lease moved, is
+        // the one its lease holds now.
+        if let Some(s) = self.servers.get_mut(&to)
+            && s.stopping.remove(&token).is_none()
+        {
             s.held += 1;
         }
     }
@@ -1681,6 +1714,45 @@ mod tests {
         Ok(())
     }
 
+    /// The link dropped without a word (no close reached the engine yet), and
+    /// the worker is back on a new connection of the same key. Its answer
+    /// lists the task it still runs: that thread is taken.
+    #[test]
+    fn test_a_task_listed_by_a_new_connection_holds_room_though_the_old_one_is_still_open() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let _a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(15_000, 600_000), 0)
+            .ok_or("not placed")?;
+        assert!(s.started(1, 11));
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let nonce = s.greet(b, 100).ok_or("no greeting")?;
+        let _ = s.probed(b, nonce, &[1], 110);
+        let sent = s.place(&handler(), task(2)?, 12, lim(15_000, 600_000), 120);
+        assert!(sent.is_none(), "sent to wait behind task 1");
+        Ok(())
+    }
+
+    /// A step whose timeout is shorter than its window (a handler that does
+    /// not heartbeat): a task never asked for did not run, and does not
+    /// count.
+    #[test]
+    fn test_a_task_never_asked_for_does_not_count_when_its_timeout_comes_first() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(600_000, 300_000), 0)
+            .ok_or("not placed")?;
+        let sw = s.sweep(300_000);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::TimedOut, true)]);
+        assert!(!sw.judged[0].started, "counted, though it never started");
+        Ok(())
+    }
+
     #[test]
     fn test_a_probe_answered_without_the_task_judges_it_lost() -> R {
         let (s, a, nonce) = probed_at_100()?;
@@ -1768,7 +1840,7 @@ mod tests {
         let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         let mut now = 0;
         let mut token = 1;
-        for _ in 0..10 {
+        for _ in 0..MAX_TAKEN_BACK {
             assert!(!taken_back(&s, b, token, &mut now)?);
             token += 250;
         }
@@ -1794,19 +1866,19 @@ mod tests {
         Ok(())
     }
 
-    /// Fewer than 4 takes in a row are not shown.
+    /// One take is not shown: a reconnect may cause it.
     #[test]
-    fn test_a_few_takes_back_are_not_shown() -> R {
+    fn test_one_take_back_is_not_shown() -> R {
         let s = Serving::new(Judging {
             probe_ms: 50,
             quarantine_ms: 1_000,
         });
         let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
         let mut now = 0;
-        for k in 0..3 {
-            assert!(!taken_back(&s, b, 1 + 250 * k, &mut now)?);
-        }
+        assert!(!taken_back(&s, b, 1, &mut now)?);
         assert!(s.rooms().taken_back.is_empty());
+        assert!(!taken_back(&s, b, 251, &mut now)?);
+        assert_eq!(s.rooms().taken_back.len(), 1);
         Ok(())
     }
 

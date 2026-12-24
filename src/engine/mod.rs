@@ -1163,6 +1163,23 @@ impl Builder {
     /// `Frozen`, one it does not `Lost`, and no answer in time `Dead`, which
     /// also closes the connection. Each verdict sends the step again.
     ///
+    /// A worker whose process stands still for longer than this just after a
+    /// handler's window lapsed is judged `Dead` though it is alive: on a
+    /// slow or overcommitted machine (a shared virtual machine, a container
+    /// with a small CPU share, a laptop under load), a pause of a few
+    /// seconds is enough at the default. A supervisor then kills that
+    /// worker. On such machines, raise this to well above the longest pause
+    /// the workers see (5 to 10 seconds), and give steps heartbeat windows
+    /// that leave room for it too.
+    ///
+    /// A short break in the network is judged by the window, not by this: a
+    /// worker gives up on a link after 3 heartbeats of silence (3 s at the
+    /// default 1 s) and dials again, and a lease that lapses while its
+    /// connection is closed is judged `Dead` without a probe. So a step
+    /// whose heartbeat window is shorter than about 3 link heartbeats plus
+    /// a reconnect is judged `Dead` by a short network break, whatever this
+    /// is set to.
+    ///
     /// # Examples
     ///
     /// ```
