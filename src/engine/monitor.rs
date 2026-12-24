@@ -128,6 +128,8 @@ pub(crate) struct Monitoring {
     /// (0: none), so it can tell a hung monitor from one poked awake.
     late_beat: AtomicU64,
     late_since: AtomicU64,
+    /// That beat was found late a second time, and poked again.
+    late_again: AtomicBool,
     /// The current monitor thread ended (it panicked).
     pub(crate) ended: AtomicBool,
     restarts: AtomicU64,
@@ -159,6 +161,7 @@ impl Monitoring {
             beat_raw: AtomicU64::new(0),
             late_beat: AtomicU64::new(0),
             late_since: AtomicU64::new(0),
+            late_again: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             restarts: AtomicU64::new(0),
             handle: Mutex::new(None),
@@ -449,6 +452,7 @@ impl Inner {
         self.mon.beat_raw.store(self.raw(), Ordering::Release);
         self.mon.beat.store(self.mono(), Ordering::Release);
         self.mon.late_since.store(0, Ordering::Release);
+        self.mon.late_again.store(false, Ordering::Release);
         let me = Arc::clone(self);
         let t = std::thread::Builder::new()
             .name("events-io-monitor".into())
@@ -504,7 +508,9 @@ impl Inner {
     /// operator less often than that, leaves gaps all the time. Late once,
     /// the monitor is poked, as a sleeping monitor whose wait stood still
     /// through a sleep of the machine wakes at that. Still on the same beat
-    /// a while later, it is taken for hung.
+    /// a while later, it is poked once more: the machine may have slept
+    /// again before the monitor ran. Still on it a while after that, it is
+    /// taken for hung.
     ///
     /// `now` is the judging clock, read just before: with the time left out
     /// added, it bounds the monotonic clock from above, so a monitor on time
@@ -529,10 +535,19 @@ impl Inner {
         }
         let since = self.mon.late_since.load(Ordering::Acquire);
         if since != 0 && self.mon.late_beat.load(Ordering::Acquire) == beat {
-            return raw >= since.saturating_add(grace.max(1_000));
+            if raw < since.saturating_add(grace.max(1_000)) {
+                return false;
+            }
+            if self.mon.late_again.swap(true, Ordering::AcqRel) {
+                return true;
+            }
+            self.mon.late_since.store(raw.max(1), Ordering::Release);
+            self.mon.wake.poke();
+            return false;
         }
         self.mon.late_beat.store(beat, Ordering::Release);
         self.mon.late_since.store(raw.max(1), Ordering::Release);
+        self.mon.late_again.store(false, Ordering::Release);
         self.mon.wake.poke();
         false
     }
