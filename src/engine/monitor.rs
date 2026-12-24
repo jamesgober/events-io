@@ -538,10 +538,14 @@ impl Inner {
             if raw < since.saturating_add(grace.max(1_000)) {
                 return false;
             }
-            if self.mon.late_again.swap(true, Ordering::AcqRel) {
+            if self.mon.late_again.load(Ordering::Acquire) {
                 return true;
             }
+            // The time first, then the flag: a reader at the same moment
+            // that sees the flag sees the new time too, and its recheck
+            // under the handle's lock finds the monitor not late enough.
             self.mon.late_since.store(raw.max(1), Ordering::Release);
+            self.mon.late_again.store(true, Ordering::Release);
             self.mon.wake.poke();
             return false;
         }
