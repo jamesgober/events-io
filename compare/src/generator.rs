@@ -11,7 +11,7 @@
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -291,8 +291,8 @@ fn lane(
 struct Recorder {
     clock: RealClock,
     started: Mutex<Histogram<u64>>,
-    /// How many times each event was delivered, saturating at 255.
-    seen: Vec<AtomicU8>,
+    /// How many times each event was delivered.
+    seen: Vec<AtomicU32>,
     delivered: AtomicU64,
 }
 
@@ -302,7 +302,7 @@ impl Recorder {
         Ok(Self {
             clock,
             started: Mutex::new(histogram()?),
-            seen: (0..n).map(|_| AtomicU8::new(0)).collect(),
+            seen: (0..n).map(|_| AtomicU32::new(0)).collect(),
             delivered: AtomicU64::new(0),
         })
     }
@@ -348,9 +348,7 @@ impl Sink for Recorder {
             .unwrap_or_else(PoisonError::into_inner)
             .record(latency.clamp(1, HIGHEST));
         if let Some(s) = usize::try_from(seq).ok().and_then(|i| self.seen.get(i)) {
-            let _ = s.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_add(1))
-            });
+            s.fetch_add(1, Ordering::AcqRel);
         }
         self.delivered.fetch_add(1, Ordering::AcqRel);
     }
