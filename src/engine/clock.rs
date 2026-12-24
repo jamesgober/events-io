@@ -92,6 +92,10 @@ pub(crate) struct Suspended {
     /// Added for the tests, as if the machine had been suspended that long.
     #[cfg(test)]
     skew: AtomicU64,
+    /// Added for the tests to the count a wait begins on only, as when a
+    /// suspend lies between the two slacks.
+    #[cfg(test)]
+    begin_ahead: AtomicU64,
 }
 
 impl Suspended {
@@ -111,6 +115,8 @@ impl Suspended {
             read_at: AtomicU64::new(mono),
             #[cfg(test)]
             skew: AtomicU64::new(0),
+            #[cfg(test)]
+            begin_ahead: AtomicU64::new(0),
         }
     }
 
@@ -171,7 +177,9 @@ impl Suspended {
             }
         }
         #[cfg(test)]
-        let count = count.saturating_add(self.skew.load(Ordering::Acquire));
+        let count = count
+            .saturating_add(self.skew.load(Ordering::Acquire))
+            .saturating_add(self.begin_ahead.load(Ordering::Acquire));
         (now, count)
     }
 
@@ -191,6 +199,13 @@ impl Suspended {
     #[cfg(test)]
     pub(crate) fn add(&self, ms: u64) {
         self.skew.fetch_add(ms, Ordering::AcqRel);
+    }
+
+    /// Counts `ms` more in the count a wait begins on than in the count it
+    /// is checked by, as the two slacks allow (up to 22 ms), for the tests.
+    #[cfg(test)]
+    pub(crate) fn begin_ahead(&self, ms: u64) {
+        self.begin_ahead.store(ms, Ordering::Release);
     }
 }
 
