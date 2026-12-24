@@ -161,7 +161,8 @@ impl Suspended {
     /// the boot-time clock, so a pause between them makes the count larger.
     /// It is the larger of that reading and the suspend seen, and it is
     /// kept for this wait only: never stored, so a pause here makes only
-    /// this wait late.
+    /// this wait late. A suspend between the two reads is such a pause: the
+    /// wait ends late by the whole suspend.
     pub(crate) fn begin(&self, mono: impl Fn() -> u64) -> (u64, u64) {
         let now = mono();
         let mut count = self.seen.load(Ordering::Acquire);
