@@ -1260,7 +1260,20 @@ fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
     for t in &first {
         assert!(cancelled.contains(&t.token.get()), "no cancel for {t:?}");
     }
-    wait("the tasks sent again", || catch.got().len() >= 4)?;
+    // The first run's task holds its room until the worker no longer
+    // runs it: told to stop, it says so at the next probe.
+    wait("the tasks sent again", || {
+        let probes = catch.probes();
+        let done = answered.load(std::sync::atomic::Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: Vec::new(),
+            });
+        }
+        answered.store(probes.len(), std::sync::atomic::Ordering::Relaxed);
+        catch.got().len() >= 4
+    })?;
     for t in catch.got().into_iter().skip(2) {
         assert_eq!(status(complete(&c, t))?, Status::Recorded);
     }
@@ -1363,6 +1376,46 @@ fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
     assert_eq!(ended(&owner, run)?, RunStatus::Completed);
     let d = owner.monitor().run(run)?.ok_or("no run")?;
     assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Stalled], "{d:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn test_a_replacement_waiting_behind_its_fenced_attempt_is_not_judged_lost() -> R {
+    // One worker thread. The first attempt is silent past its lease: the
+    // probe finds it running, so it is judged frozen and replaced. Its
+    // handler goes on for 2 s more and holds the thread. The replacement
+    // waits in the engine until the worker no longer runs the first: it is
+    // never sent to wait behind it, silent, to be judged lost there.
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("slow")
+                .heartbeat_timeout(Duration::from_millis(300))
+                .max_replacements(3),
+        ),
+    )?;
+    let w = worker(&owner, 1)?;
+    let calls = Arc::new(Mutex::new(0u32));
+    let c = Arc::clone(&calls);
+    w.handler("slow", move |_| {
+        let n = {
+            let mut n = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *n += 1;
+            *n
+        };
+        if n == 1 {
+            std::thread::sleep(Duration::from_millis(2_500));
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    let status = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(status, RunStatus::Completed, "{d:?}");
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Frozen], "{d:?}");
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())

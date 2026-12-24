@@ -19,6 +19,16 @@
 //!   `Frozen`, one it does not is `Lost`. No answer within the probe timeout,
 //!   or no open connection to ask, is `Dead`, and the connection is closed.
 //!
+//! A task taken away while its worker may still run it (judged frozen,
+//! stalled or timed out, or fenced or cancelled by the engine) keeps its
+//! room on its connection: the worker's thread is busy until the handler
+//! returns, and a task given to that room would wait behind it, silent,
+//! until its own lease lapsed and the probe found it not running. Every
+//! heartbeat window the connection is probed again, and a task its answer
+//! no longer lists frees its room. A task a probe's answer lists that the
+//! table does not know (taken away on an earlier connection of the same
+//! worker) holds room the same way.
+//!
 //! A frozen or stalled task's connection is suspect for one heartbeat
 //! window: it is given no tasks. A connection whose failed attempts keep
 //! succeeding elsewhere is quarantined (D-034's misbehaving worker): it is
@@ -119,6 +129,11 @@ struct Server {
     /// Its failed attempts of steps that then succeeded elsewhere, since its
     /// last success.
     marks: u32,
+    /// Tasks taken away that its worker may still run, with their heartbeat
+    /// windows: each holds room until a probe's answer no longer lists it.
+    stopping: HashMap<u64, u64>,
+    /// When to ask again about `stopping` (0 while it is empty).
+    ask_at: u64,
 }
 
 impl Server {
@@ -136,6 +151,8 @@ struct Probe {
     nonce: u64,
     deadline: u64,
     tokens: Vec<u64>,
+    /// The shortest heartbeat window among the tasks it asks about.
+    window: u64,
 }
 
 /// A task out on a link.
@@ -209,6 +226,15 @@ pub(crate) struct Judged {
     pub(crate) cancel: Option<Cancel>,
 }
 
+/// What a probe's answer changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Probed {
+    /// A task it asked about was judged: the monitor acts on it.
+    pub(crate) judged: bool,
+    /// A task taken away has ended: its room is free for a waiting task.
+    pub(crate) freed: bool,
+}
+
 /// What a sweep found and did.
 #[derive(Default)]
 pub(crate) struct Sweep {
@@ -269,6 +295,8 @@ impl Serving {
                 suspect_until: 0,
                 quarantined_until: 0,
                 marks: 0,
+                stopping: HashMap::new(),
+                ask_at: 0,
             },
         );
         id
@@ -307,6 +335,11 @@ impl Serving {
         };
         s.open = false;
         s.probe = None;
+        // No answer will come about them on this connection.
+        let stopping = u32::try_from(s.stopping.len()).unwrap_or(u32::MAX);
+        s.held = s.held.saturating_sub(stopping);
+        s.stopping.clear();
+        s.ask_at = 0;
         let handlers = s.handlers.clone();
         if s.held == 0 {
             t.servers.remove(&id);
@@ -451,21 +484,35 @@ impl Serving {
     }
 
     /// Ends the lease of `token` (its step was fenced, or settled by another
-    /// attempt) and frees its connection's room. `None` if there was none;
-    /// else where to send the task's `Cancel`, if its connection is open.
-    pub(crate) fn release(&self, token: u64) -> Option<Option<Cancel>> {
+    /// attempt) at `now`. Its worker may still run it: its room stays held
+    /// until a probe's answer no longer lists it. `None` if there was no
+    /// lease; else where to send the task's `Cancel`, if its connection is
+    /// open.
+    pub(crate) fn release(&self, token: u64, now: u64) -> Option<Option<Cancel>> {
         let mut t = lock(&self.table);
         let l = t.leases.remove(&token)?;
         if !l.settled {
-            t.free(l.server);
+            t.stopping(l.server, token, l.silence_ms, now);
         }
         Some(t.cancel_of(&l))
     }
 
-    /// Ends the leases of the run `run`'s tasks and forgets those waiting
-    /// for room (the run was cancelled). Returns where to send the `Cancel`
-    /// of each task out on an open connection.
-    pub(crate) fn release_run(&self, run: RunId) -> Vec<Cancel> {
+    /// Ends the lease of `token`, which its worker does not run (it was
+    /// never sent, or its worker reported its result), and frees its room.
+    pub(crate) fn forget(&self, token: u64) {
+        let mut t = lock(&self.table);
+        if let Some(l) = t.leases.remove(&token)
+            && !l.settled
+        {
+            t.free(l.server);
+        }
+    }
+
+    /// Ends the leases of the run `run`'s tasks at `now` and forgets those
+    /// waiting for room (the run was cancelled). Each keeps its room while
+    /// its worker may still run it. Returns where to send the `Cancel` of
+    /// each task out on an open connection.
+    pub(crate) fn release_run(&self, run: RunId, now: u64) -> Vec<Cancel> {
         let mut t = lock(&self.table);
         for q in t.waiting.values_mut() {
             q.retain(|task| task.run != run);
@@ -480,7 +527,7 @@ impl Serving {
         let mut out = Vec::new();
         for token in tokens {
             if let Some(l) = t.leases.remove(&token) {
-                t.free(l.server);
+                t.stopping(l.server, token, l.silence_ms, now);
                 out.extend(t.cancel_of(&l));
             }
         }
@@ -595,21 +642,40 @@ impl Serving {
                 }
             }
         }
+        // Tasks taken away that may still run: asked about again each
+        // window, with any probe going out anyway or on their own.
+        for (id, s) in &t.servers {
+            if !s.open || s.stopping.is_empty() {
+                continue;
+            }
+            if s.ask_at > now {
+                earliest(&mut out.next, s.ask_at);
+            } else if s.probe.is_none() {
+                to_probe.entry(*id).or_default().extend(s.stopping.keys());
+            }
+        }
         let probe_ms = self.judging.probe_ms;
         for (id, tokens) in to_probe {
             t.next_probe += 1;
             let nonce = t.next_probe;
+            let mut window = u64::MAX;
             for token in &tokens {
                 if let Some(l) = t.leases.get_mut(token) {
                     l.probed = true;
+                    window = window.min(l.silence_ms);
                 }
             }
             if let Some(s) = t.servers.get_mut(&id) {
+                if let Some(w) = s.stopping.values().min() {
+                    window = window.min(*w);
+                    s.ask_at = now.saturating_add(*w).max(1);
+                }
                 let deadline = now.saturating_add(probe_ms);
                 s.probe = Some(Probe {
                     nonce,
                     deadline,
                     tokens,
+                    window,
                 });
                 out.probes.push((Arc::clone(&s.sink), nonce));
                 earliest(&mut out.next, deadline);
@@ -619,7 +685,11 @@ impl Serving {
             let Some(l) = t.leases.remove(&token) else {
                 continue;
             };
-            t.free(l.server);
+            match verdict {
+                // Its worker does not run it, or is gone.
+                Verdict::Lost | Verdict::Dead => t.free(l.server),
+                _ => t.stopping(l.server, token, l.silence_ms, now),
+            }
             out.reopened = true;
             let cancel = match verdict {
                 Verdict::Dead => None,
@@ -649,35 +719,68 @@ impl Serving {
         out
     }
 
-    /// A probe's answer from `from`: the worker runs `tokens`. Each task the
-    /// probe asked about that was not renewed since is judged `Frozen` if
-    /// the worker runs it and `Lost` if not; the next sweep acts on it.
-    /// Returns whether any was judged.
-    pub(crate) fn probed(&self, from: ServerId, nonce: u64, tokens: &[u64]) -> bool {
+    /// A probe's answer from `from` at `now`: the worker runs `tokens`.
+    /// Each task the probe asked about that was not renewed since is judged
+    /// `Frozen` if the worker runs it and `Lost` if not; the next sweep acts
+    /// on it. A task taken away that the answer no longer lists frees its
+    /// room; one the answer lists that the table does not know holds room
+    /// until an answer no longer lists it.
+    pub(crate) fn probed(&self, from: ServerId, nonce: u64, tokens: &[u64], now: u64) -> Probed {
         let mut t = lock(&self.table);
         let Some(probe) = t
             .servers
             .get_mut(&from)
             .and_then(|s| s.probe.take_if(|p| p.nonce == nonce))
         else {
-            return false;
+            return Probed::default();
         };
-        let mut any = false;
-        for token in probe.tokens {
-            if let Some(l) = t.leases.get_mut(&token)
+        let mut out = Probed::default();
+        for token in &probe.tokens {
+            if let Some(l) = t.leases.get_mut(token)
                 && !l.settled
                 && l.probed
                 && l.server == from
             {
-                l.verdict = Some(if tokens.contains(&token) {
+                l.verdict = Some(if tokens.contains(token) {
                     Verdict::Frozen
                 } else {
                     Verdict::Lost
                 });
-                any = true;
+                out.judged = true;
             }
         }
-        any
+        let known: HashSet<u64> = tokens
+            .iter()
+            .copied()
+            .filter(|k| t.leases.contains_key(k))
+            .collect();
+        let Some(s) = t.servers.get_mut(&from) else {
+            return out;
+        };
+        for token in &probe.tokens {
+            if !tokens.contains(token) && s.stopping.remove(token).is_some() {
+                s.held = s.held.saturating_sub(1);
+                out.freed = true;
+            }
+        }
+        if s.open {
+            let room = usize::try_from(s.capacity).unwrap_or(usize::MAX);
+            for token in tokens {
+                if s.stopping.len() >= room {
+                    break;
+                }
+                if !known.contains(token) && !s.stopping.contains_key(token) {
+                    s.stopping.insert(*token, probe.window);
+                    s.held += 1;
+                    let at = now.saturating_add(probe.window).max(1);
+                    s.ask_at = if s.ask_at == 0 { at } else { s.ask_at.min(at) };
+                }
+            }
+        }
+        if s.stopping.is_empty() {
+            s.ask_at = 0;
+        }
+        out
     }
 
     /// One of `worker`'s failed attempts was followed by a success on
@@ -803,6 +906,24 @@ impl Table {
             secret,
             silence_ms: limits.silence_ms,
             with_spec,
+        }
+    }
+
+    /// The task `token`, taken away from the connection `id` at `now`, may
+    /// still run there: it keeps its room until a probe's answer no longer
+    /// lists it, asked one heartbeat window (`window`) from now. A closed
+    /// connection's room is freed instead.
+    fn stopping(&mut self, id: ServerId, token: u64, window: u64, now: u64) {
+        match self.servers.get_mut(&id) {
+            Some(s) if s.open => {
+                if s.stopping.insert(token, window).is_some() {
+                    // Already holding its room.
+                    s.held = s.held.saturating_sub(1);
+                }
+                let at = now.saturating_add(window).max(1);
+                s.ask_at = if s.ask_at == 0 { at } else { s.ask_at.min(at) };
+            }
+            _ => self.free(id),
         }
     }
 
@@ -1063,8 +1184,11 @@ mod tests {
     #[test]
     fn test_a_probe_answered_with_the_task_judges_it_frozen_and_the_server_suspect() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(!s.probed(a, nonce + 1, &[1]), "another nonce is no answer");
-        assert!(s.probed(a, nonce, &[1]));
+        assert!(
+            !s.probed(a, nonce + 1, &[1], 0).judged,
+            "another nonce is no answer"
+        );
+        assert!(s.probed(a, nonce, &[1], 0).judged);
         let sw = s.sweep(110);
         assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
         assert!(held(&s).is_empty(), "the lease is gone, its room freed");
@@ -1076,10 +1200,81 @@ mod tests {
         Ok(())
     }
 
+    /// The nonce of the one probe `sw` sends.
+    fn nonce_of(sw: &Sweep) -> Result<u64, Box<dyn std::error::Error>> {
+        match sw.probes.as_slice() {
+            [(_, n)] => Ok(*n),
+            other => Err(format!("{} probes", other.len()).into()),
+        }
+    }
+
+    #[test]
+    fn test_a_frozen_task_keeps_its_room_until_its_worker_no_longer_runs_it() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
+        let nonce = nonce_of(&s.sweep(100))?;
+        assert!(s.probed(a, nonce, &[1], 100).judged);
+        assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Frozen, true)]);
+        // Its handler still holds the worker's one thread: the next task
+        // waits here, not behind it on the worker.
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 150).is_none());
+        let sw = s.sweep(210);
+        assert!(sw.reopened, "no longer suspect");
+        assert!(s.pump(210, || Some(13), |_| LIMITS).is_empty(), "no room");
+        // Asked again one window on: still running.
+        let nonce = nonce_of(&sw)?;
+        assert_eq!(s.probed(a, nonce, &[1], 215), Probed::default());
+        assert!(s.sweep(300).probes.is_empty(), "asked again at 310");
+        let nonce = nonce_of(&s.sweep(310))?;
+        // Its handler returned: the room is free.
+        let p = s.probed(a, nonce, &[], 320);
+        assert!(p.freed && !p.judged);
+        let placed = s.pump(320, || Some(14), |_| LIMITS);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].task.token.get(), 2);
+        let sw = s.sweep(330);
+        assert!(sw.probes.is_empty(), "nothing left to ask about");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_task_the_worker_runs_that_the_table_does_not_know_holds_room() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        // Task 77 was taken away on an earlier connection of this worker,
+        // and still runs.
+        assert!(s.probed(a, nonce, &[77], 100).judged);
+        assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 110).is_some());
+        assert!(
+            s.place(&handler(), task(3)?, 13, LIMITS, 110).is_none(),
+            "one of two held by 77"
+        );
+        let sw = s.sweep(200);
+        let nonce = nonce_of(&sw)?;
+        assert!(s.probed(a, nonce, &[2], 201).freed);
+        assert_eq!(s.pump(201, || Some(15), |_| LIMITS).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_closed_connection_forgets_the_tasks_it_was_asked_about() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, LIMITS, 0);
+        assert!(matches!(s.release(1, 0), Some(Some(_))));
+        let _ = s.close(a);
+        assert!(s.workers(0).is_empty(), "gone with nothing held");
+        Ok(())
+    }
+
     #[test]
     fn test_a_probe_answered_without_the_task_judges_it_lost() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(s.probed(a, nonce, &[]));
+        assert!(s.probed(a, nonce, &[], 0).judged);
         assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
         // Lost says nothing about the server: it takes tasks at once.
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_some());
@@ -1089,7 +1284,7 @@ mod tests {
     #[test]
     fn test_a_heartbeat_after_the_probe_answer_keeps_the_task() -> R {
         let (s, a, nonce) = probed_at_100()?;
-        assert!(s.probed(a, nonce, &[1]));
+        assert!(s.probed(a, nonce, &[1], 0).judged);
         assert_eq!(s.renew(1, 11, a, 111, None), Found::Held(()));
         assert!(s.sweep(112).judged.is_empty());
         Ok(())
@@ -1125,7 +1320,7 @@ mod tests {
         let (s, a, nonce) = probed_at_100()?;
         s.place(&handler(), task(2)?, 12, lim(10, 10_000), 100);
         assert!(s.sweep(120).probes.is_empty(), "one probe at a time");
-        assert!(s.probed(a, nonce, &[1, 2]));
+        assert!(s.probed(a, nonce, &[1, 2], 0).judged);
         let sw = s.sweep(121);
         assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
         assert_eq!(sw.probes.len(), 1, "then the next probe asks about 2");
@@ -1186,11 +1381,17 @@ mod tests {
         s.place(&handler(), one, 11, LIMITS, 0);
         // Same run (task ids map to runs mod 250), waiting for room.
         s.place(&handler(), task(251)?, 12, LIMITS, 0);
-        let cancels = s.release_run(run);
+        let cancels = s.release_run(run, 0);
         assert_eq!(cancels.len(), 1);
         assert_eq!((cancels[0].1.token.get(), cancels[0].1.secret), (1, 11));
         assert_eq!(s.tokens(), (HashSet::new(), HashSet::new()));
         assert!(s.held_by(a).is_empty());
+        // Its worker may still run it: the room is held until a probe's
+        // answer says otherwise.
+        assert!(s.place(&handler(), task(2)?, 13, LIMITS, 1).is_none());
+        let nonce = nonce_of(&s.sweep(100))?;
+        assert!(s.probed(a, nonce, &[], 100).freed);
+        assert_eq!(s.pump(100, || Some(14), |_| LIMITS).len(), 1);
         Ok(())
     }
 
@@ -1200,11 +1401,11 @@ mod tests {
         let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
         s.place(&handler(), task(1)?, 11, LIMITS, 0);
         s.place(&handler(), task(2)?, 12, LIMITS, 0);
-        assert!(matches!(s.release(1), Some(Some(_))));
-        assert!(s.release(1).is_none());
+        assert!(matches!(s.release(1, 0), Some(Some(_))));
+        assert!(s.release(1, 0).is_none());
         let _ = s.close(a);
         assert!(
-            matches!(s.release(2), Some(None)),
+            matches!(s.release(2, 0), Some(None)),
             "no Cancel to a closed connection"
         );
         Ok(())
@@ -1261,7 +1462,7 @@ mod tests {
         let _ = s.renew(1, 11, a, 450, None);
         assert!(s.sweep(499).judged.is_empty());
         assert_eq!(verdicts(&s.sweep(500)), vec![(1, Verdict::TimedOut, true)]);
-        assert!(s.release(1).is_none(), "the sweep ended the lease");
+        assert!(s.release(1, 0).is_none(), "the sweep ended the lease");
         Ok(())
     }
 
