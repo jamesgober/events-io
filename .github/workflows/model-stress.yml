@@ -3,9 +3,18 @@ name: Model stress
 # The model test where a run was once left unfinished: macOS on Intel, Rust
 # 1.89, all features, with every core kept busy. It runs the case that
 # failed many times, then fresh random cases, and prints the state of any
-# run left unfinished. At most an hour a run.
+# run left unfinished. At most an hour a run: under load a debug build runs
+# about 12 fresh cases a minute and the case about 18 times a minute, so the
+# defaults leave room. A manual run can ask for other counts.
 on:
   workflow_dispatch:
+    inputs:
+      repeat:
+        description: Times to run the case
+        default: "200"
+      cases:
+        description: Fresh cases for each model property
+        default: "300"
   pull_request:
     paths:
       - .github/workflows/model-stress.yml
@@ -36,14 +45,17 @@ jobs:
       # parallel tests load the machine. The case first, then fresh cases;
       # both run even if the first fails.
       - name: The case, then fresh cases, under load
-        timeout-minutes: 50
+        timeout-minutes: 52
+        env:
+          REPEAT: ${{ inputs.repeat || '200' }}
+          CASES: ${{ inputs.cases || '300' }}
         run: |
           set +e
           for i in $(seq "$(sysctl -n hw.ncpu)"); do (while :; do :; done) & done
-          EVENTS_IO_MODEL_REPEAT=300 cargo test --all-features --lib \
+          EVENTS_IO_MODEL_REPEAT="$REPEAT" cargo test --all-features --lib \
             test_model_the_case_that_once_left_a_run_unfinished -- --nocapture 2>&1 | tee case.log
           case=${PIPESTATUS[0]}
-          EVENTS_IO_MODEL_CASES=2000 cargo test --all-features --lib prop_model -- --nocapture 2>&1 | tee fresh.log
+          EVENTS_IO_MODEL_CASES="$CASES" cargo test --all-features --lib prop_model -- --nocapture 2>&1 | tee fresh.log
           fresh=${PIPESTATUS[0]}
           kill $(jobs -p) 2>/dev/null
           echo "the case: exit $case; fresh cases: exit $fresh"
