@@ -1177,23 +1177,30 @@ fn pipelines(topic: &str) -> &'static [&'static str] {
 /// would take each other's messages.
 static ONE_CASE: Mutex<()> = Mutex::new(());
 
-fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
-    let _one = ONE_CASE.lock().unwrap_or_else(PoisonError::into_inner);
+/// What the handlers saw, empty, with the mail and HTTP sinks the built-in
+/// steps send to when those features are on.
+fn new_done() -> Result<Done, String> {
     let done: Done = Arc::default();
-    let fail = |e: String| TestCaseError::fail(e);
     #[cfg(feature = "email")]
     {
-        let server = MailSink::get().map_err(fail)?;
+        let server = MailSink::get()?;
         // Whatever an earlier, failed case left.
         let _ = server.drain();
         done.lock().unwrap_or_else(PoisonError::into_inner).smtp = Some(server);
     }
     #[cfg(feature = "http")]
     {
-        let server = HttpSink::get().map_err(fail)?;
+        let server = HttpSink::get()?;
         let _ = server.drain();
         done.lock().unwrap_or_else(PoisonError::into_inner).http = Some(server);
     }
+    Ok(done)
+}
+
+fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
+    let _one = ONE_CASE.lock().unwrap_or_else(PoisonError::into_inner);
+    let fail = |e: String| TestCaseError::fail(e);
+    let done = new_done().map_err(fail)?;
     let mut engine = open(&store, Some(&done)).map_err(fail)?;
     #[cfg(feature = "remote")]
     let mut worker = far::Far::default();
@@ -1818,6 +1825,11 @@ mod far {
     /// A client to `engine` over the simulated network, its first
     /// connection with `fault`.
     fn client(engine: &Engine, fault: Fault) -> Result<Client, TestCaseError> {
+        Ok(client_on(engine, fault)?.0)
+    }
+
+    /// [`client`], and the network it dials over.
+    fn client_on(engine: &Engine, fault: Fault) -> Result<(Client, Arc<Sim>), TestCaseError> {
         let config = Config {
             addr: String::new(),
             keys: vec![Arc::new(
@@ -1835,7 +1847,8 @@ mod far {
             &config,
             Arc::new(crate::SecurityLog::new()),
         ));
-        Client::start(
+        let sim = Arc::new(Sim::new(host, Script::new([fault])));
+        let c = Client::start(
             ClientConfig {
                 addrs: vec!["engine".to_owned()],
                 key_id: 1,
@@ -1843,19 +1856,26 @@ mod far {
                 timeout: Duration::from_secs(10),
                 connect_timeout: Duration::from_secs(1),
             },
-            Arc::new(Sim::new(host, Script::new([fault]))),
+            Arc::clone(&sim) as Arc<dyn crate::remote::client::Dialer>,
         )
-        .map_err(fail)
+        .map_err(fail)?;
+        Ok((c, sim))
     }
 
-    /// The "far" steps running now, and their tokens.
-    fn running(engine: &Engine) -> Vec<(RunId, u64)> {
+    /// The live "far" runs whose step is still to be served: running, with
+    /// its token, or ready, waiting for a connection that serves "far". A
+    /// step fenced while no connection served it (its client between two
+    /// connections) is ready and parked until the next one serves; one
+    /// waiting for its retry is woken by `run_until_idle`, not here.
+    fn pending(engine: &Engine) -> Vec<(RunId, Option<u64>)> {
         let mut out = Vec::new();
         for sh in engine.inner().shards.iter() {
             let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
             for r in sh.live.values().filter(|r| &*r.spec.name == "far") {
-                if let Some(StepState::Running { token }) = r.steps.first().map(|s| s.state) {
-                    out.push((r.id, token.get()));
+                match r.steps.first().map(|s| s.state) {
+                    Some(StepState::Running { token }) => out.push((r.id, Some(token.get()))),
+                    Some(StepState::Ready) => out.push((r.id, None)),
+                    _ => {}
                 }
             }
         }
@@ -1872,7 +1892,17 @@ mod far {
     /// task lost itself, as the monitor would, and the copy sent again
     /// comes here.
     fn collect(engine: &Engine, far: &Far) -> Result<Vec<Pushed>, TestCaseError> {
-        let c = client(engine, Fault::None)?;
+        collect_with(engine, far, |_| Ok(()))
+    }
+
+    /// [`collect`], calling `before_lapse` with its network before it judges
+    /// a task lost.
+    fn collect_with(
+        engine: &Engine,
+        far: &Far,
+        before_lapse: impl Fn(&Arc<Sim>) -> Result<(), TestCaseError>,
+    ) -> Result<Vec<Pushed>, TestCaseError> {
+        let (c, sim) = client_on(engine, Fault::None)?;
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
         match c.query(Query::Snapshot) {
             Ok(Reply::Answer(_)) => {}
@@ -1881,15 +1911,19 @@ mod far {
         let start = Instant::now();
         let mut judged = std::collections::HashSet::new();
         let out = loop {
-            let want = running(engine);
-            let got: Vec<Pushed> = want.iter().filter_map(|(_, t)| far.pushed(*t)).collect();
+            let want = pending(engine);
+            let got: Vec<Pushed> = want
+                .iter()
+                .filter_map(|(_, t)| t.and_then(|t| far.pushed(t)))
+                .collect();
             if got.len() == want.len() {
                 break got;
             }
             if start.elapsed() > Duration::from_millis(300) {
-                for (_, token) in &want {
-                    if far.pushed(*token).is_none() && judged.insert(*token) {
-                        lapse(engine, *token)?;
+                for token in want.iter().filter_map(|(_, t)| *t) {
+                    if far.pushed(token).is_none() && judged.insert(token) {
+                        before_lapse(&sim)?;
+                        lapse(engine, token)?;
                     }
                 }
             }
@@ -2184,6 +2218,51 @@ mod far {
         } else {
             answer(engine, p, fault(n), done)
         }
+    }
+
+    /// A far run whose replacement is parked because the collecting client
+    /// was between connections when its task was judged lost is collected
+    /// once the client serves again, not missed.
+    #[test]
+    fn test_far_collect_waits_for_a_run_parked_while_its_client_reconnects()
+    -> Result<(), TestCaseError> {
+        let _one = super::ONE_CASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let done = super::new_done().map_err(fail)?;
+        let engine =
+            super::open(&super::Store::Mem(super::Shared::default()), Some(&done)).map_err(fail)?;
+        let _ = engine.emit("t.far", &[0]).map_err(fail)?;
+        // A connection takes the task and closes: the step is running with
+        // its lease on a closed connection, and nobody has it.
+        let c = client(&engine, Fault::None)?;
+        c.serve(1, vec!["far".to_owned()], Arc::new(Probed::default()));
+        barrier(&c)?;
+        until("the far task to be placed", || {
+            pending(&engine).iter().any(|(_, t)| t.is_some())
+        })?;
+        c.close();
+        let far = Far::default();
+        // Just before collect judges it lost, the collecting client's
+        // connection is cut, and it cannot dial again for 300 ms.
+        let got = collect_with(&engine, &far, |sim| {
+            sim.split(true);
+            sim.cut();
+            until("no connection to serve far", || {
+                !engine.inner().serving.serves("far")
+            })?;
+            let s = Arc::clone(sim);
+            let _ = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                s.split(false);
+            });
+            Ok(())
+        })?;
+        prop_assert_eq!(got.len(), 1, "collect missed the parked far run");
+        answer(&engine, &got[0], Fault::None, &done)?;
+        prop_assert!(pending(&engine).is_empty(), "the far run did not finish");
+        engine.shutdown(Duration::from_secs(1)).map_err(fail)?;
+        Ok(())
     }
 
     /// Answers every task until no "far" step is left running.

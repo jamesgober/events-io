@@ -232,6 +232,14 @@ impl Sim {
         }
     }
 
+    /// Cuts every open connection; the next dial reaches the same host.
+    pub(crate) fn cut(&self) {
+        for (up, down) in lock(&self.open).drain(..) {
+            up.close();
+            down.close();
+        }
+    }
+
     /// Splits the network (`true`) or heals it.
     pub(crate) fn split(&self, on: bool) {
         self.split.store(on, Ordering::Release);
