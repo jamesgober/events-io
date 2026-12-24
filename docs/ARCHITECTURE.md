@@ -149,6 +149,8 @@ A verdict on a task:
 3. abandons the worker if it is still inside the handler (`Frozen`, `Stalled`, `TimedOut`): its slot is marked retired and abandoned, it counts as a zombie until its handler returns, and its result, heartbeats and checkpoints are refused from then on;
 4. dispatches the step again (a new token) at once, without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
 
+Not counted yet: a handler that ends the engine's own process (an abort, `std::process::exit`, a fault in native code). The process dies before any verdict is recorded, so after each restart the step runs again with nothing counted, and such a step can take the engine down at every start. A remote worker whose process dies this way is counted: its lease lapses and it is judged.
+
 A replacement is not a retry attempt: the step did not fail (D-015). A worker that ends abandoned leaves without joining anything; shutdown does not wait for it.
 
 ### Watchdog

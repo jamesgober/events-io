@@ -417,6 +417,11 @@ impl Policy {
     /// with every verdict, instead of breaking more workers. 0 to 100; 0
     /// sends the run to the dead-letter queue at the first verdict.
     ///
+    /// Not counted yet: a handler that ends the engine's own process (an
+    /// abort, `std::process::exit`, a fault in native code). No verdict is
+    /// recorded before the process dies, so after each restart the step
+    /// runs again. A remote worker's process that dies this way is counted.
+    ///
     /// # Examples
     ///
     /// ```
