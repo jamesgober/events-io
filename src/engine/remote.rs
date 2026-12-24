@@ -368,7 +368,7 @@ impl Inner {
                 self.mon.wake.poke();
             }
             Err(e) => {
-                let _ = self.serving.release(t.token.get());
+                self.serving.forget(t.token.get());
                 let slot = standin(t, self.mono(), 0);
                 let _ = self.fail(
                     t,
@@ -580,7 +580,8 @@ impl Inner {
                 }
             }
             None => {
-                let _ = self.serving.release(token);
+                // Its worker sent this result: the handler has returned.
+                self.serving.forget(token);
                 if self.recorded(ask, task.run, task.step, task.token) {
                     self.already()
                 } else {
@@ -668,16 +669,20 @@ impl Inner {
     /// `tokens`. The monitor acts on it at once.
     pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
         let tokens: Vec<u64> = tokens.iter().map(|t| t.get()).collect();
-        if self.serving.probed(from, nonce, &tokens) {
+        let p = self.serving.probed(from, nonce, &tokens, self.mono());
+        if p.judged {
             self.mon.wake.poke();
+        }
+        if p.freed {
+            self.pump_remote();
         }
     }
 
     /// A task fenced by the health check: if it was out on a link, its lease
-    /// ends, its worker is told to stop, and its connection's room goes to a
-    /// waiting task.
+    /// ends and its worker is told to stop; its connection's room goes to a
+    /// waiting task once its worker no longer runs it.
     pub(crate) fn remote_fenced(&self, token: u64) {
-        if let Some(cancel) = self.serving.release(token) {
+        if let Some(cancel) = self.serving.release(token, self.mono()) {
             if let Some(c) = &cancel {
                 send_cancel(c);
             }
@@ -688,7 +693,7 @@ impl Inner {
     /// The run `run` was cancelled and has ended: its tasks out on links are
     /// told to stop, and those waiting for room are forgotten.
     pub(crate) fn remote_cancelled(&self, run: RunId) {
-        let cancels = self.serving.release_run(run);
+        let cancels = self.serving.release_run(run, self.mono());
         for c in &cancels {
             send_cancel(c);
         }
