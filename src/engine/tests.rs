@@ -4013,8 +4013,10 @@ fn test_a_relative_wait_never_ends_before_its_length() {
     // The monotonic clock in whole milliseconds, as `Inner::mono` reads
     // it, at true times in hundredths of a millisecond: a wait begun at
     // any point within a millisecond is due only once its full length has
-    // passed.
+    // passed. A wait of nothing is due at once (the inline loop runs a
+    // retry with no backoff in the same call).
     let mono = |hundredths: u64| hundredths / 100 + 1;
+    assert_eq!(super::due_after(7, 0), 7);
     for left in [0u64, 1, 200, 1_500] {
         for begun in 1_000..1_100u64 {
             let due = super::due_after(mono(begun), left);

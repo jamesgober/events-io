@@ -2498,8 +2498,8 @@ impl Arm {
     /// A relative wait recorded as ending at `at`, seen at `wall` on the
     /// wall clock and `mono` on the monotonic clock, read together. The
     /// monotonic clock counts whole milliseconds, and `mono` may have been
-    /// read up to one before the next: the wait is due one millisecond
-    /// after the time left, so it never ends before its length.
+    /// read up to one before the next: a wait with time left is due one
+    /// millisecond after it, so it never ends before its length.
     fn relative(at: u64, step: u16, wall: u64, mono: u64) -> Self {
         Self {
             at,
@@ -2511,8 +2511,11 @@ impl Arm {
 
 /// When a wait of `left` milliseconds begun at `mono` on the monotonic
 /// clock (whole milliseconds, read at any point within one) is due: never
-/// before `left` has passed.
+/// before `left` has passed. A wait of nothing is due at once.
 fn due_after(mono: u64, left: u64) -> u64 {
+    if left == 0 {
+        return mono;
+    }
     mono.saturating_add(left).saturating_add(1)
 }
 
