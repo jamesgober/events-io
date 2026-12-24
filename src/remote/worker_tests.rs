@@ -1982,3 +1982,252 @@ fn test_held_a_step_that_runs_at_most_once_never_starts_twice() -> R {
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
+
+/// Both threads of a worker hold frozen handlers for 5 s and it reconnects.
+/// One false `Lost` a run is still possible after a reconnect, and is
+/// fixed separately; a loop of them is not.
+#[test]
+fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 3)?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    sim.cut();
+    let mut seen = Vec::new();
+    for r in runs {
+        let end = ended(&owner, r)?;
+        let d = owner.monitor().run(r)?.ok_or("no run")?;
+        seen.push((end, d.steps[0].verdicts.clone()));
+    }
+    println!("reconnect: {seen:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(
+        seen.iter().all(|(e, _)| *e == RunStatus::Completed),
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+/// The same over an engine restart.
+#[test]
+fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
+    let dir = crate::ledger::tests::TempDir::new("worker-restart-loop");
+    let log = Arc::new(SecurityLog::new());
+    let open = || -> Result<Engine, Box<dyn std::error::Error>> {
+        let owner = crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })?;
+        owner.pipeline(slow_pipeline(3))?;
+        Ok(owner)
+    };
+    let owner = open()?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    owner.shutdown(Duration::from_secs(1))?;
+    let owner = open()?;
+    sim.host(sim_host(&owner, &log));
+    let mut seen = Vec::new();
+    for r in runs {
+        let end = ended(&owner, r)?;
+        let d = owner.monitor().run(r)?.ok_or("no run")?;
+        seen.push((end, d.steps[0].verdicts.clone()));
+    }
+    println!("restart: {seen:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(
+        seen.iter().all(|(e, _)| *e == RunStatus::Completed),
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+/// A run is cancelled, its handler returns at once, and another run waits:
+/// the worker is healthy, and nothing may tell the operator to restart it.
+#[test]
+fn test_a_cancelled_task_that_returns_at_once_raises_no_alarm() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("long").heartbeat_timeout(Duration::from_secs(15))),
+    )?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = Arc::clone(&events);
+    let _watch = owner.monitor().watch(move |e: &crate::MonitorEvent| {
+        if let crate::MonitorEvent::Health {
+            component,
+            health,
+            detail,
+        } = e
+            && *component != "workers"
+        {
+            ev.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("{component} {health:?}: {detail}"));
+        }
+    });
+    let w = worker(&owner, 1)?;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    let back = flag();
+    let b = Arc::clone(&back);
+    w.handler("long", move |ctx| {
+        if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            while ctx.heartbeat().is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            b.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    })?;
+    let first = owner.emit("p.in", b"1")?.runs[0];
+    wait("the handler", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    let second = owner.emit("p.in", b"2")?.runs[0];
+    owner.cancel(first)?;
+    wait("the handler to return", || {
+        back.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    let at = Instant::now();
+    let mut slow: Option<(Duration, Duration, String)> = None;
+    while owner.monitor().run(second)?.ok_or("no run")?.status == RunStatus::Running
+        && at.elapsed() < Duration::from_secs(20)
+    {
+        for h in owner.monitor().snapshot()?.health {
+            if h.component == "remote rooms" && h.health != crate::Health::Ok {
+                let now = at.elapsed();
+                let from = slow.as_ref().map_or(now, |s| s.0);
+                slow = Some((from, now, h.detail));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("second done after {:?}; slow {slow:?}", at.elapsed());
+    std::thread::sleep(Duration::from_millis(200));
+    println!(
+        "events {:?}",
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(slow.is_none(), "after the handler had returned: {slow:?}");
+    Ok(())
+}
+
+/// The worker's process pauses for 3.2 s just after a run was cancelled
+/// (the step's window is the default 15 s). It is alive and must not be
+/// judged dead: a supervisor kills it on that verdict.
+#[test]
+fn test_a_short_pause_after_a_cancel_is_not_a_dead_worker() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .memory()
+            .workers(2)
+            .health_every(Duration::from_millis(20))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("slow")))?;
+    let on = flag();
+    let w = freezable(&owner, &on)?;
+    let go = flag();
+    let calls = stuck_first(&w, 1, Duration::from_secs(600), &go)?;
+    let run = owner.emit("p.in", b"1")?.runs[0];
+    wait("the handler", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    owner.cancel(run)?;
+    on.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(3_200));
+    on.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    let s = owner.monitor().snapshot()?;
+    println!("retired {:?}, remote {:?}", s.retired, s.remote_workers);
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(
+        s.retired.iter().all(|r| r.verdict != crate::Verdict::Dead),
+        "{:?}",
+        s.retired
+    );
+    Ok(())
+}
+
+/// The alarm goes away, in the snapshot and as an event, once the handler
+/// that held the room returns.
+#[test]
+fn test_the_rooms_part_returns_to_ok() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 3)?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = Arc::clone(&events);
+    let _watch = owner.monitor().watch(move |e: &crate::MonitorEvent| {
+        if let crate::MonitorEvent::Health {
+            component, health, ..
+        } = e
+            && *component == "remote rooms"
+        {
+            ev.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*health);
+        }
+    });
+    let w = worker(&owner, 1)?;
+    let go = flag();
+    let _calls = stuck_first(&w, 1, Duration::from_secs(600), &go)?;
+    let run = owner.emit("p.in", b"1")?.runs[0];
+    assert_eq!(verdicts_of(&owner, run, 1)?, vec![crate::Verdict::Frozen]);
+    std::thread::sleep(Duration::from_millis(1_500));
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    std::thread::sleep(Duration::from_millis(600));
+    let last = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!("rooms events {last:?}");
+    let s = owner.monitor().snapshot()?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(s.queued, 0);
+    assert!(
+        s.health.iter().all(|h| h.health == crate::Health::Ok),
+        "{:?}",
+        s.health
+    );
+    assert_eq!(last.last(), Some(&crate::Health::Ok));
+    Ok(())
+}

@@ -757,9 +757,12 @@ impl Inner {
                 detail: format!("{} tasks waiting for a room", rooms.waiting),
             };
         }
-        let workers: Vec<String> = rooms
+        // A few are enough to act on, and a detail has a size limit on a link.
+        let more = rooms.held.len().saturating_sub(16);
+        let mut workers: Vec<String> = rooms
             .held
             .iter()
+            .take(16)
             .map(|h| {
                 let name = h.instance.as_deref().map_or_else(
                     || format!("worker {:#x}", h.worker),
@@ -771,11 +774,14 @@ impl Inner {
                 )
             })
             .collect();
+        if more > 0 {
+            workers.push(format!("and {more} more workers"));
+        }
         ComponentHealth {
             component: "remote rooms",
             health: Health::Slow,
             detail: format!(
-                "{} tasks waiting for a room; {}; a handler taken away has not returned: restart its worker",
+                "{} tasks waiting for a room; {}; a handler taken away has not returned: if this lasts, restart its worker",
                 rooms.waiting,
                 workers.join("; ")
             ),

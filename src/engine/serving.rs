@@ -28,10 +28,12 @@
 //! window if shorter) and as often until a probe's answer no longer lists
 //! it, which frees its room. A task a probe's answer lists that the table
 //! does not know (taken away on an earlier connection of the same worker)
-//! holds room the same way, up to the worker's capacity. A probe that goes
-//! unanswered judges every lapsed lease of the connection `Dead`, and a
-//! probe about tasks taken away alone does the same to the connection
-//! unless one of its leases is live.
+//! holds room the same way, while the worker's tasks taken away number less
+//! than its capacity: rooms held by tasks the same answer shows were never
+//! started do not count against it. A probe that goes unanswered judges
+//! every lapsed lease of the connection `Dead`. Probes about tasks taken
+//! away that go unanswered for a whole heartbeat window of those tasks
+//! judge the connection `Dead` too, unless one of its leases is live.
 //!
 //! A frozen or stalled task's connection is suspect for one heartbeat
 //! window: it is given no tasks. A connection whose failed attempts keep
@@ -140,7 +142,10 @@ struct Server {
     /// Tasks taken away that its worker may still run, with how often to ask
     /// about each (its heartbeat window, at most `ASK_MS`): each holds room
     /// until a probe's answer no longer lists it.
-    stopping: HashMap<u64, u64>,
+    stopping: HashMap<u64, Stopping>,
+    /// When the first question about `stopping` still without any answer
+    /// went out.
+    silent_since: Option<u64>,
     /// When to ask again about `stopping` (0 while it is empty).
     ask_at: u64,
 }
@@ -153,6 +158,16 @@ impl Server {
             && self.quarantined_until <= now
             && self.handlers.iter().any(|h| &**h == handler)
     }
+}
+
+/// A task taken away that its worker may still run.
+#[derive(Clone, Copy)]
+struct Stopping {
+    /// Its heartbeat window: how long its worker may be silent.
+    window: u64,
+    /// An answer listed it after it was taken away: its handler had not
+    /// returned by then.
+    seen: bool,
 }
 
 /// What the health check shows of the rooms on links.
@@ -326,6 +341,7 @@ impl Serving {
                 quarantined_until: 0,
                 marks: 0,
                 stopping: HashMap::new(),
+                silent_since: None,
                 ask_at: 0,
             },
         );
@@ -573,7 +589,8 @@ impl Serving {
             held: Vec::new(),
         };
         for (id, s) in &t.servers {
-            if !s.open || s.stopping.is_empty() {
+            let stopped = s.stopping.values().filter(|w| w.seen).count();
+            if !s.open || stopped == 0 {
                 continue;
             }
             let waiting: usize = s
@@ -586,7 +603,7 @@ impl Serving {
                 out.held.push(HeldRooms {
                     worker: worker_id(*id),
                     instance: s.instance.as_deref().map(str::to_owned),
-                    stopped: u32::try_from(s.stopping.len()).unwrap_or(u32::MAX),
+                    stopped: u32::try_from(stopped).unwrap_or(u32::MAX),
                     capacity: s.capacity,
                     waiting,
                 });
@@ -621,6 +638,7 @@ impl Serving {
     /// is over.
     pub(crate) fn sweep(&self, now: u64) -> Sweep {
         let mut t = lock(&self.table);
+        let probe_ms = self.judging.probe_ms;
         let mut out = Sweep::default();
         t.leases.retain(|_, l| !(l.settled && l.until <= now));
         let mut unanswered: HashSet<ServerId> = HashSet::new();
@@ -645,7 +663,14 @@ impl Serving {
                 if now >= p.deadline {
                     unanswered.insert(*id);
                     if p.tokens.iter().any(|k| s.stopping.contains_key(k)) {
-                        mute.insert(*id);
+                        // As patient as a lease: silent for a whole window.
+                        let since = *s
+                            .silent_since
+                            .get_or_insert(p.deadline.saturating_sub(probe_ms));
+                        let window = s.stopping.values().map(|w| w.window).min().unwrap_or(0);
+                        if now.saturating_sub(since) >= window {
+                            mute.insert(*id);
+                        }
                     }
                 } else {
                     earliest(&mut out.next, p.deadline);
@@ -726,7 +751,6 @@ impl Serving {
                 to_probe.entry(*id).or_default().extend(s.stopping.keys());
             }
         }
-        let probe_ms = self.judging.probe_ms;
         for (id, tokens) in to_probe {
             t.next_probe += 1;
             let nonce = t.next_probe;
@@ -738,9 +762,9 @@ impl Serving {
                 }
             }
             if let Some(s) = t.servers.get_mut(&id) {
-                if let Some(w) = s.stopping.values().min() {
-                    window = window.min(*w);
-                    s.ask_at = now.saturating_add(*w).max(1);
+                if let Some(w) = s.stopping.values().map(|w| w.window).min() {
+                    window = window.min(w);
+                    s.ask_at = now.saturating_add(w.min(ASK_MS)).max(1);
                 }
                 let deadline = now.saturating_add(probe_ms);
                 s.probe = Some(Probe {
@@ -832,25 +856,31 @@ impl Serving {
         let Some(s) = t.servers.get_mut(&from) else {
             return out;
         };
+        s.silent_since = None;
         for token in &probe.tokens {
-            if !answered.contains(token) && s.stopping.remove(token).is_some() {
+            if answered.contains(token) {
+                if let Some(w) = s.stopping.get_mut(token) {
+                    w.seen = true;
+                }
+            } else if s.stopping.remove(token).is_some() {
                 s.held = s.held.saturating_sub(1);
                 out.freed = true;
             }
         }
         if s.open {
-            // A worker runs at most its capacity of handlers at once, leased
-            // or not: tokens beyond that are not all running, and adding
-            // them would only shrink its own room.
+            // A worker runs at most its capacity of handlers at once. Rooms
+            // are not a limit here: they may be held by tasks this answer
+            // shows were never started, which are judged lost next.
+            let room = usize::try_from(s.capacity).unwrap_or(usize::MAX);
             for token in &answered {
-                if s.held >= s.capacity {
+                if s.stopping.len() >= room {
                     break;
                 }
                 if !known.contains(token) && !s.stopping.contains_key(token) {
-                    let window = probe.window.min(ASK_MS);
-                    s.stopping.insert(*token, window);
+                    let window = probe.window;
+                    s.stopping.insert(*token, Stopping { window, seen: true });
                     s.held += 1;
-                    let at = now.saturating_add(window).max(1);
+                    let at = now.saturating_add(window.min(ASK_MS)).max(1);
                     s.ask_at = if s.ask_at == 0 { at } else { s.ask_at.min(at) };
                 }
             }
@@ -992,14 +1022,17 @@ impl Table {
     /// lists it, asked `window` from now, at most `ASK_MS`. A closed
     /// connection's room is freed instead.
     fn stopping(&mut self, id: ServerId, token: u64, window: u64, now: u64) {
-        let window = window.min(ASK_MS);
         match self.servers.get_mut(&id) {
             Some(s) if s.open => {
-                if s.stopping.insert(token, window).is_some() {
+                let w = Stopping {
+                    window,
+                    seen: false,
+                };
+                if s.stopping.insert(token, w).is_some() {
                     // Already holding its room.
                     s.held = s.held.saturating_sub(1);
                 }
-                let at = now.saturating_add(window).max(1);
+                let at = now.saturating_add(window.min(ASK_MS)).max(1);
                 s.ask_at = if s.ask_at == 0 { at } else { s.ask_at.min(at) };
             }
             _ => self.free(id),
@@ -1449,6 +1482,36 @@ mod tests {
             worst < std::time::Duration::from_millis(50),
             "{worst:?} under the lock"
         );
+        Ok(())
+    }
+
+    /// The worker's one thread runs task 1 from an earlier connection. Task 2
+    /// is given to the new one, never starts and is judged lost. The answer
+    /// named task 1, so its room is held: nothing more is sent behind it.
+    #[test]
+    fn test_an_old_task_in_the_answer_holds_room_though_the_rooms_were_full() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let mut now = 0;
+        let mut lost = 0;
+        for n in 2..8 {
+            if s.place(&handler(), task(n)?, n, lim(100, 600_000), now)
+                .is_none()
+            {
+                break;
+            }
+            now += 100;
+            let nonce = nonce_of(&s.sweep(now))?;
+            let _ = s.probed(b, nonce, &[1], now);
+            let v = verdicts(&s.sweep(now + 1));
+            assert_eq!(v, vec![(n, Verdict::Lost, true)]);
+            lost += 1;
+            now += 2;
+        }
+        assert_eq!(lost, 1, "tasks sent behind the old handler and judged lost");
         Ok(())
     }
 

@@ -816,4 +816,37 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A fleet of single-room workers, every task cancelled at once while one
+    /// more waits: a connected engine must still be able to read the snapshot.
+    #[test]
+    fn test_the_snapshot_of_a_large_fleet_still_encodes() -> R {
+        let engine = Engine::builder().memory().workers(1).serve_any().build()?;
+        engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
+        let inner = engine.inner();
+        const N: usize = 1_000;
+        for i in 0..N {
+            let name = format!("ab12-{i}-1");
+            let _ = inner.serve_open(1, 1, &["h"], Some(&name), Arc::new(Frames::default()));
+        }
+        let runs = (0..=N)
+            .map(|_| engine.emit("p.in", b"").map(|e| e.runs[0]))
+            .collect::<Result<Vec<_>, _>>()?;
+        for r in &runs[..N] {
+            engine.cancel(*r)?;
+        }
+        let s = engine.monitor().snapshot()?;
+        let rooms = s
+            .health
+            .iter()
+            .find(|h| h.component == "remote rooms")
+            .ok_or("no part")?;
+        println!("queued {}, detail {} bytes", s.queued, rooms.detail.len());
+        let r = crate::remote::view::encode_snapshot(&s)
+            .map(|b| b.len())
+            .map_err(|e| e.reason);
+        engine.shutdown(Duration::from_secs(1))?;
+        assert!(r.is_ok(), "{r:?}");
+        Ok(())
+    }
 }
