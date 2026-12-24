@@ -9,8 +9,8 @@
 //! the order of the changes, and a snapshot that restates that state under
 //! the same lock sees each change either before it or after it.
 
-#[cfg(feature = "remote")]
 mod clock;
+#[cfg(feature = "remote")]
 mod connected;
 mod ctx;
 mod lease;
