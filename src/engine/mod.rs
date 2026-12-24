@@ -2065,9 +2065,9 @@ impl Engine {
         }
     }
 
-    /// Runs ready steps and due retries on this thread until nothing is
-    /// ready. Only for an engine built with [`Builder::inline`]. Returns the
-    /// number of steps run.
+    /// Runs ready steps, due retries and due timers on this thread until
+    /// nothing is ready and no timer is due. Only for an engine built with
+    /// [`Builder::inline`]. Returns the number of steps run.
     ///
     /// # Errors
     ///
@@ -4783,6 +4783,10 @@ impl Inner {
             }
             let now = now_ms();
             let (due, cron) = self.timers.take_all_due(now);
+            // A timer that fires can ready a timer step whose deadline is
+            // already due (a zero delay): it is armed, not queued, so idle
+            // means no timer was due this pass either.
+            let fired = !due.is_empty() || cron;
             for (at, run, step) in due {
                 self.wake(run, step, at);
             }
@@ -4800,6 +4804,7 @@ impl Inner {
                     self.run_on(&task, &slot);
                     ran += 1;
                 }
+                None if fired => {}
                 None => return Ok(ran),
             }
         }
