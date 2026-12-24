@@ -1825,18 +1825,41 @@ mod far {
     /// A client to `engine` over the simulated network, its first
     /// connection with `fault`.
     fn client(engine: &Engine, fault: Fault) -> Result<Client, TestCaseError> {
-        Ok(client_on(engine, fault)?.0)
+        Ok(client_on(engine, fault, QUICK)?.0)
     }
 
-    /// [`client`], and the network it dials over.
-    fn client_on(engine: &Engine, fault: Fault) -> Result<(Client, Arc<Sim>), TestCaseError> {
+    /// The link heartbeat of [`client`]: a client that hears nothing for
+    /// three of them, 30 ms, gives up on its connection and sends again on
+    /// the next, as the faults of `answer` and `lose` need.
+    const QUICK: Duration = Duration::from_millis(10);
+
+    /// The link heartbeat of [`steady`]: a busy machine's pauses do not end
+    /// its connection.
+    const STEADY: Duration = Duration::from_secs(1);
+
+    /// A client whose connection stays up through a busy machine's pauses,
+    /// and the network it dials over: for `collect` and `probe`, whose
+    /// connection is the one the engine places tasks on, probes and tells
+    /// to stop. With [`QUICK`] a pause of 30 ms ended it, and a probe's
+    /// answer, a cancel or a placed task then went nowhere.
+    fn steady(engine: &Engine) -> Result<(Client, Arc<Sim>), TestCaseError> {
+        client_on(engine, Fault::None, STEADY)
+    }
+
+    /// A client with link heartbeat `heartbeat`, its first connection with
+    /// `fault`, and the network it dials over.
+    fn client_on(
+        engine: &Engine,
+        fault: Fault,
+        heartbeat: Duration,
+    ) -> Result<(Client, Arc<Sim>), TestCaseError> {
         let config = Config {
             addr: String::new(),
             keys: vec![Arc::new(
                 PeerKey::new("far", 1, &SECRET).rights(Rights::ALL),
             )],
             define: true,
-            heartbeat: Duration::from_millis(10),
+            heartbeat,
             door: DoorConfig::default(),
             jobs: 1,
             hello_timeout: Duration::from_secs(1),
@@ -1902,7 +1925,7 @@ mod far {
         far: &Far,
         before_lapse: impl Fn(&Arc<Sim>) -> Result<(), TestCaseError>,
     ) -> Result<Vec<Pushed>, TestCaseError> {
-        let (c, sim) = client_on(engine, Fault::None)?;
+        let (c, sim) = steady(engine)?;
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
         match c.query(Query::Snapshot) {
             Ok(Reply::Answer(_)) => {}
@@ -1921,7 +1944,12 @@ mod far {
             }
             if start.elapsed() > Duration::from_millis(300) {
                 for token in want.iter().filter_map(|(_, t)| *t) {
-                    if far.pushed(token).is_none() && judged.insert(token) {
+                    // A task with no lease waits for a connection with
+                    // room, and the next serve hands it out: not lost.
+                    if far.pushed(token).is_none()
+                        && engine.inner().serving.task(token).is_some()
+                        && judged.insert(token)
+                    {
                         before_lapse(&sim)?;
                         lapse(engine, token)?;
                     }
@@ -2096,7 +2124,7 @@ mod far {
     fn probe(engine: &Engine, p: &Pushed, n: u8) -> Result<(), TestCaseError> {
         let inner = engine.inner();
         let token = p.task.token.get();
-        let c = client(engine, Fault::None)?;
+        let (c, _) = steady(engine)?;
         let seen = Arc::new(Probed::default());
         c.serve(1, vec!["far".to_owned()], seen.clone());
         // Connected and serving; then a heartbeat from this connection
@@ -2261,6 +2289,27 @@ mod far {
         prop_assert_eq!(got.len(), 1, "collect missed the parked far run");
         answer(&engine, &got[0], Fault::None, &done)?;
         prop_assert!(pending(&engine).is_empty(), "the far run did not finish");
+        engine.shutdown(Duration::from_secs(1)).map_err(fail)?;
+        Ok(())
+    }
+
+    /// A steady client keeps its connection while the engine is silent for
+    /// 150 ms; a quick one, as `collect` and `probe` had, gave up on it and
+    /// connected again.
+    #[test]
+    fn test_far_a_steady_client_keeps_its_connection_through_a_pause() -> Result<(), TestCaseError>
+    {
+        let _one = super::ONE_CASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let done = super::new_done().map_err(fail)?;
+        let engine =
+            super::open(&super::Store::Mem(super::Shared::default()), Some(&done)).map_err(fail)?;
+        let (c, sim) = client_on(&engine, Fault::Slow(Duration::from_millis(150)), STEADY)?;
+        c.serve(1, vec!["far".to_owned()], Arc::new(Probed::default()));
+        barrier(&c)?;
+        prop_assert_eq!(sim.carried(), 1, "the client connected again");
+        c.close();
         engine.shutdown(Duration::from_secs(1)).map_err(fail)?;
         Ok(())
     }
