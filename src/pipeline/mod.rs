@@ -417,6 +417,10 @@ impl Policy {
     /// with every verdict, instead of breaking more workers. 0 to 100; 0
     /// sends the run to the dead-letter queue at the first verdict.
     ///
+    /// Only attempts that may have run count. A remote task whose worker
+    /// never asked to hold it never ran its handler: judged lost or dead, it
+    /// is sent again under a new token, and counts nothing.
+    ///
     /// # Examples
     ///
     /// ```

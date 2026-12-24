@@ -31,6 +31,11 @@ pub(crate) struct SharedMem {
 }
 
 impl SharedMem {
+    /// Fails every sync from now on.
+    pub(crate) fn fail_syncs(&self) {
+        self.fail_sync.store(true, Ordering::Relaxed);
+    }
+
     fn bytes(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
         self.bytes
             .lock()

@@ -792,7 +792,91 @@ impl Inner {
             },
             detail: format!("restarted {restarts} times"),
         });
+        #[cfg(feature = "remote")]
+        out.push(self.rooms_health());
         out
+    }
+
+    /// The rooms on links: slow while tasks wait and a connection serving
+    /// their handler has rooms held by tasks taken away whose handlers have
+    /// not returned. Only its worker can free them, by returning or by
+    /// being restarted. Slow too while a step's tasks keep being taken back
+    /// without their worker asking to hold them: a worker may be dying
+    /// before it asks.
+    #[cfg(feature = "remote")]
+    fn rooms_health(&self) -> ComponentHealth {
+        let rooms = self.serving.rooms();
+        let mut parts = vec![format!("{} tasks waiting for a room", rooms.waiting)];
+        if !rooms.held.is_empty() {
+            // A few are enough to act on, and a detail has a size limit on a
+            // link.
+            let more = rooms.held.len().saturating_sub(16);
+            let mut workers: Vec<String> = rooms
+                .held
+                .iter()
+                .take(16)
+                .map(|h| {
+                    let name = h.instance.as_deref().map_or_else(
+                        || format!("worker {:#x}", h.worker),
+                        |i| format!("worker {i}"),
+                    );
+                    format!(
+                        "{name}: {} of {} rooms held by tasks taken away, {} tasks waiting",
+                        h.stopped, h.capacity, h.waiting
+                    )
+                })
+                .collect();
+            if more > 0 {
+                workers.push(format!("and {more} more workers"));
+            }
+            parts.push(workers.join("; "));
+            parts.push(
+                "a handler taken away has not returned: if this lasts, restart its worker".into(),
+            );
+        }
+        if !rooms.taken_back.is_empty() {
+            let more = rooms.taken_back.len().saturating_sub(8);
+            let mut steps: Vec<String> = rooms
+                .taken_back
+                .iter()
+                .take(8)
+                .map(|(pipeline, step, times)| format!("{pipeline}/{step}: {times} times"))
+                .collect();
+            if more > 0 {
+                steps.push(format!("and {more} more steps"));
+            }
+            parts.push(format!(
+                "tasks taken back without their worker asking to hold them: {}; a worker may be ending before it asks, and from {} times in a row each counts against the poison limit",
+                steps.join(", "),
+                crate::engine::serving::MAX_TAKEN_BACK + 1
+            ));
+        }
+        let slow = !rooms.held.is_empty() || !rooms.taken_back.is_empty();
+        ComponentHealth {
+            component: "remote rooms",
+            health: if slow { Health::Slow } else { Health::Ok },
+            detail: parts.join("; "),
+        }
+    }
+
+    /// Takes back a remote task that never started: its worker never asked
+    /// to hold it, so its handler never ran. The step runs again under a new
+    /// token, and no fence is recorded or counted against the poison limit.
+    /// Returns whether the step still ran the task.
+    #[cfg(feature = "remote")]
+    pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
+        let ready: Vec<u16> = {
+            let mut sh = self.shard(&lease.run);
+            let Some(r) = sh.live.get_mut(&lease.run) else {
+                return false;
+            };
+            if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
+                return false;
+            }
+            r.ready().collect()
+        };
+        self.dispatch(lease.run, &ready);
+        true
     }
 
     /// Takes a task away from its worker with `verdict`: records the fence,
@@ -1069,11 +1153,24 @@ impl Inner {
             else {
                 return Ok(output.into());
             };
-            if matches!(st.state, StepState::Done { .. }) {
-                return Ok(output.into());
-            }
-            if let Some(o) = st.subtask(name) {
-                return Ok(Arc::clone(o));
+            // Already done, or already recorded: in memory, which runs
+            // ahead of the disk, so the answer waits until everything
+            // submitted so far is durable (and fails if a sync failed).
+            // `Some(None)`: done, and the answer is the output sent.
+            let known: Option<Option<Arc<[u8]>>> = if matches!(st.state, StepState::Done { .. }) {
+                Some(None)
+            } else {
+                st.subtask(name).map(|o| Some(Arc::clone(o)))
+            };
+            if let Some(o) = known {
+                let ticket = self.ledger.submit(&[]).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                drop(sh);
+                self.ledger.wait(ticket).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                return Ok(o.unwrap_or_else(|| output.into()));
             }
             let bytes: usize = st.subtasks.iter().map(|(_, o)| o.len()).sum();
             if st.subtasks.len() >= super::MAX_SUBTASKS
@@ -1176,6 +1273,19 @@ fn judge(
     let d = timeout_at.min(frozen_at).min(stalled_at);
     *next = Some(next.map_or(d, |n| n.min(d)));
     None
+}
+
+/// Tasks waiting for a room on a link: queued too, though not in the local
+/// queue.
+fn remote_waiting(inner: &Inner) -> usize {
+    #[cfg(feature = "remote")]
+    let n = inner.serving.rooms().waiting;
+    #[cfg(not(feature = "remote"))]
+    let n = {
+        let _ = inner;
+        0
+    };
+    n
 }
 
 fn step_name(spec: &Spec, step: u16) -> String {
@@ -1536,7 +1646,7 @@ impl Monitor {
             at_ms: now_ms(),
             live_runs,
             dead_letters,
-            queued: inner.queue.len(),
+            queued: inner.queue.len() + remote_waiting(inner),
             pipelines,
             tasks: Self::tasks_of(inner, &TaskFilter::new()),
             stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
@@ -2344,7 +2454,8 @@ pub struct Snapshot {
     pub live_runs: usize,
     /// Runs in the dead-letter queue.
     pub dead_letters: usize,
-    /// Tasks waiting for a worker.
+    /// Tasks waiting for a worker: in the local queue, and waiting for a
+    /// room on a link.
     pub queued: usize,
     /// Runs by pipeline.
     pub pipelines: Vec<PipelineRuns>,
