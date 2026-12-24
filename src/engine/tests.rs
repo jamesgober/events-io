@@ -1901,6 +1901,37 @@ fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
     Ok(())
 }
 
+/// A sub-task whose record failed to sync is not answered recorded when
+/// its worker sends it again: the record is in memory but may not be on
+/// disk. Nor is one sent for a step whose completion failed to sync.
+#[test]
+fn test_a_subtask_sent_again_after_its_sync_failed_is_not_answered_recorded() -> R {
+    let store = crate::ledger::tests::SharedMem::default();
+    let engine = Engine::builder()
+        .inline()
+        .ledger_store(store.clone())
+        .build()?;
+    engine.on("work", |_ctx| Ok(()))?;
+    engine.emit("work", b"")?;
+    let task = engine.inner().queue.try_pop().ok_or("no task")?;
+    store.fail_syncs();
+    assert!(
+        engine
+            .inner()
+            .subtask_done(&task, "label", b"L".to_vec())
+            .is_err(),
+        "a sub-task whose sync failed was answered recorded"
+    );
+    assert!(
+        engine
+            .inner()
+            .subtask_done(&task, "label", b"L".to_vec())
+            .is_err(),
+        "a sub-task sent again after its sync failed was answered recorded"
+    );
+    Ok(())
+}
+
 #[test]
 fn test_an_effect_started_before_a_restart_is_never_run_again() -> R {
     // With and without a compaction between the mark and the restart.
