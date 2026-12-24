@@ -292,9 +292,11 @@ impl Running {
 /// `/proc/uptime` is opened once and read from its start each time, which
 /// makes the kernel write it afresh. A read costs a few microseconds, and
 /// more on machines with many cores: the kernel sums every core's idle time
-/// for the second field, which is read and ignored. An open that fails is
-/// tried again at the next read; the read that failed counts as one, which
-/// turns the engine's suspend counting off.
+/// for the second field, which is read and ignored. The file is opened at
+/// the first read, which an engine makes when it opens, and stays open for
+/// the life of the process, so a shortage of file descriptors later does
+/// not matter. An engine opening while the file cannot be opened counts no
+/// suspend; the next read tries the open again.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn boot_ms() -> Option<u64> {
     use std::os::unix::fs::FileExt;
