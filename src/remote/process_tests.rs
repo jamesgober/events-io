@@ -43,6 +43,9 @@ const MARKS: &str = "EVENTS_IO_TEST_MARKS";
 const DIR: &str = "EVENTS_IO_TEST_DIR";
 /// The port an owner child listens on.
 const PORT: &str = "EVENTS_IO_TEST_PORT";
+/// How long each of a child's marks takes before it is written, in
+/// milliseconds, as a slow disk's flush would on a busy machine.
+const MARK_DELAY: &str = "EVENTS_IO_TEST_MARK_DELAY_MS";
 
 // ------------------------------------------------------------ children
 
@@ -69,6 +72,9 @@ fn mark(line: &str) -> std::io::Result<()> {
     let Ok(dir) = std::env::var(MARKS) else {
         return Ok(());
     };
+    if let Some(ms) = std::env::var(MARK_DELAY).ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     let path = Path::new(&dir).join(format!("{}.txt", std::process::id()));
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -94,9 +100,10 @@ fn first_time(tag: &str) -> bool {
 ///
 /// "h" marks its start, then: a payload starting with 1 ends the process
 /// the first time it is run for that run (a crash mid-task; a replaced
-/// worker is not a new attempt, so the attempt number cannot say); one starting with 2 runs for
-/// 1.5 s while heartbeating, so a test can freeze or cut it off; anything
-/// else takes 20 ms. "once" marks that it ran.
+/// worker is not a new attempt, so the attempt number cannot say); one
+/// starting with 2 heartbeats from its start and for 1.5 s after its start
+/// mark is written, so a test can freeze or cut it off; anything else takes
+/// 20 ms. "once" marks that it ran.
 fn worker_child() -> R {
     let addr = std::env::var(ADDR)?;
     let engine = Engine::builder()
@@ -106,17 +113,31 @@ fn worker_child() -> R {
         .build()?;
     engine.handler("h", |ctx| {
         let run = ctx.run_id();
-        let _ = mark(&format!("start {run} {}", ctx.attempt()));
-        match ctx.input().first() {
-            Some(1) if first_time(&format!("crash-{run}")) => std::process::exit(9),
-            Some(2) => {
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_millis(1500) {
-                    let _ = ctx.heartbeat();
-                    std::thread::sleep(Duration::from_millis(20));
+        let start = format!("start {run} {}", ctx.attempt());
+        if ctx.input().first() == Some(&2) {
+            // The start mark is written beside the heartbeats, never ahead
+            // of them. A mark's flush can outlast the step's heartbeat
+            // timeout on a busy machine, and a worker silent that long is
+            // probed while it still answers and judged frozen before a test
+            // can freeze it or cut it off. It heartbeats for 1.5 s after
+            // the mark is written, so the test that waits for the mark acts
+            // while the task still runs.
+            let marked = std::thread::spawn(move || mark(&start));
+            let mut since: Option<Instant> = None;
+            while since.is_none_or(|t| t.elapsed() < Duration::from_millis(1500)) {
+                let _ = ctx.heartbeat();
+                if since.is_none() && marked.is_finished() {
+                    since = Some(Instant::now());
                 }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            _ => std::thread::sleep(Duration::from_millis(20)),
+            let _ = marked.join();
+        } else {
+            let _ = mark(&start);
+            if ctx.input().first() == Some(&1) && first_time(&format!("crash-{run}")) {
+                std::process::exit(9);
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         if ctx.is_fenced() {
             let _ = mark(&format!("fenced {run}"));
@@ -423,6 +444,10 @@ fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> 
         child_command("worker")?
             .env(ADDR, &addr)
             .env(MARKS, marks_dir.as_os_str())
+            // Marks slower than the step's heartbeat timeout, as a flush can
+            // be on a busy machine: the task must not be judged while it
+            // still runs before the test freezes it or cuts it off.
+            .env(MARK_DELAY, "500")
             .spawn()?,
     );
     serving(&engine, 1)?;
@@ -574,6 +599,10 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
         child_command("worker")?
             .env(ADDR, relay.addr.to_string())
             .env(MARKS, marks_dir.as_os_str())
+            // Marks slower than the step's heartbeat timeout, as a flush can
+            // be on a busy machine: the task must not be judged while it
+            // still runs before the test freezes it or cuts it off.
+            .env(MARK_DELAY, "500")
             .spawn()?,
     );
     serving(&engine, 1)?;
