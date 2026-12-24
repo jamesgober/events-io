@@ -288,9 +288,27 @@ impl Running {
 }
 
 /// The boot-time clock, in milliseconds, where it can be read.
+///
+/// `/proc/uptime` is opened once and read from its start each time, which
+/// makes the kernel write it afresh. A read costs a few microseconds, and
+/// more on machines with many cores: the kernel sums every core's idle time
+/// for the second field, which is read and ignored. An open that fails is
+/// tried again at the next read; the read that failed counts as one, which
+/// turns the engine's suspend counting off.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn boot_ms() -> Option<u64> {
-    uptime_ms(&std::fs::read_to_string("/proc/uptime").ok()?)
+    use std::os::unix::fs::FileExt;
+    static UPTIME: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let file = match UPTIME.get() {
+        Some(f) => f,
+        None => {
+            let f = std::fs::File::open("/proc/uptime").ok()?;
+            UPTIME.get_or_init(|| f)
+        }
+    };
+    let mut buf = [0u8; 128];
+    let n = file.read_at(&mut buf, 0).ok()?;
+    uptime_ms(std::str::from_utf8(buf.get(..n)?).ok()?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -334,6 +352,53 @@ mod tests {
         assert_eq!(uptime_ms(""), None);
         assert_eq!(uptime_ms("x.1 2"), None);
         assert_eq!(uptime_ms("1.x 2"), None);
+    }
+
+    /// The gap between the boot-time and the monotonic clock, each against
+    /// the pair at the start, read 2,000 times a millisecond apart in both
+    /// orders: uptime then monotonic (as a check reads), and monotonic then
+    /// uptime (as a begin reads). With nothing suspended it shows how far a
+    /// reading strays from nothing: a check holds back 30 ms, so a check
+    /// reading over 30 would be counted as a suspend. Printed by CI's
+    /// measurement job.
+    #[test]
+    #[ignore = "a measurement, run by CI on Linux"]
+    fn measure_the_raw_gap_between_the_boot_and_monotonic_clocks() {
+        fn summary(name: &str, mut v: Vec<i64>) {
+            v.sort_unstable();
+            let at = |q: usize| v.get((v.len() - 1) * q / 100).copied().unwrap_or(0);
+            let over = v.iter().filter(|g| **g > 30).count();
+            println!(
+                "{name}: min {} p50 {} p99 {} max {} ms; {over} of {} over 30 ms",
+                at(0),
+                at(50),
+                at(99),
+                at(100),
+                v.len()
+            );
+        }
+        let start = std::time::Instant::now();
+        let mono = || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let Some(boot0) = boot_ms().and_then(|b| i64::try_from(b).ok()) else {
+            println!("no boot-time clock here");
+            return;
+        };
+        let boot = || {
+            boot_ms()
+                .and_then(|b| i64::try_from(b).ok())
+                .map_or(0, |b| b - boot0)
+        };
+        let (mut check, mut begin) = (Vec::new(), Vec::new());
+        for _ in 0..2_000 {
+            let b = boot();
+            check.push(b - mono());
+            let m = mono();
+            begin.push(boot() - m);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        println!("over {:?}:", start.elapsed());
+        summary("check order (uptime, then monotonic)", check);
+        summary("begin order (monotonic, then uptime)", begin);
     }
 
     /// The cost of one read of the boot-time clock, which every wait that
