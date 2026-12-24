@@ -1571,6 +1571,64 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// The case that once ended with a run left unfinished (macOS, Rust 1.89,
+/// all features; seed `ea9b614f` in the regressions file), run
+/// `EVENTS_IO_MODEL_REPEAT` times (default once). Every failing round is
+/// printed, with the state of the runs left unfinished, before the test
+/// fails.
+#[test]
+fn test_model_the_case_that_once_left_a_run_unfinished() {
+    let ops = vec![
+        Op::Reopen,
+        Op::Mark(243),
+        Op::Emit {
+            topic: 6,
+            payload: vec![132, 116],
+            key: None,
+            via: 0,
+        },
+        Op::Emit {
+            topic: 5,
+            payload: vec![3],
+            key: None,
+            via: 0,
+        },
+        Op::Compact,
+        Op::Compact,
+        Op::Reopen,
+        Op::Step,
+        Op::Discard(5),
+        Op::Emit {
+            topic: 11,
+            payload: vec![136, 216, 33],
+            key: Some(1),
+            via: 2,
+        },
+        Op::Cron(5),
+        Op::Discard(124),
+        Op::Emit {
+            topic: 5,
+            payload: vec![79, 186, 100],
+            key: None,
+            via: 7,
+        },
+        Op::Far(181),
+        Op::Replay(55),
+    ];
+    let rounds: u32 = std::env::var("EVENTS_IO_MODEL_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut failed = 0u32;
+    for round in 0..rounds {
+        if let Err(e) = run(&ops, Store::Mem(Shared::default())) {
+            failed += 1;
+            eprintln!("round {round}: {e}");
+        }
+    }
+    assert_eq!(failed, 0, "{failed} of {rounds} rounds failed");
+}
+
 fn cases() -> u32 {
     std::env::var("EVENTS_IO_MODEL_CASES")
         .ok()

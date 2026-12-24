@@ -1,0 +1,58 @@
+name: Model stress
+
+# The model test where a run was once left unfinished: macOS on Intel, Rust
+# 1.89, all features, with every core kept busy. It runs the case that
+# failed many times, then fresh random cases, and prints the state of any
+# run left unfinished. At most an hour a run.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/model-stress.yml
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  stress:
+    name: Model stress (macos-15-intel / 1.89, all features, under load)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test --all-features --lib --no-run
+      - name: Machine
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          sysctl -n hw.ncpu
+      # One busy loop per core beside the tests, as the full test run's
+      # parallel tests load the machine. The case first, then fresh cases;
+      # both run even if the first fails.
+      - name: The case, then fresh cases, under load
+        timeout-minutes: 50
+        run: |
+          set +e
+          for i in $(seq "$(sysctl -n hw.ncpu)"); do (while :; do :; done) & done
+          EVENTS_IO_MODEL_REPEAT=300 cargo test --all-features --lib \
+            test_model_the_case_that_once_left_a_run_unfinished -- --nocapture 2>&1 | tee case.log
+          case=${PIPESTATUS[0]}
+          EVENTS_IO_MODEL_CASES=2000 cargo test --all-features --lib prop_model -- --nocapture 2>&1 | tee fresh.log
+          fresh=${PIPESTATUS[0]}
+          kill $(jobs -p) 2>/dev/null
+          echo "the case: exit $case; fresh cases: exit $fresh"
+          test "$case" -eq 0 && test "$fresh" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: model-stress
+          path: |
+            case.log
+            fresh.log
+            proptest-regressions/
