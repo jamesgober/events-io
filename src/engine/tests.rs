@@ -2523,7 +2523,8 @@ mod email {
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
-        assert!(dead[0].attempts > 1, "a temporary failure was not retried");
+        let d = dead.first().ok_or("the run was not dead-lettered")?;
+        assert!(d.attempts > 1, "a temporary failure was not retried: {d:?}");
         assert!(server.received().is_empty());
 
         let server = TestServer::builder()
@@ -2537,9 +2538,11 @@ mod email {
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
+        let d = dead.first().ok_or("the run was not dead-lettered")?;
         assert_eq!(
-            (dead[0].kind, dead[0].attempts),
-            (DeadLetterKind::StepFailed, 1)
+            (d.kind, d.attempts),
+            (DeadLetterKind::StepFailed, 1),
+            "a refusal was retried: {d:?}"
         );
 
         // An address that does not parse, and an input that is not an
@@ -2552,10 +2555,16 @@ mod email {
         engine.emit("raw", b"not an email")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
-        assert_eq!(dead.len(), 2);
-        assert!(dead.iter().all(|d| d.attempts == 1));
-        assert!(dead.iter().any(|d| d.reason.contains("cannot be built")));
-        assert!(dead.iter().any(|d| d.reason.contains("not an email")));
+        assert_eq!(dead.len(), 2, "{dead:?}");
+        assert!(dead.iter().all(|d| d.attempts == 1), "{dead:?}");
+        assert!(
+            dead.iter().any(|d| d.reason.contains("cannot be built")),
+            "{dead:?}"
+        );
+        assert!(
+            dead.iter().any(|d| d.reason.contains("not an email")),
+            "{dead:?}"
+        );
         assert_eq!(server.connections(), 0);
         Ok(())
     }
