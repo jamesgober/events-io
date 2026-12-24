@@ -466,6 +466,58 @@ fn test_a_task_silent_after_a_sleep_the_monotonic_clock_counts_is_still_judged()
     Ok(())
 }
 
+/// The engine's threads held up again and again, each time for less than
+/// the gap the judging clock leaves out: every hold counts, so a silent task
+/// is still judged within its heartbeat window. (Health checks every 30 ms
+/// leave out gaps over 1,060 ms; each hold here is 700 ms.)
+#[test]
+fn test_holds_shorter_than_the_gap_all_count_and_a_silent_task_is_judged() -> R {
+    let engine = Engine::builder()
+        .workers(2)
+        .health_every(Duration::from_millis(30))
+        .build()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.handler("quiet", move |ctx| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            while !ctx.is_fenced() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p").on("go").step(
+            Step::new("quiet")
+                .heartbeat_timeout(Duration::from_secs(60))
+                .stall_timeout(Duration::from_secs(3_600))
+                .timeout(Duration::from_secs(7_200))
+                .max_replacements(3),
+        ),
+    )?;
+    let run = engine.emit("go", b"")?.runs[0];
+    std::thread::sleep(Duration::from_millis(100));
+    // Each hold is followed by a read of the clock, as by a thread of the
+    // engine running between holds: 86 of them pass the 60 s window.
+    let start = Instant::now();
+    let mut holds = 0;
+    while status(&engine, run) != Some(RunStatus::Completed) {
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("the silent task was not judged after {holds} holds").into());
+        }
+        engine.inner().jump(700);
+        let _ = engine.inner().mono();
+        holds += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(holds < 200, "judged only after {holds} holds");
+    let d = engine.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts, vec![Verdict::Frozen]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
 /// A delay whose time passed while the machine slept, on such a system,
 /// ends on waking: waits count the sleep where judgments do not.
 #[test]

@@ -119,8 +119,15 @@ pub(crate) struct Faults {
 pub(crate) struct Monitoring {
     pub(crate) wake: Wake,
     generation: AtomicU64,
-    /// Monotonic milliseconds of the monitor's last wake-up.
+    /// Monotonic milliseconds of the monitor's last wake-up, on the
+    /// judging clock.
     beat: AtomicU64,
+    /// The same wake-up on the monotonic clock itself.
+    beat_raw: AtomicU64,
+    /// The beat the watchdog found late on the monotonic clock, and when
+    /// (0: none), so it can tell a hung monitor from one poked awake.
+    late_beat: AtomicU64,
+    late_since: AtomicU64,
     /// The current monitor thread ended (it panicked).
     pub(crate) ended: AtomicBool,
     restarts: AtomicU64,
@@ -149,6 +156,9 @@ impl Monitoring {
             wake: Wake::new(),
             generation: AtomicU64::new(0),
             beat: AtomicU64::new(0),
+            beat_raw: AtomicU64::new(0),
+            late_beat: AtomicU64::new(0),
+            late_since: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             restarts: AtomicU64::new(0),
             handle: Mutex::new(None),
@@ -436,7 +446,9 @@ impl Inner {
         let mut h = lock(&self.mon.handle);
         let generation = self.mon.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.mon.ended.store(false, Ordering::Release);
+        self.mon.beat_raw.store(self.raw(), Ordering::Release);
         self.mon.beat.store(self.mono(), Ordering::Release);
+        self.mon.late_since.store(0, Ordering::Release);
         let me = Arc::clone(self);
         let t = std::thread::Builder::new()
             .name("events-io-monitor".into())
@@ -460,7 +472,8 @@ impl Inner {
             || self
                 .mon
                 .wake
-                .overdue(now, self.mon.beat.load(Ordering::Acquire), grace);
+                .overdue(now, self.mon.beat.load(Ordering::Acquire), grace)
+            || self.late_on_raw(now, grace);
         if dead {
             // Checked again under the handle's lock, so one caller restarts.
             let h = lock(&self.mon.handle);
@@ -468,7 +481,8 @@ impl Inner {
                 || self
                     .mon
                     .wake
-                    .overdue(self.mono(), self.mon.beat.load(Ordering::Acquire), grace);
+                    .overdue(self.mono(), self.mon.beat.load(Ordering::Acquire), grace)
+                || self.late_on_raw(self.mono(), grace);
             drop(h);
             if still && self.start_monitor().is_ok() {
                 self.mon.restarts.fetch_add(1, Ordering::AcqRel);
@@ -482,6 +496,45 @@ impl Inner {
                 self.mon.wake.poke();
             }
         }
+    }
+
+    /// Whether the monitor is late on the monotonic clock itself, where the
+    /// judging clock may not show it: it leaves out gaps no thread read it
+    /// in (D-085), and a hung monitor beside silent handlers, read by an
+    /// operator less often than that, leaves gaps all the time. Late once,
+    /// the monitor is poked, as a sleeping monitor whose wait stood still
+    /// through a sleep of the machine wakes at that. Still on the same beat
+    /// a while later, it is taken for hung.
+    ///
+    /// `now` is the judging clock, read just before: with the time left out
+    /// added, it bounds the monotonic clock from above, so a monitor on time
+    /// costs no read of the clock here.
+    fn late_on_raw(&self, now: u64, grace: u64) -> bool {
+        let beat = self.mon.beat.load(Ordering::Acquire);
+        let Some(after) = self.mon.wake.planned_after(beat) else {
+            return false;
+        };
+        let due = self
+            .mon
+            .beat_raw
+            .load(Ordering::Acquire)
+            .saturating_add(after)
+            .saturating_add(grace);
+        if now.saturating_add(self.running.left_out()) <= due {
+            return false;
+        }
+        let raw = self.raw();
+        if raw <= due {
+            return false;
+        }
+        let since = self.mon.late_since.load(Ordering::Acquire);
+        if since != 0 && self.mon.late_beat.load(Ordering::Acquire) == beat {
+            return raw >= since.saturating_add(grace.max(1_000));
+        }
+        self.mon.late_beat.store(beat, Ordering::Release);
+        self.mon.late_since.store(raw.max(1), Ordering::Release);
+        self.mon.wake.poke();
+        false
     }
 
     fn monitor_loop(self: Arc<Self>, generation: u64) {
@@ -503,6 +556,7 @@ impl Inner {
             }
             self.mon.wake.begin();
             let now = self.mono();
+            self.mon.beat_raw.store(self.raw(), Ordering::Release);
             self.mon.beat.store(now, Ordering::Release);
             #[cfg(test)]
             if self.mon.faults.monitor.swap(false, Ordering::AcqRel) {
