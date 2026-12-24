@@ -79,7 +79,7 @@ Every result names its tier. Where the two systems cannot be put in the same tie
 |---|---|---|---|
 | T-0 memory | nothing | `log.dirs` on tmpfs, `acks=1` | memory engine |
 | T-1 Kafka's default | a process crash, not a power cut | one broker, `acks=all`, no forced flush (the default `log.flush.*`) | no such mode: events-io always flushes before it acknowledges. It runs at T-2, and the table says so |
-| T-2 flushed | a power cut | `log.flush.interval.messages=1` (a flush per append; Kafka batches records per append, so this is a flush per batch, not per record) | durable engine (group commit) |
+| T-2 flushed | a power cut | `log.flush.interval.messages=1`, or the topic's `flush.messages=1` (a flush per append; Kafka batches records per append, so this is a flush per batch, not per record) | durable engine (group commit) |
 | T-3 replicated | losing a node | three brokers, RF 3, `min.insync.replicas=2`, `acks=all`, no forced flush | standby engine on shared storage. It survives losing the engine's machine, not the storage: a different model, stated |
 
 ### 4.2 Configuration
@@ -88,7 +88,7 @@ Every result names its tier. Where the two systems cannot be put in the same tie
 - **Sweeps fixed before any run:** each system has a configuration grid written into the harness, swept for every workload, and the best point is reported with the whole sweep published.
   - Kafka: partitions {1, 8, 32}; `linger.ms` {0, 5, 20} (the 4.x default is 5); `batch.size` {16 KiB, 64 KiB, 256 KiB}; compression {none, lz4}; `num.io.threads` {8, 16}; `num.network.threads` {3, 8}; consumer `fetch.min.bytes` {1, 64 KiB} and `max.poll.records` {500, 5,000}.
   - events-io: `workers` {8, 16, 32}; `max_in_flight` {1,024, 16,384}; in-flight emits per connection {1, 64, 1,024}.
-- **Defaults on unless a workload says otherwise:** Kafka's idempotent producer (the 4.x default) and the 4.x consumer group protocol; events-io's dedupe window.
+- **Defaults on unless a workload says otherwise:** Kafka's idempotent producer (the 4.x default); events-io's dedupe window. Kafka 4.4's consumers still default to the `classic` group protocol, and the 4.x `consumer` protocol is opt-in, so both are swept.
 - **Commits:** Kafka consumers commit synchronously after each polled batch, its usual at-least-once practice, and once more with auto-commit to show the difference. events-io records each step's completion, as it always does.
 - **Clients:** one load generator in Rust drives both. For Kafka it uses librdkafka (through the `rdkafka` crate), Kafka's fastest client outside the JVM.
   - Kafka's own Java tools (`kafka-producer-perf-test`, `kafka-consumer-perf-test`, `EndToEndLatency`) are run beside it on W-1, W-2 and W-6. If they beat the generator, the generator is fixed before any Kafka number is published.
@@ -97,7 +97,7 @@ Every result names its tier. Where the two systems cannot be put in the same tie
 
 ## 5. Measurement
 
-- The load generator and adapters live in `compare/`, its own workspace (PLAN 10.2), never in events-io's dependency graph.
+- The load generator and adapters live in `compare/`, its own workspace (PLAN 10.2), never in events-io's dependency graph. The rules every run follows are fixed in [`compare/RULES.md`](../compare/RULES.md), which takes precedence over this design where they differ.
 - HDR histograms with 3 significant digits; raw histograms are kept with the results.
 - Three repeats per point; the median, with the range.
 - A run where a system reported an error, lost an acknowledged event, or fell behind its schedule is marked, never averaged in.

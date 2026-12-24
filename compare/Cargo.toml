@@ -1,0 +1,24 @@
+# The comparison harness (compare/RULES.md, dev/KAFKA-COMPARISON.md): its own
+# workspace, never in events-io's dependency graph, and never published.
+[package]
+name = "events-io-compare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "The load generator and adapters for comparing events-io with other systems"
+license = "Apache-2.0 OR MIT"
+
+[workspace]
+
+[dependencies]
+events-io = { path = ".." }
+hdrhistogram = { version = "7.5", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
