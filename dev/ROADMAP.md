@@ -92,6 +92,8 @@ Exit: every target in PLAN 10.1 measured on R1 and R2; the comparison written up
 Exit: no open finding.
 - [ ] Every fuzz target 24 h clean.
 - [ ] Chaos run: panics, hangs, slow workers, killed processes, disk full, I/O errors, clock steps, network faults.
+- [x] A wall clock set back or forward: delays and retries wait on the monotonic clock, cron on the wall clock seen within a second (D-083).
+- [ ] The dedupe window on a wall clock set forward: a key can expire up to the change early. Keys made in this process could carry a monotonic time beside the recorded one.
 - [ ] 24 h soak with flat memory and threads.
 - [ ] Adversarial review; every finding fixed test-first.
 - [ ] `docs/PLATFORM-NOTES.md`.
