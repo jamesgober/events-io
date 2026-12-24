@@ -794,6 +794,26 @@ impl Inner {
     /// cap is reached, when its run goes to the dead-letter queue. Returns
     /// the fence's ticket, if it recorded one (the dispatch does not wait
     /// for it).
+    /// Takes back a remote task that never started: its worker never asked
+    /// to hold it, so its handler never ran. The step runs again under a new
+    /// token, and no fence is recorded or counted against the poison limit.
+    /// Returns whether the step still ran the task.
+    #[cfg(feature = "remote")]
+    pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
+        let ready: Vec<u16> = {
+            let mut sh = self.shard(&lease.run);
+            let Some(r) = sh.live.get_mut(&lease.run) else {
+                return false;
+            };
+            if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
+                return false;
+            }
+            r.ready().collect()
+        };
+        self.dispatch(lease.run, &ready);
+        true
+    }
+
     pub(crate) fn fence(
         self: &Arc<Self>,
         lease: &Lease,

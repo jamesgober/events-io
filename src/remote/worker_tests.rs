@@ -385,6 +385,14 @@ fn complete(c: &Client, task: TaskRef) -> Result<Reply, super::client::ClientErr
     })
 }
 
+/// Asks to hold `task`, as a worker does before it runs the handler.
+fn hold(c: &Client, task: TaskRef) -> Result<bool, String> {
+    match c.task_request(|req, out| Msg::Hold { req, task }.encode(out)) {
+        Ok(Reply::Held { holds, .. }) => Ok(holds),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn status(r: Result<Reply, super::client::ClientError>) -> Result<Status, String> {
     match r {
         Ok(Reply::Ack { status, .. }) => Ok(status),
@@ -478,6 +486,7 @@ fn test_a_silent_remote_task_is_judged_dead_and_its_late_result_refused() -> R {
     let run = owner.emit("p.in", b"")?.runs[0];
     wait("the task", || !catch.got().is_empty())?;
     let old = catch.got()[0];
+    assert!(hold(&silent, old)?);
     // The engine judges it dead, closes the connection and sends the task
     // again, with a new token, on the client's next connection.
     wait("the second task", || catch.got().len() >= 2)?;
@@ -1229,6 +1238,10 @@ fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
     let missing = owner.emit("p.in", b"2")?.runs[0];
     wait("both tasks", || catch.got().len() >= 2)?;
     let first: Vec<TaskRef> = catch.got();
+    // Both started: a task never asked about is taken back, not judged.
+    for t in &first {
+        assert!(hold(&c, *t)?);
+    }
     let token_of = |run: RunId| first.iter().find(|t| t.run == run).map(|t| t.token);
     let kept = token_of(held).ok_or("no task for the first run")?;
     // Answer every probe: the worker runs the first run's task only.
@@ -1279,6 +1292,71 @@ fn test_a_probe_answer_judges_a_held_task_frozen_and_a_missing_one_lost() -> R {
     }
     assert_eq!(ended(&owner, held)?, RunStatus::Completed);
     assert_eq!(ended(&owner, missing)?, RunStatus::Completed);
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// A task the worker never asked to hold never ran its handler: missing
+/// from the probe's answer, it is taken back and sent again under a new
+/// token, and nothing counts against the poison limit (here 0). The
+/// connection that lost it is given nothing for a window, so the task goes
+/// to the other worker, which runs it.
+#[test]
+fn test_a_task_never_asked_for_is_sent_again_without_counting() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_millis(200))
+                .max_replacements(0),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    // Its first probe goes unanswered, so it takes tasks after 200 ms.
+    wait("the raw worker to take tasks", || {
+        owner
+            .monitor()
+            .snapshot()
+            .is_ok_and(|s| s.remote_workers.len() == 1 && catch.probes().len() == 1)
+    })?;
+    std::thread::sleep(Duration::from_millis(300));
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let first = catch.got()[0];
+    let w = worker(&owner, 1)?;
+    w.handler("h", |_| Ok(()))?;
+    // Every probe is answered: it runs nothing.
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    wait("the run", || {
+        let probes = catch.probes();
+        let done = answered.load(std::sync::atomic::Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: Vec::new(),
+            });
+        }
+        answered.store(probes.len(), std::sync::atomic::Ordering::Relaxed);
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.status != RunStatus::Running)
+    })?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Completed, "{d:?}");
+    assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    // Told to stop the copy it never started, which may not start now.
+    wait("the cancel", || {
+        catch.cancels().iter().any(|t| t.token == first.token)
+    })?;
+    assert!(!hold(&c, first)?);
+    w.shutdown(Duration::from_secs(1))?;
     c.close();
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
@@ -1434,6 +1512,8 @@ fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
     let catch = Arc::new(Catch::default());
     c.serve(1, vec!["h".to_owned()], catch.clone());
     let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    assert!(hold(&c, catch.got()[0])?);
     assert_eq!(verdicts_of(&owner, run, 1)?, vec![crate::Verdict::Dead]);
     assert!(!catch.probes().is_empty(), "it was probed first");
     assert!(
@@ -1984,8 +2064,8 @@ fn test_held_a_step_that_runs_at_most_once_never_starts_twice() -> R {
 }
 
 /// Both threads of a worker hold frozen handlers for 5 s and it reconnects.
-/// One false `Lost` a run is still possible after a reconnect, and is
-/// fixed separately; a loop of them is not.
+/// No task sent after the reconnect is judged `Lost`, let alone a loop of
+/// them.
 #[test]
 fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
     let log = Arc::new(SecurityLog::new());
@@ -2011,7 +2091,8 @@ fn test_a_reconnect_does_not_bring_the_lost_loop_back() -> R {
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
     assert!(
-        seen.iter().all(|(e, _)| *e == RunStatus::Completed),
+        seen.iter()
+            .all(|(e, v)| *e == RunStatus::Completed && *v == vec![crate::Verdict::Frozen]),
         "{seen:?}"
     );
     Ok(())
@@ -2060,7 +2141,8 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     w.shutdown(Duration::from_secs(1))?;
     owner.shutdown(Duration::from_secs(1))?;
     assert!(
-        seen.iter().all(|(e, _)| *e == RunStatus::Completed),
+        seen.iter()
+            .all(|(e, v)| *e == RunStatus::Completed && *v == vec![crate::Verdict::Frozen]),
         "{seen:?}"
     );
     Ok(())
@@ -2229,5 +2311,118 @@ fn test_the_rooms_part_returns_to_ok() -> R {
         s.health
     );
     assert_eq!(last.last(), Some(&crate::Health::Ok));
+    Ok(())
+}
+
+/// Both threads of a worker hold frozen handlers and it reconnects. Their
+/// replacements never started, so nothing about them may be counted.
+#[test]
+fn test_held_a_reconnect_while_stopped_handlers_run_loses_no_replacement() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 1)?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let _calls = stuck_first(&w, 2, Duration::from_secs(4), &flag())?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    sim.cut();
+    for r in runs {
+        let end = ended(&owner, r)?;
+        let d = owner.monitor().run(r)?.ok_or("no run")?;
+        assert_eq!(end, RunStatus::Completed, "{d:?}");
+        assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Frozen], "{d:?}");
+    }
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The same with healthy handlers: they heartbeat, the worker reconnects,
+/// and the tasks that were waiting are sent to wait behind them.
+#[test]
+fn test_held_a_reconnect_while_healthy_handlers_run_loses_no_waiting_task() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 0)?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    w.handler("slow", move |ctx| {
+        if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
+    })?;
+    let mut runs = vec![
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    wait("both handlers", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })?;
+    runs.push(owner.emit("p.in", b"3")?.runs[0]);
+    runs.push(owner.emit("p.in", b"4")?.runs[0]);
+    sim.cut();
+    for r in runs {
+        let end = ended(&owner, r)?;
+        let d = owner.monitor().run(r)?.ok_or("no run")?;
+        assert_eq!(end, RunStatus::Completed, "{d:?}");
+    }
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The engine restarts while the worker's threads are held by handlers it
+/// had stopped.
+#[test]
+fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement() -> R {
+    let dir = crate::ledger::tests::TempDir::new("worker-restart-stuck");
+    let log = Arc::new(SecurityLog::new());
+    let open = || -> Result<Engine, Box<dyn std::error::Error>> {
+        let owner = crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })?;
+        owner.pipeline(slow_pipeline(1))?;
+        Ok(owner)
+    };
+    let owner = open()?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    owner.shutdown(Duration::from_secs(1))?;
+    let owner = open()?;
+    sim.host(sim_host(&owner, &log));
+    for r in runs {
+        let end = ended(&owner, r)?;
+        let d = owner.monitor().run(r)?.ok_or("no run")?;
+        assert_eq!(end, RunStatus::Completed, "{d:?}");
+        assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Frozen], "{d:?}");
+    }
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }

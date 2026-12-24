@@ -1738,8 +1738,10 @@ mod far {
         payload: Vec<u8>,
     }
 
+    /// The tasks pushed, and the probes sent to the connection serving
+    /// now.
     #[derive(Default)]
-    struct Catch(Mutex<Vec<Pushed>>);
+    struct Catch(Mutex<Vec<Pushed>>, Mutex<Vec<u64>>);
 
     impl Served for Catch {
         fn task(&self, msg: &Msg<'_>) {
@@ -1761,8 +1763,45 @@ mod far {
             }
         }
         fn pong(&self, _: u64) {}
-        fn probe(&self, _: u64) {}
+        fn probe(&self, nonce: u64) {
+            self.1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(nonce);
+        }
         fn cancel(&self, _: &TaskRef) {}
+    }
+
+    /// Answers the first probe the new serving connection `c` is sent,
+    /// recorded in `probes`: the far worker runs nothing the engine must
+    /// wait for. The engine gives the connection tasks only after it.
+    fn greet(c: &Client, probes: &Mutex<Vec<u64>>) -> Result<(), TestCaseError> {
+        until("the first probe", || {
+            !probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        })?;
+        let nonce = probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(0);
+        if !c.send_now(&Msg::ProbeReply {
+            nonce,
+            tokens: Vec::new(),
+        }) {
+            return Err(fail("the first probe's answer was not sent"));
+        }
+        barrier(c)
+    }
+
+    /// Asks to hold `task` on `c`, as a worker does before it runs the
+    /// handler: a task asked for counts if it is replaced.
+    fn hold(c: &Client, task: TaskRef) -> Result<(), TestCaseError> {
+        match ask(c, |req, o| Msg::Hold { req, task }.encode(o))? {
+            Reply::Held { holds: true, .. } => Ok(()),
+            r => Err(fail(format!("a pushed task was not held: {r:?}"))),
+        }
     }
 
     /// A worker's connection that records the probes it is sent and the
@@ -1950,7 +1989,13 @@ mod far {
         before_lapse: impl Fn(&Arc<Sim>) -> Result<(), TestCaseError>,
     ) -> Result<Vec<Pushed>, TestCaseError> {
         let c = steady(engine)?;
+        far.catch
+            .1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
+        greet(&c, &far.catch.1)?;
         match c.query(Query::Snapshot) {
             Ok(Reply::Answer(_)) => {}
             other => return Err(fail(format!("barrier: {other:?}"))),
@@ -1958,6 +2003,15 @@ mod far {
         let start = Instant::now();
         let mut judged = std::collections::HashSet::new();
         let out = loop {
+            // A connection the client makes again is asked first too.
+            let probes =
+                std::mem::take(&mut *far.catch.1.lock().unwrap_or_else(PoisonError::into_inner));
+            for nonce in probes {
+                let _ = c.send_now(&Msg::ProbeReply {
+                    nonce,
+                    tokens: Vec::new(),
+                });
+            }
             let want = pending(engine);
             let got: Vec<Pushed> = want
                 .iter()
@@ -2161,9 +2215,9 @@ mod far {
         let c = steady(engine)?;
         let seen = Arc::new(Probed::default());
         c.serve(1, vec!["far".to_owned()], seen.clone());
+        greet(&c, &seen.probes)?;
         // Connected and serving; then a heartbeat from this connection
         // moves the lease to it.
-        barrier(&c)?;
         if !c.send_now(&Msg::Heartbeat {
             task: p.task,
             progress: None,
@@ -2171,6 +2225,21 @@ mod far {
             return Err(fail("the heartbeat was not sent"));
         }
         barrier(&c)?;
+        // Mostly the worker asked to hold it first, as a worker does. One
+        // it never asked for, lost or dead, is taken back: no fence, and
+        // the step is sent again.
+        let started = (n / 24).is_multiple_of(2);
+        if started {
+            hold(&c, p.task)?;
+        }
+        let fences = || {
+            let run = p.task.run;
+            let sh = engine.inner().shard(&run);
+            sh.find(&run)
+                .and_then(|r| r.steps.first())
+                .map_or(0, |s| s.fences.len())
+        };
+        let before = fences();
         let Some(task) = inner.serving.task(token) else {
             return Err(fail("a running task has no lease"));
         };
@@ -2211,7 +2280,12 @@ mod far {
         if inner.serving.task(token).is_some() {
             return Err(fail(format!("a task judged {verdict} kept its lease")));
         }
-        {
+        let taken_back = !started && verdict != Verdict::Frozen;
+        if taken_back {
+            if fences() != before {
+                return Err(fail(format!("a task never asked for was fenced {verdict}")));
+            }
+        } else {
             let run = p.task.run;
             let sh = inner.shard(&run);
             let last = sh
@@ -2298,8 +2372,9 @@ mod far {
         // A connection takes the task and closes: the step is running with
         // its lease on a closed connection, and nobody has it.
         let c = client(&engine, Fault::None)?;
-        c.serve(1, vec!["far".to_owned()], Arc::new(Probed::default()));
-        barrier(&c)?;
+        let seen = Arc::new(Probed::default());
+        c.serve(1, vec!["far".to_owned()], seen.clone());
+        greet(&c, &seen.probes)?;
         until("the far task to be placed", || {
             pending(&engine).iter().any(|(_, t)| t.is_some())
         })?;

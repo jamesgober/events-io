@@ -35,8 +35,17 @@
 //! away that go unanswered for a whole heartbeat window of those tasks
 //! judge the connection `Dead` too, unless one of its leases is live.
 //!
+//! A new connection is probed before it is given any task (`greet`): the
+//! answer holds room for the tasks its worker still runs from an earlier
+//! connection or an engine since restarted, and moves a lease of the same
+//! key from a closed connection. A lease notes when its worker asks to hold
+//! the task (`started`); a task judged `Lost` or `Dead` that never asked is
+//! not started (`Judged::started`), and the engine takes it back without
+//! counting (D-086).
+//!
 //! A frozen or stalled task's connection is suspect for one heartbeat
-//! window: it is given no tasks. A connection whose failed attempts keep
+//! window: it is given no tasks, and so is one that lost a task it never
+//! asked for. A connection whose failed attempts keep
 //! succeeding elsewhere is quarantined (D-034's misbehaving worker): it is
 //! given no tasks for the quarantine time.
 //!
@@ -78,6 +87,11 @@ const MISBEHAVE_AFTER: u32 = 3;
 /// The longest wait before a connection is asked again about the tasks
 /// taken away from it.
 const ASK_MS: u64 = 1_000;
+
+/// How long a worker may be silent about a task it runs that the table does
+/// not know, listed in the answer to a new connection's first probe: the
+/// default heartbeat window.
+const UNKNOWN_WINDOW_MS: u64 = 15_000;
 
 /// Where to send a task's `Cancel`.
 pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
@@ -148,11 +162,15 @@ struct Server {
     silent_since: Option<u64>,
     /// When to ask again about `stopping` (0 while it is empty).
     ask_at: u64,
+    /// New, and asked what its worker runs: it is given no tasks until it
+    /// answers or the question goes unanswered.
+    fresh: bool,
 }
 
 impl Server {
     fn takes(&self, handler: &str, now: u64) -> bool {
         self.open
+            && !self.fresh
             && self.held < self.capacity
             && self.suspect_until <= now
             && self.quarantined_until <= now
@@ -221,6 +239,9 @@ pub(crate) struct Lease {
     progress_at: u64,
     /// Asked about by the probe out, and not renewed since.
     probed: bool,
+    /// Its worker asked to hold it: its handler may have run. One that never
+    /// asked and is not running is taken back without counting.
+    started: bool,
     /// A probe's answer about it, for the next sweep.
     verdict: Option<Verdict>,
     /// Its result was recorded: kept until `until`, so a resend after a lost
@@ -267,6 +288,10 @@ pub(crate) struct Limits {
 pub(crate) struct Judged {
     pub(crate) task: Arc<Task>,
     pub(crate) verdict: Verdict,
+    /// Its handler may have run. `false` only for a task judged `Lost` or
+    /// `Dead` whose worker never asked to hold it: the engine takes it back
+    /// and sends it again, counting nothing.
+    pub(crate) started: bool,
     /// Where to send its `Cancel`, if its connection is open and alive.
     pub(crate) cancel: Option<Cancel>,
 }
@@ -343,9 +368,33 @@ impl Serving {
                 stopping: HashMap::new(),
                 silent_since: None,
                 ask_at: 0,
+                fresh: false,
             },
         );
         id
+    }
+
+    /// Asks the new connection `id` what its worker runs before it is given
+    /// any task, at `now`: the worker may still run handlers it took on an
+    /// earlier connection, or from an engine that has since restarted, and
+    /// a task sent to wait behind them would be judged lost. The answer
+    /// holds a room for each, as for a task taken away; a lease of the same
+    /// key on a closed connection moves here. Returns the probe's nonce, to
+    /// send.
+    pub(crate) fn greet(&self, id: ServerId, now: u64) -> Option<u64> {
+        let mut t = lock(&self.table);
+        t.next_probe += 1;
+        let nonce = t.next_probe;
+        let deadline = now.saturating_add(self.judging.probe_ms);
+        let s = t.servers.get_mut(&id).filter(|s| s.open)?;
+        s.fresh = true;
+        s.probe = Some(Probe {
+            nonce,
+            deadline,
+            tokens: Vec::new(),
+            window: UNKNOWN_WINDOW_MS,
+        });
+        Some(nonce)
     }
 
     /// The open serving connections, as a snapshot shows them, by worker
@@ -509,6 +558,20 @@ impl Serving {
             Found::Forged { key_id } => Found::Forged { key_id },
             Found::Settled => Found::Settled,
             Found::Unknown => Found::Unknown,
+        }
+    }
+
+    /// The worker asked to hold the task `token` under `secret`: noted on its
+    /// lease, which then counts if it is replaced. `false` if the lease is
+    /// gone (judged, or taken back) or settled: the worker must not run it.
+    pub(crate) fn started(&self, token: u64, secret: u64) -> bool {
+        let mut t = lock(&self.table);
+        match t.leases.get_mut(&token) {
+            Some(l) if l.secret == secret && !l.settled => {
+                l.started = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -733,6 +796,11 @@ impl Serving {
         for id in unanswered {
             if let Some(s) = t.servers.get_mut(&id) {
                 s.probe = None;
+                if s.fresh {
+                    // Unanswered: it runs nothing the table must wait for.
+                    s.fresh = false;
+                    out.reopened = true;
+                }
                 if dead.contains(&id) {
                     s.open = false;
                     out.dead.push((Arc::clone(&s.sink), worker_id(id)));
@@ -791,7 +859,10 @@ impl Serving {
                 Verdict::Dead => None,
                 _ => t.cancel_of(&l),
             };
-            if matches!(verdict, Verdict::Frozen | Verdict::Stalled)
+            // A task it never asked for and does not run: it may drop tasks,
+            // so the next copy goes elsewhere first.
+            let dropped = verdict == Verdict::Lost && !l.started;
+            if (dropped || matches!(verdict, Verdict::Frozen | Verdict::Stalled))
                 && let Some(s) = t.servers.get_mut(&l.server)
             {
                 s.suspect_until = now.saturating_add(l.silence_ms).max(1);
@@ -800,6 +871,7 @@ impl Serving {
             out.judged.push(Judged {
                 task: l.task,
                 verdict,
+                started: l.started || !matches!(verdict, Verdict::Lost | Verdict::Dead),
                 cancel,
             });
         }
@@ -848,6 +920,24 @@ impl Serving {
                 out.judged = true;
             }
         }
+        if t.servers.get(&from).is_some_and(|s| s.fresh) {
+            // A new connection's first answer: leases its worker took on a
+            // closed connection of the same key move here, with their rooms.
+            let key = t.servers.get(&from).map(|s| s.key_id);
+            let moving: Vec<(u64, ServerId)> = answered
+                .iter()
+                .filter_map(|k| t.leases.get(k).map(|l| (*k, l.server)))
+                .filter(|(_, at)| {
+                    *at != from
+                        && t.servers
+                            .get(at)
+                            .is_some_and(|s| !s.open && Some(s.key_id) == key)
+                })
+                .collect();
+            for (token, at) in moving {
+                t.moved(token, at, from);
+            }
+        }
         let known: HashSet<u64> = answered
             .iter()
             .copied()
@@ -857,6 +947,10 @@ impl Serving {
             return out;
         };
         s.silent_since = None;
+        if s.fresh {
+            s.fresh = false;
+            out.freed = true;
+        }
         for token in &probe.tokens {
             if answered.contains(token) {
                 if let Some(w) = s.stopping.get_mut(token) {
@@ -1004,6 +1098,7 @@ impl Table {
                 progress: 0,
                 progress_at: 0,
                 probed: false,
+                started: false,
                 verdict: None,
                 settled: false,
             },
@@ -1357,7 +1452,8 @@ mod tests {
     fn test_a_task_the_worker_runs_that_the_table_does_not_know_holds_room() -> R {
         let (s, a, nonce) = probed_at_100()?;
         // Task 77 was taken away on an earlier connection of this worker,
-        // and still runs.
+        // and still runs. Task 1 started and ended.
+        assert!(s.started(1, 11));
         assert!(s.probed(a, nonce, &[77], 100).judged);
         assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 110).is_some());
@@ -1518,10 +1614,82 @@ mod tests {
     #[test]
     fn test_a_probe_answered_without_the_task_judges_it_lost() -> R {
         let (s, a, nonce) = probed_at_100()?;
+        // Its worker asked to hold it, so it may have run.
+        assert!(s.started(1, 11));
         assert!(s.probed(a, nonce, &[], 0).judged);
-        assert_eq!(verdicts(&s.sweep(110)), vec![(1, Verdict::Lost, true)]);
+        let sw = s.sweep(110);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Lost, true)]);
+        assert!(sw.judged[0].started);
         // Lost says nothing about the server: it takes tasks at once.
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_lost_task_never_asked_for_is_not_started_and_its_server_suspect() -> R {
+        let (s, a, nonce) = probed_at_100()?;
+        assert!(s.probed(a, nonce, &[], 0).judged);
+        let sw = s.sweep(110);
+        assert_eq!(verdicts(&sw), vec![(1, Verdict::Lost, true)]);
+        assert!(!sw.judged[0].started, "taken back, not counted");
+        // Its worker may drop tasks: the next copy goes elsewhere first.
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_none());
+        // A late ask to hold the old copy finds no lease: it must not run.
+        assert!(!s.started(1, 11));
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_new_connection_takes_nothing_until_its_first_probe_is_answered() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        // A worker held task 1 on a connection that dropped.
+        let a = s.open(1, 3, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, LIMITS, 0);
+        s.close(a);
+        // It reconnects, still running task 1 and task 9, a task taken
+        // away from it before (or by an engine since restarted).
+        let b = s.open(1, 3, &["h"], None, Arc::new(Frames::default()));
+        let nonce = s.greet(b, 10).ok_or("no greeting")?;
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 10).is_none());
+        assert_eq!(s.sweep(20).next, Some(60), "due when it goes unanswered");
+        let p = s.probed(b, nonce, &[1, 9], 20);
+        assert!(p.freed);
+        // Task 1's lease moved here, and task 9 holds a room: one left.
+        assert_eq!(s.held_by(b), vec![1]);
+        let placed = s.pump(20, || Some(13), |_| LIMITS);
+        assert_eq!(placed.len(), 1);
+        assert!(s.place(&handler(), task(3)?, 14, LIMITS, 20).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_lease_of_another_key_does_not_move_on_a_first_answer() -> R {
+        let s = Serving::default();
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, LIMITS, 0);
+        s.close(a);
+        let b = s.open(2, 1, &["h"], None, Arc::new(Frames::default()));
+        let nonce = s.greet(b, 10).ok_or("no greeting")?;
+        let _ = s.probed(b, nonce, &[1], 20);
+        assert!(s.held_by(b).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_first_probe_unanswered_lets_the_connection_take_tasks() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.greet(a, 0).ok_or("no greeting")?;
+        assert!(s.place(&handler(), task(1)?, 11, LIMITS, 10).is_none());
+        let sw = s.sweep(50);
+        assert!(sw.reopened && sw.dead.is_empty());
+        assert_eq!(s.pump(50, || Some(12), |_| LIMITS).len(), 1);
         Ok(())
     }
 

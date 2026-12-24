@@ -401,7 +401,15 @@ impl Inner {
     ) -> ServerId {
         let id = self
             .serving
-            .open(key_id, capacity, handlers, instance, sink);
+            .open(key_id, capacity, handlers, instance, Arc::clone(&sink));
+        // Asked first what its worker still runs; given tasks once answered.
+        if let Some(nonce) = self.serving.greet(id, self.mono()) {
+            let mut frame = Vec::new();
+            if (Msg::Probe { nonce }).encode(&mut frame).is_ok() {
+                let _ = sink.push(frame);
+            }
+            self.mon.wake.poke();
+        }
         self.publish(|| crate::MonitorEvent::RemoteWorkerJoined {
             worker: super::serving::worker_id(id),
             key_id,
@@ -494,8 +502,15 @@ impl Inner {
         let slot = standin(&task, now, worker);
         let answer = match ask {
             OwnedAsk::Hold => {
-                let (holds, live) = self.current(&task);
-                TaskAnswer::Held { holds, live }
+                // Noted on its lease first: a task whose worker asked to hold
+                // it may have started, and counts if it is replaced. A lease
+                // already judged is gone, and the answer is no.
+                if self.serving.started(token, r.secret) {
+                    let (holds, live) = self.current(&task);
+                    TaskAnswer::Held { holds, live }
+                } else {
+                    refused(ask)
+                }
             }
             OwnedAsk::EffectStarted => ack(if self.mark_effect(&task) {
                 Status::Recorded
@@ -650,7 +665,10 @@ impl Inner {
         }
         for j in sweep.judged {
             let lease = self.lease_of(&j.task);
-            let _ = self.fence(&lease, j.verdict, None);
+            // Never started: no attempt to count, only a task to send again.
+            if j.started || !self.withdraw(&lease) {
+                let _ = self.fence(&lease, j.verdict, None);
+            }
             if let Some(c) = &j.cancel {
                 send_cancel(c);
             }
@@ -750,13 +768,30 @@ mod tests {
         fn close(&self) {}
     }
 
+    /// The first task pushed to `f`.
     fn pushed(f: &Frames) -> Result<TaskRef, Box<dyn std::error::Error>> {
         let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let frame = frames.first().ok_or("no task was pushed")?;
-        match Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
-            Msg::Task { task, .. } => Ok(task),
-            _ => Err("the first frame is not a task".into()),
+        for frame in frames.iter() {
+            if let Msg::Task { task, .. } = Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+                return Ok(task);
+            }
         }
+        Err("no task was pushed".into())
+    }
+
+    /// Answers the first probe sent to the new connection `from`: its
+    /// worker runs nothing yet.
+    fn greet(inner: &super::Inner, from: super::ServerId, f: &Frames) -> R {
+        let nonce = {
+            let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let frame = frames.first().ok_or("no probe was sent")?;
+            match Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+                Msg::Probe { nonce } => nonce,
+                _ => return Err("the first frame is not a probe".into()),
+            }
+        };
+        inner.link_probed(from, nonce, &[]);
+        Ok(())
     }
 
     fn status(a: &TaskAnswer) -> Option<Status> {
@@ -783,8 +818,10 @@ mod tests {
             let inner = engine.inner();
             let sink = Arc::new(Frames::default());
             let from = inner.serve_open(1, 1, &["h"], None, sink.clone());
+            greet(inner, from, &sink)?;
             let _ = engine.emit("p.in", b"")?;
             let t = pushed(&sink)?;
+            assert!(inner.serving.started(t.token.get(), t.secret));
             let ask = OwnedAsk::Fail {
                 kind,
                 reason: "no".to_owned(),

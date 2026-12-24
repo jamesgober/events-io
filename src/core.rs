@@ -515,6 +515,25 @@ impl Run {
         self.steps.get_mut(usize::from(step))
     }
 
+    /// Takes back step `step`'s task `token` that never started (a remote
+    /// task whose worker never asked to hold it): the step is ready again
+    /// and no fence is counted. Nothing is recorded: the step's next
+    /// `TaskStarted` replaces the token, and until it is recorded a replay
+    /// finds the step running and recovery makes it ready again. Returns
+    /// whether the step was still running `token`.
+    #[cfg(feature = "remote")]
+    pub(crate) fn withdraw(&mut self, step: u16, token: Token) -> bool {
+        let Some(s) = self.step_mut(step) else {
+            return false;
+        };
+        if s.state != (StepState::Running { token }) {
+            return false;
+        }
+        s.state = StepState::Ready;
+        self.advance();
+        true
+    }
+
     /// The entries that restate this run, for a snapshot: replaying them on
     /// an empty state rebuilds the run as it is now (except a running step,
     /// which recovery makes ready again in any case).
