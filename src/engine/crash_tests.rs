@@ -2399,20 +2399,28 @@ mod remote_workers {
     }
 
     impl Catch {
-        /// The first probe sent, waiting up to 5 s.
-        fn probe(&self) -> Result<u64, String> {
+        /// How many probes have been sent so far.
+        fn probes(&self) -> usize {
+            self.1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        }
+
+        /// The `nth` probe sent (from 0), waiting up to 5 s.
+        fn probe_at(&self, nth: usize) -> Result<u64, String> {
             let start = Instant::now();
             loop {
                 if let Some(n) = self
                     .1
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .first()
+                    .get(nth)
                 {
                     return Ok(*n);
                 }
                 if start.elapsed() > Duration::from_secs(5) {
-                    return Err("no probe came".to_owned());
+                    return Err(format!("probe {nth} never came"));
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -2568,10 +2576,12 @@ mod remote_workers {
             run_task(&c, t, charge, acks)?;
             c.close();
         }
-        // Workers that go silent: the engine probes each. One answers that
-        // it runs the task (frozen), one answers nothing (dead, and its
+        // Workers that ask to hold their task, as a worker does before its
+        // handler runs, then go silent: the engine probes each. One answers
+        // that it runs the task (frozen), one answers nothing (dead, and its
         // connection is closed). Either way the task is sent again, and the
-        // first attempt's result is refused.
+        // first attempt's result is refused. (A task never asked for would
+        // be taken back without a fence.)
         for (payload, verdict) in [
             (&b"frozen"[..], crate::Verdict::Frozen),
             (&b"dead"[..], crate::Verdict::Dead),
@@ -2583,8 +2593,14 @@ mod remote_workers {
                 .runs[0];
             acks.push(Ack::Emit(run));
             let old = catch.wait(run, 0)?;
+            // Probes before this one were the connection's greeting.
+            let asked = catch.probes();
+            match ask(&c, |req, o| Msg::Hold { req, task: old }.encode(o))? {
+                Reply::Held { holds: true, .. } => {}
+                other => return Err(format!("a pushed task was not held: {other:?}")),
+            }
             if verdict == crate::Verdict::Frozen {
-                let nonce = catch.probe()?;
+                let nonce = catch.probe_at(asked)?;
                 let _ = c.send_now(&Msg::ProbeReply {
                     nonce,
                     tokens: vec![old.token],

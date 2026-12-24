@@ -1362,6 +1362,64 @@ fn test_a_task_never_asked_for_is_sent_again_without_counting() -> R {
     Ok(())
 }
 
+/// A task whose worker recorded a checkpoint without asking to hold it
+/// has run: judged lost, it is fenced and counts against the poison limit
+/// (here 0), so its run is dead-lettered at once instead of the task being
+/// taken back as one that never started and sent again.
+#[test]
+fn test_a_task_that_recorded_without_asking_counts_when_lost() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_millis(150))
+                .max_replacements(0),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+    let r = c.task_request(|req, out| {
+        Msg::Checkpoint {
+            req,
+            task: t,
+            state: b"cp",
+        }
+        .encode(out)
+    });
+    assert_eq!(status(r)?, Status::Recorded);
+    // Every probe is answered without the task: it is lost.
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    wait("the run to end", || {
+        let probes = catch.probes();
+        let done = answered.load(std::sync::atomic::Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: Vec::new(),
+            });
+        }
+        answered.store(probes.len(), std::sync::atomic::Ordering::Relaxed);
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.status != RunStatus::Running)
+    })?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::DeadLettered, "{d:?}");
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Lost], "{d:?}");
+    assert_eq!(catch.got().len(), 1, "copies sent");
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 /// A worker that loses every task before it asks to hold it, as one ended
 /// by the task's payload while decoding it: each copy is taken back without
 /// counting until the step has been taken back 16 times in a row, and the

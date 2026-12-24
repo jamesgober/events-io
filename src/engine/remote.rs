@@ -499,6 +499,18 @@ impl Inner {
         ) {
             let _ = self.serving.renew(token, r.secret, from, now, None);
         }
+        // A worker asks to hold a task before its handler runs, but a task
+        // that records anything has run whether it asked or not: noted as
+        // started, so it is never taken back without a fence.
+        if matches!(
+            ask,
+            OwnedAsk::EffectStarted
+                | OwnedAsk::Checkpoint(_)
+                | OwnedAsk::SubtaskRecorded(_)
+                | OwnedAsk::SubtaskDone(..)
+        ) {
+            let _ = self.serving.started(token, r.secret);
+        }
         let slot = standin(&task, now, worker);
         let answer = match ask {
             OwnedAsk::Hold => {
