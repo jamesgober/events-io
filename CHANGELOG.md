@@ -11,6 +11,21 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+### Added
+
+- The measuring method in the repository: `benches/ab/ab.sh OLD NEW` and its analysis program in `benches/ab/` (D-079). The two bench builds alternate in one job, pinned, for 9 rounds with the order turning each round, over three repeats. A repeat whose baseline drifts is void and runs again. A round on a slowed disk runs again and replaces the slow run, and when more than half are slow the result does not count. A run that crashes, or passes `MEMCAP_GB`, makes the result not count. Raw logs of every published figure go in `benches/results/`, with a README naming the builds, the machine, the cores and the flush.
+- Bench cases: B-4 one run at a time, B-5 durable completions with the queue full, R-1 replay at a million entries and the first task after it, I-1 an idle engine's wake-ups (Linux), and M-1 and A-1 in `benches/memory.rs`, bytes per run in flight and allocations per emit. M-1 and A-1 count with an allocator that lives in the bench; the library still forbids unsafe code. B-1 and B-8 print the device's flush beside their figures. Every case runs for `EVENTS_IO_BENCH_SECS` (10 s) after `EVENTS_IO_BENCH_WARMUP_SECS` (2 s).
+
+### Changed
+
+- A durable wait parks under its ticket, and a record unparks only the waiters it made durable, each woken waiter unparking two more (D-080). Every record used to wake every waiter. Entries are encoded outside the ledger lock.
+- Submitted entries go to stripes, one per core up to 64, each under its own lock on its own cache line (D-081). The committer takes every entry up to one counter's value from the stripes marked and writes them in that order, so the log keeps one order and the durable mark is unchanged. Eight emitters no longer run slower than one.
+- After a long write the committer waits for the threads it released to emit again, so their entries share the next record (D-080, D-082). It counts threads, not entries, so workers' completions that nobody waits on no longer end the wait early. A thread released alone causes no wait, and a memory ledger never reaches the count.
+- A durable 3-step run on its own takes about 6 flushes, where it took 5: the same seven ledger submissions, with the first step's start written at once instead of with its completion. Timed on a Linux runner, the run's end is durable as soon as before (p50 -0.4%, p99 +0.7%). It takes the ledger's lock 16 times, where it took 510 to 643.
+- Completion of a step on a memory engine costs 1.7% more than before these fixes (B-4 inline, one core, function-aligned builds, 27 of 27 rounds). 0.8.0 is to win it back.
+
 ### Fixed
 
 - A memory engine's memory no longer grows with every event (0.6.0 and earlier have this). Its log was wal-db's `MemStore`, which cannot drop a prefix, so compaction freed nothing: two million finished one-step runs held 838 MB. A memory engine now uses a log that frees what compaction cuts, and the same two million runs hold 5 to 7 MB. `Builder::ledger_store` documents that a store that cannot drop a prefix keeps every record.
@@ -337,7 +352,8 @@
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/events-io/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jamesgober/events-io/compare/v0.4.0...v0.4.1

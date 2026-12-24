@@ -1,0 +1,25 @@
+B-1 emit to durable ack, 1 emitter | p50
+  old 207.519 us  new 207.118 us  change -0.23% (better)  IQR [-0.7, +0.4]  new worse in 3/9  per repeat -0.2
+B-1 emit to durable ack, 1 emitter | p99
+  old 416.461 us  new 423.644 us  change -0.04% (better)  IQR [-0.4, +1.2]  new worse in 4/9  per repeat -0.0
+B-1 emit to durable ack, 1 emitter | device flush p50
+  old 181.550 us  new 183.364 us  change +0.78% (worse)  IQR [-0.4, +1.5]  new worse in 6/9  per repeat +0.8
+B-1 emit to durable ack, 1 emitter | above the flush
+  old 26.349 us  new 23.145 us  change -7.84% (better)  IQR [-14.9, +0.3]  new worse in 3/9  per repeat -7.8
+B-2 emit, durable, 8 emitters
+  old 27666/s  new 27788/s  change +0.54% (better)  IQR [-0.1, +2.2]  new worse in 3/9  per repeat +0.5
+B-2 emit, durable, 64 emitters
+  old 146908/s  new 146579/s  change +1.24% (better)  IQR [-1.0, +2.3]  new worse in 4/9  per repeat +1.2
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | end durable p50
+  old 1.463 ms  new 1.458 ms  change -0.40% (better)  IQR [-0.7, +0.4]  new worse in 3/9  per repeat -0.4
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | end durable p99
+  old 3.103 ms  new 3.121 ms  change +0.74% (worse)  IQR [-0.9, +2.0]  new worse in 5/9  per repeat +0.7
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | finished p50
+  old 1.084 ms  new 1.082 ms  change -0.61% (better)  IQR [-1.1, +0.4]  new worse in 3/9  per repeat -0.6
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | finished p99
+  old 2.328 ms  new 2.344 ms  change +3.02% (worse)  IQR [-4.6, +6.9]  new worse in 5/9  per repeat +3.0
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | device flush p50
+  old 182.803 us  new 182.242 us  change +0.14% (worse)  IQR [-0.9, +2.2]  new worse in 6/9  per repeat +0.1
+B-8 3-step pipeline runs, durable, 8 workers, one at a time | device flush p99
+  old 426.289 us  new 388.515 us  change -8.48% (better)  IQR [-21.7, -3.5]  new worse in 2/9  per repeat -8.5
+void rounds (slowed disk, run again): 0 of 9
