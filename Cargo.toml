@@ -41,6 +41,7 @@ exclude = [
     "/dev",
     "/docs",
     "/benches",
+    "/compare",
     "/tests",
     "/fuzz",
     "/proptest-regressions",
