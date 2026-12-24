@@ -67,6 +67,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A connected engine's watches.
 type Sinks = Watches<Box<dyn MonitorSink>>;
 
+impl Connected {
+    /// Moves its worker's clock on by `ms`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn jump_worker(&self, ms: u64) {
+        if let Some(w) = self.worker.get() {
+            w.jump(ms);
+        }
+    }
+}
+
 /// An engine reached over a link.
 pub(crate) struct Connected {
     client: Arc<Client>,

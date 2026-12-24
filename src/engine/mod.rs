@@ -2168,6 +2168,15 @@ impl Engine {
         })
     }
 
+    /// Moves a connected engine's worker clock on by `ms`, as Windows' does
+    /// over a sleep, for the tests.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn jump_worker(&self, ms: u64) {
+        if let Side::Connected(c) = &self.side {
+            c.jump_worker(ms);
+        }
+    }
+
     /// The core, in tests of an engine that owns it.
     #[cfg(test)]
     #[allow(clippy::panic)]
