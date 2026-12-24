@@ -4279,11 +4279,12 @@ impl Inner {
         }
     }
 
-    /// The clock delays and retries wait on (D-084): the monotonic clock
-    /// plus the time the machine spent suspended, read fresh, so a wait that
-    /// begins now never ends early.
+    /// The clock delays and retries begin to wait on (D-084): the
+    /// monotonic clock plus the time the machine spent suspended, read fresh
+    /// with the count for beginning a wait, so a wait that begins now never
+    /// ends early. Used where a wait begins: dispatch, retry and resume.
     pub(crate) fn wait_clock(&self) -> u64 {
-        let (raw, suspended) = self.suspended.at(|| self.raw(), true);
+        let (raw, suspended) = self.suspended.begin(|| self.raw());
         raw.saturating_add(suspended)
     }
 

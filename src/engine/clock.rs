@@ -35,20 +35,45 @@ use std::sync::{
 };
 
 /// How old a suspend count may be when a wait is checked, in milliseconds.
-/// A wait that begins always reads a fresh count, so it never ends early.
+/// A wait that begins always reads a fresh count of its own
+/// ([`Suspended::begin`]), so it never ends early.
 pub(crate) const CHECK_MS: u64 = 1_000;
 
-/// How much of a suspend reading is held back, in milliseconds:
+/// How much of a suspend reading is held back when a wait is checked, in
+/// milliseconds. See [`BEGIN_SLACK_MS`] for the arithmetic.
+const SLACK_MS: u64 = 30;
+
+/// How much of a suspend reading is held back when a wait begins, in
+/// milliseconds.
+///
 /// `/proc/uptime` steps in hundredths and the monotonic clock in whole
-/// milliseconds, so a gap this small may be neither. A count is only ever
-/// too small, so a wait may end this much late, never early.
-const SLACK_MS: u64 = 20;
+/// milliseconds, so a reading of the gap between them (taken against the
+/// same pair at open) is within 11 ms of the true suspend S: above S - 11
+/// and below S + 11. A wait begun with count b is due at `raw + b + d`, and
+/// a check with count c ends it once `raw' + c` reaches that, so it never
+/// ends early as long as c - b is at most the suspend during the wait. That
+/// holds if every check counts at most S - k and every begin at least
+/// S - k, for one k:
+///
+/// - a check holds back 30: at most S + 11 - 30 = S - 19;
+/// - a begin holds back 8: at least S - 11 - 8 = S - 19.
+///
+/// So k = 19. Readings in between only make a begin larger (a wait later)
+/// or a check smaller (a wait later). With nothing suspended a begin counts
+/// under 11 - 8 = 3 ms, so a wait is at most that much longer; after a
+/// suspend a wait may end up to 11 + 30 = 41 ms late. A thread held up
+/// between the two reads has the same effect: a begin reads the monotonic
+/// clock first, so the pause makes its count larger, and a check reads
+/// uptime first, so the pause makes its count smaller.
+const BEGIN_SLACK_MS: u64 = 8;
 
 /// The time the machine spent suspended since the engine opened.
 ///
-/// The boot-time clock is always read before the monotonic clock, at open
-/// the other way round, so a thread held up between the two reads makes the
-/// count smaller, never larger. Only the change since the engine opened
+/// Two counts: one to check a wait by, never larger than the suspend (less
+/// a fixed amount), and one to begin a wait on, never smaller (less the
+/// same amount); see [`BEGIN_SLACK_MS`]. To check, the boot-time clock is
+/// read before the monotonic clock, so a thread held up between the two
+/// reads makes the count smaller; to begin, the other way round. Only the change since the engine opened
 /// counts, so a container's own uptime serves as well as the machine's. A
 /// boot-time clock that is missing, unreadable, or behind where it started
 /// counts nothing from then on.
@@ -90,8 +115,10 @@ impl Suspended {
     }
 
     /// The monotonic clock read by `mono`, and the suspend seen by then, in
-    /// milliseconds. `fresh` reads the boot-time clock now (first, then the
-    /// monotonic clock); otherwise a count up to [`CHECK_MS`] old serves.
+    /// milliseconds: the count a wait is checked by, never larger than the
+    /// suspend less 19 ms. `fresh` reads the boot-time clock now (first,
+    /// then the monotonic clock); otherwise a count up to [`CHECK_MS`] old
+    /// serves.
     pub(crate) fn at(&self, mono: impl Fn() -> u64, fresh: bool) -> (u64, u64) {
         let now = match self.base {
             Some((boot0, mono0))
@@ -120,6 +147,32 @@ impl Suspended {
         #[cfg(test)]
         let seen = seen.saturating_add(self.skew.load(Ordering::Acquire));
         (now, seen)
+    }
+
+    /// The monotonic clock read by `mono`, and a suspend count to begin a
+    /// wait on: never smaller than what any later check counts would allow
+    /// for (see [`BEGIN_SLACK_MS`]). The monotonic clock is read first, then
+    /// the boot-time clock, so a pause between them makes the count larger.
+    /// It is the larger of that reading and the suspend seen, and it is
+    /// kept for this wait only: never stored, so a pause here makes only
+    /// this wait late.
+    pub(crate) fn begin(&self, mono: impl Fn() -> u64) -> (u64, u64) {
+        let now = mono();
+        let mut count = self.seen.load(Ordering::Acquire);
+        if let Some((boot0, mono0)) = self.base
+            && !self.unfit.load(Ordering::Acquire)
+        {
+            match (self.boot)().and_then(|b| b.checked_sub(boot0)) {
+                Some(boot) => {
+                    let gap = boot.saturating_sub(now.saturating_sub(mono0));
+                    count = count.max(gap.saturating_sub(BEGIN_SLACK_MS));
+                }
+                None => self.unfit.store(true, Ordering::Release),
+            }
+        }
+        #[cfg(test)]
+        let count = count.saturating_add(self.skew.load(Ordering::Acquire));
+        (now, count)
     }
 
     /// Counts a reading: the boot-time clock moved `boot` while the
@@ -268,6 +321,22 @@ mod tests {
         assert_eq!(uptime_ms("1.x 2"), None);
     }
 
+    /// The cost of one read of the boot-time clock, which every wait that
+    /// begins pays on Linux. Printed by CI's Linux job.
+    #[test]
+    #[ignore = "a measurement, run by CI on Linux"]
+    fn measure_the_cost_of_reading_uptime() {
+        let n: u32 = 20_000;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = std::hint::black_box(boot_ms());
+        }
+        let per = start.elapsed() / n;
+        let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+        let per_s = 1_000_000_000 / per.as_nanos().max(1);
+        println!("uptime read: {per:?} per read, {per_s} reads/s, {cores} cores");
+    }
+
     #[test]
     fn test_no_suspend_is_seen_while_the_machine_runs() {
         let start = std::time::Instant::now();
@@ -371,6 +440,114 @@ mod tests {
         BOOT.store(99_999_999, Ordering::SeqCst);
         assert_eq!(s.at(|| 4, true).1, 3_600_000 - 1 - SLACK_MS);
         let _ = &MONO;
+    }
+
+    /// After a suspend, two readings of the same gap differ by up to
+    /// uptime's 10 ms step and the monotonic clock's 1 ms. A wait begun on
+    /// a low reading and checked on a higher one must not end early.
+    #[test]
+    fn test_a_wait_begun_on_a_low_reading_does_not_end_early_on_a_higher_one() {
+        static BOOT: AtomicU64 = AtomicU64::new(1_000_000);
+        static MONO: AtomicU64 = AtomicU64::new(1);
+        static LOW: AtomicU64 = AtomicU64::new(0);
+        fn boot() -> Option<u64> {
+            Some(BOOT.load(Ordering::SeqCst) - LOW.load(Ordering::SeqCst))
+        }
+        let mono = || MONO.load(Ordering::SeqCst);
+        let s = Suspended::with(boot, 1);
+        // An hour suspended.
+        BOOT.fetch_add(3_600_000, Ordering::SeqCst);
+        // A 100 ms wait begins on an uptime read 9 ms low.
+        LOW.store(9, Ordering::SeqCst);
+        let (raw, suspended) = s.begin(mono);
+        let due = raw + suspended + 100;
+        // 95 ms on, with nothing suspended, uptime reads exactly.
+        LOW.store(0, Ordering::SeqCst);
+        BOOT.fetch_add(95, Ordering::SeqCst);
+        MONO.fetch_add(95, Ordering::SeqCst);
+        let (raw, suspended) = s.at(mono, true);
+        assert!(
+            raw + suspended < due,
+            "the wait ended {} ms early",
+            raw + suspended + 5 - due
+        );
+        // It does end, a little late.
+        BOOT.fetch_add(100, Ordering::SeqCst);
+        MONO.fetch_add(100, Ordering::SeqCst);
+        let (raw, suspended) = s.at(mono, true);
+        assert!(raw + suspended >= due);
+    }
+
+    /// The first read after a suspend begins a wait, and the thread is held
+    /// up 500 ms between its two reads. The pause may make that wait late,
+    /// and must make nothing early: not this wait, and not a later one.
+    #[test]
+    fn test_a_wait_begun_across_a_pause_does_not_end_early() {
+        static BOOT: AtomicU64 = AtomicU64::new(1_000_000);
+        static MONO: AtomicU64 = AtomicU64::new(1);
+        static PAUSE: AtomicBool = AtomicBool::new(false);
+        // The first of the two reads is followed by a 500 ms pause, which
+        // both clocks see, whichever is read first.
+        fn pause() {
+            if PAUSE.swap(false, Ordering::SeqCst) {
+                BOOT.fetch_add(500, Ordering::SeqCst);
+                MONO.fetch_add(500, Ordering::SeqCst);
+            }
+        }
+        fn boot() -> Option<u64> {
+            let b = BOOT.load(Ordering::SeqCst);
+            pause();
+            Some(b)
+        }
+        let mono = || {
+            let m = MONO.load(Ordering::SeqCst);
+            pause();
+            m
+        };
+        let s = Suspended::with(boot, 1);
+        BOOT.fetch_add(3_600_000, Ordering::SeqCst);
+        // A one-second wait begins on the first read after the suspend.
+        PAUSE.store(true, Ordering::SeqCst);
+        let (raw, suspended) = s.begin(mono);
+        let due = raw + suspended + 1_000;
+        // 600 ms after the begin returned, a clean read.
+        BOOT.fetch_add(600, Ordering::SeqCst);
+        MONO.fetch_add(600, Ordering::SeqCst);
+        let (raw, suspended) = s.at(mono, true);
+        assert!(
+            raw + suspended < due,
+            "the wait ended {} ms early",
+            raw + suspended + 400 - due
+        );
+        // A wait begun now, on a clean read, is not early either.
+        let (raw, suspended) = s.begin(mono);
+        let later = raw + suspended + 1_000;
+        BOOT.fetch_add(990, Ordering::SeqCst);
+        MONO.fetch_add(990, Ordering::SeqCst);
+        let (raw, suspended) = s.at(mono, true);
+        assert!(raw + suspended < later);
+        assert!(raw + suspended >= due, "the first wait never ended");
+    }
+
+    /// With nothing suspended, beginning a wait adds at most a few
+    /// milliseconds, whatever the readings' steps.
+    #[test]
+    fn test_with_no_suspend_a_wait_begins_at_most_3_ms_long() {
+        static BOOT: AtomicU64 = AtomicU64::new(1_000_000);
+        static MONO: AtomicU64 = AtomicU64::new(1);
+        static HIGH: AtomicU64 = AtomicU64::new(0);
+        fn boot() -> Option<u64> {
+            Some(BOOT.load(Ordering::SeqCst) + HIGH.load(Ordering::SeqCst))
+        }
+        let mono = || MONO.load(Ordering::SeqCst);
+        let s = Suspended::with(boot, 1);
+        for high in 0..10 {
+            HIGH.store(high, Ordering::SeqCst);
+            BOOT.fetch_add(1_000, Ordering::SeqCst);
+            MONO.fetch_add(1_000, Ordering::SeqCst);
+            assert!(s.begin(mono).1 <= 3, "{high}");
+            assert_eq!(s.at(mono, true).1, 0);
+        }
     }
 
     /// A container may show its own uptime, which starts near nothing: only
