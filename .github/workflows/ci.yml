@@ -73,6 +73,28 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # The lowest version of each direct dependency that Cargo.toml allows,
+  # built and tested at the MSRV: a minimum below what the code needs (as
+  # wal-db's was) fails here, not in a user's build.
+  minimal-versions:
+    name: Minimal versions (direct dependencies, 1.89)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - name: Resolve the lowest versions allowed
+        run: cargo +nightly update -Z direct-minimal-versions
+      - name: Check (all features, no default features)
+        run: |
+          cargo +1.89 check --all-targets --all-features
+          cargo +1.89 check --all-targets --no-default-features
+      - name: Test (all features)
+        run: cargo +1.89 test --all-features --lib
+
   macos-daily:
     name: Test (macos-latest / stable, daily)
     if: github.event_name == 'schedule'

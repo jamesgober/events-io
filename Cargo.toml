@@ -83,7 +83,8 @@ prebuilt-nasm = ["smtp-net?/prebuilt-nasm", "tls-net?/prebuilt-nasm", "crypt-io?
 # First-party crates only, by published version (dev/PLAN.md section 5.8).
 [dependencies]
 # The ledger: lock-free appends, group commit, segmented files, head truncation.
-wal-db = "1.8"
+# 1.9 is the first with `SyncedMark`, which the ledger's store implements.
+wal-db = "1.9"
 # Random id prefixes and jitter.
 mod-rand = "1.1"
 # The email step (feature `email`): SMTP submission over tls-net 0.13 with

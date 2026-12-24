@@ -19,6 +19,7 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
 
 ### Fixed
 
+- `Cargo.toml` asks for wal-db 1.9, the first version with what the ledger's store implements. 0.6.0 and 0.7.0 asked for 1.8 and do not build with it: a lockfile that had resolved wal-db 1.8 failed to compile. A CI job now builds and tests with the lowest version of each direct dependency that `Cargo.toml` allows.
 - A worker abandoned by the monitor whose handler returned just before the mark leaves at once. It used to wait on the queue until the next task came, counted as an abandoned worker still running, in health and against the zombie cap (#59).
 - A remote step whose attempt was judged frozen is no longer replaced over and over until it is dead-lettered as a poison task. The engine freed the attempt's room on its connection at once, though the worker's thread still ran the old handler; the replacement, sent to the same worker, waited behind it without a heartbeat, its lease lapsed, the probe found it not running, and it was judged `Lost` and sent there again. A task taken away now keeps its room until the worker's answer to a probe no longer lists it, and the connection is probed again every heartbeat window until then.
 - `run_until_idle` returns only when no timer is due. A timer that fired could ready a timer step that was due at once, such as a zero delay after another delay, and the call returned with it still waiting.
