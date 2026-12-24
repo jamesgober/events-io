@@ -1099,11 +1099,24 @@ impl Inner {
             else {
                 return Ok(output.into());
             };
-            if matches!(st.state, StepState::Done { .. }) {
-                return Ok(output.into());
-            }
-            if let Some(o) = st.subtask(name) {
-                return Ok(Arc::clone(o));
+            // Already done, or already recorded: in memory, which runs
+            // ahead of the disk, so the answer waits until everything
+            // submitted so far is durable (and fails if a sync failed).
+            // `Some(None)`: done, and the answer is the output sent.
+            let known: Option<Option<Arc<[u8]>>> = if matches!(st.state, StepState::Done { .. }) {
+                Some(None)
+            } else {
+                st.subtask(name).map(|o| Some(Arc::clone(o)))
+            };
+            if let Some(o) = known {
+                let ticket = self.ledger.submit(&[]).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                drop(sh);
+                self.ledger.wait(ticket).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                return Ok(o.unwrap_or_else(|| output.into()));
             }
             let bytes: usize = st.subtasks.iter().map(|(_, o)| o.len()).sum();
             if st.subtasks.len() >= super::MAX_SUBTASKS
