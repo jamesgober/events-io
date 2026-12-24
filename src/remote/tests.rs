@@ -1362,6 +1362,40 @@ fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
     Ok(())
 }
 
+/// A port that refuses: bound, then freed. Another test's listener may take
+/// it in between, so either outcome passes: refused, the calls fail as
+/// unavailable; answered by something that is not this engine, they fail
+/// all the same. Neither hangs.
+#[test]
+fn test_a_connected_engine_whose_address_refuses_fails_as_unavailable() -> R {
+    let free = crate::test_net::bind_loopback()?.local_addr()?;
+    let engine = Engine::builder()
+        .connect(&[&free.to_string()], crate::RemoteKey::new(1, &SECRET))
+        .remote_timeout(Duration::from_millis(300))
+        .build()?;
+    let start = std::time::Instant::now();
+    let emitted = engine.emit("order.placed", b"");
+    let snap = engine.monitor().snapshot();
+    let took = start.elapsed();
+    // Taken by another listener now, it may have been during the calls.
+    let refused = std::net::TcpStream::connect_timeout(&free, Duration::from_millis(200)).is_err();
+    engine.shutdown(Duration::from_secs(1))?;
+    assert!(emitted.is_err(), "{emitted:?}");
+    assert!(snap.is_err(), "{snap:?}");
+    if refused {
+        assert!(
+            matches!(emitted, Err(crate::EmitError::Unavailable { .. })),
+            "{emitted:?}"
+        );
+        assert!(
+            matches!(snap, Err(crate::MonitorError::Unavailable { .. })),
+            "{snap:?}"
+        );
+    }
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    Ok(())
+}
+
 #[test]
 fn test_a_connected_engine_gets_the_owners_refusals_for_its_rights() -> R {
     let log = Arc::new(SecurityLog::new());

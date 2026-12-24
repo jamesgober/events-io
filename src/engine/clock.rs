@@ -25,13 +25,13 @@
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
     Mutex,
-    atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering},
+    atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering, fence},
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(all(test, events_io_loom)))]
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering},
+    atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering, fence},
 };
 
 /// How old a suspend count may be when a wait is checked, in milliseconds.
@@ -161,7 +161,8 @@ impl Suspended {
     /// the boot-time clock, so a pause between them makes the count larger.
     /// It is the larger of that reading and the suspend seen, and it is
     /// kept for this wait only: never stored, so a pause here makes only
-    /// this wait late.
+    /// this wait late. A suspend between the two reads is such a pause: the
+    /// wait ends late by the whole suspend.
     pub(crate) fn begin(&self, mono: impl Fn() -> u64) -> (u64, u64) {
         let now = mono();
         let mut count = self.seen.load(Ordering::Acquire);
@@ -213,17 +214,28 @@ impl Suspended {
 /// notes it again, in milliseconds: most reads are a load and a subtraction.
 const NOTE_MS: u64 = 50;
 
+/// How many times a read tries the pair while a note is under way before it
+/// waits for the note on its lock. Few under loom, so the model takes that
+/// path too.
+#[cfg(not(all(test, events_io_loom)))]
+const SPINS: u32 = 64;
+#[cfg(all(test, events_io_loom))]
+const SPINS: u32 = 2;
+
 /// The clock judgments are made on (D-085): the monotonic clock less every
 /// gap longer than `gap` in which nothing in the engine read it.
 ///
 /// While any task, lease or connection is being judged, the monitor reads
 /// the clock at least every health period, and `gap` is twice that and a
 /// second more. A longer gap means every thread of the engine stood still:
-/// the machine slept, or the process was paused or starved. The whole gap
-/// is left out. The engine may have run for part of it, before the sleep
-/// and after the wake, so a judgment can come up to `gap` late, never
-/// early. A thread of the engine that runs on (a monitor that hangs while
-/// workers beat) keeps the clock moving, so the watchdog still sees it.
+/// the machine slept, or the process was paused or starved. The gap is left
+/// out but for [`NOTE_MS`]: reads within that of the last note did not note,
+/// so the clock may already have shown up to that much of it, and it never
+/// goes back. The engine may have run for part of the gap, before the sleep
+/// and after the wake, so a judgment can come up to `gap` late. A sleep no
+/// longer than `gap` is not seen and counts in full, as it does on the
+/// monotonic clock. A thread of the engine that runs on (a monitor that
+/// hangs while workers beat) keeps the clock moving.
 ///
 /// While nothing is judged the clock may go unread for long stretches, and
 /// those are left out as well. Nothing is measured across them: a deadline
@@ -232,9 +244,11 @@ pub(crate) struct Running {
     gap: u64,
     /// The monotonic clock when the clock was last noted.
     noted: RunAtomic,
-    /// The time left out so far. Written before `noted`, so a read that
-    /// sees a new `noted` sees what was left out with it.
+    /// The time left out so far.
     paused: RunAtomic,
+    /// Odd while `noted` and `paused` are being changed: a read takes the
+    /// two as a pair, from one even count to the same count again.
+    seq: RunAtomic,
     /// Held while noting, so a gap is left out once.
     noting: Mutex<()>,
 }
@@ -244,9 +258,10 @@ impl Running {
     /// the monotonic clock `raw`.
     pub(crate) fn new(gap: u64, raw: u64) -> Self {
         Self {
-            gap: gap.max(1),
+            gap: gap.max(NOTE_MS),
             noted: RunAtomic::new(raw),
             paused: RunAtomic::new(0),
+            seq: RunAtomic::new(0),
             noting: Mutex::new(()),
         }
     }
@@ -258,15 +273,53 @@ impl Running {
 
     /// The judging clock when the monotonic clock reads `raw`.
     pub(crate) fn at(&self, raw: u64) -> u64 {
-        let mut noted = self.noted.load(RunOrdering::Acquire);
-        if raw.saturating_sub(noted) >= NOTE_MS {
-            self.note(raw);
-            noted = self.noted.load(RunOrdering::Acquire);
+        loop {
+            let (noted, paused) = self.pair();
+            if raw.saturating_sub(noted) >= NOTE_MS {
+                self.note(raw);
+                continue;
+            }
+            // A read taken before another noted a later time counts from
+            // that time, so the clock does not go back across a gap.
+            return raw.max(noted).saturating_sub(paused);
         }
-        // A read taken before another noted a later time counts from that
-        // time, so the clock does not go back across a gap left out.
-        raw.max(noted)
-            .saturating_sub(self.paused.load(RunOrdering::Acquire))
+    }
+
+    /// The time left out so far: a judging time plus this is no earlier on
+    /// the monotonic clock than when it was read.
+    pub(crate) fn left_out(&self) -> u64 {
+        self.paused.load(RunOrdering::Acquire)
+    }
+
+    /// `noted` and `paused` as one pair, never one from before a note and
+    /// the other from after it. A read that finds a note under way
+    /// [`SPINS`] times waits for it on its lock: a writer held up between
+    /// its stores (preempted, or on one core under real-time priorities)
+    /// then finishes instead of being spun against without end.
+    fn pair(&self) -> (u64, u64) {
+        for _ in 0..SPINS {
+            let before = self.seq.load(RunOrdering::Acquire);
+            if before & 1 == 0 {
+                let noted = self.noted.load(RunOrdering::Relaxed);
+                let paused = self.paused.load(RunOrdering::Relaxed);
+                fence(RunOrdering::Acquire);
+                if self.seq.load(RunOrdering::Relaxed) == before {
+                    return (noted, paused);
+                }
+            }
+            std::hint::spin_loop();
+            #[cfg(all(test, events_io_loom))]
+            loom::thread::yield_now();
+        }
+        // A note changes the pair only while holding this lock.
+        let _held = self
+            .noting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            self.noted.load(RunOrdering::Relaxed),
+            self.paused.load(RunOrdering::Relaxed),
+        )
     }
 
     fn note(&self, raw: u64) {
@@ -274,16 +327,22 @@ impl Running {
             .noting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let noted = self.noted.load(RunOrdering::Acquire);
+        let noted = self.noted.load(RunOrdering::Relaxed);
         if raw <= noted {
             // Another read noted a later time first.
             return;
         }
         let gap = raw - noted;
+        let paused = self.paused.load(RunOrdering::Relaxed);
+        let seq = self.seq.load(RunOrdering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), RunOrdering::Relaxed);
+        fence(RunOrdering::Release);
         if gap > self.gap {
-            self.paused.fetch_add(gap, RunOrdering::AcqRel);
+            self.paused
+                .store(paused.saturating_add(gap - NOTE_MS), RunOrdering::Relaxed);
         }
-        self.noted.store(raw, RunOrdering::Release);
+        self.noted.store(raw, RunOrdering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), RunOrdering::Release);
     }
 }
 
@@ -663,17 +722,18 @@ mod tests {
         let r = Running::new(2_000, 1);
         assert_eq!(r.at(1_001), 1_001);
         // An hour asleep: the first read after it is 3,600,000 ms on, and
-        // the whole gap is left out. The clock goes on from where it was.
+        // all of the gap is left out but the 50 ms a read could have shown
+        // without noting. The clock goes on from there.
         let woke = 1_001 + 3_600_000;
-        assert_eq!(r.at(woke), 1_001);
-        assert_eq!(r.at(woke + 500), 1_001 + 500);
+        assert_eq!(r.at(woke), 1_001 + NOTE_MS);
+        assert_eq!(r.at(woke + 500), 1_001 + NOTE_MS + 500);
         // A read taken before the wake that arrives after it counts from
         // the latest time noted, so the clock does not go back.
-        assert_eq!(r.at(woke - 10), 1_001 + 500);
+        assert_eq!(r.at(woke - 10), 1_001 + NOTE_MS + 500);
         // A gap exactly as long as allowed leaves nothing out.
-        assert_eq!(r.at(woke + 2_500), 1_001 + 2_500);
-        // One a millisecond longer is left out whole.
-        assert_eq!(r.at(woke + 4_501), 1_001 + 2_500);
+        assert_eq!(r.at(woke + 2_500), 1_001 + NOTE_MS + 2_500);
+        // One a millisecond longer is left out but for 50 ms.
+        assert_eq!(r.at(woke + 4_501), 1_001 + NOTE_MS + 2_500 + NOTE_MS);
     }
 
     #[test]
@@ -694,10 +754,10 @@ mod tests {
         // each result by that much at most; none falls inside the gap or
         // before it.
         for at in &seen {
-            assert!((1..=1 + 7).contains(at), "{seen:?}");
+            assert!((1 + NOTE_MS..=1 + NOTE_MS + 7).contains(at), "{seen:?}");
         }
         let left_out = r.paused.load(RunOrdering::Acquire);
-        assert!((10_000_000..=10_000_000 + 7).contains(&left_out));
+        assert!((10_000_000 - NOTE_MS..=10_000_000 - NOTE_MS + 7).contains(&left_out));
     }
 }
 
@@ -708,6 +768,27 @@ mod loom_tests {
     use loom::{sync::Arc, thread};
 
     use super::*;
+
+    /// A read whose monotonic time was taken before the gap, racing the read
+    /// that notes the gap: it must not come out a whole gap back.
+    #[test]
+    fn loom_a_read_from_before_a_gap_does_not_go_back_by_the_gap() {
+        loom::model(|| {
+            let r = Arc::new(Running::new(1_000, 1));
+            let early = {
+                let r = Arc::clone(&r);
+                thread::spawn(move || r.at(20))
+            };
+            let woke = {
+                let r = Arc::clone(&r);
+                thread::spawn(move || r.at(100_001))
+            };
+            let te = early.join().unwrap_or(0);
+            let tw = woke.join().unwrap_or(0);
+            assert!(te >= 20, "a read from before the gap went back: {te}");
+            assert!(tw >= 20, "the read after the gap went back: {tw}");
+        });
+    }
 
     /// Two reads after a long gap leave it out once, and neither returns a
     /// time inside the gap.
@@ -729,9 +810,15 @@ mod loom_tests {
             let paused = r.paused.load(RunOrdering::Acquire);
             // The gap noted first is 100,000 or 100,060 ms; the other read is
             // then under the gap allowed and adds nothing.
-            assert!(paused == 100_000 || paused == 100_060, "paused {paused}");
+            assert!(
+                paused == 100_000 - NOTE_MS || paused == 100_060 - NOTE_MS,
+                "paused {paused}"
+            );
             for t in [ta, tb] {
-                assert!((1..=1 + 60).contains(&t), "a read inside the gap: {t}");
+                assert!(
+                    (1 + NOTE_MS..=1 + NOTE_MS + 60).contains(&t),
+                    "a read inside the gap: {t}"
+                );
             }
         });
     }
