@@ -428,13 +428,14 @@ fn b4() -> R {
 /// waited for, for the window; then one run at a time, each timed alone.
 #[cfg(feature = "remote")]
 fn b17() -> R {
-    use events_io::{MonitorEvent, PeerKey, RemoteKey, Rights};
+    use events_io::{MonitorEvent, PeerKey, RemoteKey, Rights, SecurityLog};
     let secret = [7u8; 32];
     let owner = Engine::builder()
         .memory()
         .workers(1)
         .listen("127.0.0.1:0")
         .peer_key(PeerKey::new("bench", 1, &secret).rights(Rights::ALL))
+        .security_sink(Arc::new(SecurityLog::new()))
         .build()?;
     owner.pipeline(
         Pipeline::new("remote")
