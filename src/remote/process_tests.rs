@@ -46,6 +46,10 @@ const PORT: &str = "EVENTS_IO_TEST_PORT";
 /// How long each of a child's marks takes before it is written, in
 /// milliseconds, as a slow disk's flush would on a busy machine.
 const MARK_DELAY: &str = "EVENTS_IO_TEST_MARK_DELAY_MS";
+/// How long a worker child's payload-2 task waits before its first
+/// heartbeat, in milliseconds, as a busy machine can hold a task that has
+/// just started.
+const START_PAUSE: &str = "EVENTS_IO_TEST_START_PAUSE_MS";
 
 // ------------------------------------------------------------ children
 
@@ -119,12 +123,16 @@ fn worker_child() -> R {
             // of them. A mark's flush can outlast the step's heartbeat
             // timeout on a busy machine, and a worker silent that long is
             // probed while it still answers and judged frozen before a test
-            // can freeze it or cut it off. It heartbeats for 1.5 s after
-            // the mark is written, so the test that waits for the mark acts
-            // while the task still runs.
+            // can freeze it or cut it off. It heartbeats for 3 s after the
+            // mark is written, so the test that waits for the mark acts
+            // while the task still runs, and a lease of 1 s lapses on this
+            // side before the task ends.
+            if let Some(ms) = std::env::var(START_PAUSE).ok().and_then(|v| v.parse().ok()) {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             let marked = std::thread::spawn(move || mark(&start));
             let mut since: Option<Instant> = None;
-            while since.is_none_or(|t| t.elapsed() < Duration::from_millis(1500)) {
+            while since.is_none_or(|t| t.elapsed() < Duration::from_secs(3)) {
                 let _ = ctx.heartbeat();
                 if since.is_none() && marked.is_finished() {
                     since = Some(Instant::now());
@@ -437,7 +445,7 @@ fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> 
     engine.pipeline(
         Pipeline::new("p")
             .on("p.in")
-            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(300))),
+            .step(Step::new("h").heartbeat_timeout(Duration::from_secs(1))),
     )?;
     let addr = engine.listening()[0].to_string();
     let child = Proc(
@@ -448,6 +456,10 @@ fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> 
             // be on a busy machine: the task must not be judged while it
             // still runs before the test freezes it or cuts it off.
             .env(MARK_DELAY, "500")
+            // A pause before the first heartbeat, shorter than the step's
+            // heartbeat timeout, as a busy machine can give: the lease must
+            // hold through it.
+            .env(START_PAUSE, "400")
             .spawn()?,
     );
     serving(&engine, 1)?;
@@ -591,7 +603,7 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
     engine.pipeline(
         Pipeline::new("p")
             .on("p.in")
-            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(300))),
+            .step(Step::new("h").heartbeat_timeout(Duration::from_secs(1))),
     )?;
     let to = engine.listening()[0];
     let relay = Relay::start(to)?;
@@ -603,6 +615,10 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
             // be on a busy machine: the task must not be judged while it
             // still runs before the test freezes it or cuts it off.
             .env(MARK_DELAY, "500")
+            // A pause before the first heartbeat, shorter than the step's
+            // heartbeat timeout, as a busy machine can give: the lease must
+            // hold through it.
+            .env(START_PAUSE, "400")
             .spawn()?,
     );
     serving(&engine, 1)?;
