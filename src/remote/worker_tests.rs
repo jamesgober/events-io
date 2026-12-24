@@ -1421,6 +1421,100 @@ fn test_a_replacement_waiting_behind_its_fenced_attempt_is_not_judged_lost() -> 
     Ok(())
 }
 
+const HOUR_MS: u64 = 3_600_000;
+
+/// The engine and its worker on one machine that sleeps an hour, on a system
+/// whose monotonic clock counts the sleep. The engine leaves the gap out and
+/// does not judge the task; the worker's clock says its lease lapsed, so it
+/// fences the task itself. The handler stops, the engine hears nothing more,
+/// and the step is replaced once, a lease after the wake: not dead-lettered,
+/// and the first attempt is not left running.
+#[test]
+fn test_a_worker_that_fences_itself_after_a_sleep_is_replaced_once() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("beat")
+                .heartbeat_timeout(Duration::from_secs(1))
+                .max_replacements(3),
+        ),
+    )?;
+    let w = worker(&owner, 2)?;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (c, st) = (Arc::clone(&calls), Arc::clone(&stopped));
+    w.handler("beat", move |ctx| {
+        if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                if ctx.heartbeat().is_err() || ctx.is_fenced() {
+                    st.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the first attempt to start", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    std::thread::sleep(Duration::from_millis(200));
+    owner.inner().jump(HOUR_MS);
+    w.jump_worker(HOUR_MS);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Lost], "{d:?}");
+    assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The engine's machine sleeps an hour; its remote workers' machines do
+/// not. The workers beat throughout, and the engine judges nothing on
+/// waking: the gap is left out of its clock.
+#[test]
+fn test_remote_workers_that_did_not_sleep_are_not_judged_when_the_engine_slept() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("beat")
+                .heartbeat_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(60)),
+        ),
+    )?;
+    let w = worker(&owner, 2)?;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    w.handler("beat", move |ctx| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..75 {
+            ctx.heartbeat()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the attempt to start", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    std::thread::sleep(Duration::from_millis(200));
+    owner.inner().jump(HOUR_MS);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 #[test]
 fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
     let log = Arc::new(SecurityLog::new());
