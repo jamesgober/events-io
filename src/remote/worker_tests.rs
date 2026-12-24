@@ -2521,11 +2521,15 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
     let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
-    let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
+    // Both runs are emitted before the worker serves, so both tasks reach
+    // its two threads together. Emitted while it serves, a sync as long as
+    // the window delays the second emit until the first task was judged,
+    // and its replacement takes the second thread.
     let runs = [
         owner.emit("p.in", b"1")?.runs[0],
         owner.emit("p.in", b"2")?.runs[0],
     ];
+    let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
     for r in runs {
         let first = verdicts_of(&owner, r, 1)?;
         assert!(first_judged(&first), "{first:?}");
@@ -2819,11 +2823,13 @@ fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement()
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
     let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
-    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
+    // Both runs are emitted before the worker serves, as in the test of
+    // the lost loop over a restart.
     let runs = [
         owner.emit("p.in", b"1")?.runs[0],
         owner.emit("p.in", b"2")?.runs[0],
     ];
+    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
     for r in runs {
         assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
     }
