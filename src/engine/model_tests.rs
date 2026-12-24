@@ -1824,8 +1824,32 @@ mod far {
 
     /// A client to `engine` over the simulated network, its first
     /// connection with `fault`.
-    fn client(engine: &Engine, fault: Fault) -> Result<Client, TestCaseError> {
-        Ok(client_on(engine, fault, QUICK)?.0)
+    fn client(engine: &Engine, fault: Fault) -> Result<Link, TestCaseError> {
+        client_on(engine, fault, QUICK)
+    }
+
+    /// A client and the network it dials over. Closing it waits until none
+    /// of its connections is carried any more: a request it sent on a
+    /// connection it gave up on is then over in the engine too (a failure's
+    /// retry armed, a serving connection's close handled), so what the
+    /// model does next sees all of it.
+    struct Link {
+        c: Client,
+        sim: Arc<Sim>,
+    }
+
+    impl std::ops::Deref for Link {
+        type Target = Client;
+        fn deref(&self) -> &Client {
+            &self.c
+        }
+    }
+
+    impl Link {
+        fn close(&self) {
+            self.c.close();
+            self.sim.finish();
+        }
     }
 
     /// The link heartbeat of [`client`]: a client that hears nothing for
@@ -1842,7 +1866,7 @@ mod far {
     /// connection is the one the engine places tasks on, probes and tells
     /// to stop. With [`QUICK`] a pause of 30 ms ended it, and a probe's
     /// answer, a cancel or a placed task then went nowhere.
-    fn steady(engine: &Engine) -> Result<(Client, Arc<Sim>), TestCaseError> {
+    fn steady(engine: &Engine) -> Result<Link, TestCaseError> {
         client_on(engine, Fault::None, STEADY)
     }
 
@@ -1852,7 +1876,7 @@ mod far {
         engine: &Engine,
         fault: Fault,
         heartbeat: Duration,
-    ) -> Result<(Client, Arc<Sim>), TestCaseError> {
+    ) -> Result<Link, TestCaseError> {
         let config = Config {
             addr: String::new(),
             keys: vec![Arc::new(
@@ -1882,7 +1906,7 @@ mod far {
             Arc::clone(&sim) as Arc<dyn crate::remote::client::Dialer>,
         )
         .map_err(fail)?;
-        Ok((c, sim))
+        Ok(Link { c, sim })
     }
 
     /// The live "far" runs whose step is still to be served: running, with
@@ -1925,7 +1949,7 @@ mod far {
         far: &Far,
         before_lapse: impl Fn(&Arc<Sim>) -> Result<(), TestCaseError>,
     ) -> Result<Vec<Pushed>, TestCaseError> {
-        let (c, sim) = steady(engine)?;
+        let c = steady(engine)?;
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
         match c.query(Query::Snapshot) {
             Ok(Reply::Answer(_)) => {}
@@ -1950,7 +1974,7 @@ mod far {
                         && engine.inner().serving.task(token).is_some()
                         && judged.insert(token)
                     {
-                        before_lapse(&sim)?;
+                        before_lapse(&c.sim)?;
                         lapse(engine, token)?;
                     }
                 }
@@ -2012,6 +2036,16 @@ mod far {
 
     /// Answers `p` as its plan says, over a connection with `fault`.
     fn answer(engine: &Engine, p: &Pushed, fault: Fault, done: &Done) -> Result<(), TestCaseError> {
+        answer_on(engine, p, fault, done).map(|_| ())
+    }
+
+    /// [`answer`], and the network it went over.
+    fn answer_on(
+        engine: &Engine,
+        p: &Pushed,
+        fault: Fault,
+        done: &Done,
+    ) -> Result<Arc<Sim>, TestCaseError> {
         let c = client(engine, fault)?;
         let t = p.task;
         let held = |r: &Reply| -> Result<(), TestCaseError> {
@@ -2065,7 +2099,7 @@ mod far {
             }
         }
         c.close();
-        Ok(())
+        Ok(Arc::clone(&c.sim))
     }
 
     /// Judges the task out under `token` lost, as the monitor does when its
@@ -2124,7 +2158,7 @@ mod far {
     fn probe(engine: &Engine, p: &Pushed, n: u8) -> Result<(), TestCaseError> {
         let inner = engine.inner();
         let token = p.task.token.get();
-        let (c, _) = steady(engine)?;
+        let c = steady(engine)?;
         let seen = Arc::new(Probed::default());
         c.serve(1, vec!["far".to_owned()], seen.clone());
         // Connected and serving; then a heartbeat from this connection
@@ -2305,11 +2339,39 @@ mod far {
         let done = super::new_done().map_err(fail)?;
         let engine =
             super::open(&super::Store::Mem(super::Shared::default()), Some(&done)).map_err(fail)?;
-        let (c, sim) = client_on(&engine, Fault::Slow(Duration::from_millis(150)), STEADY)?;
+        let c = client_on(&engine, Fault::Slow(Duration::from_millis(150)), STEADY)?;
         c.serve(1, vec!["far".to_owned()], Arc::new(Probed::default()));
         barrier(&c)?;
-        prop_assert_eq!(sim.carried(), 1, "the client connected again");
+        prop_assert_eq!(c.sim.carried(), 1, "the client connected again");
         c.close();
+        engine.shutdown(Duration::from_secs(1)).map_err(fail)?;
+        Ok(())
+    }
+
+    /// An answer is over on every connection when [`answer`] returns, also
+    /// on one the client gave up on while it still had the request to run,
+    /// here for 1.5 s while the client sent it again on the next.
+    #[test]
+    fn test_far_an_answer_is_over_on_every_connection_when_it_returns() -> Result<(), TestCaseError>
+    {
+        let _one = super::ONE_CASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let done = super::new_done().map_err(fail)?;
+        let engine =
+            super::open(&super::Store::Mem(super::Shared::default()), Some(&done)).map_err(fail)?;
+        let _ = engine.emit("t.far", &[0]).map_err(fail)?;
+        let far = Far::default();
+        let pushed = collect(&engine, &far)?;
+        prop_assert_eq!(pushed.len(), 1);
+        let sim = answer_on(
+            &engine,
+            &pushed[0],
+            Fault::Slow(Duration::from_millis(1500)),
+            &done,
+        )?;
+        prop_assert_eq!(sim.carried(), 2, "the answer was not sent again");
+        prop_assert_eq!(sim.running(), 0, "a connection still runs the answer");
         engine.shutdown(Duration::from_secs(1)).map_err(fail)?;
         Ok(())
     }
