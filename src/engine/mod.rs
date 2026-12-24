@@ -2519,12 +2519,14 @@ impl Arm {
     }
 }
 
-/// When a wait of `left` milliseconds begun at `mono` on the monotonic
-/// clock (whole milliseconds, read at any point within one) is due: never
-/// before `left` has passed. A wait of nothing is due at once.
+/// When a wait of `left` milliseconds begun at `mono` on the wait clock
+/// (whole milliseconds, read at any point within one) is due: never before
+/// `left` has passed. A wait of nothing is due at once, on any reading: the
+/// count a wait begins on may be larger than the one it is checked by
+/// (D-084), and a wait of nothing must not wait for that.
 fn due_after(mono: u64, left: u64) -> u64 {
     if left == 0 {
-        return mono;
+        return 0;
     }
     mono.saturating_add(left).saturating_add(1)
 }
