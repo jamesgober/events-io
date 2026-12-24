@@ -9,6 +9,7 @@
 //! the order of the changes, and a snapshot that restates that state under
 //! the same lock sees each change either before it or after it.
 
+mod clock;
 #[cfg(feature = "remote")]
 mod connected;
 mod ctx;
@@ -1557,6 +1558,9 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor and the timers use.
     epoch: Instant,
+    /// The time the machine spent suspended, added to the monotonic clock
+    /// for delays and retries (D-084).
+    suspended: clock::Suspended,
     /// Added to the wall clock, so a test can set it back or forward.
     #[cfg(test)]
     wall_skew: std::sync::atomic::AtomicI64,
@@ -2731,6 +2735,7 @@ impl Inner {
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
+            suspended: clock::Suspended::new(1),
             #[cfg(test)]
             wall_skew: std::sync::atomic::AtomicI64::new(0),
             quotas,
@@ -2806,7 +2811,10 @@ impl Inner {
                 for (i, s) in r.steps.iter().enumerate() {
                     if let StepState::Retry { at_ms } = s.state {
                         let step = u16::try_from(i).unwrap_or(u16::MAX);
-                        self.arm(r.id, Arm::relative(at_ms, step, self.wall(), self.mono()));
+                        self.arm(
+                            r.id,
+                            Arm::relative(at_ms, step, self.wall(), self.wait_clock()),
+                        );
                     }
                 }
                 let steps: Vec<u16> = r.ready().collect();
@@ -3615,7 +3623,6 @@ impl Inner {
                         return;
                     };
                     let now = self.wall();
-                    let mono = self.mono();
                     let recorded = r.deadline(usize::from(step));
                     let deadline = recorded.unwrap_or_else(|| wait.deadline(now));
                     let mark = deadline.to_be_bytes();
@@ -3650,7 +3657,7 @@ impl Inner {
                             due: None,
                         }
                     } else {
-                        Arm::relative(deadline, step, now, mono)
+                        Arm::relative(deadline, step, now, self.wait_clock())
                     };
                     timers.push((ticket, arm));
                     continue;
@@ -4062,7 +4069,6 @@ impl Inner {
             Dead(RunEnd),
         }
         let now = self.wall();
-        let mono = self.mono();
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
             let r = sh.run(&task.run)?;
@@ -4203,7 +4209,7 @@ impl Inner {
             run: task.run,
             ready,
             outbox: false,
-            retry: retry_at.map(|at| Arm::relative(at, task.step, now, mono)),
+            retry: retry_at.map(|at| Arm::relative(at, task.step, now, self.wait_clock())),
             compact: matches!(then, Then::Dead(_)),
         });
         Some(ticket)
@@ -4240,15 +4246,38 @@ impl Inner {
         }
     }
 
-    /// Arms `arm` for `run`. A relative wait is due on the monotonic clock
-    /// at the time fixed when it began: a wall clock set back or forward
-    /// since does not move it. A wait anchored to the wall clock waits for
+    /// Arms `arm` for `run`. A relative wait is due on the wait clock at
+    /// the time fixed when it began: a wall clock set back or forward since
+    /// does not move it. A wait anchored to the wall clock waits for
     /// the wall clock to reach it.
     fn arm(&self, run: RunId, arm: Arm) {
         match arm.due {
             Some(due) => self.timers.add(due, arm.at, run, arm.step),
             None => self.timers.add_wall(arm.at, run, arm.step),
         }
+    }
+
+    /// The clock delays and retries wait on (D-084): the monotonic clock
+    /// plus the time the machine spent suspended, read fresh, so a wait that
+    /// begins now never ends early.
+    pub(crate) fn wait_clock(&self) -> u64 {
+        let mono = self.mono();
+        mono.saturating_add(self.suspended.at(mono, true))
+    }
+
+    /// The wait clock with a suspend count up to `clock::CHECK_MS` old: for
+    /// looking at what is due, where a stale count only delays a wait.
+    fn wait_clock_seen(&self) -> u64 {
+        let mono = self.mono();
+        mono.saturating_add(self.suspended.at(mono, false))
+    }
+
+    /// Counts `ms` of suspend, as if the machine had slept that long, for
+    /// the tests.
+    #[cfg(test)]
+    pub(crate) fn suspend(&self, ms: u64) {
+        self.suspended.add(ms);
+        self.timers.poke();
     }
 
     /// The wall clock, in milliseconds since the Unix epoch: what deadlines
@@ -4835,7 +4864,7 @@ impl Inner {
 
     fn timer_loop(self: Arc<Self>) {
         loop {
-            match self.timers.next(|| self.mono(), || self.wall()) {
+            match self.timers.next(|| self.wait_clock_seen(), || self.wall()) {
                 queue::Next::Due(at, run, step) => self.wake(run, step, at),
                 queue::Next::Cron => {
                     self.cron_due(self.wall());
@@ -4860,7 +4889,9 @@ impl Inner {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
             }
-            let (due, cron) = self.timers.take_all_due(|| self.mono(), || self.wall());
+            let (due, cron) = self
+                .timers
+                .take_all_due(|| self.wait_clock_seen(), || self.wall());
             // A timer that fires can ready a timer step whose deadline is
             // already due (a zero delay): it is armed, not queued, so idle
             // means no timer was due this pass either.

@@ -180,7 +180,11 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 **Cron triggers** keep one position per pipeline: the last tick recorded, or the definition time. The timer heap holds the earliest next tick of all of them. When it is due, the timer thread starts one run for the latest tick not yet recorded, with `CronTick` in the same unit as the run's `RunStarted`, so a tick is started once or not at all (D-052).
 
 **When the wall clock changes.** Recorded times are wall-clock milliseconds, so they mean the same after a restart: a delay's or a retry's deadline, a cron position, a dedupe key's time, a finished run's end. In a running engine, waits use two clocks (D-083):
-- **Delays and retries** are relative waits. Each is due on the engine's monotonic clock at a time fixed when the wait began, beside its recorded deadline. A wall clock set back or forward does not move them: a delay of 5 minutes ends 5 minutes after it began.
+- **Delays and retries** are relative waits. Each is due on the engine's wait clock at a time fixed when the wait began, beside its recorded deadline. A wall clock set back or forward does not move them: a delay of 5 minutes ends 5 minutes after it began.
+- **The wait clock** is the monotonic clock plus the time the machine spent suspended, where the system shows it (D-084). While a relative wait is armed, the timer thread looks at it at least once a second, because the thread's own sleep stands still through a suspend on most systems. A delay whose time passed while the machine slept ends within a second of waking; one with time left waits only what is left.
+  - Linux and Android: the monotonic clock stands still in a suspend; the suspend is read from `/proc/uptime`, which counts on the boot-time clock.
+  - Windows: the monotonic clock counts sleep and hibernation already.
+  - macOS and other systems: no suspend is seen, so a wait stands still while the machine sleeps and ends that much later. (0.7.0 waited on the wall clock there, so a delay ended on waking, and also moved with every clock change.)
 - **Cron triggers and `wait_cron`** are anchored to the wall clock by meaning. While one is armed, the timer thread looks at the wall clock at least once a second.
   - Set forward past a tick, it fires within that second: one run for the latest tick, as after downtime.
   - Set back, it waits for the wall clock to reach the tick again, and a tick already recorded is not run twice.

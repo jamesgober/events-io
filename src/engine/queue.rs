@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+// How long the timer thread sleeps at most while anything is armed: a wall
+// clock set forward, or a suspend the wait clock counts (D-084), is seen
+// within it. The thread's own sleep stands still through a suspend on most
+// systems, so it cannot be left to time out.
+use super::clock::CHECK_MS;
 use crate::id::RunId;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,15 +218,10 @@ pub(crate) enum Next {
     Stopped,
 }
 
-/// How long the timer thread sleeps at most while a wait anchored to the
-/// wall clock is armed, in milliseconds: a wall clock set forward is seen
-/// within it.
-const WALL_CHECK_MS: u64 = 1_000;
-
 struct TimerState {
     /// Relative waits (retries, delays), by when they are due on the
-    /// engine's monotonic clock: (due, recorded deadline, run, step). A
-    /// wall clock set back or forward does not move them.
+    /// engine's wait clock: (due, recorded deadline, run, step). A wall
+    /// clock set back or forward does not move them.
     heap: BinaryHeap<Reverse<(u64, u64, RunId, u16)>>,
     /// Waits anchored to the wall clock (a cron wait), by recorded deadline.
     wall: BinaryHeap<Reverse<(u64, RunId, u16)>>,
@@ -254,8 +254,8 @@ impl Timers {
         }
     }
 
-    /// Arms a relative wait of `step` of `run`, due at `due` on the
-    /// monotonic clock, recorded as ending at `at_ms`.
+    /// Arms a relative wait of `step` of `run`, due at `due` on the wait
+    /// clock, recorded as ending at `at_ms`.
     pub(crate) fn add(&self, due: u64, at_ms: u64, run: RunId, step: u16) {
         let mut st = lock(&self.state);
         if st.stopped {
@@ -311,10 +311,9 @@ impl Timers {
     }
 
     /// Blocks until a wait is due, a poke arrives, or the timers stop, with
-    /// `mono` the monotonic clock and `wall` the wall clock, in
-    /// milliseconds. With nothing armed it waits without a timeout; while a
-    /// wait anchored to the wall clock is armed, it looks at the wall clock
-    /// at least every [`WALL_CHECK_MS`].
+    /// `mono` the wait clock and `wall` the wall clock, in milliseconds.
+    /// With nothing armed it waits without a timeout; while anything is
+    /// armed, it looks at the clocks at least every [`CHECK_MS`].
     pub(crate) fn next(&self, mono: impl Fn() -> u64, wall: impl Fn() -> u64) -> Next {
         let mut st = lock(&self.state);
         loop {
@@ -347,7 +346,7 @@ impl Timers {
                         }
                         continue;
                     }
-                    ms = (first_wall - now).min(WALL_CHECK_MS);
+                    ms = (first_wall - now).min(CHECK_MS);
                 }
                 if let Some(due) = first {
                     let now = mono();
@@ -357,7 +356,7 @@ impl Timers {
                         }
                         continue;
                     }
-                    ms = ms.min(due - now);
+                    ms = ms.min(due - now).min(CHECK_MS);
                 }
                 Some(Duration::from_millis(ms))
             };
@@ -612,7 +611,7 @@ mod tests {
     #[test]
     fn test_a_wall_clock_set_forward_is_seen_within_a_second() {
         // A cron trigger an hour ahead on the wall clock: the timer thread
-        // looks at the wall clock again within WALL_CHECK_MS, so a clock
+        // looks at the wall clock again within CHECK_MS, so a clock
         // set forward past it fires it then, not an hour later.
         let t = Arc::new(Timers::new());
         let start = Instant::now();
@@ -628,6 +627,28 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         skew.store(3_600_000, std::sync::atomic::Ordering::Release);
         assert_eq!(h.join().ok(), Some(Next::Cron));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_a_suspend_the_wait_clock_counts_is_seen_within_a_second() {
+        // A delay an hour ahead on the wait clock. The thread's own sleep
+        // stands still through a suspend, so it looks again within
+        // CHECK_MS: a wait clock that jumped an hour fires it then.
+        let t = Arc::new(Timers::new());
+        let start = Instant::now();
+        let skew = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let s2 = Arc::clone(&skew);
+        let clock = move || {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+                + s2.load(std::sync::atomic::Ordering::Acquire)
+        };
+        t.add(3_600_000, 7, rid(3), 0);
+        let t2 = Arc::clone(&t);
+        let h = thread::spawn(move || t2.next(clock, || 0));
+        thread::sleep(Duration::from_millis(50));
+        skew.store(3_600_000, std::sync::atomic::Ordering::Release);
+        assert_eq!(h.join().ok(), Some(Next::Due(7, rid(3), 0)));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
