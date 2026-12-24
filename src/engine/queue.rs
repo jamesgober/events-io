@@ -213,15 +213,28 @@ pub(crate) enum Next {
     Stopped,
 }
 
+/// How long the timer thread sleeps at most while a wait anchored to the
+/// wall clock is armed, in milliseconds: a wall clock set forward is seen
+/// within it.
+const WALL_CHECK_MS: u64 = 1_000;
+
 struct TimerState {
-    heap: BinaryHeap<Reverse<(u64, RunId, u16)>>,
-    /// When the next cron trigger is due; `u64::MAX` for none.
+    /// Relative waits (retries, delays), by when they are due on the
+    /// engine's monotonic clock: (due, recorded deadline, run, step). A
+    /// wall clock set back or forward does not move them.
+    heap: BinaryHeap<Reverse<(u64, u64, RunId, u16)>>,
+    /// Waits anchored to the wall clock (a cron wait), by recorded deadline.
+    wall: BinaryHeap<Reverse<(u64, RunId, u16)>>,
+    /// When the next cron trigger is due, on the wall clock; `u64::MAX` for
+    /// none.
     cron_at: u64,
     stopped: bool,
     poked: bool,
 }
 
-/// Retry deadlines, in wall-clock milliseconds, earliest first.
+/// Retry and timer-step deadlines, earliest first, and the next cron
+/// trigger. Each wait fires with its recorded wall-clock deadline, which is
+/// what the run's state is matched against.
 pub(crate) struct Timers {
     state: Mutex<TimerState>,
     wake: Condvar,
@@ -232,6 +245,7 @@ impl Timers {
         Self {
             state: Mutex::new(TimerState {
                 heap: BinaryHeap::new(),
+                wall: BinaryHeap::new(),
                 cron_at: u64::MAX,
                 stopped: false,
                 poked: false,
@@ -240,14 +254,30 @@ impl Timers {
         }
     }
 
-    /// Arms a retry of `step` of `run` at `at_ms`.
-    pub(crate) fn add(&self, at_ms: u64, run: RunId, step: u16) {
+    /// Arms a relative wait of `step` of `run`, due at `due` on the
+    /// monotonic clock, recorded as ending at `at_ms`.
+    pub(crate) fn add(&self, due: u64, at_ms: u64, run: RunId, step: u16) {
         let mut st = lock(&self.state);
         if st.stopped {
             return;
         }
-        let earliest = st.heap.peek().is_none_or(|Reverse(e)| at_ms < e.0);
-        st.heap.push(Reverse((at_ms, run, step)));
+        let earliest = st.heap.peek().is_none_or(|Reverse(e)| due < e.0);
+        st.heap.push(Reverse((due, at_ms, run, step)));
+        drop(st);
+        if earliest {
+            self.wake.notify_all();
+        }
+    }
+
+    /// Arms a wait of `step` of `run` that ends when the wall clock reaches
+    /// `at_ms`.
+    pub(crate) fn add_wall(&self, at_ms: u64, run: RunId, step: u16) {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return;
+        }
+        let earliest = st.wall.peek().is_none_or(|Reverse(e)| at_ms < e.0);
+        st.wall.push(Reverse((at_ms, run, step)));
         drop(st);
         if earliest {
             self.wake.notify_all();
@@ -275,13 +305,17 @@ impl Timers {
         let mut st = lock(&self.state);
         st.stopped = true;
         st.heap.clear();
+        st.wall.clear();
         drop(st);
         self.wake.notify_all();
     }
 
-    /// Blocks until a retry is due, a poke arrives, or the timers stop. With
-    /// nothing armed it waits without a timeout.
-    pub(crate) fn next(&self, now_ms: impl Fn() -> u64) -> Next {
+    /// Blocks until a wait is due, a poke arrives, or the timers stop, with
+    /// `mono` the monotonic clock and `wall` the wall clock, in
+    /// milliseconds. With nothing armed it waits without a timeout; while a
+    /// wait anchored to the wall clock is armed, it looks at the wall clock
+    /// at least every [`WALL_CHECK_MS`].
+    pub(crate) fn next(&self, mono: impl Fn() -> u64, wall: impl Fn() -> u64) -> Next {
         let mut st = lock(&self.state);
         loop {
             if st.stopped {
@@ -291,23 +325,41 @@ impl Timers {
                 st.poked = false;
                 return Next::Poked;
             }
-            let first = st.heap.peek().map(|Reverse((at, _, _))| *at);
-            let earliest = first.unwrap_or(u64::MAX).min(st.cron_at);
-            let wait = if earliest == u64::MAX {
+            let first = st.heap.peek().map(|Reverse(e)| e.0);
+            let first_wall = st
+                .wall
+                .peek()
+                .map_or(u64::MAX, |Reverse(e)| e.0)
+                .min(st.cron_at);
+            let wait = if first.is_none() && first_wall == u64::MAX {
                 None
             } else {
-                let now = now_ms();
-                if st.cron_at <= now {
-                    st.cron_at = u64::MAX;
-                    return Next::Cron;
-                }
-                if first.is_some_and(|at| at <= now) {
-                    if let Some(Reverse((at, run, step))) = st.heap.pop() {
-                        return Next::Due(at, run, step);
+                let mut ms = u64::MAX;
+                if first_wall != u64::MAX {
+                    let now = wall();
+                    if st.cron_at <= now {
+                        st.cron_at = u64::MAX;
+                        return Next::Cron;
                     }
-                    continue;
+                    if first_wall <= now {
+                        if let Some(Reverse((at, run, step))) = st.wall.pop() {
+                            return Next::Due(at, run, step);
+                        }
+                        continue;
+                    }
+                    ms = (first_wall - now).min(WALL_CHECK_MS);
                 }
-                Some(Duration::from_millis(earliest - now))
+                if let Some(due) = first {
+                    let now = mono();
+                    if due <= now {
+                        if let Some(Reverse((_, at, run, step))) = st.heap.pop() {
+                            return Next::Due(at, run, step);
+                        }
+                        continue;
+                    }
+                    ms = ms.min(due - now);
+                }
+                Some(Duration::from_millis(ms))
             };
             st = match wait {
                 None => self.wake.wait(st).unwrap_or_else(PoisonError::into_inner),
@@ -321,27 +373,48 @@ impl Timers {
         }
     }
 
-    /// The retries due at `now_ms`, taken, and whether a cron trigger is
-    /// due (taken too): one lock for the inline loop's every task.
-    pub(crate) fn take_all_due(&self, now_ms: u64) -> (Vec<(u64, RunId, u16)>, bool) {
+    /// The waits due, taken as (recorded deadline, run, step), and whether a
+    /// cron trigger is due (taken too): one lock for the inline loop's every
+    /// task. Each clock is read only when a wait on it is armed, so a loop
+    /// with nothing armed reads none.
+    pub(crate) fn take_all_due(
+        &self,
+        mono: impl Fn() -> u64,
+        wall: impl Fn() -> u64,
+    ) -> (Vec<(u64, RunId, u16)>, bool) {
         let mut st = lock(&self.state);
         let mut out = Vec::new();
-        while st.heap.peek().is_some_and(|Reverse(e)| e.0 <= now_ms) {
-            if let Some(Reverse(e)) = st.heap.pop() {
-                out.push(e);
+        if !st.heap.is_empty() {
+            let now = mono();
+            while st.heap.peek().is_some_and(|Reverse(e)| e.0 <= now) {
+                if let Some(Reverse((_, at, run, step))) = st.heap.pop() {
+                    out.push((at, run, step));
+                }
             }
         }
-        let cron = st.cron_at <= now_ms;
-        if cron {
-            st.cron_at = u64::MAX;
+        let mut cron = false;
+        if !st.wall.is_empty() || st.cron_at != u64::MAX {
+            let now = wall();
+            while st.wall.peek().is_some_and(|Reverse(e)| e.0 <= now) {
+                if let Some(Reverse(e)) = st.wall.pop() {
+                    out.push(e);
+                }
+            }
+            cron = st.cron_at <= now;
+            if cron {
+                st.cron_at = u64::MAX;
+            }
         }
         (out, cron)
     }
 
-    /// The earliest armed retry, if any.
+    /// The earliest recorded deadline armed, if any.
     #[cfg(test)]
     pub(crate) fn earliest(&self) -> Option<u64> {
-        lock(&self.state).heap.peek().map(|Reverse(e)| e.0)
+        let st = lock(&self.state);
+        let relative = st.heap.iter().map(|Reverse(e)| e.1).min();
+        let wall = st.wall.peek().map(|Reverse(e)| e.0);
+        relative.into_iter().chain(wall).min()
     }
 }
 
@@ -450,17 +523,17 @@ mod loom_tests {
         loom::model(|| {
             let t = Arc::new(Timers::new());
             // Armed far ahead: the timer thread waits on it.
-            t.add(1_000, rid(9), 0);
+            t.add(1_000, 1_000, rid(9), 0);
             let t2 = Arc::clone(&t);
-            let timer = thread::spawn(move || t2.next(|| 0));
-            t.add(0, rid(1), 3);
+            let timer = thread::spawn(move || t2.next(|| 0, || 0));
+            t.add(0, 0, rid(1), 3);
             let first = timer.join().ok();
             assert!(
                 matches!(first, Some(Next::Due(0, r, 3)) if r == rid(1)),
                 "{first:?}"
             );
             let t3 = Arc::clone(&t);
-            let timer = thread::spawn(move || t3.next(|| 0));
+            let timer = thread::spawn(move || t3.next(|| 0, || 0));
             t.stop();
             assert_eq!(timer.join().ok(), Some(Next::Stopped));
         });
@@ -504,19 +577,58 @@ mod tests {
     #[test]
     fn test_timers_fire_in_deadline_order() {
         let t = Timers::new();
-        t.add(30, rid(3), 0);
-        t.add(10, rid(1), 0);
-        t.add(20, rid(2), 1);
-        assert_eq!(t.earliest(), Some(10));
-        assert_eq!(t.take_all_due(15).0, vec![(10, rid(1), 0)]);
-        assert_eq!(t.next(|| 100), Next::Due(20, rid(2), 1));
-        assert_eq!(t.next(|| 100), Next::Due(30, rid(3), 0));
+        // Due on the monotonic clock at 30, 10 and 20; recorded deadlines
+        // on a wall clock 1,000 ahead.
+        t.add(30, 1_030, rid(3), 0);
+        t.add(10, 1_010, rid(1), 0);
+        t.add(20, 1_020, rid(2), 1);
+        assert_eq!(t.earliest(), Some(1_010));
+        assert_eq!(t.take_all_due(|| 15, || 0).0, vec![(1_010, rid(1), 0)]);
+        assert_eq!(t.next(|| 100, || 0), Next::Due(1_020, rid(2), 1));
+        assert_eq!(t.next(|| 100, || 0), Next::Due(1_030, rid(3), 0));
         t.poke();
-        assert_eq!(t.next(|| 100), Next::Poked);
+        assert_eq!(t.next(|| 100, || 0), Next::Poked);
         t.stop();
-        assert_eq!(t.next(|| 100), Next::Stopped);
-        t.add(1, rid(1), 0);
+        assert_eq!(t.next(|| 100, || 0), Next::Stopped);
+        t.add(1, 1, rid(1), 0);
         assert_eq!(t.earliest(), None);
+    }
+
+    #[test]
+    fn test_relative_waits_follow_the_monotonic_clock_and_wall_waits_the_wall_clock() {
+        let t = Timers::new();
+        t.add(50, 1_050, rid(1), 0);
+        t.add_wall(2_000, rid(2), 0);
+        // The wall clock set back an hour, or forward an hour: the relative
+        // wait is due at 50 on the monotonic clock all the same.
+        assert!(t.take_all_due(|| 49, || 0).0.is_empty());
+        assert_eq!(t.take_all_due(|| 50, || 0).0, vec![(1_050, rid(1), 0)]);
+        // The wall wait is not due before the wall clock reaches it,
+        // whatever the monotonic clock says.
+        assert!(t.take_all_due(|| u64::MAX - 1, || 1_999).0.is_empty());
+        assert_eq!(t.next(|| 0, || 2_000), Next::Due(2_000, rid(2), 0));
+    }
+
+    #[test]
+    fn test_a_wall_clock_set_forward_is_seen_within_a_second() {
+        // A cron trigger an hour ahead on the wall clock: the timer thread
+        // looks at the wall clock again within WALL_CHECK_MS, so a clock
+        // set forward past it fires it then, not an hour later.
+        let t = Arc::new(Timers::new());
+        let start = Instant::now();
+        let skew = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let s2 = Arc::clone(&skew);
+        let wall = move || {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+                + s2.load(std::sync::atomic::Ordering::Acquire)
+        };
+        t.set_cron(3_600_000);
+        let t2 = Arc::clone(&t);
+        let h = thread::spawn(move || t2.next(|| 0, wall));
+        thread::sleep(Duration::from_millis(50));
+        skew.store(3_600_000, std::sync::atomic::Ordering::Release);
+        assert_eq!(h.join().ok(), Some(Next::Cron));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -524,24 +636,24 @@ mod tests {
         let t = Arc::new(Timers::new());
         let start = Instant::now();
         let clock = move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        t.add(60_000, rid(9), 0);
+        t.add(60_000, 60_000, rid(9), 0);
         let t2 = Arc::clone(&t);
-        let h = thread::spawn(move || t2.next(clock));
+        let h = thread::spawn(move || t2.next(clock, || 0));
         thread::sleep(Duration::from_millis(20));
-        t.add(30, rid(1), 2);
+        t.add(30, 30, rid(1), 2);
         assert_eq!(h.join().ok(), Some(Next::Due(30, rid(1), 2)));
         assert!(start.elapsed() < Duration::from_secs(30));
     }
     #[test]
     fn test_a_cron_deadline_wakes_the_timer_thread_before_later_retries() {
         let t = Timers::new();
-        t.add(50, rid(1), 0);
+        t.add(50, 50, rid(1), 0);
         t.set_cron(40);
-        assert!(!t.take_all_due(39).1);
-        assert_eq!(t.next(|| 45), Next::Cron);
-        assert_eq!(t.next(|| 60), Next::Due(50, rid(1), 0));
+        assert!(!t.take_all_due(|| 0, || 39).1);
+        assert_eq!(t.next(|| 0, || 45), Next::Cron);
+        assert_eq!(t.next(|| 60, || 60), Next::Due(50, rid(1), 0));
         t.set_cron(70);
-        assert!(t.take_all_due(70).1);
-        assert!(!t.take_all_due(u64::MAX - 1).1);
+        assert!(t.take_all_due(|| 0, || 70).1);
+        assert!(!t.take_all_due(|| 0, || u64::MAX - 1).1);
     }
 }

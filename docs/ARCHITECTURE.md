@@ -179,6 +179,17 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 
 **Cron triggers** keep one position per pipeline: the last tick recorded, or the definition time. The timer heap holds the earliest next tick of all of them. When it is due, the timer thread starts one run for the latest tick not yet recorded, with `CronTick` in the same unit as the run's `RunStarted`, so a tick is started once or not at all (D-052).
 
+**When the wall clock changes.** Recorded times are wall-clock milliseconds, so they mean the same after a restart: a delay's or a retry's deadline, a cron position, a dedupe key's time, a finished run's end. In a running engine, waits use two clocks (D-083):
+- **Delays and retries** are relative waits. Each is due on the engine's monotonic clock at a time fixed when the wait began, beside its recorded deadline. A wall clock set back or forward does not move them: a delay of 5 minutes ends 5 minutes after it began.
+- **Cron triggers and `wait_cron`** are anchored to the wall clock by meaning. While one is armed, the timer thread looks at the wall clock at least once a second.
+  - Set forward past a tick, it fires within that second: one run for the latest tick, as after downtime.
+  - Set back, it waits for the wall clock to reach the tick again, and a tick already recorded is not run twice.
+- **Heartbeat, stall and timeout judgments, remote leases, and the ledger's linger** run on the monotonic clock only.
+- **Across a restart**, a relative wait resumes with the time left on the wall clock, so a clock changed while the engine was stopped moves it by that change.
+- **The dedupe window and the history of finished runs** are measured on the wall clock:
+  - Set forward, a key can expire up to the change early, and a repeat inside the real window then starts a run.
+  - Set back, keys and history are kept that much longer.
+
 ## Monitoring
 
 `Engine::monitor()` returns a `Monitor`, a cheap handle that only reads:

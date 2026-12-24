@@ -1555,8 +1555,11 @@ pub(crate) struct Inner {
     #[cfg(test)]
     compact_passes: AtomicU64,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    /// The start of the monotonic clock the monitor uses.
+    /// The start of the monotonic clock the monitor and the timers use.
     epoch: Instant,
+    /// Added to the wall clock, so a test can set it back or forward.
+    #[cfg(test)]
+    wall_skew: std::sync::atomic::AtomicI64,
     /// The seal keys, when any are configured (D-062).
     sealer: Option<Arc<crate::seal::Sealer>>,
     /// Per-tenant limits and counts, when any limit is set (D-065).
@@ -2480,6 +2483,29 @@ impl DeadLetters<'_> {
     }
 }
 
+/// A timer to arm: the recorded deadline on the wall clock, the step, and
+/// when the wait is due on the monotonic clock, fixed when the wait began
+/// (a retry or a delay), or `None` for a wait anchored to the wall clock (a
+/// cron wait).
+#[derive(Clone, Copy)]
+struct Arm {
+    at: u64,
+    step: u16,
+    due: Option<u64>,
+}
+
+impl Arm {
+    /// A relative wait recorded as ending at `at`, seen at `wall` on the
+    /// wall clock and `mono` on the monotonic clock, read together.
+    fn relative(at: u64, step: u16, wall: u64, mono: u64) -> Self {
+        Self {
+            at,
+            step,
+            due: Some(mono.saturating_add(at.saturating_sub(wall))),
+        }
+    }
+}
+
 /// What to do once a completion or failure is durable.
 struct Act {
     ticket: Ticket,
@@ -2488,8 +2514,8 @@ struct Act {
     ready: Vec<u16>,
     /// The completion recorded follow-ups to send.
     outbox: bool,
-    /// A timer to arm, for a retry or a timer step's wait: (time, step).
-    retry: Option<(u64, u16)>,
+    /// A timer to arm, for a retry or a timer step's wait.
+    retry: Option<Arm>,
     /// The run left the live set: a compaction may be due.
     compact: bool,
 }
@@ -2692,6 +2718,8 @@ impl Inner {
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
+            #[cfg(test)]
+            wall_skew: std::sync::atomic::AtomicI64::new(0),
             quotas,
             any_sealed: AtomicBool::new(!sealed.is_empty()),
             sealed: Mutex::new(sealed),
@@ -2721,7 +2749,7 @@ impl Inner {
             }
         }
         inner.resume();
-        inner.cron_due(now_ms());
+        inner.cron_due(inner.wall());
         Ok(inner)
     }
 
@@ -2764,8 +2792,8 @@ impl Inner {
             for r in sh.live.values() {
                 for (i, s) in r.steps.iter().enumerate() {
                     if let StepState::Retry { at_ms } = s.state {
-                        self.timers
-                            .add(at_ms, r.id, u16::try_from(i).unwrap_or(u16::MAX));
+                        let step = u16::try_from(i).unwrap_or(u16::MAX);
+                        self.arm(r.id, Arm::relative(at_ms, step, self.wall(), self.mono()));
                     }
                 }
                 let steps: Vec<u16> = r.ready().collect();
@@ -3003,7 +3031,7 @@ impl Inner {
         // none before its definition starts a run (D-052).
         let gains_cron =
             spec.cron.is_some() && reg.latest(&spec.name).is_none_or(|v| v.spec.cron.is_none());
-        let now = now_ms();
+        let now = self.wall();
         let mut entries = vec![Entry::PipelineDefined {
             name: &spec.name,
             version,
@@ -3053,7 +3081,7 @@ impl Inner {
         drop(reg);
         self.ledger.wait(ticket).map_err(DefineError::Ledger)?;
         if has_cron {
-            self.cron_due(now_ms());
+            self.cron_due(self.wall());
         }
         Ok(PipelineVersion {
             name,
@@ -3075,7 +3103,7 @@ impl Inner {
             topic: a.topic.to_owned(),
             reason: f.describe(),
         })?;
-        let now = now_ms();
+        let now = self.wall();
         // Lock order everywhere: registry, dedupe, shards in index order.
         let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
         let mut names: Vec<Arc<str>> = Vec::new();
@@ -3377,7 +3405,7 @@ impl Inner {
         if let Some((end, reason)) = &finished {
             entries.push(Entry::RunFinished {
                 run: src.run,
-                at_ms: now_ms(),
+                at_ms: self.wall(),
                 end: *end,
                 reason,
             });
@@ -3495,7 +3523,7 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
-        let mut timers: Vec<(Ticket, u64, u16)> = Vec::new();
+        let mut timers: Vec<(Ticket, Arm)> = Vec::new();
         {
             let mut sh = self.shard(&run);
             // An at-most-once step that started and has no result, after a
@@ -3517,7 +3545,7 @@ impl Inner {
                      recorded",
                     &*r.spec.steps[usize::from(step)].name
                 );
-                let now = now_ms();
+                let now = self.wall();
                 let entries = [
                     Entry::StepFailed {
                         run,
@@ -3573,7 +3601,8 @@ impl Inner {
                     let Ok(token) = self.ledger.next_token() else {
                         return;
                     };
-                    let now = now_ms();
+                    let now = self.wall();
+                    let mono = self.mono();
                     let recorded = r.deadline(usize::from(step));
                     let deadline = recorded.unwrap_or_else(|| wait.deadline(now));
                     let mark = deadline.to_be_bytes();
@@ -3601,7 +3630,16 @@ impl Inner {
                     for e in &entries {
                         sh.apply(e);
                     }
-                    timers.push((ticket, deadline, step));
+                    let arm = if matches!(wait, crate::pipeline::Wait::Cron(_)) {
+                        Arm {
+                            at: deadline,
+                            step,
+                            due: None,
+                        }
+                    } else {
+                        Arm::relative(deadline, step, now, mono)
+                    };
+                    timers.push((ticket, arm));
                     continue;
                 }
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
@@ -3648,7 +3686,7 @@ impl Inner {
                     attempt,
                     token,
                     worker: 0,
-                    at_ms: now_ms(),
+                    at_ms: self.wall(),
                 };
                 if self.ledger.submit(std::slice::from_ref(&entry)).is_err() {
                     return;
@@ -3706,13 +3744,13 @@ impl Inner {
             self.queue.deliver(t);
         }
         // Armed once the deadline is durable, as a retry is.
-        for (ticket, at, step) in timers {
+        for (ticket, arm) in timers {
             self.after(Act {
                 ticket,
                 run,
                 ready: Vec::new(),
                 outbox: false,
-                retry: Some((at, step)),
+                retry: Some(arm),
                 compact: false,
             });
         }
@@ -3767,7 +3805,7 @@ impl Inner {
         emits: &[FollowUp],
         micros: u64,
     ) -> Option<Ticket> {
-        let now = now_ms();
+        let now = self.wall();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
             let r = sh.run(&task.run)?;
@@ -3863,7 +3901,7 @@ impl Inner {
     /// step, with the run's end when nothing else is left to it. The next
     /// compensation, if any, is dispatched once this is durable.
     fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) -> Option<Ticket> {
-        let now = now_ms();
+        let now = self.wall();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
             let r = sh.live.get(&task.run)?;
@@ -3938,7 +3976,7 @@ impl Inner {
     /// Records that a step's condition was false, if the task still holds
     /// its step. A skipped step satisfies the steps after it.
     fn skip(&self, task: &Task) -> Option<Ticket> {
-        let now = now_ms();
+        let now = self.wall();
         let (ticket, ready, finished) = {
             let mut sh = self.shard(&task.run);
             let r = sh.live.get(&task.run)?;
@@ -4010,7 +4048,8 @@ impl Inner {
             Compensate,
             Dead(RunEnd),
         }
-        let now = now_ms();
+        let now = self.wall();
+        let mono = self.mono();
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
             let r = sh.run(&task.run)?;
@@ -4151,7 +4190,7 @@ impl Inner {
             run: task.run,
             ready,
             outbox: false,
-            retry: retry_at.map(|at| (at, task.step)),
+            retry: retry_at.map(|at| Arm::relative(at, task.step, now, mono)),
             compact: matches!(then, Then::Dead(_)),
         });
         Some(ticket)
@@ -4180,12 +4219,39 @@ impl Inner {
         if a.outbox {
             self.send_outbox(a.run);
         }
-        if let Some((at, step)) = a.retry {
-            self.timers.add(at, a.run, step);
+        if let Some(arm) = a.retry {
+            self.arm(a.run, arm);
         }
         if a.compact {
             self.maybe_compact();
         }
+    }
+
+    /// Arms `arm` for `run`. A relative wait is due on the monotonic clock
+    /// at the time fixed when it began: a wall clock set back or forward
+    /// since does not move it. A wait anchored to the wall clock waits for
+    /// the wall clock to reach it.
+    fn arm(&self, run: RunId, arm: Arm) {
+        match arm.due {
+            Some(due) => self.timers.add(due, arm.at, run, arm.step),
+            None => self.timers.add_wall(arm.at, run, arm.step),
+        }
+    }
+
+    /// The wall clock, in milliseconds since the Unix epoch: what deadlines
+    /// are recorded in. In tests, set back or forward by `wall_skew`.
+    pub(crate) fn wall(&self) -> u64 {
+        let now = now_ms();
+        #[cfg(test)]
+        let now = now.saturating_add_signed(self.wall_skew.load(Ordering::Acquire));
+        now
+    }
+
+    /// Sets the wall clock `by` milliseconds forward (back when negative)
+    /// from where it is, for the tests.
+    #[cfg(test)]
+    pub(crate) fn jump_wall(&self, by: i64) {
+        self.wall_skew.fetch_add(by, Ordering::AcqRel);
     }
 
     /// A timer fired: a retry is due, or a timer step's wait is over.
@@ -4229,7 +4295,7 @@ impl Inner {
     /// Completes a timer step whose wait is over, if it still waits under
     /// `token`.
     fn timer_done(&self, run: RunId, step: u16, token: Token) {
-        let now = now_ms();
+        let now = self.wall();
         let (ticket, ready, finished, spec) = {
             let mut sh = self.shard(&run);
             let live = sh.live.contains_key(&run);
@@ -4321,7 +4387,7 @@ impl Inner {
                 return self.settle().map_err(CancelError::Ledger);
             }
             let pipeline = r.spec.name.to_string();
-            let now = now_ms();
+            let now = self.wall();
             // With nothing to compensate and no follow-up to send, the run
             // ends now; otherwise it ends once they are done.
             let compensate = r.spec.compensate_on_cancel && r.has_compensations();
@@ -4703,7 +4769,7 @@ impl Inner {
             // any pipeline is sealed (D-062).
             let seal_keys = self.any_sealed.load(Ordering::Acquire);
             let mut dd = lock(&self.dedupe);
-            dd.prune(now_ms());
+            dd.prune(self.wall());
             for (key, k) in dd.keys() {
                 self.ledger.submit(&[Entry::DedupeKept {
                     key,
@@ -4716,7 +4782,7 @@ impl Inner {
         }
         for sh in self.shards.iter() {
             let mut sh = lock(sh);
-            sh.trim_history(now_ms());
+            sh.trim_history(self.wall());
             for r in sh
                 .history
                 .iter()
@@ -4756,10 +4822,10 @@ impl Inner {
 
     fn timer_loop(self: Arc<Self>) {
         loop {
-            match self.timers.next(now_ms) {
+            match self.timers.next(|| self.mono(), || self.wall()) {
                 queue::Next::Due(at, run, step) => self.wake(run, step, at),
                 queue::Next::Cron => {
-                    self.cron_due(now_ms());
+                    self.cron_due(self.wall());
                 }
                 queue::Next::Poked => {
                     if self.ledger.grown() {
@@ -4781,13 +4847,12 @@ impl Inner {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
             }
-            let now = now_ms();
-            let (due, cron) = self.timers.take_all_due(now);
+            let (due, cron) = self.timers.take_all_due(|| self.mono(), || self.wall());
             for (at, run, step) in due {
                 self.wake(run, step, at);
             }
             if cron {
-                self.cron_due(now);
+                self.cron_due(self.wall());
             }
             if self.ledger.grown() {
                 self.maybe_compact();
@@ -4992,6 +5057,8 @@ fn replay_entry(
     Ok(())
 }
 
+#[cfg(test)]
+mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
 #[cfg(test)]

@@ -1623,8 +1623,8 @@ fn test_a_cron_trigger_starts_one_run_per_tick_and_never_twice_across_a_restart(
                 .step(Step::new("tick")),
         )?;
         // Defining it armed the timer for the first tick.
-        assert!(!engine.inner().timers.take_all_due(first - 1).1);
-        assert!(engine.inner().timers.take_all_due(first).1);
+        assert!(!engine.inner().timers.take_all_due(|| 0, || first - 1).1);
+        assert!(engine.inner().timers.take_all_due(|| 0, || first).1);
         engine.run_until_idle()?;
         assert!(ran(&seen).is_empty(), "no tick before the definition");
         // As the timer thread would at the tick, then once more.

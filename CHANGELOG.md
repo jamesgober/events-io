@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A wall clock set back or forward while the engine runs no longer moves delays and retries (D-083). The timer thread slept on the wall clock: set back an hour, every armed delay and retry waited an hour more; set forward, they fired early. They now wait on the monotonic clock, and their recorded deadlines are unchanged. Cron triggers and cron waits follow the wall clock, and a clock set forward past a tick is seen within a second.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
