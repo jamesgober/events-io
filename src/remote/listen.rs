@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     CancelError, DeadLetterError, RunId,
-    engine::{Inner, Monitor, MonitorEvent, TaskAnswer, serving::TaskSink},
+    engine::{Inner, Monitor, MonitorEvent, TaskAnswer, lease::Arrivals, serving::TaskSink},
     pipeline::{Policy, Spec},
     steps::security::{SecuritySignal, SecuritySink},
 };
@@ -309,6 +309,10 @@ impl Host for Hosted {
         if let Some(inner) = self.inner.upgrade() {
             inner.link_probed(from, nonce, tokens);
         }
+    }
+
+    fn arrivals(&self, from: u64) -> Option<Arc<Arrivals>> {
+        self.inner.upgrade()?.link_arrivals(from)
     }
 
     fn welcome(&self) -> (u32, u32, Policy) {

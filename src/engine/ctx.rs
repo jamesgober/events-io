@@ -2,7 +2,12 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use super::{link::ToCore, monitor::WorkerSlot};
+#[cfg(feature = "remote")]
+use super::lease::Asks;
+use super::{
+    link::{ToCore, asking},
+    monitor::WorkerSlot,
+};
 use crate::{
     core::Event,
     error::CtxError,
@@ -51,6 +56,10 @@ pub(crate) struct Task {
     pub(crate) resume: Option<(u64, Arc<[u8]>)>,
     /// The step's finished sub-tasks when the task was dispatched.
     pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
+    /// The requests about it that the engine holds, for a task out on a
+    /// link (D-087).
+    #[cfg(feature = "remote")]
+    pub(crate) asks: Asks,
 }
 
 /// A condition predicate: decides from what the run knows whether a step
@@ -451,7 +460,9 @@ impl<'a> Ctx<'a> {
                 limit: MAX_CHECKPOINT,
             });
         }
-        self.core.checkpoint(self.task, self.slot, state)?;
+        asking(self.core, self.slot, || {
+            self.core.checkpoint(self.task, self.slot, state)
+        })?;
         self.resume = Some(state.into());
         Ok(())
     }
@@ -521,7 +532,9 @@ impl<'a> Ctx<'a> {
         }
         // Recorded since the task was dispatched, by a worker it replaced?
         // And does this task still hold its step?
-        match self.core.subtask_recorded(self.task, name) {
+        match asking(self.core, self.slot, || {
+            self.core.subtask_recorded(self.task, name)
+        }) {
             Ok(Some(o)) => {
                 self.done.push((name.into(), Arc::clone(&o)));
                 return Ok(o.to_vec());
@@ -538,13 +551,13 @@ impl<'a> Ctx<'a> {
                 limit: MAX_OUTPUT,
             }));
         }
-        let kept = self
-            .core
-            .subtask_done(self.task, name, out)
-            .map_err(|e| match e {
-                CtxError::TooLarge { .. } => StepError::permanent(e),
-                _ => StepError::retry(e),
-            })?;
+        let kept = asking(self.core, self.slot, || {
+            self.core.subtask_done(self.task, name, out)
+        })
+        .map_err(|e| match e {
+            CtxError::TooLarge { .. } => StepError::permanent(e),
+            _ => StepError::retry(e),
+        })?;
         let o = kept.to_vec();
         self.done.push((name.into(), kept));
         Ok(o)

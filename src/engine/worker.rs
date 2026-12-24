@@ -412,6 +412,7 @@ impl Worker {
             check: None,
             resume: p.resume,
             subtasks: p.subtasks,
+            asks: super::lease::Asks::default(),
         };
         let token = p.task.token.get();
         let now = self.mono();
@@ -453,7 +454,13 @@ impl Worker {
                     let mut held = lock(&self.running);
                     for (token, r) in held.running.iter_mut() {
                         let (beat, progress, _) = r.slot.beats();
-                        if now.saturating_sub(r.renewed) > r.lease_ms {
+                        // A request out about the task stands its lease
+                        // still, as the engine holds it (D-087); the lease
+                        // runs again from the answer.
+                        let quiet = r.slot.asks.quiet_since();
+                        if let Some(q) = quiet
+                            && now.saturating_sub(r.renewed.max(q)) > r.lease_ms
+                        {
                             // The engine has not heard from the task for a
                             // whole lease: it fences it there too.
                             r.slot.fence(*token);

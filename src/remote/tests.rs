@@ -810,6 +810,10 @@ impl Host for LateWatch {
     fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]) {
         self.host.probed(from, nonce, tokens);
     }
+
+    fn arrivals(&self, from: u64) -> Option<Arc<crate::engine::lease::Arrivals>> {
+        self.host.arrivals(from)
+    }
 }
 
 /// The link is reported back up only once the engine has the watch again:
