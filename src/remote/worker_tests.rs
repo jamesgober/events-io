@@ -2998,12 +2998,20 @@ fn test_a_take_back_survives_a_compaction_and_a_restart() -> R {
             c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })?;
-        assert_eq!(
-            ended(&owner, run)?,
-            RunStatus::Completed,
-            "compact {compact}"
-        );
+        let end = ended(&owner, run)?;
         let d = owner.monitor().run(run)?.ok_or("no run")?;
+        let dead: Vec<_> = owner
+            .dead_letters()
+            .list()?
+            .iter()
+            .map(|x| (x.kind, x.reason.clone()))
+            .collect();
+        assert_eq!(
+            end,
+            RunStatus::Completed,
+            "compact {compact}: verdicts {:?}, dead letters {dead:?}",
+            d.steps[0].verdicts
+        );
         assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
         w.shutdown(Duration::from_secs(1))?;
