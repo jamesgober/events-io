@@ -1864,6 +1864,21 @@ fn test_an_unknown_outcome_or_a_panic_dead_letters_an_at_most_once_step() -> R {
     Ok(())
 }
 
+/// A retry with no backoff runs in the same `run_until_idle` though the
+/// count its wait begins on is larger than the one it is checked by, as
+/// on Linux when a suspend lies between the two slacks (D-084).
+#[test]
+fn test_a_retry_with_no_backoff_is_due_at_once_whatever_the_begin_count() -> R {
+    let engine = inline()?;
+    engine.inner().suspended.begin_ahead(22);
+    let calls = effect_pipeline(&engine, Effect::AtLeastOnce, &[1, 0])?;
+    let run = engine.emit("send", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    Ok(())
+}
+
 #[test]
 fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
     for act in [1u8, 2] {
@@ -4025,7 +4040,7 @@ fn test_a_relative_wait_never_ends_before_its_length() {
     // passed. A wait of nothing is due at once (the inline loop runs a
     // retry with no backoff in the same call).
     let mono = |hundredths: u64| hundredths / 100 + 1;
-    assert_eq!(super::due_after(7, 0), 7);
+    assert_eq!(super::due_after(7, 0), 0);
     for left in [0u64, 1, 200, 1_500] {
         for begun in 1_000..1_100u64 {
             let due = super::due_after(mono(begun), left);
