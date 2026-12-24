@@ -93,6 +93,25 @@ const ASK_MS: u64 = 1_000;
 /// default heartbeat window.
 const UNKNOWN_WINDOW_MS: u64 = 15_000;
 
+/// How many times in a row a step's task may be taken back without its
+/// worker asking to hold it before the next time counts against the poison
+/// limit. A task taken back this way never ran a handler, so it is sent
+/// again without counting; but a payload that kills or wedges its worker
+/// before the worker asks (while decoding, say) would then go round the
+/// workers without end. Reconnects and engine restarts take a task back at
+/// most once each, and only when they land between the task being sent and
+/// its worker asking, a few milliseconds on a working link: 16 in a row is
+/// far past what they cause, and few enough that such a payload is stopped
+/// within a few minutes of heartbeat windows.
+pub(crate) const MAX_TAKEN_BACK: u32 = 16;
+
+/// From how many takes in a row the health check names a step.
+const SHOW_TAKEN_BACK: u32 = 4;
+
+/// The most steps whose takes are counted at once. Past it a new step's
+/// takes are not counted, as after a restart.
+const MAX_COUNTED_STEPS: usize = 65_536;
+
 /// Where to send a task's `Cancel`.
 pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
 
@@ -130,6 +149,18 @@ struct Table {
     /// Tasks for a handler whose connections are all full.
     waiting: HashMap<Arc<str>, VecDeque<Arc<Task>>>,
     leases: HashMap<u64, Lease>,
+    /// Steps whose tasks were taken back without their worker asking to
+    /// hold them, with how many times in a row. In memory only: a restart
+    /// counts from nothing. An entry goes when the step's worker asks to
+    /// hold a task, its result is recorded, or its run is cancelled.
+    taken_back: HashMap<(RunId, u16), TakenBack>,
+}
+
+/// A step's tasks taken back without being asked for.
+struct TakenBack {
+    times: u32,
+    pipeline: Arc<str>,
+    step: Arc<str>,
 }
 
 struct Server {
@@ -195,6 +226,9 @@ pub(crate) struct Rooms {
     /// The connections whose handlers have tasks waiting while some of their
     /// rooms are held by tasks taken away, by worker number.
     pub(crate) held: Vec<HeldRooms>,
+    /// Steps whose tasks were taken back at least 4 times in a row without
+    /// their worker asking to hold them: pipeline, step and times.
+    pub(crate) taken_back: Vec<(String, String, u32)>,
 }
 
 /// A connection with rooms held by tasks taken away while tasks for its
@@ -569,6 +603,8 @@ impl Serving {
         match t.leases.get_mut(&token) {
             Some(l) if l.secret == secret && !l.settled => {
                 l.started = true;
+                let key = (l.task.run, l.task.step);
+                t.taken_back.remove(&key);
                 true
             }
             _ => false,
@@ -589,7 +625,9 @@ impl Serving {
         l.settled = true;
         l.until = now.saturating_add(l.silence_ms);
         let server = l.server;
+        let key = (l.task.run, l.task.step);
         t.free(server);
+        t.taken_back.remove(&key);
     }
 
     /// Ends the lease of `token` (its step was fenced, or settled by another
@@ -627,6 +665,7 @@ impl Serving {
             q.retain(|task| task.run != run);
         }
         t.waiting.retain(|_, q| !q.is_empty());
+        t.taken_back.retain(|(r, _), _| *r != run);
         let tokens: Vec<u64> = t
             .leases
             .iter()
@@ -650,7 +689,15 @@ impl Serving {
         let mut out = Rooms {
             waiting: t.waiting.values().map(VecDeque::len).sum(),
             held: Vec::new(),
+            taken_back: t
+                .taken_back
+                .values()
+                .filter(|b| b.times >= SHOW_TAKEN_BACK)
+                .map(|b| (b.pipeline.to_string(), b.step.to_string(), b.times))
+                .collect(),
         };
+        out.taken_back
+            .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (&a.0, &a.1).cmp(&(&b.0, &b.1))));
         for (id, s) in &t.servers {
             let stopped = s.stopping.values().filter(|w| w.seen).count();
             if !s.open || stopped == 0 {
@@ -868,10 +915,13 @@ impl Serving {
                 s.suspect_until = now.saturating_add(l.silence_ms).max(1);
                 earliest(&mut out.next, s.suspect_until);
             }
+            let started = l.started
+                || !matches!(verdict, Verdict::Lost | Verdict::Dead)
+                || t.take_back(&l.task) > MAX_TAKEN_BACK;
             out.judged.push(Judged {
                 task: l.task,
                 verdict,
-                started: l.started || !matches!(verdict, Verdict::Lost | Verdict::Dead),
+                started,
                 cancel,
             });
         }
@@ -1132,6 +1182,26 @@ impl Table {
             }
             _ => self.free(id),
         }
+    }
+
+    /// Counts `task` taken back without its worker asking to hold it, and
+    /// returns how many times in a row its step has been.
+    fn take_back(&mut self, task: &Task) -> u32 {
+        let key = (task.run, task.step);
+        if !self.taken_back.contains_key(&key) && self.taken_back.len() >= MAX_COUNTED_STEPS {
+            return 1;
+        }
+        let b = self.taken_back.entry(key).or_insert_with(|| TakenBack {
+            times: 0,
+            pipeline: Arc::clone(&task.spec.name),
+            step: task
+                .spec
+                .steps
+                .get(usize::from(task.step))
+                .map_or_else(|| Arc::from(""), |s| Arc::from(&*s.name)),
+        });
+        b.times = b.times.saturating_add(1);
+        b.times
     }
 
     fn free(&mut self, id: ServerId) {
@@ -1636,6 +1706,107 @@ mod tests {
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 111).is_none());
         // A late ask to hold the old copy finds no lease: it must not run.
         assert!(!s.started(1, 11));
+        Ok(())
+    }
+
+    /// Places the task `token`, lets its lease lapse, and answers the probe
+    /// without it: judged lost. Returns whether that counted.
+    fn taken_back(
+        s: &Serving,
+        b: ServerId,
+        token: u64,
+        now: &mut u64,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        s.place(&handler(), task(token)?, token, lim(100, 600_000), *now)
+            .ok_or("not placed")?;
+        *now += 101;
+        let nonce = nonce_of(&s.sweep(*now))?;
+        assert!(s.probed(b, nonce, &[], *now).judged);
+        let sw = s.sweep(*now + 1);
+        assert_eq!(verdicts(&sw), vec![(token, Verdict::Lost, true)]);
+        // Past the window its connection is given nothing for.
+        *now += 300;
+        Ok(sw.judged[0].started)
+    }
+
+    /// A step whose tasks keep being taken back without its worker asking to
+    /// hold them (a payload that ends the worker before it asks): the first
+    /// `MAX_TAKEN_BACK` count nothing, and every one after counts. Tokens 250
+    /// apart are tasks of the same run.
+    #[test]
+    fn test_a_step_taken_back_too_often_without_being_asked_for_counts() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let mut now = 0;
+        for k in 0..u64::from(MAX_TAKEN_BACK) {
+            assert!(!taken_back(&s, b, 1 + 250 * k, &mut now)?, "take {k}");
+        }
+        assert_eq!(
+            s.rooms().taken_back,
+            vec![("p".to_owned(), "h".to_owned(), MAX_TAKEN_BACK)]
+        );
+        let next = 1 + 250 * u64::from(MAX_TAKEN_BACK);
+        assert!(taken_back(&s, b, next, &mut now)?, "past the limit");
+        assert!(
+            taken_back(&s, b, next + 250, &mut now)?,
+            "and every one after"
+        );
+        Ok(())
+    }
+
+    /// Any task of the step its worker asks to hold sets the count back to
+    /// nothing; so does a cancel of its run.
+    #[test]
+    fn test_a_hold_sets_the_count_of_takes_back_to_nothing() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let mut now = 0;
+        let mut token = 1;
+        for _ in 0..10 {
+            assert!(!taken_back(&s, b, token, &mut now)?);
+            token += 250;
+        }
+        assert_eq!(s.rooms().taken_back.len(), 1);
+        // A task its worker asks to hold, and that then ends.
+        s.place(&handler(), task(token)?, token, lim(100, 600_000), now)
+            .ok_or("not placed")?;
+        assert!(s.started(token, token));
+        assert!(s.rooms().taken_back.is_empty());
+        s.settle(token, now);
+        token += 250;
+        now += 200;
+        // A whole limit of takes again, none counted.
+        for k in 0..MAX_TAKEN_BACK {
+            assert!(
+                !taken_back(&s, b, token, &mut now)?,
+                "take {k} after the hold"
+            );
+            token += 250;
+        }
+        let _ = s.release_run(task(token)?.run, now);
+        assert!(s.rooms().taken_back.is_empty());
+        Ok(())
+    }
+
+    /// Fewer than 4 takes in a row are not shown.
+    #[test]
+    fn test_a_few_takes_back_are_not_shown() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let mut now = 0;
+        for k in 0..3 {
+            assert!(!taken_back(&s, b, 1 + 250 * k, &mut now)?);
+        }
+        assert!(s.rooms().taken_back.is_empty());
         Ok(())
     }
 

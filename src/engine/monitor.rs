@@ -746,54 +746,65 @@ impl Inner {
     /// The rooms on links: slow while tasks wait and a connection serving
     /// their handler has rooms held by tasks taken away whose handlers have
     /// not returned. Only its worker can free them, by returning or by
-    /// being restarted.
+    /// being restarted. Slow too while a step's tasks keep being taken back
+    /// without their worker asking to hold them: a worker may be dying
+    /// before it asks.
     #[cfg(feature = "remote")]
     fn rooms_health(&self) -> ComponentHealth {
         let rooms = self.serving.rooms();
-        if rooms.held.is_empty() {
-            return ComponentHealth {
-                component: "remote rooms",
-                health: Health::Ok,
-                detail: format!("{} tasks waiting for a room", rooms.waiting),
-            };
+        let mut parts = vec![format!("{} tasks waiting for a room", rooms.waiting)];
+        if !rooms.held.is_empty() {
+            // A few are enough to act on, and a detail has a size limit on a
+            // link.
+            let more = rooms.held.len().saturating_sub(16);
+            let mut workers: Vec<String> = rooms
+                .held
+                .iter()
+                .take(16)
+                .map(|h| {
+                    let name = h.instance.as_deref().map_or_else(
+                        || format!("worker {:#x}", h.worker),
+                        |i| format!("worker {i}"),
+                    );
+                    format!(
+                        "{name}: {} of {} rooms held by tasks taken away, {} tasks waiting",
+                        h.stopped, h.capacity, h.waiting
+                    )
+                })
+                .collect();
+            if more > 0 {
+                workers.push(format!("and {more} more workers"));
+            }
+            parts.push(workers.join("; "));
+            parts.push(
+                "a handler taken away has not returned: if this lasts, restart its worker".into(),
+            );
         }
-        // A few are enough to act on, and a detail has a size limit on a link.
-        let more = rooms.held.len().saturating_sub(16);
-        let mut workers: Vec<String> = rooms
-            .held
-            .iter()
-            .take(16)
-            .map(|h| {
-                let name = h.instance.as_deref().map_or_else(
-                    || format!("worker {:#x}", h.worker),
-                    |i| format!("worker {i}"),
-                );
-                format!(
-                    "{name}: {} of {} rooms held by tasks taken away, {} tasks waiting",
-                    h.stopped, h.capacity, h.waiting
-                )
-            })
-            .collect();
-        if more > 0 {
-            workers.push(format!("and {more} more workers"));
+        if !rooms.taken_back.is_empty() {
+            let more = rooms.taken_back.len().saturating_sub(8);
+            let mut steps: Vec<String> = rooms
+                .taken_back
+                .iter()
+                .take(8)
+                .map(|(pipeline, step, times)| format!("{pipeline}/{step}: {times} times"))
+                .collect();
+            if more > 0 {
+                steps.push(format!("and {more} more steps"));
+            }
+            parts.push(format!(
+                "tasks taken back without their worker asking to hold them: {}; a worker may be ending before it asks, and from {} times in a row each counts against the poison limit",
+                steps.join(", "),
+                crate::engine::serving::MAX_TAKEN_BACK + 1
+            ));
         }
+        let slow = !rooms.held.is_empty() || !rooms.taken_back.is_empty();
         ComponentHealth {
             component: "remote rooms",
-            health: Health::Slow,
-            detail: format!(
-                "{} tasks waiting for a room; {}; a handler taken away has not returned: if this lasts, restart its worker",
-                rooms.waiting,
-                workers.join("; ")
-            ),
+            health: if slow { Health::Slow } else { Health::Ok },
+            detail: parts.join("; "),
         }
     }
 
-    /// Takes a task away from its worker with `verdict`: records the fence,
-    /// abandons a worker still inside its handler (and starts another), and
-    /// dispatches the step again, unless it is a poison task or the zombie
-    /// cap is reached, when its run goes to the dead-letter queue. Returns
-    /// the fence's ticket, if it recorded one (the dispatch does not wait
-    /// for it).
     /// Takes back a remote task that never started: its worker never asked
     /// to hold it, so its handler never ran. The step runs again under a new
     /// token, and no fence is recorded or counted against the poison limit.
@@ -814,6 +825,12 @@ impl Inner {
         true
     }
 
+    /// Takes a task away from its worker with `verdict`: records the fence,
+    /// abandons a worker still inside its handler (and starts another), and
+    /// dispatches the step again, unless it is a poison task or the zombie
+    /// cap is reached, when its run goes to the dead-letter queue. Returns
+    /// the fence's ticket, if it recorded one (the dispatch does not wait
+    /// for it).
     pub(crate) fn fence(
         self: &Arc<Self>,
         lease: &Lease,

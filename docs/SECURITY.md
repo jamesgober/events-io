@@ -85,6 +85,7 @@ Every refusal reaches the application's `SecuritySink` as a `SecuritySignal` and
 - **Who may call the monitoring API in the same process.** It is a Rust API; the application decides.
 - **Key distribution and rotation.** Peer keys and seal keys come from the application's secret store, never from pipeline files. Adding or removing a peer key takes an engine restart.
 - **Traffic analysis.** Frame lengths and timing are visible on the network.
+- **Workers that share a key.** When a serving connection closes, the first probe answer of a new connection with the same key moves the leases it lists there, by token alone, without their secrets. Any holder of that key can claim them: it gets their rooms and their probes, so it can hold those rooms for as long as it keeps listing the tasks, and the tasks are judged and run again as they would be for the real worker. Results, heartbeats and failures still need each task's secret (T-5). Give workers that must not stand in for each other different keys.
 - **Shared storage that does not show a flushed write to the next open.** The standby relies on it. It holds for a local disk and for NFS with close-to-open consistency. SMB is expected to behave the same but is not tested here.
 
 ## Hardening checklist for deployments

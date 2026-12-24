@@ -1362,6 +1362,104 @@ fn test_a_task_never_asked_for_is_sent_again_without_counting() -> R {
     Ok(())
 }
 
+/// A worker that loses every task before it asks to hold it, as one ended
+/// by the task's payload while decoding it: each copy is taken back without
+/// counting until the step has been taken back 16 times in a row, and the
+/// next counts, so the poison limit (here 0) ends the run.
+#[test]
+fn test_a_task_its_worker_always_loses_before_asking_ends_in_the_dead_letters() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_millis(100))
+                .max_replacements(0),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    // Every probe is answered: it runs nothing.
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let start = Instant::now();
+    loop {
+        let probes = catch.probes();
+        let done = answered.load(std::sync::atomic::Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: Vec::new(),
+            });
+        }
+        answered.store(probes.len(), std::sync::atomic::Ordering::Relaxed);
+        if owner
+            .monitor()
+            .run(run)?
+            .is_some_and(|d| d.status != RunStatus::Running)
+        {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("still running after {} copies", catch.got().len()).into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::DeadLettered, "{d:?}");
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Lost], "{d:?}");
+    assert_eq!(
+        catch.got().len(),
+        usize::try_from(crate::engine::serving::MAX_TAKEN_BACK)? + 1,
+        "copies sent"
+    );
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// Ten reconnects in a row, each landing after the task was sent and before
+/// its worker asked to hold it: nothing counts, and the healthy worker that
+/// comes back runs the step, with the poison limit at 0.
+#[test]
+fn test_ten_reconnects_before_the_worker_asks_do_not_count() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_millis(100))
+                .max_replacements(0),
+        ),
+    )?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    for round in 0..10 {
+        let c = raw(&owner, 1)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["h".to_owned()], catch.clone());
+        // Answers its greeting, so it takes the task at once.
+        wait("the greeting", || !catch.probes().is_empty())?;
+        let _ = c.send_now(&Msg::ProbeReply {
+            nonce: catch.probes()[0],
+            tokens: Vec::new(),
+        });
+        wait(&format!("the task, round {round}"), || {
+            !catch.got().is_empty()
+        })?;
+        // The link drops before the worker asks.
+        c.close();
+    }
+    let w = worker(&owner, 1)?;
+    w.handler("h", |_| Ok(()))?;
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 #[test]
 fn test_a_frozen_remote_handler_is_judged_frozen_and_its_step_runs_again() -> R {
     let log = Arc::new(SecurityLog::new());
