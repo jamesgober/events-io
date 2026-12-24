@@ -738,7 +738,48 @@ impl Inner {
             },
             detail: format!("restarted {restarts} times"),
         });
+        #[cfg(feature = "remote")]
+        out.push(self.rooms_health());
         out
+    }
+
+    /// The rooms on links: slow while tasks wait and a connection serving
+    /// their handler has rooms held by tasks taken away whose handlers have
+    /// not returned. Only its worker can free them, by returning or by
+    /// being restarted.
+    #[cfg(feature = "remote")]
+    fn rooms_health(&self) -> ComponentHealth {
+        let rooms = self.serving.rooms();
+        if rooms.held.is_empty() {
+            return ComponentHealth {
+                component: "remote rooms",
+                health: Health::Ok,
+                detail: format!("{} tasks waiting for a room", rooms.waiting),
+            };
+        }
+        let workers: Vec<String> = rooms
+            .held
+            .iter()
+            .map(|h| {
+                let name = h.instance.as_deref().map_or_else(
+                    || format!("worker {:#x}", h.worker),
+                    |i| format!("worker {i}"),
+                );
+                format!(
+                    "{name}: {} of {} rooms held by tasks taken away, {} tasks waiting",
+                    h.stopped, h.capacity, h.waiting
+                )
+            })
+            .collect();
+        ComponentHealth {
+            component: "remote rooms",
+            health: Health::Slow,
+            detail: format!(
+                "{} tasks waiting for a room; {}; a handler taken away has not returned: restart its worker",
+                rooms.waiting,
+                workers.join("; ")
+            ),
+        }
     }
 
     /// Takes a task away from its worker with `verdict`: records the fence,
@@ -1124,6 +1165,19 @@ fn judge(
     None
 }
 
+/// Tasks waiting for a room on a link: queued too, though not in the local
+/// queue.
+fn remote_waiting(inner: &Inner) -> usize {
+    #[cfg(feature = "remote")]
+    let n = inner.serving.rooms().waiting;
+    #[cfg(not(feature = "remote"))]
+    let n = {
+        let _ = inner;
+        0
+    };
+    n
+}
+
 fn step_name(spec: &Spec, step: u16) -> String {
     spec.steps
         .get(usize::from(step))
@@ -1482,7 +1536,7 @@ impl Monitor {
             at_ms: now_ms(),
             live_runs,
             dead_letters,
-            queued: inner.queue.len(),
+            queued: inner.queue.len() + remote_waiting(inner),
             pipelines,
             tasks: Self::tasks_of(inner, &TaskFilter::new()),
             stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
@@ -2290,7 +2344,8 @@ pub struct Snapshot {
     pub live_runs: usize,
     /// Runs in the dead-letter queue.
     pub dead_letters: usize,
-    /// Tasks waiting for a worker.
+    /// Tasks waiting for a worker: in the local queue, and waiting for a
+    /// room on a link.
     pub queued: usize,
     /// Runs by pipeline.
     pub pipelines: Vec<PipelineRuns>,

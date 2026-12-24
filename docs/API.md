@@ -746,7 +746,7 @@ impl Monitor {
 | `stuck: Vec<Stuck>` | the latest verdicts (up to 256): run, pipeline, step, verdict, worker, when, whether the run was dead-lettered |
 | `workers: Vec<WorkerInfo>`, `retired: Vec<RetiredWorker>`, `zombies` | each worker's state (`Idle`, `Busy`, `Retiring`, `Abandoned`) and counts; retired workers with their verdicts; abandoned threads still running |
 | `ledger: LedgerInfo` | size, size after the last compaction, whether a compaction is due, the failure if the ledger stopped |
-| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`: `Ok`, `Slow` or `Down`, with a detail |
+| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`, and with feature `remote` `remote rooms`: `Ok`, `Slow` or `Down`, with a detail. `remote rooms` is `Slow` while tasks wait for a remote worker whose rooms are held by tasks taken away whose handlers have not returned; the detail names the worker, and the fix is to restart it |
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 | `remote_workers: Vec<RemoteWorker>` | feature `remote` (empty without it): each serving connection's worker number, key, supervisor instance, handlers, capacity, tasks held, and whether it is suspect or quarantined (0.6.0) |

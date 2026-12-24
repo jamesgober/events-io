@@ -23,11 +23,15 @@
 //! stalled or timed out, or fenced or cancelled by the engine) keeps its
 //! room on its connection: the worker's thread is busy until the handler
 //! returns, and a task given to that room would wait behind it, silent,
-//! until its own lease lapsed and the probe found it not running. Every
-//! heartbeat window the connection is probed again, and a task its answer
-//! no longer lists frees its room. A task a probe's answer lists that the
-//! table does not know (taken away on an earlier connection of the same
-//! worker) holds room the same way.
+//! until its own lease lapsed and the probe found it not running. The
+//! connection is asked about it within a second (`ASK_MS`, or its heartbeat
+//! window if shorter) and as often until a probe's answer no longer lists
+//! it, which frees its room. A task a probe's answer lists that the table
+//! does not know (taken away on an earlier connection of the same worker)
+//! holds room the same way, up to the worker's capacity. A probe that goes
+//! unanswered judges every lapsed lease of the connection `Dead`, and a
+//! probe about tasks taken away alone does the same to the connection
+//! unless one of its leases is live.
 //!
 //! A frozen or stalled task's connection is suspect for one heartbeat
 //! window: it is given no tasks. A connection whose failed attempts keep
@@ -68,6 +72,10 @@ pub(crate) fn worker_id(id: ServerId) -> u32 {
 /// Failed attempts, of steps that then succeeded elsewhere, that quarantine
 /// a connection (as three retire a local worker, D-034).
 const MISBEHAVE_AFTER: u32 = 3;
+
+/// The longest wait before a connection is asked again about the tasks
+/// taken away from it.
+const ASK_MS: u64 = 1_000;
 
 /// Where to send a task's `Cancel`.
 pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
@@ -129,8 +137,9 @@ struct Server {
     /// Its failed attempts of steps that then succeeded elsewhere, since its
     /// last success.
     marks: u32,
-    /// Tasks taken away that its worker may still run, with their heartbeat
-    /// windows: each holds room until a probe's answer no longer lists it.
+    /// Tasks taken away that its worker may still run, with how often to ask
+    /// about each (its heartbeat window, at most `ASK_MS`): each holds room
+    /// until a probe's answer no longer lists it.
     stopping: HashMap<u64, u64>,
     /// When to ask again about `stopping` (0 while it is empty).
     ask_at: u64,
@@ -144,6 +153,27 @@ impl Server {
             && self.quarantined_until <= now
             && self.handlers.iter().any(|h| &**h == handler)
     }
+}
+
+/// What the health check shows of the rooms on links.
+pub(crate) struct Rooms {
+    /// Tasks waiting for a room.
+    pub(crate) waiting: usize,
+    /// The connections whose handlers have tasks waiting while some of their
+    /// rooms are held by tasks taken away, by worker number.
+    pub(crate) held: Vec<HeldRooms>,
+}
+
+/// A connection with rooms held by tasks taken away while tasks for its
+/// handlers wait.
+pub(crate) struct HeldRooms {
+    pub(crate) worker: u32,
+    pub(crate) instance: Option<String>,
+    /// Rooms held by tasks taken away whose handlers have not returned.
+    pub(crate) stopped: u32,
+    pub(crate) capacity: u32,
+    /// Tasks waiting for one of its handlers.
+    pub(crate) waiting: usize,
 }
 
 /// A probe: its nonce, when it goes unanswered, and the tasks it asks about.
@@ -534,6 +564,38 @@ impl Serving {
         out
     }
 
+    /// The tasks waiting for a room, and the connections that keep them
+    /// waiting with rooms held by tasks taken away: for the health check.
+    pub(crate) fn rooms(&self) -> Rooms {
+        let t = lock(&self.table);
+        let mut out = Rooms {
+            waiting: t.waiting.values().map(VecDeque::len).sum(),
+            held: Vec::new(),
+        };
+        for (id, s) in &t.servers {
+            if !s.open || s.stopping.is_empty() {
+                continue;
+            }
+            let waiting: usize = s
+                .handlers
+                .iter()
+                .filter_map(|h| t.waiting.get(h))
+                .map(VecDeque::len)
+                .sum();
+            if waiting > 0 {
+                out.held.push(HeldRooms {
+                    worker: worker_id(*id),
+                    instance: s.instance.as_deref().map(str::to_owned),
+                    stopped: u32::try_from(s.stopping.len()).unwrap_or(u32::MAX),
+                    capacity: s.capacity,
+                    waiting,
+                });
+            }
+        }
+        out.held.sort_by_key(|h| h.worker);
+        out
+    }
+
     /// The tokens out on links that no verdict has taken away yet, and the
     /// tokens waiting for room.
     pub(crate) fn tokens(&self) -> (HashSet<u64>, HashSet<u64>) {
@@ -562,6 +624,8 @@ impl Serving {
         let mut out = Sweep::default();
         t.leases.retain(|_, l| !(l.settled && l.until <= now));
         let mut unanswered: HashSet<ServerId> = HashSet::new();
+        // Unanswered about stopped tasks: dead, unless a lease of its is live.
+        let mut mute: HashSet<ServerId> = HashSet::new();
         for (id, s) in &mut t.servers {
             if s.suspect_until != 0 && s.suspect_until <= now {
                 s.suspect_until = 0;
@@ -580,6 +644,9 @@ impl Serving {
             if let Some(p) = &s.probe {
                 if now >= p.deadline {
                     unanswered.insert(*id);
+                    if p.tokens.iter().any(|k| s.stopping.contains_key(k)) {
+                        mute.insert(*id);
+                    }
                 } else {
                     earliest(&mut out.next, p.deadline);
                 }
@@ -618,12 +685,11 @@ impl Serving {
             }
             match t.servers.get(&l.server) {
                 Some(s) if s.open => match &s.probe {
-                    Some(p) if p.tokens.contains(token) => {
-                        if unanswered.contains(&l.server) {
-                            judged.push((*token, Verdict::Dead));
-                            dead.insert(l.server);
-                        }
+                    Some(_) if unanswered.contains(&l.server) => {
+                        judged.push((*token, Verdict::Dead));
+                        dead.insert(l.server);
                     }
+                    Some(p) if p.tokens.contains(token) => {}
                     // A probe already out asks about others; this one waits
                     // for the next.
                     Some(_) => {}
@@ -633,6 +699,12 @@ impl Serving {
                 _ => judged.push((*token, Verdict::Dead)),
             }
         }
+        for l in t.leases.values() {
+            if !l.settled && l.until > now {
+                mute.remove(&l.server);
+            }
+        }
+        dead.extend(mute);
         for id in unanswered {
             if let Some(s) = t.servers.get_mut(&id) {
                 s.probe = None;
@@ -642,8 +714,8 @@ impl Serving {
                 }
             }
         }
-        // Tasks taken away that may still run: asked about again each
-        // window, with any probe going out anyway or on their own.
+        // Tasks taken away that may still run: asked about again within
+        // `ASK_MS`, with any probe going out anyway or on their own.
         for (id, s) in &t.servers {
             if !s.open || s.stopping.is_empty() {
                 continue;
@@ -734,6 +806,9 @@ impl Serving {
         else {
             return Probed::default();
         };
+        // Read once into a set: an answer may list up to a frame's worth of
+        // tokens, and every token asked about is looked up in it.
+        let answered: HashSet<u64> = tokens.iter().copied().collect();
         let mut out = Probed::default();
         for token in &probe.tokens {
             if let Some(l) = t.leases.get_mut(token)
@@ -741,7 +816,7 @@ impl Serving {
                 && l.probed
                 && l.server == from
             {
-                l.verdict = Some(if tokens.contains(token) {
+                l.verdict = Some(if answered.contains(token) {
                     Verdict::Frozen
                 } else {
                     Verdict::Lost
@@ -749,7 +824,7 @@ impl Serving {
                 out.judged = true;
             }
         }
-        let known: HashSet<u64> = tokens
+        let known: HashSet<u64> = answered
             .iter()
             .copied()
             .filter(|k| t.leases.contains_key(k))
@@ -758,21 +833,24 @@ impl Serving {
             return out;
         };
         for token in &probe.tokens {
-            if !tokens.contains(token) && s.stopping.remove(token).is_some() {
+            if !answered.contains(token) && s.stopping.remove(token).is_some() {
                 s.held = s.held.saturating_sub(1);
                 out.freed = true;
             }
         }
         if s.open {
-            let room = usize::try_from(s.capacity).unwrap_or(usize::MAX);
-            for token in tokens {
-                if s.stopping.len() >= room {
+            // A worker runs at most its capacity of handlers at once, leased
+            // or not: tokens beyond that are not all running, and adding
+            // them would only shrink its own room.
+            for token in &answered {
+                if s.held >= s.capacity {
                     break;
                 }
                 if !known.contains(token) && !s.stopping.contains_key(token) {
-                    s.stopping.insert(*token, probe.window);
+                    let window = probe.window.min(ASK_MS);
+                    s.stopping.insert(*token, window);
                     s.held += 1;
-                    let at = now.saturating_add(probe.window).max(1);
+                    let at = now.saturating_add(window).max(1);
                     s.ask_at = if s.ask_at == 0 { at } else { s.ask_at.min(at) };
                 }
             }
@@ -911,9 +989,10 @@ impl Table {
 
     /// The task `token`, taken away from the connection `id` at `now`, may
     /// still run there: it keeps its room until a probe's answer no longer
-    /// lists it, asked one heartbeat window (`window`) from now. A closed
+    /// lists it, asked `window` from now, at most `ASK_MS`. A closed
     /// connection's room is freed instead.
     fn stopping(&mut self, id: ServerId, token: u64, window: u64, now: u64) {
+        let window = window.min(ASK_MS);
         match self.servers.get_mut(&id) {
             Some(s) if s.open => {
                 if s.stopping.insert(token, window).is_some() {
@@ -1260,6 +1339,37 @@ mod tests {
         Ok(())
     }
 
+    /// A worker answers a probe just after its result was refused and the
+    /// lease ended, before its thread moved on: the answer lists a task the
+    /// table no longer knows. It holds the room only until the next
+    /// question, a second later whatever the heartbeat window.
+    #[test]
+    fn test_a_finished_task_listed_in_an_answer_holds_its_room_a_second_at_most() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 2_000,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(60_000, 600_000), 0);
+        let nonce = nonce_of(&s.sweep(60_000))?;
+        s.forget(1);
+        let _ = s.probed(a, nonce, &[1], 60_001);
+        assert!(
+            s.place(&handler(), task(2)?, 12, LIMITS, 60_500).is_none(),
+            "held by 1"
+        );
+        let sw = s.sweep(60_500);
+        assert!(
+            sw.probes.is_empty() && sw.next.is_some_and(|n| n <= 61_001),
+            "{:?}",
+            sw.next
+        );
+        let nonce = nonce_of(&s.sweep(61_001))?;
+        assert!(s.probed(a, nonce, &[], 61_002).freed);
+        assert!(s.place(&handler(), task(2)?, 12, LIMITS, 61_002).is_some());
+        Ok(())
+    }
+
     #[test]
     fn test_a_closed_connection_forgets_the_tasks_it_was_asked_about() -> R {
         let s = Serving::default();
@@ -1268,6 +1378,77 @@ mod tests {
         assert!(matches!(s.release(1, 0), Some(Some(_))));
         let _ = s.close(a);
         assert!(s.workers(0).is_empty(), "gone with nothing held");
+        Ok(())
+    }
+
+    /// Task 1 was taken away and is asked about each window; task 2 is
+    /// healthy until the worker stops answering. Task 2's own question must
+    /// still go out, and go unanswered.
+    #[test]
+    fn test_held_probes_about_stopped_tasks_do_not_starve_a_lapsed_lease() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 2_000,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(1_000, 600_000), 0);
+        s.place(&handler(), task(2)?, 12, lim(1_000, 600_000), 0);
+        assert!(matches!(s.release(1, 10), Some(Some(_))));
+        let mut now = 10;
+        let mut probes = 0;
+        // Task 2 beats until 900; nothing is answered from then on.
+        let _ = s.renew(2, 12, a, 900, None);
+        while now < 600_000 {
+            let sw = s.sweep(now);
+            probes += sw.probes.len();
+            if !sw.dead.is_empty() {
+                assert!(now < 10_000, "judged only at {now} ms");
+                return Ok(());
+            }
+            now = sw.next.ok_or("nothing due")?.max(now + 1);
+        }
+        Err(format!("never judged dead in 10 minutes, {probes} probes unanswered").into())
+    }
+
+    /// A worker that serves may answer a probe with any tokens. The table's
+    /// one lock is held while the answer is read.
+    #[test]
+    #[ignore = "a measurement: run it in release"]
+    fn test_held_a_probe_answer_of_made_up_tokens_is_read_quickly() -> R {
+        const N: u64 = 65_536;
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, u32::MAX, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(100, 600_000), 0);
+        let nonce = nonce_of(&s.sweep(100))?;
+        let made_up = |round: u64| -> Vec<u64> { (0..N).map(|i| (round << 32) | i).collect() };
+        let at = std::time::Instant::now();
+        let _ = s.probed(a, nonce, &made_up(1), 100);
+        println!(
+            "first answer: {:?}, held {}",
+            at.elapsed(),
+            s.workers(100)[0].held
+        );
+        let mut now = 201;
+        let mut worst = std::time::Duration::ZERO;
+        for round in 2..5 {
+            let nonce = nonce_of(&s.sweep(now))?;
+            let at = std::time::Instant::now();
+            let _ = s.probed(a, nonce, &made_up(round), now);
+            worst = worst.max(at.elapsed());
+            println!(
+                "answer {round}: {:?}, held {}",
+                at.elapsed(),
+                s.workers(now)[0].held
+            );
+            now += 101;
+        }
+        assert!(
+            worst < std::time::Duration::from_millis(50),
+            "{worst:?} under the lock"
+        );
         Ok(())
     }
 

@@ -1619,3 +1619,366 @@ fn test_a_serving_connection_is_reported_joining_and_leaving_and_listed_in_the_s
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
+
+// ------------------------------------------ rooms held by stopped handlers
+
+/// An owner whose `p` pipeline runs `slow` with a 300 ms heartbeat window
+/// and `replacements` at most.
+fn slow_owner(
+    log: &Arc<SecurityLog>,
+    replacements: u32,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let owner = owner(log, worker_key)?;
+    owner.pipeline(slow_pipeline(replacements))?;
+    Ok(owner)
+}
+
+fn slow_pipeline(replacements: u32) -> Pipeline {
+    Pipeline::new("p").on("p.in").step(
+        Step::new("slow")
+            .heartbeat_timeout(Duration::from_millis(300))
+            .max_replacements(replacements),
+    )
+}
+
+/// A `slow` handler whose first `n` calls ignore everything until `for_`
+/// has passed or `go` is set; later calls return at once. Counts its calls.
+fn stuck_first(
+    w: &Engine,
+    n: u32,
+    for_: Duration,
+    go: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Arc<std::sync::atomic::AtomicU32>, Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (c, go) = (Arc::clone(&calls), Arc::clone(go));
+    w.handler("slow", move |_| {
+        if c.fetch_add(1, SeqCst) < n {
+            let start = Instant::now();
+            while !go.load(SeqCst) && start.elapsed() < for_ {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(calls)
+}
+
+fn flag() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
+/// A long heartbeat window is normal for a handler that does not heartbeat
+/// often. A cancelled run whose handler returned at once must not keep the
+/// worker idle for the rest of it.
+#[test]
+fn test_held_a_cancelled_task_that_returned_gives_its_room_back_soon() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("long").heartbeat_timeout(Duration::from_secs(60))),
+    )?;
+    let w = worker(&owner, 1)?;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    let back = flag();
+    let b = Arc::clone(&back);
+    w.handler("long", move |ctx| {
+        if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            while ctx.heartbeat().is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            b.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    })?;
+    let first = owner.emit("p.in", b"1")?.runs[0];
+    wait("the handler", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    owner.cancel(first)?;
+    wait("the handler to return", || {
+        back.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    let second = owner.emit("p.in", b"2")?.runs[0];
+    let end = ended(&owner, second);
+    assert!(
+        matches!(end, Ok(RunStatus::Completed)),
+        "the worker is idle and the next run waits: {end:?}, {:?}",
+        owner.monitor().snapshot()?.remote_workers
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The only worker's only thread is held for good. Something an operator
+/// reads must say that a step waits and that no room is left.
+#[test]
+fn test_held_a_step_waiting_for_a_room_held_for_good_is_visible() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 1)?;
+    let w = worker(&owner, 1)?;
+    let go = flag();
+    let _calls = stuck_first(&w, 1, Duration::from_secs(600), &go)?;
+    let run = owner.emit("p.in", b"1")?.runs[0];
+    assert_eq!(verdicts_of(&owner, run, 1)?, vec![crate::Verdict::Frozen]);
+    std::thread::sleep(Duration::from_secs(3));
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    let s = owner.monitor().snapshot()?;
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    println!(
+        "run {:?}, step {:?}, queued {}, tasks {:?}, health {:?}, remote {:?}, pipelines {:?}",
+        d.status, d.steps[0].state, s.queued, s.tasks, s.health, s.remote_workers, s.pipelines
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert!(
+        d.status == RunStatus::DeadLettered
+            || d.steps[0].state != crate::StepStatus::Running
+            || s.queued > 0
+            || s.health.iter().any(|h| h.health != crate::Health::Ok),
+        "the step is shown as running, nothing is queued and all is healthy"
+    );
+    // The waiting task is queued, and the rooms' health names the worker,
+    // its held rooms and what to do.
+    assert_eq!(s.queued, 1);
+    let rooms = s
+        .health
+        .iter()
+        .find(|h| h.component == "remote rooms")
+        .ok_or("no health for the remote rooms")?;
+    assert_eq!(rooms.health, crate::Health::Slow, "{rooms:?}");
+    assert!(rooms.detail.contains("1 tasks waiting"), "{}", rooms.detail);
+    assert!(
+        rooms.detail.contains("1 of 1 rooms held"),
+        "{}",
+        rooms.detail
+    );
+    assert!(
+        rooms.detail.contains("restart its worker"),
+        "{}",
+        rooms.detail
+    );
+    Ok(())
+}
+
+/// TCP whose process can be frozen as a whole: while `on`, neither half
+/// returns, as in a stopped process (the kernel still takes its bytes).
+struct Freezer {
+    on: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct Frozen<T> {
+    half: T,
+    on: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> Frozen<T> {
+    fn hold(&self) {
+        while self.on.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl super::client::ReadHalf for Frozen<Box<dyn super::client::ReadHalf>> {
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.hold();
+        self.half.read(buf, timeout)
+    }
+}
+
+impl super::client::WriteHalf for Frozen<Box<dyn super::client::WriteHalf>> {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.hold();
+        self.half.write_all(bytes)
+    }
+    fn close(&mut self) {
+        self.half.close();
+    }
+}
+
+/// The dialer above, to a fixed address.
+struct FreezeDial {
+    addr: String,
+    freezer: Freezer,
+}
+
+impl super::client::Dialer for FreezeDial {
+    fn dial(&self, _: &str, timeout: Duration) -> std::io::Result<super::client::Halves> {
+        let (r, w) = super::client::Dialer::dial(&Tcp, &self.addr, timeout)?;
+        let on = &self.freezer.on;
+        Ok((
+            Box::new(Frozen {
+                half: r,
+                on: Arc::clone(on),
+            }),
+            Box::new(Frozen {
+                half: w,
+                on: Arc::clone(on),
+            }),
+        ))
+    }
+}
+
+fn freezable(
+    owner: &Engine,
+    on: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(Engine::connected_over(
+        Arc::new(FreezeDial {
+            addr: owner.listening()[0].to_string(),
+            freezer: Freezer { on: Arc::clone(on) },
+        }),
+        &crate::RemoteKey::new(1, &SECRET),
+        Duration::from_secs(10),
+    )?)
+}
+
+/// Both tasks of a worker were taken away, then its whole process stops.
+/// It answers no probe, so it must be judged dead: a supervisor restarts it
+/// on that verdict, and nothing else frees its rooms.
+#[test]
+fn test_held_a_worker_that_stops_with_only_stopped_tasks_is_judged_dead() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 20)?;
+    let on = flag();
+    let w = freezable(&owner, &on)?;
+    let go = flag();
+    let _calls = stuck_first(&w, 2, Duration::from_secs(600), &go)?;
+    let runs = [
+        owner.emit("p.in", b"1")?.runs[0],
+        owner.emit("p.in", b"2")?.runs[0],
+    ];
+    for r in runs {
+        assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
+    }
+    on.store(true, std::sync::atomic::Ordering::SeqCst);
+    let at = Instant::now();
+    let dead = wait("the worker judged dead or gone", || {
+        owner
+            .monitor()
+            .snapshot()
+            .is_ok_and(|s| s.remote_workers.is_empty())
+    });
+    let s = owner.monitor().snapshot()?;
+    println!("after {:?}: {:?}", at.elapsed(), s.remote_workers);
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    on.store(false, std::sync::atomic::Ordering::SeqCst);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    dead
+}
+
+/// One task was taken away and holds its room; the worker's other task is
+/// healthy. Then the whole process stops: the second task's lease lapses
+/// and nobody answers, so it is judged dead and runs elsewhere.
+#[test]
+fn test_held_a_stopped_task_does_not_keep_a_dead_worker_from_being_judged() -> R {
+    use std::sync::atomic::Ordering::SeqCst;
+    let log = Arc::new(SecurityLog::new());
+    // A probe is waited for longer than the step's window, as by default
+    // (2 s) for any window under that.
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .memory()
+            .workers(2)
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_secs(1))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    owner.pipeline(slow_pipeline(20))?;
+    let on = flag();
+    let w = freezable(&owner, &on)?;
+    let go = flag();
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (c, g) = (Arc::clone(&calls), Arc::clone(&go));
+    w.handler("slow", move |ctx| {
+        let healthy = c.fetch_add(1, SeqCst) == 1;
+        while !g.load(SeqCst) {
+            if healthy {
+                let _ = ctx.heartbeat();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    })?;
+    let first = owner.emit("p.in", b"1")?.runs[0];
+    wait("the first", || calls.load(SeqCst) == 1)?;
+    let second = owner.emit("p.in", b"2")?.runs[0];
+    wait("the second", || calls.load(SeqCst) == 2)?;
+    assert_eq!(verdicts_of(&owner, first, 1)?, vec![crate::Verdict::Frozen]);
+    // Past the first question about the stopped task, so that probes about
+    // it alone are what is out.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        owner.monitor().run(second)?.ok_or("no run")?.steps[0]
+            .verdicts
+            .is_empty()
+    );
+    on.store(true, SeqCst);
+    let at = Instant::now();
+    let judged = verdicts_of(&owner, second, 1);
+    println!("after {:?}: {judged:?}", at.elapsed());
+    go.store(true, SeqCst);
+    on.store(false, SeqCst);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(judged?, vec![crate::Verdict::Dead]);
+    Ok(())
+}
+
+/// A step that may run only once: taken away while it runs, and waiting on
+/// a worker whose threads are held across a reconnect. Neither starts twice.
+#[test]
+fn test_held_a_step_that_runs_at_most_once_never_starts_twice() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = slow_owner(&log, 20)?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("once")
+                .effect(Effect::AtMostOnce)
+                .heartbeat_timeout(Duration::from_millis(300))
+                .max_replacements(20),
+        ),
+    )?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let w = sim_worker(&sim)?;
+    let starts = Arc::new(Mutex::new(std::collections::HashMap::<RunId, u32>::new()));
+    let s = Arc::clone(&starts);
+    w.handler("once", move |ctx| {
+        *s.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(ctx.run_id())
+            .or_default() += 1;
+        if ctx.input() == b"stuck" {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Ok(())
+    })?;
+    let _calls = stuck_first(&w, 1, Duration::from_secs(3), &flag())?;
+    let hold = owner.emit("p.in", b"")?.runs[0];
+    let stuck = owner.emit("q.in", b"stuck")?.runs[0];
+    assert_eq!(ended(&owner, stuck)?, RunStatus::DeadLettered);
+    assert_eq!(verdicts_of(&owner, hold, 1)?, vec![crate::Verdict::Frozen]);
+    let waiting = owner.emit("q.in", b"waits")?.runs[0];
+    std::thread::sleep(Duration::from_millis(200));
+    sim.cut();
+    let end = ended(&owner, waiting)?;
+    std::thread::sleep(Duration::from_millis(500));
+    let n = starts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!("waiting ended {end:?}; starts {n:?}");
+    assert!(n.values().all(|v| *v == 1), "{n:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
