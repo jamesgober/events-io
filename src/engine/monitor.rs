@@ -216,11 +216,22 @@ impl Inner {
             .any(|w| w.ended.load(Ordering::Acquire))
     }
 
-    /// Monotonic milliseconds since the engine opened, from 1.
-    pub(crate) fn mono(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis())
+    /// Monotonic milliseconds since the engine opened, from 1: the clock
+    /// delays and retries start from.
+    pub(crate) fn raw(&self) -> u64 {
+        let raw = u64::try_from(self.epoch.elapsed().as_millis())
             .unwrap_or(u64::MAX)
-            .saturating_add(1)
+            .saturating_add(1);
+        #[cfg(test)]
+        let raw = raw.saturating_add(self.raw_skew.load(Ordering::Acquire));
+        raw
+    }
+
+    /// The clock heartbeats, judgments and leases are measured on: the
+    /// monotonic clock less the stretches the whole engine stood still,
+    /// such as a sleep on Windows (D-085).
+    pub(crate) fn mono(&self) -> u64 {
+        self.running.at(self.raw())
     }
 
     pub(crate) fn lease_of(&self, task: &Task) -> Lease {

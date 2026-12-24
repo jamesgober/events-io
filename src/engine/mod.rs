@@ -1558,6 +1558,12 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor and the timers use.
     epoch: Instant,
+    /// The monotonic clock less the stretches the whole engine stood still:
+    /// what heartbeats, judgments and leases are measured on (D-085).
+    running: clock::Running,
+    /// Added to the monotonic clock, as Windows adds a sleep, for the tests.
+    #[cfg(test)]
+    raw_skew: AtomicU64,
     /// The time the machine spent suspended, added to the monotonic clock
     /// for delays and retries (D-084).
     suspended: clock::Suspended,
@@ -2735,6 +2741,14 @@ impl Inner {
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
+            running: clock::Running::new(
+                clock::Running::gap_for(
+                    u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
+                ),
+                1,
+            ),
+            #[cfg(test)]
+            raw_skew: AtomicU64::new(0),
             suspended: clock::Suspended::new(1),
             #[cfg(test)]
             wall_skew: std::sync::atomic::AtomicI64::new(0),
@@ -4261,15 +4275,15 @@ impl Inner {
     /// plus the time the machine spent suspended, read fresh, so a wait that
     /// begins now never ends early.
     pub(crate) fn wait_clock(&self) -> u64 {
-        let mono = self.mono();
-        mono.saturating_add(self.suspended.at(mono, true))
+        let raw = self.raw();
+        raw.saturating_add(self.suspended.at(raw, true))
     }
 
     /// The wait clock with a suspend count up to `clock::CHECK_MS` old: for
     /// looking at what is due, where a stale count only delays a wait.
     fn wait_clock_seen(&self) -> u64 {
-        let mono = self.mono();
-        mono.saturating_add(self.suspended.at(mono, false))
+        let raw = self.raw();
+        raw.saturating_add(self.suspended.at(raw, false))
     }
 
     /// Counts `ms` of suspend, as if the machine had slept that long, for
@@ -4277,6 +4291,14 @@ impl Inner {
     #[cfg(test)]
     pub(crate) fn suspend(&self, ms: u64) {
         self.suspended.add(ms);
+        self.timers.poke();
+    }
+
+    /// Moves the monotonic clock on by `ms` at once, as Windows' does over
+    /// a sleep, for the tests.
+    #[cfg(test)]
+    pub(crate) fn jump(&self, ms: u64) {
+        self.raw_skew.fetch_add(ms, Ordering::AcqRel);
         self.timers.poke();
     }
 

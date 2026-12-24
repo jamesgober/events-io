@@ -94,6 +94,7 @@ Exit: no open finding.
 - [ ] Chaos run: panics, hangs, slow workers, killed processes, disk full, I/O errors, clock steps, network faults.
 - [x] A wall clock set back or forward: delays and retries wait on the monotonic clock, cron on the wall clock seen within a second (D-083).
 - [x] Delays and retries count a suspend on Linux, Android and Windows (D-084).
+- [x] Judgments and leases leave out a sleep on Windows, where the monotonic clock counts it (D-085).
 - [ ] Delays and retries on macOS stand still while the machine sleeps: the clock that counts sleep there (`mach_continuous_time`) needs a system call.
 - [ ] The dedupe window on a wall clock set forward: a key can expire up to the change early. Keys made in this process could carry a monotonic time beside the recorded one.
 - [ ] 24 h soak with flat memory and threads.
