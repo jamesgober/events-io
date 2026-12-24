@@ -188,7 +188,11 @@ Compaction, once the log passes `compact_after`, writes a snapshot into the log:
 - **Cron triggers and `wait_cron`** are anchored to the wall clock by meaning. While one is armed, the timer thread looks at the wall clock at least once a second.
   - Set forward past a tick, it fires within that second: one run for the latest tick, as after downtime.
   - Set back, it waits for the wall clock to reach the tick again, and a tick already recorded is not run twice.
-- **Heartbeat, stall and timeout judgments, remote leases, and the ledger's linger** run on the monotonic clock only.
+- **Heartbeat, stall and timeout judgments and remote leases** run on the judging clock (D-085): the monotonic clock less any stretch in which nothing in the engine read it for longer than twice the health period and a second. While anything is judged, the monitor reads it at least once a health period, so only a stretch in which the whole engine stood still is left out.
+  - Linux, Android and macOS: the monotonic clock already stands still in a suspend, and nothing changes.
+  - Windows: the monotonic clock runs on through sleep and hibernation. The judging clock leaves the sleep out, so a machine waking up does not judge every running task frozen or timed out, let every remote lease lapse, or have the watchdog restart the monitor. A judgment that fell due during the sleep comes after waking, up to that stretch late, never early.
+  - A remote worker fences itself after a sleep of its own machine, as before: its lease may have lapsed while it slept.
+- **The ledger's linger** runs on the monotonic clock.
 - **Across a restart**, a relative wait resumes with the time left on the wall clock, so a clock changed while the engine was stopped moves it by that change.
 - **The dedupe window and the history of finished runs** are measured on the wall clock:
   - Set forward, a key can expire up to the change early, and a repeat inside the real window then starts a run.

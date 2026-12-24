@@ -3,7 +3,8 @@
 //! and retries) run on the wait clock and are not moved; waits anchored to
 //! the wall clock (cron) follow it, and a clock set forward is seen within a
 //! second; heartbeat judgments run on the monotonic clock. Then a suspend,
-//! with [`Inner::suspend`].
+//! with [`Inner::suspend`], and a monotonic clock that runs on through a
+//! sleep, as Windows' does, with [`Inner::jump`].
 
 use std::{
     sync::{
@@ -377,6 +378,119 @@ fn test_heartbeat_judgments_ignore_a_suspend_the_wait_clock_counts() -> R {
     let d = engine.monitor().run(run)?.ok_or("no run")?;
     assert!(d.steps[0].verdicts.is_empty(), "{:?}", d.steps[0].verdicts);
     assert_eq!(d.steps[0].attempts, 1);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+// ---------------------------------------------- a sleep the monotonic clock counts
+
+/// A task running when the machine sleeps an hour, on a system whose
+/// monotonic clock runs on through the sleep (Windows), is not judged
+/// silent or timed out when it wakes, and the watchdog does not take the
+/// monitor for dead (D-085). The handler beats once, a second in, and
+/// runs past the monitor's first planned look at it, two seconds in.
+#[test]
+fn test_heartbeat_judgments_ignore_a_sleep_the_monotonic_clock_counts() -> R {
+    let engine = threaded()?;
+    engine.handler("beat", |ctx| {
+        std::thread::sleep(Duration::from_millis(1_000));
+        ctx.heartbeat()?;
+        std::thread::sleep(Duration::from_millis(1_500));
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p").on("go").step(
+            Step::new("beat")
+                .heartbeat_timeout(Duration::from_secs(2))
+                .stall_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(60)),
+        ),
+    )?;
+    let run = engine.emit("go", b"")?.runs[0];
+    std::thread::sleep(Duration::from_millis(200));
+    engine.inner().jump(HOUR_MS);
+    wait_for("the run", Duration::from_secs(10), || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    let d = engine.monitor().run(run)?.ok_or("no run")?;
+    assert!(d.steps[0].verdicts.is_empty(), "{:?}", d.steps[0].verdicts);
+    assert_eq!(d.steps[0].attempts, 1);
+    assert_eq!(engine.monitor().snapshot()?.monitor_restarts, 0);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A task that goes silent after such a sleep is still judged, a
+/// heartbeat window after it fell silent.
+#[test]
+fn test_a_task_silent_after_a_sleep_the_monotonic_clock_counts_is_still_judged() -> R {
+    let engine = threaded()?;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    engine.handler("quiet", move |ctx| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Beats through the sleep, then falls silent until fenced.
+            for _ in 0..20 {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            while !ctx.is_fenced() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p").on("go").step(
+            Step::new("quiet")
+                .heartbeat_timeout(Duration::from_millis(300))
+                .max_replacements(3),
+        ),
+    )?;
+    let run = engine.emit("go", b"")?.runs[0];
+    std::thread::sleep(Duration::from_millis(100));
+    engine.inner().jump(HOUR_MS);
+    let woke = Instant::now();
+    wait_for("the run", Duration::from_secs(10), || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    let d = engine.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts, vec![Verdict::Frozen]);
+    assert!(
+        woke.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        woke.elapsed()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A delay whose time passed while the machine slept, on such a system,
+/// ends on waking: waits count the sleep where judgments do not.
+#[test]
+fn test_a_delay_ends_on_waking_from_a_sleep_the_monotonic_clock_counts() -> R {
+    let engine = threaded()?;
+    let done = counter(&engine, "a")?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::delay("d", Duration::from_secs(3_600)))
+            .step(Step::new("a").after(["d"])),
+    )?;
+    let run = engine.emit("go", b"")?.runs[0];
+    std::thread::sleep(Duration::from_millis(100));
+    let woke = Instant::now();
+    engine.inner().jump(HOUR_MS + 60_000);
+    wait_for("the delay to end", Duration::from_secs(10), || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    assert!(
+        woke.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        woke.elapsed()
+    );
+    assert_eq!(done.load(Ordering::SeqCst), 1);
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }
