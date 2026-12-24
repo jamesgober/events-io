@@ -1329,8 +1329,12 @@ fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
     let owner = owner(&log, worker_key)?;
     owner.pipeline(
         Pipeline::new("p").on("p.in").step(
+            // Only a silence of 2 s lapses the lease and gets the task
+            // probed: well past a busy machine's pauses, so heartbeats keep
+            // it and the unchanged progress is what is judged. (A stalled
+            // task's connection is suspect for as long before the retry.)
             Step::new("spin")
-                .heartbeat_timeout(Duration::from_millis(300))
+                .heartbeat_timeout(Duration::from_secs(2))
                 .stall_timeout(Duration::from_millis(200)),
         ),
     )?;
@@ -1344,7 +1348,9 @@ fn test_remote_heartbeats_without_progress_are_judged_stalled() -> R {
             *n
         };
         if n == 1 {
-            // Alive, but stuck on the same row.
+            // Slow to start, as a worker on a busy machine can be, then
+            // alive but stuck on the same row.
+            std::thread::sleep(Duration::from_millis(400));
             let start = Instant::now();
             while ctx.progress(7).is_ok() && start.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(20));
