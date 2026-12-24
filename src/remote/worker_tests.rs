@@ -743,12 +743,14 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
     Ok(())
 }
 
-/// A host that holds every `EffectStarted` (resends after a reconnect
-/// included) until `released`, which the test sets once the engine has
-/// judged the task; at most 10 s.
+/// A host that holds the `EffectStarted` of the first task it sees (resends
+/// after a reconnect included) until `released`, which the test sets once
+/// the engine has judged that task; at most 10 s. Marks of later tasks pass
+/// at once, so no later copy's lease can lapse while its mark is held.
 struct LateMark {
     host: Arc<dyn Host>,
     released: Arc<std::sync::atomic::AtomicBool>,
+    first: Mutex<Option<u64>>,
 }
 
 impl Host for LateMark {
@@ -765,13 +767,21 @@ impl Host for LateMark {
         self.host.report(refusal);
     }
     fn run(&self, job: Job, key: &PeerKey, peer: Option<std::net::SocketAddr>, out: &mut Vec<u8>) {
-        if matches!(
-            job,
+        let held = match &job {
             Job::Task {
                 ask: OwnedAsk::EffectStarted,
+                task,
                 ..
+            } => {
+                let mut first = self
+                    .first
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *first.get_or_insert(task.token.get()) == task.token.get()
             }
-        ) {
+            _ => false,
+        };
+        if held {
             let start = Instant::now();
             while !self.released.load(std::sync::atomic::Ordering::Acquire)
                 && start.elapsed() < Duration::from_secs(10)
@@ -811,8 +821,10 @@ impl Host for LateMark {
 
 /// An at-most-once handler waits for its start to be recorded: when the
 /// engine refuses the mark (it arrives after the task was judged lost),
-/// the handler does not run, and the task sent again runs it once. The
-/// copies sent while the marks are held are judged lost too.
+/// the handler does not run, and the task sent again runs it once. Only
+/// the first copy's mark is held: a later copy whose mark was held past its
+/// lease would be found running with its start recorded, and dead-lettered
+/// as outcome unknown, as the next test shows.
 #[test]
 fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
     let log = Arc::new(SecurityLog::new());
@@ -821,6 +833,7 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
     let host: Arc<dyn Host> = Arc::new(LateMark {
         host: sim_host(&owner, &log),
         released: Arc::clone(&released),
+        first: Mutex::new(None),
     });
     let sim = Arc::new(Sim::new(host, Script::default()));
     let w = sim_worker(&sim)?;
@@ -869,6 +882,58 @@ fn test_an_at_most_once_handler_waits_for_its_mark() -> R {
     );
     assert_eq!(seen(&recorded, run), vec![b"once".to_vec()]);
     w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The other order, forced: an at-most-once task's start is recorded, then
+/// its lease lapses and the probe finds it running. Its effect may have
+/// happened, so the run is dead-lettered as outcome unknown, and the step
+/// is never sent again.
+#[test]
+fn test_an_at_most_once_task_found_running_after_its_mark_is_dead_lettered_as_unknown() -> R {
+    let log = Arc::new(SecurityLog::new());
+    // A window the monitor's own sweeps never reach: the test sweeps.
+    let (owner, _recorded) = sim_owner(&log, Duration::from_secs(60))?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["pack".to_owned()], catch.clone());
+    let run = owner.emit("once.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+    assert!(matches!(
+        c.task_request(|req, out| Msg::Hold { req, task: t }.encode(out)),
+        Ok(Reply::Held { holds: true, .. })
+    ));
+    let r = c.task_request(|req, out| Msg::EffectStarted { req, task: t }.encode(out));
+    assert_eq!(status(r)?, Status::Recorded);
+    let inner = owner.inner();
+    let lapsed = inner.mono().saturating_add(60_001);
+    let asked = catch.probes().len();
+    let _ = inner.remote_sweep(lapsed);
+    wait("the probe", || catch.probes().len() > asked)?;
+    let nonce = catch.probes()[asked];
+    assert!(c.send_now(&Msg::ProbeReply {
+        nonce,
+        tokens: vec![t.token],
+    }));
+    wait("the verdict", || {
+        let _ = inner.remote_sweep(lapsed);
+        owner
+            .monitor()
+            .run(run)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.status != RunStatus::Running)
+    })?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::DeadLettered, "{d:?}");
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Frozen], "{d:?}");
+    let dead = owner.dead_letters().list()?;
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].kind, crate::DeadLetterKind::EffectUnknown);
+    assert_eq!(catch.got().len(), 1, "the step was sent again");
+    c.close();
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
