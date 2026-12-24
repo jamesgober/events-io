@@ -539,6 +539,42 @@ fn test_a_snapshot_never_shows_a_dead_letter_without_its_stuck_task() -> R {
 }
 
 #[test]
+fn test_a_worker_abandoned_after_its_handler_returned_leaves_with_nothing_queued() -> R {
+    // Holds the monitor inside the fence that abandons the worker, just
+    // after the shard is unlocked and before the worker is told to leave.
+    // The handler returns then, and its worker waits for the next task.
+    // Told to leave, it must leave now: no task is coming.
+    let engine = fast(1).build()?;
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *lock(&engine.inner().mon.faults.fence_hold) = Some((reached_tx, release_rx));
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .heartbeat_timeout(Duration::from_millis(50))
+            .max_replacements(0),
+    )?;
+    let _ = engine.emit("job.run", b"")?;
+    reached.recv_timeout(Duration::from_secs(20))?;
+    gate.store(true, Ordering::Release);
+    wait_for("the worker to wait for its next task", || {
+        engine.inner().queue.waiting() == 1
+    })?;
+    let _ = release.send(());
+    wait_for("the abandoned worker to end", || {
+        engine.monitor().snapshot().is_ok_and(|s| s.zombies == 0)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
 fn test_past_the_zombie_cap_a_fenced_step_is_dead_lettered_not_replaced() -> R {
     let engine = fast(3).zombie_cap(1).build()?;
     let gate = Arc::new(AtomicBool::new(false));
