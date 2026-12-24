@@ -285,9 +285,6 @@ impl Wake {
         }
     }
 
-    /// Whether a monitor that is asleep has overslept its deadline by more
-    /// than `grace`, or one that is scanning has been at it since before
-    /// `beat + grace`.
     /// How long after `beat` the monitor said it would wake: nothing while
     /// it sleeps idle, no time while it scans.
     pub(crate) fn planned_after(&self, beat: u64) -> Option<u64> {
@@ -298,6 +295,9 @@ impl Wake {
         }
     }
 
+    /// Whether a monitor that is asleep has overslept its deadline by more
+    /// than `grace`, or one that is scanning has been at it since before
+    /// `beat + grace`.
     pub(crate) fn overdue(&self, now: u64, beat: u64, grace: u64) -> bool {
         match self.planned() {
             SCANNING => now > beat.saturating_add(grace),

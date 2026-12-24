@@ -198,6 +198,14 @@ impl Suspended {
 /// notes it again, in milliseconds: most reads are a load and a subtraction.
 const NOTE_MS: u64 = 50;
 
+/// How many times a read tries the pair while a note is under way before it
+/// waits for the note on its lock. Few under loom, so the model takes that
+/// path too.
+#[cfg(not(all(test, events_io_loom)))]
+const SPINS: u32 = 64;
+#[cfg(all(test, events_io_loom))]
+const SPINS: u32 = 2;
+
 /// The clock judgments are made on (D-085): the monotonic clock less every
 /// gap longer than `gap` in which nothing in the engine read it.
 ///
@@ -268,9 +276,12 @@ impl Running {
     }
 
     /// `noted` and `paused` as one pair, never one from before a note and
-    /// the other from after it.
+    /// the other from after it. A read that finds a note under way
+    /// [`SPINS`] times waits for it on its lock: a writer held up between
+    /// its stores (preempted, or on one core under real-time priorities)
+    /// then finishes instead of being spun against without end.
     fn pair(&self) -> (u64, u64) {
-        loop {
+        for _ in 0..SPINS {
             let before = self.seq.load(RunOrdering::Acquire);
             if before & 1 == 0 {
                 let noted = self.noted.load(RunOrdering::Relaxed);
@@ -284,6 +295,15 @@ impl Running {
             #[cfg(all(test, events_io_loom))]
             loom::thread::yield_now();
         }
+        // A note changes the pair only while holding this lock.
+        let _held = self
+            .noting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            self.noted.load(RunOrdering::Relaxed),
+            self.paused.load(RunOrdering::Relaxed),
+        )
     }
 
     fn note(&self, raw: u64) {

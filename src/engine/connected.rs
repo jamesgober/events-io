@@ -67,7 +67,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A connected engine's watches.
 type Sinks = Watches<Box<dyn MonitorSink>>;
 
-/// An engine reached over a link.
 impl Connected {
     /// Moves its worker's clock on by `ms`, for the tests.
     #[cfg(test)]
@@ -78,6 +77,7 @@ impl Connected {
     }
 }
 
+/// An engine reached over a link.
 pub(crate) struct Connected {
     client: Arc<Client>,
     /// How many tasks the worker runs at once.
