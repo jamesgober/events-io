@@ -2,10 +2,11 @@
 
 Fixed before any number exists. The design is [`dev/KAFKA-COMPARISON.md`](../dev/KAFKA-COMPARISON.md); these are the rules every run follows. A run that breaks one is void, whatever it shows. A rule changes only in a commit of its own, before the runs it governs, and every published table names the commit of this file it followed.
 
-Nothing is published, and nothing is downloaded for Kafka or Java, until James approves it.
+No result has been published, and nothing has been downloaded for Kafka or Java.
 
 ## 1. The same machine
 
+- **Both are servers, reached over the network.** Kafka's broker runs in its own process, and its clients reach it over TCP. events-io is measured the same way: the engine runs in its own process and listens (`listen`), and the load generator reaches it as a connected engine over its link. An engine embedded in the load generator's process skips the network and the second process: its figures are reported in a column of their own, labelled embedded, never beside Kafka's.
 - Both servers (Kafka's broker, or the events-io engine) run on the same host, one after the other, never at once. They use the same disk, the same filesystem and the same mount options.
 - The server gets one set of cores and the load generator another, never shared. The sets are the same for both systems and are recorded with each result.
 - Nothing else benchmarks on the machine during a run. The device's flush latency (B-0) is measured at the start of every session and recorded with it. A repeat whose baseline drifts is void and runs again (PLAN-0.7 section 3).

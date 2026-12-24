@@ -1317,8 +1317,10 @@ fn test_a_connected_builder_refuses_the_owners_calls() -> R {
 
 #[test]
 fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
-    // A port nothing listens on.
-    let free = crate::test_net::bind_loopback()?.local_addr()?;
+    // A port bound for the whole test and never accepted on: freed, it
+    // could be taken by another test's listener, which would answer.
+    let silent = crate::test_net::bind_loopback()?;
+    let free = silent.local_addr()?;
     let engine = Engine::builder()
         .connect(&[&free.to_string()], crate::RemoteKey::new(1, &SECRET))
         .remote_timeout(Duration::from_millis(300))
@@ -1356,6 +1358,7 @@ fn test_a_connected_engine_with_no_engine_fails_as_unavailable() -> R {
         m.snapshot(),
         Err(crate::MonitorError::ShuttingDown)
     ));
+    drop(silent);
     Ok(())
 }
 
