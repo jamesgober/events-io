@@ -28,6 +28,9 @@ struct QueueState<T> {
     stopped: bool,
     /// Tasks taken by `pop` and not yet `done`.
     active: usize,
+    /// Workers waiting in `pop_unless`, for the tests.
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// A first-in, first-out queue of tasks for the worker threads.
@@ -44,6 +47,8 @@ impl<T> Queue<T> {
                 items: VecDeque::new(),
                 stopped: false,
                 active: 0,
+                #[cfg(test)]
+                waiting: 0,
             }),
             ready: Condvar::new(),
             idle: Condvar::new(),
@@ -91,8 +96,23 @@ impl<T> Queue<T> {
                 st.active += 1;
                 return Some(item);
             }
+            #[cfg(test)]
+            {
+                st.waiting += 1;
+            }
             st = self.ready.wait(st).unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                st.waiting -= 1;
+            }
         }
+    }
+
+    /// How many workers wait in [`pop_unless`](Self::pop_unless), for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        lock(&self.state).waiting
     }
 
     /// Wakes every waiting worker, so one told to leave sees it.
@@ -363,6 +383,23 @@ mod loom_tests {
                 Some(None),
                 "a leaving worker took a task"
             );
+        });
+    }
+
+    /// A worker told to leave while it waits with nothing queued leaves at
+    /// the wake-up that follows: told without one, it waits for the next
+    /// task (a deadlock in the model).
+    #[test]
+    fn loom_a_worker_told_to_leave_while_it_waits_leaves() {
+        use loom::sync::atomic::{AtomicBool, Ordering};
+        loom::model(|| {
+            let q: Arc<Queue<u8>> = Arc::new(Queue::new());
+            let leave = Arc::new(AtomicBool::new(false));
+            let (q1, l1) = (Arc::clone(&q), Arc::clone(&leave));
+            let worker = thread::spawn(move || q1.pop_unless(|| l1.load(Ordering::Acquire)));
+            leave.store(true, Ordering::Release);
+            q.wake_all();
+            assert_eq!(worker.join().ok(), Some(None));
         });
     }
 

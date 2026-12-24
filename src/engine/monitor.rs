@@ -875,6 +875,10 @@ impl Inner {
                 s.retired.store(true, Ordering::Release);
                 self.mon.zombies.fetch_add(1, Ordering::AcqRel);
                 self.retire(s, verdict);
+                // Its handler may have returned since the shard was
+                // unlocked, and the worker be waiting for its next task:
+                // told to leave, it leaves now, not when that task comes.
+                self.queue.wake_all();
             }
             // The worker's thread is gone or left behind: the queue's count
             // of tasks in hand drops now.
