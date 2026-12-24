@@ -1607,6 +1607,32 @@ fn test_a_zero_delay_and_a_wait_for_cron_and_a_cancel_while_waiting() -> R {
 }
 
 #[test]
+fn test_run_until_idle_returns_with_no_timer_due_after_timer_steps_in_a_row() -> R {
+    // Each zero delay is armed when the one before it fires: one call runs
+    // them all and the step after them.
+    for n in [2usize, 3] {
+        let engine = inline()?;
+        let seen = recorder(&engine, &["a"])?;
+        let mut p = Pipeline::new("chain").on("chain");
+        for i in 0..n {
+            let mut d = Step::delay(&format!("d{i}"), Duration::ZERO);
+            if i > 0 {
+                d = d.after([format!("d{}", i - 1).as_str()]);
+            }
+            p = p.step(d);
+        }
+        p = p.step(Step::new("a").after([format!("d{}", n - 1).as_str()]));
+        engine.pipeline(p)?;
+        let run = engine.emit("chain", b"")?.runs[0];
+        assert_eq!(engine.run_until_idle()?, 1, "{n} delays in a row");
+        assert_eq!(ran(&seen), ["a"], "{n} delays in a row");
+        assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+        assert_eq!(engine.inner().timers.earliest(), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_a_cron_trigger_starts_one_run_per_tick_and_never_twice_across_a_restart() -> R {
     let dir = TempDir::new("cron");
     let yearly = Cron::parse("0 0 1 1 *")?;

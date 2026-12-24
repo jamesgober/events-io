@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- A worker abandoned by the monitor whose handler returned just before the mark leaves at once. It used to wait on the queue until the next task came, counted as an abandoned worker still running, in health and against the zombie cap (#59).
+- `run_until_idle` returns only when no timer is due. A timer that fired could ready a timer step that was due at once, such as a zero delay after another delay, and the call returned with it still waiting.
 - A wall clock set back or forward while the engine runs no longer moves delays and retries (D-083). The timer thread slept on the wall clock: set back an hour, every armed delay and retry waited an hour more; set forward, they fired early. They now wait on the monotonic clock, and their recorded deadlines are unchanged. Cron triggers and cron waits follow the wall clock, and a clock set forward past a tick is seen within a second.
 
 ## [0.7.0] - 2026-12-23
