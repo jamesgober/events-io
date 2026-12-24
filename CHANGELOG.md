@@ -11,6 +11,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A worker abandoned by the monitor whose handler returned just before the mark leaves at once. It used to wait on the queue until the next task came, counted as an abandoned worker still running, in health and against the zombie cap (#59).
+- `run_until_idle` returns only when no timer is due. A timer that fired could ready a timer step that was due at once, such as a zero delay after another delay, and the call returned with it still waiting.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
