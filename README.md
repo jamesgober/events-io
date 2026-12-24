@@ -7,9 +7,6 @@
 </h1>
 
 <div align="center">
-    <a href="https://crates.io/crates/events-io"><img alt="Crates.io" src="https://img.shields.io/crates/v/events-io"></a>
-    <a href="https://crates.io/crates/events-io"><img alt="Downloads" src="https://img.shields.io/crates/d/events-io?color=%230099ff"></a>
-    <a href="https://docs.rs/events-io"><img alt="docs.rs" src="https://img.shields.io/docsrs/events-io"></a>
     <a href="https://github.com/jamesgober/events-io/actions"><img alt="CI" src="https://github.com/jamesgober/events-io/actions/workflows/ci.yml/badge.svg"></a>
     <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.89%2B-blue"></a>
 </div>
@@ -105,8 +102,10 @@ The default build is pure Rust. The `email` and `http` features bring in TLS (tl
 
 ```toml
 [dependencies]
-events-io = { version = "0.7", features = ["email", "http", "prebuilt-nasm"] }
+events-io = { git = "https://github.com/jamesgober/events-io", tag = "v0.7.0", features = ["email", "http", "prebuilt-nasm"] }
 ```
+
+events-io is not on crates.io; depend on a release tag as above.
 
 | Feature | Default | Adds |
 |---|---|---|
