@@ -1955,12 +1955,16 @@ fn test_a_worker_that_answers_no_probe_is_dead_and_reported_retired() -> R {
         catch.cancels().is_empty(),
         "a dead worker is not told to stop"
     );
-    let retired = owner.monitor().snapshot()?.retired;
-    assert!(
-        retired.iter().any(|r| r.verdict == crate::Verdict::Dead
-            && r.worker & crate::engine::serving::REMOTE_WORKER != 0),
-        "{retired:?}"
-    );
+    // The sweep fences the task, which records the verdict, and reports the
+    // worker retired after that: wait for the report too.
+    wait("the worker reported retired", || {
+        owner.monitor().snapshot().is_ok_and(|s| {
+            s.retired.iter().any(|r| {
+                r.verdict == crate::Verdict::Dead
+                    && r.worker & crate::engine::serving::REMOTE_WORKER != 0
+            })
+        })
+    })?;
     // The client reconnects; the step runs on its new connection.
     wait("the task sent again", || catch.got().len() >= 2)?;
     let again = catch.got()[1];
