@@ -375,9 +375,14 @@ fn test_a_worker_whose_failures_succeed_elsewhere_is_retired_as_misbehaving() ->
         std::thread::sleep(2 * MS);
         Ok(())
     })?;
+    // Worker 1 fails in microseconds and is idle again at once. With no
+    // backoff it could use up a run's 100 attempts before three successes
+    // elsewhere retire it, whenever the other workers' steps run slow: that
+    // run would be dead-lettered and never complete. A 50 ms backoff lets it
+    // fail each run at most once in that time.
     one_step(
         &engine,
-        Step::new("work").retries(Retry::attempts(100).backoff(Duration::ZERO, Duration::ZERO)),
+        Step::new("work").retries(Retry::attempts(100).backoff(50 * MS, 50 * MS)),
     )?;
     let mut runs = Vec::new();
     for _ in 0..60 {
