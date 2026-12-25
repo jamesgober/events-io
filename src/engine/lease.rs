@@ -142,6 +142,7 @@ pub(crate) struct Slot<L> {
 }
 
 impl<L: Clone> Slot<L> {
+    #[cfg(any(test, feature = "remote"))]
     pub(crate) fn new(id: u32) -> Self {
         Self::placed(id, u32::MAX)
     }

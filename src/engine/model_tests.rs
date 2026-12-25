@@ -2626,6 +2626,7 @@ mod far {
 /// run is dead-lettered for deaths it was not alone in, whatever the
 /// interleaving. A schedule of deaths at the same age, before any suspect
 /// starts, dead-letters nothing.
+#[cfg(not(events_io_loom))]
 mod deaths {
     use std::collections::HashMap;
 
