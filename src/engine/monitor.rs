@@ -1301,6 +1301,12 @@ impl Inner {
     pub(crate) fn pretend_abandoned(&self) {
         self.mon.zombies.fetch_add(1, Ordering::AcqRel);
     }
+
+    /// Undoes [`Inner::pretend_abandoned`].
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn pretend_returned(&self) {
+        self.mon.zombies.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The reason a fence of `step` of run `r` with `verdict` makes it a poison

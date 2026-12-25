@@ -16,6 +16,7 @@ use std::{
 
 use super::{slots, *};
 use crate::{
+    Ctx, StepError,
     ledger::tests::{TempDir, reopened},
     pipeline::{Retry, Step},
 };
@@ -682,5 +683,858 @@ fn test_the_inline_runner_counts_too() -> R {
         drop(engine);
         wait_for("the engine to let go", || Ok(weak.upgrade().is_none()))?;
     }
+    Ok(())
+}
+
+// ------------------------------------------------- section 12 of the design
+
+/// An inline engine that a short job opens, runs to idle and shuts down:
+/// after the first clean stop there is no quiet wait, and the suspect runs.
+#[test]
+fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
+    let dir = TempDir::new("alone-inline-short");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    for life in 0..5 {
+        let engine = Engine::builder().inline().dir(dir.path()).build()?;
+        engine.handler("h", |_| Ok(()))?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        engine.run_until_idle()?;
+        let st = detail(&engine, k)?.status;
+        engine.shutdown(Duration::from_secs(5))?;
+        if st == RunStatus::Completed {
+            // The first life follows an unclean stop and waits; the second
+            // follows a clean one.
+            assert_eq!(life, 1);
+            return Ok(());
+        }
+    }
+    Err("the suspect never ran in five clean lives".into())
+}
+
+/// Two suspects longer than the hold, and an ordinary run beside them: the
+/// drain for the second gives up, and local work goes on.
+#[test]
+fn test_a_second_suspect_does_not_stop_local_work_past_the_drain_limit() -> R {
+    let dir = TempDir::new("alone-two-long");
+    let mut ks: Vec<RunId> = Vec::new();
+    for _ in 0..2 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        if ks.is_empty() {
+            ks.push(engine.emit("go", &[1])?.runs[0]);
+            ks.push(engine.emit("go", &[1])?.runs[0]);
+        }
+        started(&rx)?;
+        started(&rx)?;
+        kill(engine, &[&hang])?;
+    }
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = open(&dir, |b| b.workers(4).alone_hold(Duration::from_secs(1)))?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?.0, 1);
+    shows(&engine, "its hold ran out")?;
+    // The next suspect is due a second later; its drain waits for the
+    // first, and gives up after 1 s.
+    std::thread::sleep(Duration::from_millis(1_800));
+    engine.emit("go", &[2])?;
+    let got = rx.recv_timeout(Duration::from_secs(8));
+    let said = alone_part(&engine)?.detail;
+    kill(engine, &[&hang, &long])?;
+    assert!(got.is_ok(), "no local handler started in 8 s: {said}");
+    Ok(())
+}
+
+/// A handler that emits a run handled here and waits for it, as an
+/// application that nests work does. Waits `before` first.
+fn nested(
+    engine: &Arc<Engine>,
+    before: Duration,
+) -> impl Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync + 'static {
+    let weak = Arc::downgrade(engine);
+    move |ctx| {
+        let at = Instant::now();
+        while at.elapsed() < before {
+            ctx.heartbeat()?;
+            std::thread::sleep(10 * MS);
+        }
+        let Some(me) = weak.upgrade() else {
+            return Ok(());
+        };
+        let child = me.emit("child", b"").map_err(StepError::retry)?.runs[0];
+        loop {
+            ctx.heartbeat()?;
+            let d = me.monitor().run(child).map_err(StepError::retry)?;
+            if d.is_some_and(|d| d.status == RunStatus::Completed) {
+                return Ok(());
+            }
+            std::thread::sleep(10 * MS);
+        }
+    }
+}
+
+fn child_run(engine: &Engine) -> R {
+    engine.handler("c", |_| Ok(()))?;
+    engine.pipeline(Pipeline::new("child").on("child").step(Step::new("c")))?;
+    Ok(())
+}
+
+/// A healthy step that waits for another local run, killed twice from
+/// outside: alone, what it waits for cannot run until its hold, half its
+/// timeout, ends; its clock stood still meanwhile, so it completes.
+#[test]
+fn test_a_healthy_step_that_waits_for_local_work_is_not_dead_lettered() -> R {
+    let dir = TempDir::new("alone-nested");
+    let step = || {
+        Step::new("h")
+            .timeout(Duration::from_secs(2))
+            .max_replacements(1)
+    };
+    let k = make_suspect(&dir, &step)?;
+    let engine = Arc::new(open(&dir, |b| b)?);
+    child_run(&engine)?;
+    engine.handler("h", nested(&engine, Duration::ZERO))?;
+    engine.pipeline(pipeline(step()))?;
+    // Without a suspicion the same step completes.
+    let plain = engine.emit("go", b"")?.runs[0];
+    wait_for("the plain run", || {
+        Ok(detail(&engine, plain)?.status == RunStatus::Completed)
+    })?;
+    past_quiet(&engine);
+    wait_for("the run to end", || {
+        Ok(detail(&engine, k)?.status != RunStatus::Running)
+    })?;
+    let d = detail(&engine, k)?;
+    drop(engine);
+    assert_eq!(d.status, RunStatus::Completed, "{:?}", d.steps[0].verdicts);
+    assert!(d.steps[0].verdicts.is_empty(), "{:?}", d.steps[0].verdicts);
+    Ok(())
+}
+
+/// The same, for a step that was never suspected: it runs while the gate
+/// drains for a suspect, and its clock stands still while the gate is
+/// closed.
+#[test]
+fn test_a_step_running_while_the_gate_drains_gets_no_verdict() -> R {
+    let dir = TempDir::new("alone-drain-nested");
+    make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = Arc::new(open(&dir, |b| b)?);
+    let _rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    child_run(&engine)?;
+    engine.handler("n", nested(&engine, Duration::from_millis(500)))?;
+    engine.pipeline(
+        Pipeline::new("n").on("n").step(
+            Step::new("n")
+                .timeout(Duration::from_secs(3))
+                .max_replacements(0),
+        ),
+    )?;
+    let n = engine.emit("n", b"")?.runs[0];
+    wait_for("the parent's slot", || Ok(!marks(&dir, n)?.is_empty()))?;
+    past_quiet(&engine);
+    wait_for("the parent to end", || {
+        Ok(detail(&engine, n)?.status != RunStatus::Running)
+    })?;
+    let d = detail(&engine, n)?;
+    hang.release();
+    drop(engine);
+    assert_eq!(d.status, RunStatus::Completed, "{:?}", d.steps[0].verdicts);
+    Ok(())
+}
+
+/// What the file says while `shutdown` waits for a suspect that runs alone:
+/// the mark is off, so a supervisor that kills the process now is an
+/// outside kill, not a count.
+#[test]
+fn test_a_kill_during_shutdown_finds_no_mark() -> R {
+    let dir = TempDir::new("alone-shutdown");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![true]);
+    let t = std::thread::spawn(move || engine.shutdown(Duration::from_secs(3)).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(1_000));
+    let f = slot_file(&dir)?;
+    let m = marks(&dir, k)?;
+    hang.release();
+    let _ = t.join();
+    assert!(f.header.running, "stopped before the handler returned");
+    assert_eq!(m, vec![false], "a kill now is counted");
+    Ok(())
+}
+
+/// A cancelled suspect leaves the gate's queue at once: the other handlers
+/// are not drained for it.
+#[test]
+fn test_a_cancelled_suspect_leaves_the_gate_at_once() -> R {
+    let dir = TempDir::new("alone-cancel");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    assert_eq!(engine.inner().queue.aside_len(), 1);
+    engine.cancel(k)?;
+    assert_eq!(engine.inner().queue.aside_len(), 0);
+    engine.emit("go", &[3])?;
+    assert_eq!(started(&rx)?.0, 3);
+    past_quiet(&engine);
+    std::thread::sleep(Duration::from_millis(500));
+    engine.emit("go", &[2])?;
+    let got = rx.recv_timeout(Duration::from_secs(4));
+    kill(engine, &[&hang, &long])?;
+    assert!(got.is_ok(), "the others wait for a cancelled suspect");
+    Ok(())
+}
+
+/// The header after an idle time says how long the process has lived: it
+/// is rewritten at once when work starts again.
+#[test]
+fn test_the_header_is_fresh_when_work_starts_after_an_idle_time() -> R {
+    let dir = TempDir::new("alone-idle");
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    std::thread::sleep(Duration::from_secs(4));
+    engine.emit("go", &[1])?;
+    started(&rx)?;
+    std::thread::sleep(Duration::from_millis(200));
+    let l = slot_file(&dir)?.header.lived_ms;
+    kill(engine, &[&hang])?;
+    assert!(l >= 3_900, "{l}");
+    Ok(())
+}
+
+/// While work runs, the header's time lived is rewritten about once a
+/// second.
+#[test]
+fn test_the_header_is_rewritten_about_once_a_second_while_work_runs() -> R {
+    let dir = TempDir::new("alone-tick");
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    engine.emit("go", &[1])?;
+    started(&rx)?;
+    std::thread::sleep(Duration::from_millis(300));
+    let first = slot_file(&dir)?.header.lived_ms;
+    std::thread::sleep(Duration::from_millis(2_500));
+    let then = slot_file(&dir)?.header.lived_ms;
+    kill(engine, &[&hang])?;
+    assert!(then >= first + 1_500, "{first} then {then}");
+    Ok(())
+}
+
+/// A condition is the application's code too: the step is in its slot
+/// while its condition runs, so a process the condition ends makes it a
+/// suspect.
+#[test]
+fn test_a_step_whose_condition_runs_is_in_its_slot() -> R {
+    let dir = TempDir::new("alone-when");
+    let (hang, inside) = (Hang::default(), Arc::new(AtomicU32::new(0)));
+    let engine = open(&dir, |b| b)?;
+    {
+        let (hang, inside) = (hang.clone(), Arc::clone(&inside));
+        engine.condition("c", move |_| {
+            inside.store(1, Ordering::Release);
+            hang.wait();
+            true
+        })?;
+    }
+    engine.handler("h", |_| Ok(()))?;
+    engine.pipeline(pipeline(Step::new("h").when(crate::Condition::named("c"))))?;
+    let k = engine.emit("go", b"")?.runs[0];
+    wait_for("the condition", || Ok(inside.load(Ordering::Acquire) == 1))?;
+    let m = marks(&dir, k)?;
+    kill(engine, &[&hang])?;
+    let engine = open(&dir, |b| b)?;
+    let n = engine.inner().suspicions(k, 0);
+    engine.condition("c", |_| true)?;
+    drop(engine);
+    assert_eq!((m, n), (vec![false], 1));
+    Ok(())
+}
+
+/// A suspect that its condition skips lets the others go on at once.
+#[test]
+fn test_a_suspect_that_its_condition_skips_ends_the_hold() -> R {
+    let dir = TempDir::new("alone-skip");
+    let skip = Arc::new(AtomicU32::new(0));
+    let step = || Step::new("h").when(crate::Condition::named("c"));
+    let mut k = None;
+    for life in 0..3 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let s2 = Arc::clone(&skip);
+        engine.condition("c", move |c| {
+            s2.load(Ordering::Acquire) == 0 || c.header("x").is_some()
+        })?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(step()))?;
+        engine.on("free", |_| Ok(()))?;
+        let r = match k {
+            Some(r) => r,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        k = Some(r);
+        if life < 2 {
+            started(&rx)?;
+            kill(engine, &[&hang])?;
+            continue;
+        }
+        skip.store(1, Ordering::Release);
+        past_quiet(&engine);
+        wait_for("the skip", || {
+            Ok(detail(&engine, r)?.status == RunStatus::Completed)
+        })?;
+        let f = engine.emit("free", b"")?.runs[0];
+        let held = wait_for("the free run", || {
+            Ok(detail(&engine, f)?.status == RunStatus::Completed)
+        });
+        let said = alone_part(&engine)?.detail;
+        hang.release();
+        engine.shutdown(Duration::from_secs(5))?;
+        held.map_err(|e| format!("{e}: {said}"))?;
+    }
+    Ok(())
+}
+
+/// A verdict that fences the suspect running alone ends its hold: its
+/// worker crashed outside the handler, and the others start at once, not
+/// when the hold would run out.
+#[test]
+fn test_a_verdict_ends_the_hold() -> R {
+    let dir = TempDir::new("alone-verdict");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
+    past_quiet(&engine);
+    wait_for("the crash verdict", || {
+        Ok(verdicts(&engine, k)?.contains(&Verdict::Crashed))
+    })?;
+    let q = engine.emit("go", &[2])?.runs[0];
+    let got = rx.recv_timeout(Duration::from_secs(5));
+    kill(engine, &[&hang, &long])?;
+    assert_eq!(got?, (2, q));
+    Ok(())
+}
+
+/// After an ordinary handler returns, its slot is empty.
+#[test]
+fn test_a_slot_is_cleared_after_an_ordinary_handler() -> R {
+    let dir = TempDir::new("alone-cleared");
+    let engine = open(&dir, |b| b)?;
+    engine.handler("h", |_| Ok(()))?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    let k = engine.emit("go", b"")?.runs[0];
+    wait_for("the run", || {
+        Ok(detail(&engine, k)?.status == RunStatus::Completed)
+    })?;
+    let f = slot_file(&dir)?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(f.slots.iter().all(Option::is_none), "{:?}", f.slots);
+    Ok(())
+}
+
+/// A second durable engine that opens in the process ends the first's
+/// hold: its suspect loses the mark, and health says counting is held
+/// back.
+#[test]
+fn test_a_second_engine_in_the_process_ends_the_hold() -> R {
+    let dir = TempDir::new("alone-two-engines");
+    let other = TempDir::new("alone-two-engines-other");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![true]);
+    let second = open(&other, |b| b)?;
+    let m = marks(&dir, k)?;
+    let said = alone_part(&engine)?.detail;
+    second.shutdown(Duration::from_secs(5))?;
+    kill(engine, &[&hang])?;
+    assert_eq!(m, vec![false]);
+    assert!(
+        said.contains("p/h runs on without the alone mark"),
+        "{said}"
+    );
+    assert!(
+        said.contains("another engine in this process counts"),
+        "{said}"
+    );
+    let engine = open(&dir, |b| b)?;
+    assert!(verdicts(&engine, k)?.is_empty());
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// The handler of `h` by payload, as [`handlers`], for a step with a short
+/// timeout: 1 hangs, and is reported with when it started.
+fn timed(engine: &Engine, hang: &Hang) -> Res<mpsc::Receiver<(u8, Instant)>> {
+    let (tx, rx) = mpsc::channel();
+    let hang = hang.clone();
+    let tx = Mutex::new(tx);
+    engine.handler("x", move |ctx| {
+        let tag = ctx.input().first().copied().unwrap_or(0);
+        let _ = tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send((tag, Instant::now()));
+        if tag == 1 {
+            hang.wait();
+        }
+        Ok(())
+    })?;
+    Ok(rx)
+}
+
+/// When `run`'s step got its first verdict, after `since`.
+fn judged_after(engine: &Engine, run: RunId, since: Instant) -> Res<(Verdict, Duration)> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(v) = verdicts(engine, run)?.first() {
+            return Ok((*v, since.elapsed()));
+        }
+        if Instant::now() > until {
+            return Err("no verdict in 30 s".into());
+        }
+        std::thread::sleep(5 * MS);
+    }
+}
+
+/// A hung step beside a suspect whose drain never finishes, with drains
+/// given up and tried again: the gate's closed time moves its deadline by
+/// at most a fifth of its time plus one drain, so with a timeout T and a
+/// drain of D it is judged by T 5/4 + D, never later.
+#[test]
+fn test_a_hung_step_beside_a_suspect_that_never_drains_is_judged_in_bound() -> R {
+    let dir = TempDir::new("alone-bound");
+    make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b.alone_hold(Duration::from_secs(1)))?;
+    let _rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    let xs = timed(&engine, &hang)?;
+    engine.pipeline(
+        Pipeline::new("x")
+            .on("x")
+            .step(Step::new("x").timeout(Duration::from_secs(3))),
+    )?;
+    let x = engine.emit("x", &[1])?.runs[0];
+    let (_, since) = xs.recv_timeout(LONG)?;
+    past_quiet(&engine);
+    shows(&engine, "1 drains gave up")?;
+    let (v, after) = judged_after(&engine, x, since)?;
+    kill(engine, &[&hang])?;
+    assert_eq!(v, Verdict::TimedOut);
+    assert!(after >= Duration::from_secs(3), "{after:?}");
+    // T 5/4 + D = 4.75 s, and time for the monitor to run.
+    assert!(after <= Duration::from_millis(4_750 + 1_500), "{after:?}");
+    Ok(())
+}
+
+/// A hung suspect holds the others for half its timeout at most, and its
+/// clock stands still only that long: it is judged by 1.5 T.
+#[test]
+fn test_a_hung_suspect_is_judged_by_one_and_a_half_timeouts() -> R {
+    let dir = TempDir::new("alone-hung-suspect");
+    let step = || Step::new("h").timeout(Duration::from_secs(2));
+    let k = make_suspect(&dir, &step)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(step()))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    let since = Instant::now();
+    let (v, after) = judged_after(&engine, k, since)?;
+    kill(engine, &[&hang])?;
+    assert_eq!(v, Verdict::TimedOut);
+    assert!(after >= Duration::from_millis(1_900), "{after:?}");
+    assert!(after <= Duration::from_millis(3_000 + 1_500), "{after:?}");
+    Ok(())
+}
+
+/// A cancel takes effect at once while the gate drains and while a
+/// suspect runs alone.
+#[test]
+fn test_a_cancel_during_a_drain_and_a_hold_takes_effect_at_once() -> R {
+    let dir = TempDir::new("alone-cancel-closed");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    let l = engine.emit("go", &[3])?.runs[0];
+    assert_eq!(started(&rx)?, (3, l));
+    past_quiet(&engine);
+    wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
+    let at = Instant::now();
+    engine.cancel(l)?;
+    assert_eq!(detail(&engine, l)?.status, RunStatus::Cancelled);
+    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    long.release();
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![true]);
+    let at = Instant::now();
+    engine.cancel(k)?;
+    assert_eq!(detail(&engine, k)?.status, RunStatus::Cancelled);
+    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    kill(engine, &[&hang])?;
+    Ok(())
+}
+
+/// `shutdown` keeps its deadline while the gate drains and while a suspect
+/// runs alone.
+#[test]
+fn test_shutdown_keeps_its_deadline_during_a_drain_and_a_hold() -> R {
+    for alone in [false, true] {
+        let dir = TempDir::new("alone-shutdown-deadline");
+        let k = make_suspect(&dir, &|| Step::new("h"))?;
+        let (hang, long) = (Hang::default(), Hang::default());
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &long)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        if alone {
+            past_quiet(&engine);
+            assert_eq!(started(&rx)?, (1, k));
+        } else {
+            engine.emit("go", &[3])?;
+            started(&rx)?;
+            past_quiet(&engine);
+            wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
+        }
+        let at = Instant::now();
+        engine.shutdown(Duration::from_secs(1))?;
+        let took = at.elapsed();
+        hang.release();
+        long.release();
+        assert!(took < Duration::from_millis(2_500), "{alone}: {took:?}");
+    }
+    Ok(())
+}
+
+/// A step's handler by payload that checkpoints, then hangs: `same` writes
+/// the checkpoint it resumed from again (or 7 the first time), else one
+/// more than it.
+fn checkpointing(engine: &Engine, hang: &Hang, same: bool) -> Res<mpsc::Receiver<RunId>> {
+    let (tx, rx) = mpsc::channel();
+    let hang = hang.clone();
+    let tx = Mutex::new(tx);
+    engine.handler("h", move |ctx| {
+        let was = ctx.resume().and_then(|r| r.first().copied());
+        let next = match (was, same) {
+            (Some(n), true) => n,
+            (Some(n), false) => n.wrapping_add(1),
+            (None, _) => 7,
+        };
+        ctx.checkpoint(&[next])?;
+        let _ = tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(ctx.run_id());
+        hang.wait();
+        Ok(())
+    })?;
+    Ok(rx)
+}
+
+/// The lives of a suspect that checkpoints: two to make it a suspect, then
+/// one alone, each ended by a kill. Returns the run and its suspicions
+/// and verdicts at the next open.
+fn checkpoint_lives(tag: &str, same: bool) -> Res<(u16, u16, Vec<Verdict>)> {
+    let dir = TempDir::new(tag);
+    let mut run = None;
+    let mut lowered = 0;
+    for life in 0..3 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = checkpointing(&engine, &hang, same)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        };
+        run = Some(k);
+        if life == 2 {
+            past_quiet(&engine);
+        }
+        assert_eq!(rx.recv_timeout(LONG)?, k);
+        if life == 2 {
+            assert_eq!(marks(&dir, k)?, vec![true]);
+            std::thread::sleep(Duration::from_millis(100));
+            lowered = engine.inner().suspicions(k, 0);
+        }
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    let engine = open(&dir, |b| b)?;
+    let r = (
+        lowered,
+        engine.inner().suspicions(k, 0),
+        verdicts(&engine, k)?,
+    );
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(r)
+}
+
+/// A suspect running alone that writes a new checkpoint made progress: its
+/// suspicions go down to one, so a death then is not counted, and it is a
+/// suspect again with two.
+#[test]
+fn test_new_progress_alone_lowers_the_suspicions_and_a_death_is_not_counted() -> R {
+    let (lowered, after, verdicts) = checkpoint_lives("alone-progress", false)?;
+    assert_eq!(lowered, 1);
+    assert_eq!(after, 2);
+    assert!(verdicts.is_empty(), "{verdicts:?}");
+    Ok(())
+}
+
+/// The same checkpoint written again is not progress: the death is
+/// counted.
+#[test]
+fn test_the_same_checkpoint_again_is_no_progress() -> R {
+    let (lowered, after, verdicts) = checkpoint_lives("alone-no-progress", true)?;
+    assert_eq!(lowered, 2);
+    assert_eq!(after, 3);
+    assert_eq!(verdicts, vec![Verdict::Crashed]);
+    Ok(())
+}
+
+/// An application that dies at a fixed age and is sometimes stopped
+/// cleanly, with a healthy step that checkpoints: after each clean start
+/// the suspect runs alone at once and makes progress before the death, so
+/// over seven lives it is never counted, even with `max_replacements(0)`.
+#[test]
+fn test_a_checkpointing_step_with_clean_starts_is_never_dead_lettered() -> R {
+    let dir = TempDir::new("alone-clean-starts");
+    let step = || Step::new("h").max_replacements(0);
+    let mut run = None;
+    // Killed, killed, stopped cleanly before the quiet wait, then alone at
+    // once and killed, and so on.
+    let lives = ["kill", "kill", "stop", "alone", "stop", "alone", "stop"];
+    for how in lives {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = checkpointing(&engine, &hang, false)?;
+        engine.pipeline(pipeline(step()))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        };
+        run = Some(k);
+        let d = detail(&engine, k)?;
+        assert_ne!(
+            d.status,
+            RunStatus::DeadLettered,
+            "{how}: {:?}",
+            d.steps[0].verdicts
+        );
+        assert!(
+            d.steps[0].verdicts.is_empty(),
+            "{how}: {:?}",
+            d.steps[0].verdicts
+        );
+        match how {
+            "stop" => {
+                hang.release();
+                engine.shutdown(Duration::ZERO)?;
+            }
+            _ => {
+                assert_eq!(rx.recv_timeout(LONG)?, k);
+                if how == "alone" {
+                    assert_eq!(marks(&dir, k)?, vec![true]);
+                    wait_for("the progress", || Ok(engine.inner().suspicions(k, 0) == 1))?;
+                }
+                kill(engine, &[&hang])?;
+            }
+        }
+    }
+    let k = run.ok_or("no run")?;
+    let engine = open(&dir, |b| b)?;
+    let d = detail(&engine, k)?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(d.steps[0].verdicts.is_empty(), "{:?}", d.steps[0].verdicts);
+    Ok(())
+}
+
+/// Health names the first waiting suspect, how long it has waited and why:
+/// the quiet time, abandoned handlers, another counting engine, counting
+/// off.
+#[test]
+fn test_health_says_why_a_suspect_waits() -> R {
+    let dir = TempDir::new("alone-why");
+    let other = TempDir::new("alone-why-other");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let _rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    assert_eq!(engine.inner().suspicions(k, 0), 2);
+    engine.inner().jump(4_000);
+    shows(&engine, "p/h has waited 4 s for the quiet time: ")?;
+    engine.inner().pretend_abandoned();
+    shows(
+        &engine,
+        "it will start without the alone mark: abandoned handlers still run",
+    )?;
+    engine.inner().pretend_returned();
+    let second = open(&other, |b| b)?;
+    shows(
+        &engine,
+        "it will start without the alone mark: counting is held back while another engine in this process counts",
+    )?;
+    second.shutdown(Duration::from_secs(5))?;
+    if let Some(f) = &engine.inner().alone.file {
+        f.fail("a test".to_owned());
+    }
+    shows(
+        &engine,
+        "it will start without the alone mark: counting is off",
+    )?;
+    kill(engine, &[&hang])?;
+    Ok(())
+}
+
+/// A remote worker's lease is judged on its own clock: while the gate
+/// drains for a suspect, local leases move by the closed time, and a
+/// remote step past its timeout is judged at that timeout all the same.
+#[cfg(feature = "remote")]
+#[test]
+fn test_a_remote_lease_does_not_move_while_the_gate_is_closed() -> R {
+    const SECRET: [u8; 32] = [9; 32];
+    let dir = TempDir::new("alone-remote");
+    make_suspect(&dir, &|| Step::new("h"))?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = reopened(|| {
+        crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(2)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(crate::PeerKey::new("w", 1, &SECRET).rights(crate::Rights::ALL))
+                .security_sink(Arc::new(crate::SecurityLog::new()))
+                .build()
+        })
+    })?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    engine.pipeline(
+        Pipeline::new("x")
+            .on("x")
+            .step(Step::new("r").timeout(Duration::from_secs(2))),
+    )?;
+    let addr = engine.listening()[0].to_string();
+    let worker = Engine::builder()
+        .connect(&[&addr], crate::RemoteKey::new(1, &SECRET))
+        .workers(1)
+        .remote_timeout(Duration::from_secs(10))
+        .build()?;
+    let (tx, began) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    worker.handler("r", move |ctx| {
+        let _ = tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(Instant::now());
+        for _ in 0..60 {
+            std::thread::sleep(100 * MS);
+            if ctx.heartbeat().is_err() {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    engine.emit("go", &[3])?;
+    assert_eq!(started(&rx)?.0, 3);
+    past_quiet(&engine);
+    wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
+    let x = engine.emit("x", b"")?.runs[0];
+    let since = began.recv_timeout(LONG)?;
+    let (v, after) = judged_after(&engine, x, since)?;
+    let closed = engine.inner().queue.draining();
+    let _ = worker.shutdown(Duration::from_secs(1));
+    kill(engine, &[&hang, &long])?;
+    assert_eq!(v, Verdict::TimedOut);
+    assert!(closed, "the gate opened before the verdict");
+    assert!(after <= Duration::from_millis(2_000 + 1_500), "{after:?}");
+    Ok(())
+}
+
+/// A slot is empty again after a condition skips its step, after a
+/// condition panics, and after an at-most-once step whose effect may have
+/// happened is refused.
+#[test]
+fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
+    let dir = TempDir::new("alone-cleared-paths");
+    let once = || {
+        Pipeline::new("m")
+            .on("m")
+            .step(Step::new("h").effect(crate::Effect::AtMostOnce))
+    };
+    // The process dies inside the at-most-once step: its next attempt is
+    // refused.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(once())?;
+    let m = engine.emit("m", &[1])?.runs[0];
+    assert_eq!(started(&rx)?, (1, m));
+    kill(engine, &[&hang])?;
+
+    let engine = open(&dir, |b| b)?;
+    engine.handler("h", |_| Ok(()))?;
+    engine.condition("no", |_| false)?;
+    engine.condition("boom", |_| -> bool { std::panic::panic_any("boom") })?;
+    engine.pipeline(once())?;
+    engine.pipeline(
+        Pipeline::new("s")
+            .on("s")
+            .step(Step::new("h").when(crate::Condition::named("no"))),
+    )?;
+    engine.pipeline(
+        Pipeline::new("b").on("b").step(
+            Step::new("h")
+                .when(crate::Condition::named("boom"))
+                .retries(Retry::none()),
+        ),
+    )?;
+    let s = engine.emit("s", b"")?.runs[0];
+    let b = engine.emit("b", b"")?.runs[0];
+    for run in [m, s, b] {
+        wait_for("the run to end", || {
+            Ok(detail(&engine, run)?.status != RunStatus::Running)
+        })?;
+    }
+    let f = slot_file(&dir)?;
+    let st: Vec<RunStatus> = [m, s, b]
+        .iter()
+        .map(|r| detail(&engine, *r).map(|d| d.status))
+        .collect::<Res<_>>()?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(st[1], RunStatus::Completed, "{st:?}");
+    assert!(f.slots.iter().all(Option::is_none), "{st:?}: {:?}", f.slots);
     Ok(())
 }
