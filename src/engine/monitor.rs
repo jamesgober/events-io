@@ -300,11 +300,6 @@ impl Inner {
             .queue
             .take_unless(|| slot.retired.load(Ordering::Acquire))
         {
-            // A suspect runs alone (D-088): every other task taken is done,
-            // and none is taken until it ends.
-            if suspect {
-                self.alone_start(&mut task, slot);
-            }
             let lease = self.lease_of(&task);
             let watch = lease.watch();
             let now = lease.taken;
@@ -318,6 +313,11 @@ impl Inner {
             self.mon
                 .wake
                 .notice(now.saturating_add(watch.timeout_ms.min(watch.heartbeat_ms)));
+            // A suspect runs alone (D-088): every other task taken is done,
+            // and none is taken until it ends.
+            if suspect {
+                self.alone_start(&mut task, slot);
+            }
             self.watchdog(now);
             self.publish(|| MonitorEvent::StepStarted {
                 run: task.run,

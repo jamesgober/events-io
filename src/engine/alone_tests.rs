@@ -91,11 +91,15 @@ fn past_quiet(engine: &Engine) {
     inner.mon.wake.poke();
 }
 
+/// An engine on `dir`. Health checks once a second: a busy machine can
+/// hold a worker between taking a task and its lease for longer than two
+/// checks 20 ms apart, and the check would judge the task lost, a verdict
+/// these tests do not expect.
 fn open(dir: &TempDir, f: impl FnOnce(Builder) -> Builder) -> Res<Engine> {
     Ok(f(Engine::builder()
         .dir(dir.path())
         .workers(2)
-        .health_every(20 * MS))
+        .health_every(Duration::from_secs(1)))
     .build()?)
 }
 
@@ -407,15 +411,13 @@ fn test_the_hold_runs_out_and_a_death_after_counts_nothing() -> R {
 #[test]
 fn test_a_suspect_that_returns_alone_loses_its_suspicions() -> R {
     let dir = TempDir::new("alone-returns");
-    let step = || {
-        Step::new("h").retries(Retry::attempts(5).backoff(300 * MS, 300 * MS))
-    };
+    let step = || Step::new("h").retries(Retry::attempts(5).backoff(10 * MS, 10 * MS));
     let k = make_suspect(&dir, &step)?;
-    let (hang, long) = (Hang::default(), Hang::default());
+    let (hang, long, first) = (Hang::default(), Hang::default(), Hang::default());
     let engine = open(&dir, |b| b)?;
     let (tx, rx) = mpsc::channel();
     {
-        let (hang, long) = (hang.clone(), long.clone());
+        let (hang, long, first) = (hang.clone(), long.clone(), first.clone());
         let tx = Mutex::new(tx);
         let calls = AtomicU32::new(0);
         engine.handler("h", move |ctx| {
@@ -426,6 +428,7 @@ fn test_a_suspect_that_returns_alone_loses_its_suspicions() -> R {
                 .send((tag, ctx.run_id()));
             match tag {
                 1 if calls.fetch_add(1, Ordering::AcqRel) == 0 => {
+                    first.wait();
                     return Err(StepError::retry("not this time"));
                 }
                 1 => hang.wait(),
@@ -438,14 +441,19 @@ fn test_a_suspect_that_returns_alone_loses_its_suspicions() -> R {
     engine.pipeline(pipeline(step()))?;
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
+    // Alone: another run waits until it returns.
+    let l = engine.emit("go", &[3])?.runs[0];
+    assert!(rx.recv_timeout(300 * MS).is_err(), "a handler started");
+    first.release();
     wait_for("the suspicions to go", || {
         Ok(engine.inner().suspicions(k, 0) == 0)
     })?;
     assert!(slot_file(&dir)?.table.iter().all(|(r, _, _)| *r != k));
-    let l = engine.emit("go", &[3])?.runs[0];
-    assert_eq!(started(&rx)?, (3, l));
-    // The retry starts while the other handler still runs.
-    assert_eq!(started(&rx)?, (1, k));
+    // The other run and the retry both start, and run side by side: each
+    // blocks until the life ends.
+    let mut both = [started(&rx)?, started(&rx)?];
+    both.sort();
+    assert_eq!(both, [(1, k), (3, l)]);
     assert_eq!(alone_part(&engine)?.health, Health::Ok);
     kill(engine, &[&hang, &long])?;
 

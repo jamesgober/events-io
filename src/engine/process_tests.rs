@@ -82,7 +82,7 @@ fn child_engine() -> Res<Engine> {
     Ok(Engine::builder()
         .dir(std::env::var(DIR)?)
         .workers(2)
-        .health_every(Duration::from_millis(20))
+        .health_every(Duration::from_secs(1))
         .build()?)
 }
 
