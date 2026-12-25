@@ -15,6 +15,9 @@ on:
       - "src/engine/**"
       - "src/remote/**"
       - "src/ledger/**"
+      # Tests change no code that is measured. Docs and dev/ are not listed.
+      - "!src/**/*tests.rs"
+      - "!src/**/tests/**"
       - "benches/engine.rs"
       - ".github/workflows/ab-dispatch.yml"
   workflow_dispatch:
@@ -22,6 +25,12 @@ on:
       base:
         description: "The commit to compare against"
         required: true
+
+# A new push to a pull request cancels its older run. A manual run has a
+# group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
