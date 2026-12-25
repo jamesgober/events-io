@@ -38,6 +38,8 @@ fn child() {
         "killer" => killer_child(),
         "stopper" => stopper_child(),
         "restarts" => restarts_child(),
+        "fixed" => fixed_child(),
+        "two" => two_child(),
         _ => Ok(()),
     };
     if let Err(e) = r {
@@ -196,6 +198,70 @@ fn restarts_child() -> R {
         .unwrap_or_default();
     mark(&format!("health {part}"))?;
     std::process::abort();
+}
+
+/// A healthy step of 40 s, while the application itself aborts at the age
+/// the test wrote in the marks directory.
+fn fixed_child() -> R {
+    let age: u64 = std::fs::read_to_string(Path::new(&std::env::var(MARKS)?).join("age"))?
+        .trim()
+        .parse()?;
+    let start = Instant::now();
+    let _ = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(age));
+        std::process::abort();
+    });
+    let engine = child_engine()?;
+    healthy_long(&engine)?;
+    while start.elapsed() < Duration::from_secs(50) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("not aborted".into())
+}
+
+/// A step that heartbeats for 40 s and completes, and its run, emitted by
+/// the first life.
+fn healthy_long(engine: &Engine) -> R {
+    engine.handler("h", |ctx| {
+        for _ in 0..400 {
+            let _ = ctx.heartbeat();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    if !runs_file()?.exists() {
+        save_runs(&engine.emit("go", b"")?.runs)?;
+    }
+    Ok(())
+}
+
+/// Two durable engines in one process: this one's step is healthy, the
+/// other engine's step aborts the process 400 ms after it starts. Each life
+/// emits a new run to the other engine, which is no suspect and runs at
+/// once, and passes this engine's quiet wait, so that its suspect would run
+/// alone at once if it could.
+fn two_child() -> R {
+    let engine = child_engine()?;
+    healthy_long(&engine)?;
+    let other = Engine::builder()
+        .dir(Path::new(&std::env::var(MARKS)?).join("other"))
+        .workers(1)
+        .build()?;
+    other.handler("k", |_| {
+        std::thread::sleep(Duration::from_millis(400));
+        std::process::abort();
+    })?;
+    other.pipeline(
+        Pipeline::new("k")
+            .on("kk")
+            .step(Step::new("k").max_replacements(100)),
+    )?;
+    other.emit("kk", b"")?;
+    engine.inner().jump(700_000);
+    engine.inner().mon.wake.poke();
+    std::thread::sleep(Duration::from_secs(50));
+    Err("not aborted".into())
 }
 
 // ------------------------------------------------------------ the tests
@@ -382,5 +448,90 @@ fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
         part.detail
     );
     drop(engine);
+    Ok(())
+}
+
+/// Copies a directory and what it holds.
+fn copy_dir(from: &Path, to: &Path) -> R {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let p = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &p)?;
+        } else {
+            std::fs::copy(e.path(), p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Up to `lives` children of `role`, each dying at the next of `ages` (the
+/// last again once they run out). After each death a copy of the directory
+/// is opened, which counts what that open counts. Returns the deaths, and
+/// the healthy step's verdicts and status at the end.
+fn lives_at_ages(role: &str, ages: &[u64], lives: usize) -> Res<(usize, Vec<Verdict>, RunStatus)> {
+    let d = dirs(&format!("process-ages-{role}-{}", ages.len()))?;
+    for life in 0..lives {
+        let age = ages.get(life).or(ages.last()).copied().unwrap_or(0);
+        std::fs::write(d.marks.join("age"), age.to_string())?;
+        assert!(!ended(spawn(role, &d.ledger, &d.marks)?, 90)?);
+        let copy = TempDir::new(&format!("process-look-{role}-{}-{life}", ages.len()));
+        copy_dir(&d.ledger, copy.path())?;
+        let run = load_runs(&d.marks.join("runs"))?[0];
+        let e = Engine::builder().inline().dir(copy.path()).build()?;
+        let r = e.monitor().run(run)?.ok_or("no run")?;
+        drop(e);
+        let v = r.steps[0].verdicts.clone();
+        if r.status == RunStatus::DeadLettered || life + 1 == lives {
+            return Ok((life + 1, v, r.status));
+        }
+    }
+    Err("no lives".into())
+}
+
+/// An application that aborts itself at a fixed age, while a healthy step
+/// of 40 s runs: the wait before a suspect runs alone is longer than any
+/// life it saw, so over seven deaths nothing is counted, at 11.6 s and at
+/// 20.2 s. Each takes a few minutes, so CI runs them once, on Linux.
+#[test]
+#[ignore = "real ages: run on Linux by CI"]
+fn test_process_at_real_ages_fixed_age_deaths_count_nothing() -> R {
+    for age in [11_600, 20_200] {
+        let (n, v, s) = lives_at_ages("fixed", &[age], 7)?;
+        assert!(v.is_empty(), "age {age}: {n} deaths: {s:?} {v:?}");
+    }
+    Ok(())
+}
+
+/// Two short lives, then deaths at one age: the first longer death may
+/// count once, as the wait learned only short lives; after it the wait
+/// is longer than that age.
+#[test]
+#[ignore = "real ages: run on Linux by CI"]
+fn test_process_at_real_ages_one_short_life_counts_at_most_once() -> R {
+    let (n, v, s) = lives_at_ages("fixed", &[2_000, 2_000, 14_000], 7)?;
+    assert!(v.len() <= 1, "{n} deaths: {s:?} {v:?}");
+    Ok(())
+}
+
+/// Deaths at ages between 11.5 s and 19 s: the wait is the longest of the
+/// last four lives and a margin, so it does not shrink to the newest one.
+#[test]
+#[ignore = "real ages: run on Linux by CI"]
+fn test_process_at_real_ages_varied_ages_count_at_most_twice() -> R {
+    let ages = [11_500, 17_000, 14_500, 19_000, 16_000, 18_000, 17_000];
+    let (n, v, s) = lives_at_ages("fixed", &ages, 7)?;
+    assert!(v.len() <= 2, "{n} deaths: {s:?} {v:?}");
+    Ok(())
+}
+
+/// Two durable engines in one process, the other's step aborting it: with
+/// two engines open nothing is marked, so the healthy step is never
+/// counted.
+#[test]
+fn test_process_two_engines_count_nothing_against_the_healthy_step() -> R {
+    let (n, v, s) = lives_at_ages("two", &[0], 7)?;
+    assert!(v.is_empty(), "{n} deaths: {s:?} {v:?}");
     Ok(())
 }

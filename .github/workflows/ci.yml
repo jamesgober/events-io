@@ -58,6 +58,12 @@ jobs:
         run: cargo test --all-features
       - name: Test (no default features)
         run: cargo test --no-default-features
+      # The process tests at real ages: an application that aborts itself
+      # at fixed and varied ages over seven lives. About four minutes, so
+      # once, on Linux.
+      - name: Process tests at real ages
+        if: runner.os == 'Linux' && matrix.rust == 'stable'
+        run: cargo test --lib -- --ignored process_tests::test_process_at_real_ages
       # What a wait that begins pays for its suspend count on Linux.
       - name: Cost of a /proc/uptime read
         if: runner.os == 'Linux' && matrix.rust == 'stable'
