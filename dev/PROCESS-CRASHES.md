@@ -236,7 +236,8 @@ What stays uncounted, as in section 8:
 - a crash later than the hold;
 - a process that has an abandoned handler at every start;
 - a second engine open at every start;
-- a step that crashes the process only when other handlers run beside it. Running alone, it returns and loses its suspicions.
+- a step that crashes the process only when other handlers run beside it. Running alone, it returns and loses its suspicions;
+- a step that writes a checkpoint with different data, even data that does not move it forward (a time or a counter in it), before each death while it runs alone (12.2).
 
 Each repeats with the suspect shown in health, and none is worse than 0.7.1.
 
