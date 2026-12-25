@@ -204,7 +204,8 @@ struct Server {
     /// New, and asked what its worker runs: it is given no tasks until it
     /// answers or the question goes unanswered.
     fresh: bool,
-    /// Its task requests not answered yet (D-087).
+    /// Its task requests not answered yet, by the lease each names
+    /// (D-087).
     arrivals: Arc<Arrivals>,
 }
 
@@ -578,15 +579,7 @@ impl Serving {
         match t.find(token, secret, from) {
             Found::Held((task, worker)) => {
                 task.asks.begin();
-                let arrivals = t.servers.get(&from).map(|s| Arc::clone(&s.arrivals));
-                if let Some(a) = &arrivals {
-                    a.found();
-                }
-                Found::Held(Asked {
-                    task,
-                    worker,
-                    arrivals,
-                })
+                Found::Held(Asked { task, worker })
             }
             Found::Forged { key_id } => Found::Forged { key_id },
             Found::Settled => Found::Settled,
@@ -599,7 +592,6 @@ impl Serving {
 pub(crate) struct Asked {
     pub(crate) task: Arc<Task>,
     pub(crate) worker: u32,
-    arrivals: Option<Arc<Arrivals>>,
 }
 
 impl Asked {
@@ -608,9 +600,6 @@ impl Asked {
     /// it is held.
     pub(crate) fn end(&self, now: u64) {
         self.task.asks.end(now);
-        if let Some(a) = &self.arrivals {
-            a.lost();
-        }
     }
 }
 
@@ -689,6 +678,18 @@ impl Serving {
     /// The run `run` ended: its steps' takes are no longer counted or shown.
     pub(crate) fn ended(&self, run: RunId) {
         lock(&self.table).taken_back.retain(|(r, _), _| *r != run);
+    }
+
+    /// The runs of the steps health shows as taken back too often, so the
+    /// health check can drop those of runs that ended meanwhile, whatever
+    /// ended them.
+    pub(crate) fn shown_runs(&self) -> Vec<RunId> {
+        lock(&self.table)
+            .taken_back
+            .iter()
+            .filter(|(_, b)| b.times >= SHOW_TAKEN_BACK)
+            .map(|((run, _), _)| *run)
+            .collect()
     }
 
     /// Its result was recorded: frees its connection's room and keeps the
@@ -870,20 +871,13 @@ impl Serving {
         let mut judged: Vec<(u64, Verdict)> = Vec::new();
         let mut to_probe: HashMap<ServerId, Vec<u64>> = HashMap::new();
         let mut dead: HashSet<ServerId> = HashSet::new();
-        // Connections with a request on its way to a job thread, which may
-        // be about any of their leases (D-087). A lease whose connection
-        // closed may be asked about on another connection of its key.
-        let waiting: HashSet<ServerId> = t
-            .servers
-            .iter()
-            .filter(|(_, s)| s.arrivals.waiting())
-            .map(|(id, _)| *id)
-            .collect();
-        let waiting_keys: HashSet<u32> = waiting
-            .iter()
-            .filter_map(|id| t.servers.get(id))
-            .map(|s| s.key_id)
-            .collect();
+        // The leases named by requests received and not answered, on any
+        // connection: a lease may be asked about on a connection it has not
+        // moved to yet (D-087).
+        let mut asked: HashSet<(u64, u64)> = HashSet::new();
+        for s in t.servers.values() {
+            s.arrivals.add_to(&mut asked);
+        }
         // Connections with a lease that is live, or held by a request.
         let mut alive: HashSet<ServerId> = HashSet::new();
         let tt = &mut *t;
@@ -909,12 +903,7 @@ impl Serving {
             // runs again from the last answer (D-087). Its timeout and its
             // stall timeout keep counting.
             let quiet = l.task.asks.quiet_since();
-            let held = quiet.is_none()
-                || waiting.contains(&l.server)
-                || tt
-                    .servers
-                    .get(&l.server)
-                    .is_some_and(|s| !s.open && waiting_keys.contains(&s.key_id));
+            let held = quiet.is_none() || asked.contains(&(*token, l.secret));
             if held {
                 l.probed = false;
                 l.verdict = None;
@@ -2077,6 +2066,66 @@ mod tests {
         assert_eq!(sw.dead.len(), 1);
         assert_eq!(sw.dead[0].1, worker_id(a));
         assert!(!s.serves("h"), "a dead connection is given nothing more");
+        Ok(())
+    }
+
+    /// A task listed by a new connection moves there with its next message:
+    /// its room there is counted once, and is free again when it ends.
+    #[test]
+    fn test_a_room_held_before_the_lease_moved_is_counted_once() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(15_000, 600_000), 0)
+            .ok_or("not placed")?;
+        assert!(s.started(1, 11));
+        let b = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        let nonce = s.greet(b, 100).ok_or("no greeting")?;
+        let _ = s.probed(b, nonce, &[1], 110);
+        assert!(matches!(s.renew(1, 11, b, 120, None), Found::Held(())));
+        s.settle(1, 130);
+        let _ = s.close(a);
+        let sent = s.place(&handler(), task(2)?, 12, lim(15_000, 600_000), 140);
+        assert!(sent.is_some(), "the room is still held after task 1 ended");
+        Ok(())
+    }
+
+    /// A busy connection holds only the leases its waiting requests name,
+    /// by token and secret: its silent tasks are probed and judged as on an
+    /// idle one, and a request naming a wrong secret or an unknown token
+    /// holds nothing (D-087).
+    #[test]
+    fn test_a_request_waiting_on_a_busy_connection_holds_only_the_lease_it_names() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 4, &["h"], None, Arc::new(Frames::default()));
+        for n in 1..=3 {
+            s.place(&handler(), task(n)?, 10 + n, lim(100, 10_000), 0);
+        }
+        let arrivals = s.arrivals(a).ok_or("no connection")?;
+        arrivals.arrived((1, 11));
+        arrivals.arrived((2, 99));
+        arrivals.arrived((7, 17));
+        let sw = s.sweep(100);
+        let nonce = nonce_of(&sw)?;
+        assert!(s.probed(a, nonce, &[1, 2, 3], 100).judged);
+        let mut judged = verdicts(&s.sweep(110));
+        judged.sort_unstable_by_key(|j| j.0);
+        assert_eq!(
+            judged,
+            vec![(2, Verdict::Frozen, true), (3, Verdict::Frozen, true)]
+        );
+        assert_eq!(s.held_by(a), vec![1], "the lease asked about is held");
+        // Its request answered, the lease is judged as any other.
+        arrivals.answered((1, 11));
+        let sw = s.sweep(1_200);
+        let nonce = nonce_of(&sw)?;
+        assert!(s.probed(a, nonce, &[1], 1_200).judged);
+        assert_eq!(verdicts(&s.sweep(1_210)), vec![(1, Verdict::Frozen, true)]);
         Ok(())
     }
 

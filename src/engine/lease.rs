@@ -72,47 +72,34 @@ impl Asks {
 }
 
 /// The task requests a serving connection received and has not answered
-/// yet (D-087). `received` counts each from its arrival on the connection,
-/// `found` those that found their lease, whose task's [`Asks`] then holds
-/// them. One between the two waits for a job thread, and the sweep cannot
-/// tell which task it is about: it holds every lease of the connection.
+/// yet, by the lease each names: its token and secret (D-087). The sweep
+/// holds those leases and no other, so a request about nothing holds
+/// nothing, and a busy connection does not hold its silent tasks. The lock
+/// is the connection's own: its thread takes it as a request arrives, the
+/// job that answers it as the answer is ready, and the sweep once a round.
 #[cfg(feature = "remote")]
 #[derive(Default)]
-pub(crate) struct Arrivals {
-    received: AtomicU32,
-    found: AtomicU32,
-}
+pub(crate) struct Arrivals(Mutex<Vec<(u64, u64)>>);
 
 #[cfg(feature = "remote")]
 impl Arrivals {
-    /// A request arrived.
-    pub(crate) fn arrived(&self) {
-        self.received.fetch_add(1, Ordering::SeqCst);
+    /// A request about the lease `task` (token, secret) arrived.
+    pub(crate) fn arrived(&self, task: (u64, u64)) {
+        lock(&self.0).push(task);
     }
 
-    /// Its answer is ready (after [`lost`](Self::lost), if it found its
-    /// lease).
-    pub(crate) fn answered(&self) {
-        self.received.fetch_sub(1, Ordering::SeqCst);
+    /// Its answer is ready, after its task's [`Asks::end`] if it found its
+    /// lease, so the sweep sees one or the other throughout.
+    pub(crate) fn answered(&self, task: (u64, u64)) {
+        let mut v = lock(&self.0);
+        if let Some(i) = v.iter().position(|t| *t == task) {
+            v.swap_remove(i);
+        }
     }
 
-    /// It found its lease. Under the lock the sweep reads under.
-    pub(crate) fn found(&self) {
-        self.found.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// A request that found its lease ended.
-    pub(crate) fn lost(&self) {
-        self.found.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    /// Whether a request arrived that has not found its lease. Read under
-    /// the lock [`found`](Self::found) is counted under, where `found`
-    /// only falls: `received` first, so a request that ends between the
-    /// two reads cannot hide one still waiting.
-    pub(crate) fn waiting(&self) -> bool {
-        let received = self.received.load(Ordering::SeqCst);
-        received > self.found.load(Ordering::SeqCst)
+    /// Adds the leases asked about to `out`.
+    pub(crate) fn add_to(&self, out: &mut std::collections::HashSet<(u64, u64)>) {
+        out.extend(lock(&self.0).iter().copied());
     }
 }
 
@@ -512,86 +499,99 @@ mod loom_tests {
         });
     }
 
-    /// The sweep reads a connection's requests under the table lock, where
-    /// a request finds its lease. A request still on its way to a job
-    /// thread is seen whatever other request ends meanwhile, and a task
-    /// whose request ends is seen held or with the time it ended, never as
-    /// silent (D-087).
+    /// The sweep's view of the leases asked about on a connection, as
+    /// `Serving::sweep` builds it.
+    #[cfg(feature = "remote")]
+    fn asked(a: &Arrivals) -> std::collections::HashSet<(u64, u64)> {
+        let mut out = std::collections::HashSet::new();
+        a.add_to(&mut out);
+        out
+    }
+
+    /// Two leases on one connection, A (token 1, secret 11) asked about and
+    /// B (token 2, secret 12) silent. A request about A found its lease and
+    /// ends while the sweep looks: the sweep sees it held, or sees when it
+    /// ended, never neither. B is never held by it: a busy connection does
+    /// not hold its silent tasks (D-087).
     #[test]
     #[cfg(feature = "remote")]
-    fn loom_the_sweep_sees_every_request_held() {
+    fn loom_the_sweep_sees_every_request_held_and_no_other() {
         loom::model(|| {
             let arrivals = Arc::new(Arrivals::default());
-            let asks = Arc::new(Asks::default());
+            let a_asks = Arc::new(Asks::default());
+            let b_asks = Asks::default();
             let table = Arc::new(Mutex::new(()));
-            // One request found its task's lease; a second waits for a job
-            // thread.
-            arrivals.arrived();
+            arrivals.arrived((1, 11));
             {
                 let _t = lock(&table);
-                asks.begin();
-                arrivals.found();
+                a_asks.begin();
             }
-            arrivals.arrived();
 
-            let (a, k) = (Arc::clone(&arrivals), Arc::clone(&asks));
+            let (a, k) = (Arc::clone(&arrivals), Arc::clone(&a_asks));
             let first = thread::spawn(move || {
                 k.end(5);
-                a.lost();
-                a.answered();
+                a.answered((1, 11));
             });
 
             {
                 let _t = lock(&table);
-                assert!(arrivals.waiting(), "a request on its way was missed");
-                assert_ne!(asks.quiet_since(), Some(0), "an ended request was missed");
+                let asked = asked(&arrivals);
+                let a_held = asked.contains(&(1, 11)) || a_asks.quiet_since().is_none();
+                assert!(
+                    a_held || a_asks.quiet_since() == Some(5),
+                    "an ended request was missed"
+                );
+                let b_held = asked.contains(&(2, 12)) || b_asks.quiet_since().is_none();
+                assert!(!b_held, "a silent lease held by another's request");
             }
             first.join().ok();
-            assert_eq!(asks.quiet_since(), Some(5));
+            assert_eq!(a_asks.quiet_since(), Some(5));
+            assert!(asked(&arrivals).is_empty());
         });
     }
 
-    /// A request arriving while the sweep judges its lease: either the
-    /// sweep sees it and judges nothing, or the lease is gone when the
-    /// request looks for it, and it is refused (D-087).
+    /// A request about lease A arriving while the sweep judges both leases
+    /// of its connection: either the sweep sees it and judges A not, or A
+    /// is gone when the request looks for it, and it is refused. B, which
+    /// nothing asks about, is judged either way (D-087).
     #[test]
     #[cfg(feature = "remote")]
     fn loom_a_request_arriving_during_a_sweep_is_seen_or_refused() {
         loom::model(|| {
             let arrivals = Arc::new(Arrivals::default());
             let asks = Arc::new(Asks::default());
-            // The lease: present until judged.
+            // Lease A: present until judged.
             let table = Arc::new(Mutex::new(true));
 
             let (a, k, t) = (Arc::clone(&arrivals), Arc::clone(&asks), Arc::clone(&table));
             let request = thread::spawn(move || {
-                a.arrived();
+                a.arrived((1, 11));
                 let found = {
                     let lease = lock(&t);
                     if *lease {
                         k.begin();
-                        a.found();
                     }
                     *lease
                 };
                 if found {
                     k.end(5);
-                    a.lost();
                 }
-                a.answered();
+                a.answered((1, 11));
                 found
             });
 
-            let judged = {
+            let (judged_a, judged_b) = {
                 let mut lease = lock(&table);
-                let silent = !arrivals.waiting() && asks.quiet_since() == Some(0);
+                let asked = asked(&arrivals);
+                let silent = !asked.contains(&(1, 11)) && asks.quiet_since() == Some(0);
                 if *lease && silent {
                     *lease = false;
                 }
-                silent
+                (silent, !asked.contains(&(2, 12)))
             };
             let found = request.join().unwrap_or(false);
-            assert!(!(judged && found), "a lease judged under a request");
+            assert!(!(judged_a && found), "a lease judged under a request");
+            assert!(judged_b, "a silent lease held by another's request");
         });
     }
 

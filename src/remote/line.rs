@@ -236,24 +236,25 @@ enum State {
     Done,
 }
 
-/// One listening connection.
-/// A task request counted on its connection from its arrival until its
-/// answer is ready; dropped with the job, run or not (D-087).
-struct Arrived(Arc<Arrivals>);
+/// A task request counted on its connection, by the lease it names, from
+/// its arrival until its answer is ready; dropped with the job, run or not
+/// (D-087).
+struct Arrived(Arc<Arrivals>, (u64, u64));
 
 impl Arrived {
-    fn new(a: Arc<Arrivals>) -> Self {
-        a.arrived();
-        Self(a)
+    fn new(a: Arc<Arrivals>, task: (u64, u64)) -> Self {
+        a.arrived(task);
+        Self(a, task)
     }
 }
 
 impl Drop for Arrived {
     fn drop(&mut self) {
-        self.0.answered();
+        self.0.answered(self.1);
     }
 }
 
+/// One listening connection.
 pub(crate) struct Line {
     host: Arc<dyn Host>,
     pool: Arc<dyn Spawn>,
@@ -534,7 +535,10 @@ impl Line {
                     // A task request counts from here, waiting for a job
                     // thread included: the engine's time (D-087).
                     let arrived = match &job {
-                        Job::Task { .. } => self.arrivals.clone().map(Arrived::new),
+                        Job::Task { task, .. } => self
+                            .arrivals
+                            .clone()
+                            .map(|a| Arrived::new(a, (task.token.get(), task.secret))),
                         _ => None,
                     };
                     let host = Arc::clone(&self.host);
