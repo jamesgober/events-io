@@ -16,7 +16,7 @@ use std::{
 
 use super::{slots, *};
 use crate::{
-    ledger::tests::TempDir,
+    ledger::tests::{TempDir, reopened},
     pipeline::{Retry, Step},
 };
 
@@ -95,12 +95,14 @@ fn past_quiet(engine: &Engine) {
 /// hold a worker between taking a task and its lease for longer than two
 /// checks 20 ms apart, and the check would judge the task lost, a verdict
 /// these tests do not expect.
-fn open(dir: &TempDir, f: impl FnOnce(Builder) -> Builder) -> Res<Engine> {
-    Ok(f(Engine::builder()
-        .dir(dir.path())
-        .workers(2)
-        .health_every(Duration::from_secs(1)))
-    .build()?)
+fn open(dir: &TempDir, f: impl Fn(Builder) -> Builder) -> Res<Engine> {
+    Ok(reopened(|| {
+        f(Engine::builder()
+            .dir(dir.path())
+            .workers(2)
+            .health_every(Duration::from_secs(1)))
+        .build()
+    })?)
 }
 
 fn alone_part(engine: &Engine) -> Res<ComponentHealth> {
@@ -286,7 +288,8 @@ fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
             .step(Step::delay("d", 10 * MS)),
     )?;
     assert_eq!(engine.inner().suspicions(k, 0), 2);
-    shows(&engine, "p/h waits for the quiet time")?;
+    shows(&engine, "p/h has waited ")?;
+    shows(&engine, " s for the quiet time: ")?;
     assert_eq!(alone_part(&engine)?.health, Health::Slow);
     let q = engine.emit("go", &[2])?.runs[0];
     assert_eq!(started(&rx)?, (2, q));
@@ -294,7 +297,10 @@ fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
     assert_eq!(started(&rx)?, (3, l));
 
     past_quiet(&engine);
-    shows(&engine, "waits for the other local handlers to return")?;
+    shows(
+        &engine,
+        "for the other local handlers: 1 running, 0 drains gave up",
+    )?;
     let q2 = engine.emit("go", &[2])?.runs[0];
     assert!(rx.recv_timeout(300 * MS).is_err(), "a handler started");
     long.release();
@@ -399,7 +405,7 @@ fn test_the_hold_runs_out_and_a_death_after_counts_nothing() -> R {
     assert_eq!(started(&rx)?, (2, q));
     assert!(since.elapsed() >= 900 * MS, "{:?}", since.elapsed());
     assert_eq!(marks(&dir, k)?, vec![false]);
-    shows(&engine, "alone_hold ran out")?;
+    shows(&engine, "its hold ran out")?;
     kill(engine, &[&hang, &long])?;
 
     let engine = open(&dir, |b| b)?;

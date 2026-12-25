@@ -7,8 +7,9 @@
 //! - a header of 64 bytes at offset 0: magic, version, state (running or
 //!   stopped), the open number, the slot count, how many processes in a row
 //!   died while a suspect waited and none ran alone, how long this process
-//!   has lived with no suspect running alone, the same for the last process
-//!   that died, the boot (Linux), and a check;
+//!   has lived, how long each of the last four processes that ended
+//!   uncleanly lived (newest first), the boot (Linux and Android), and a
+//!   check. Times are in milliseconds, held to `u32::MAX`;
 //! - one slot of 64 bytes per local worker thread, from offset 64: the run,
 //!   the step, the token, the `alone` flag, the open number it was written
 //!   under, and a check. An empty slot is all zeros;
@@ -23,8 +24,9 @@
 //! them. The open rewrites the whole file, with one flush.
 //!
 //! Nothing here ever fails an open: a record whose check fails is ignored, a
-//! file too short or with a wrong magic or version is treated as no file,
-//! and a file that cannot be read or written turns counting off.
+//! file too short, longer than the largest valid one, or with a wrong magic
+//! or version is treated as no file, and a file that cannot be read or
+//! written turns counting off.
 
 #[cfg(all(test, outage))]
 use outage::fs;
@@ -64,6 +66,12 @@ pub(crate) const SUSPECT: u16 = 2;
 /// No slot: a worker that has none writes nothing.
 pub(crate) const NO_PLACE: u32 = u32::MAX;
 
+/// The most slots a file has: workers past it note nothing.
+pub(crate) const MAX_SLOTS: usize = 4096;
+
+/// How many unclean lives the header keeps.
+pub(crate) const LIVES: usize = 4;
+
 fn u16_at(b: &[u8], at: usize) -> u16 {
     let mut a = [0u8; 2];
     a.copy_from_slice(&b[at..at + 2]);
@@ -96,10 +104,18 @@ pub(crate) struct Header {
     pub(crate) open: u64,
     pub(crate) slots: u32,
     pub(crate) quiet_deaths: u32,
+    /// How long the process that writes the file has lived.
     pub(crate) lived_ms: u64,
-    pub(crate) last_lived_ms: u64,
+    /// How long each of the last four processes that ended uncleanly
+    /// lived, newest first; 0 where none.
+    pub(crate) lives: [u64; LIVES],
     /// The boot the file was written in (Linux); zeros where unknown.
     pub(crate) boot: [u8; 16],
+}
+
+/// A time in milliseconds as the header keeps it.
+fn ms32(ms: u64) -> [u8; 4] {
+    u32::try_from(ms).unwrap_or(u32::MAX).to_le_bytes()
 }
 
 impl Header {
@@ -111,17 +127,19 @@ impl Header {
         b[8..16].copy_from_slice(&self.open.to_le_bytes());
         b[16..20].copy_from_slice(&self.slots.to_le_bytes());
         b[20..24].copy_from_slice(&self.quiet_deaths.to_le_bytes());
-        b[24..32].copy_from_slice(&self.lived_ms.to_le_bytes());
-        b[32..40].copy_from_slice(&self.last_lived_ms.to_le_bytes());
-        b[40..56].copy_from_slice(&self.boot);
-        let c = check(&b[..56]);
-        b[56..60].copy_from_slice(&c.to_le_bytes());
+        b[24..28].copy_from_slice(&ms32(self.lived_ms));
+        for (i, l) in self.lives.iter().enumerate() {
+            b[28 + 4 * i..32 + 4 * i].copy_from_slice(&ms32(*l));
+        }
+        b[44..60].copy_from_slice(&self.boot);
+        let c = check(&b[..60]);
+        b[60..64].copy_from_slice(&c.to_le_bytes());
         b
     }
 
     fn decode(b: &[u8]) -> Option<Self> {
         let b = b.get(..HEADER)?;
-        if u32_at(b, 0) != MAGIC || u16_at(b, 4) != VERSION || u32_at(b, 56) != check(&b[..56]) {
+        if u32_at(b, 0) != MAGIC || u16_at(b, 4) != VERSION || u32_at(b, 60) != check(&b[..60]) {
             return None;
         }
         let running = match b[6] {
@@ -130,14 +148,18 @@ impl Header {
             _ => return None,
         };
         let mut boot = [0u8; 16];
-        boot.copy_from_slice(&b[40..56]);
+        boot.copy_from_slice(&b[44..60]);
+        let mut lives = [0u64; LIVES];
+        for (i, l) in lives.iter_mut().enumerate() {
+            *l = u64::from(u32_at(b, 28 + 4 * i));
+        }
         Some(Self {
             running,
             open: u64_at(b, 8),
             slots: u32_at(b, 16),
             quiet_deaths: u32_at(b, 20),
-            lived_ms: u64_at(b, 24),
-            last_lived_ms: u64_at(b, 32),
+            lived_ms: u64::from(u32_at(b, 24)),
+            lives,
             boot,
         })
     }
@@ -219,6 +241,10 @@ fn file_len(slots: u32) -> usize {
     HEADER + SLOT * slots as usize + ENTRY * TABLE
 }
 
+/// The length of the largest valid file: anything longer is damaged, and
+/// is not read.
+pub(crate) const MAX_LEN: u64 = (HEADER + SLOT * MAX_SLOTS + ENTRY * TABLE) as u64;
+
 /// A file as the open found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Found {
@@ -232,7 +258,7 @@ pub(crate) struct Found {
 /// version, or whose header's check fails, which is treated as no file.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Found> {
     let header = Header::decode(bytes)?;
-    if bytes.len() < file_len(header.slots) {
+    if header.slots as usize > MAX_SLOTS || bytes.len() < file_len(header.slots) {
         return None;
     }
     let slots = (0..header.slots as usize)
@@ -254,17 +280,27 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Found> {
 pub(crate) enum Read {
     /// There is no file.
     Missing,
-    /// A file too short, with a wrong magic or version, or a damaged
-    /// header: treated as no file, and rewritten.
+    /// A file too short, longer than the largest valid one, with a wrong
+    /// magic or version, or a damaged header: treated as no file, and
+    /// rewritten.
     Damaged,
     Found(Found),
     /// The file could not be read: counting is off for this open.
     Failed(io::Error),
 }
 
-/// Reads `slots` in `dir`.
+/// Reads `slots` in `dir`. Its length is looked at first: a file longer
+/// than the largest valid one is damaged, and none of it is read.
 pub(crate) fn read(dir: &Path) -> Read {
-    match fs::read(dir.join(FILE)) {
+    let path = dir.join(FILE);
+    match fs::metadata(&path) {
+        Ok(m) if m.len() > MAX_LEN => return Read::Damaged,
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Read::Missing,
+        Err(e) => return Read::Failed(e),
+    }
+    match fs::read(&path) {
+        Ok(bytes) if bytes.len() as u64 > MAX_LEN => Read::Damaged,
         Ok(bytes) => parse(&bytes).map_or(Read::Damaged, Read::Found),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Read::Missing,
         Err(e) => Read::Failed(e),
@@ -280,7 +316,11 @@ pub(crate) struct Judged {
     /// Slots marked `alone` whose step had two suspicions or more and is
     /// still current: each is counted with a `crashed` verdict.
     pub(crate) counted: Vec<Record>,
-    pub(crate) last_lived_ms: u64,
+    /// The last four unclean lives, newest first, the one that just ended
+    /// included.
+    pub(crate) lives: [u64; LIVES],
+    /// The last process stopped cleanly (`stopped`): no quiet wait.
+    pub(crate) clean: bool,
     pub(crate) quiet_deaths: u32,
 }
 
@@ -303,7 +343,8 @@ pub(crate) fn judge(
             open: 1,
             table: HashMap::new(),
             counted: Vec::new(),
-            last_lived_ms: 0,
+            lives: [0; LIVES],
+            clean: false,
             quiet_deaths: 0,
         };
     };
@@ -319,13 +360,16 @@ pub(crate) fn judge(
         open,
         table,
         counted: Vec::new(),
-        last_lived_ms: f.header.last_lived_ms,
+        lives: f.header.lives,
+        clean: !f.header.running,
         quiet_deaths: 0,
     };
     if !f.header.running {
         return j;
     }
-    j.last_lived_ms = f.header.lived_ms;
+    // The life that just ended uncleanly, newest first; the oldest goes.
+    j.lives.rotate_right(1);
+    j.lives[0] = f.header.lived_ms;
     j.quiet_deaths = f.header.quiet_deaths;
     let other_boot = f.header.boot != [0; 16] && boot != [0; 16] && f.header.boot != boot;
     if other_boot {
@@ -452,7 +496,7 @@ pub(crate) struct SlotFile {
     open: u64,
     boot: [u8; 16],
     quiet_deaths: u32,
-    last_lived_ms: u64,
+    lives: [u64; LIVES],
     /// Set when a write failed: nothing more is written.
     off: AtomicBool,
     why: Mutex<Option<String>>,
@@ -477,7 +521,7 @@ impl SlotFile {
             open: judged.open,
             boot: boot(),
             quiet_deaths: judged.quiet_deaths,
-            last_lived_ms: judged.last_lived_ms,
+            lives: judged.lives,
             off: AtomicBool::new(false),
             why: Mutex::new(None),
             header: Mutex::new(false),
@@ -491,7 +535,7 @@ impl SlotFile {
             slots: self.slots,
             quiet_deaths: self.quiet_deaths,
             lived_ms,
-            last_lived_ms: self.last_lived_ms,
+            lives: self.lives,
             boot: self.boot,
         }
     }
@@ -541,6 +585,14 @@ impl SlotFile {
     pub(crate) fn clear(&self, place: u32) {
         if place < self.slots {
             self.put(HEADER + SLOT * place as usize, &[0u8; SLOT]);
+        }
+    }
+
+    /// Rewrites table entry `index` (no flush).
+    pub(crate) fn put_entry(&self, index: usize, run: RunId, step: u16, s: Suspect) {
+        if index < TABLE {
+            let at = HEADER + SLOT * self.slots as usize + ENTRY * index;
+            self.put(at, &encode_entry(run, step, s));
         }
     }
 
@@ -616,7 +668,7 @@ mod tests {
             slots,
             quiet_deaths: 0,
             lived_ms: 5_000,
-            last_lived_ms: 3_000,
+            lives: [3_000, 2_000, 0, 0],
             boot: [0; 16],
         }
     }
@@ -701,7 +753,8 @@ mod tests {
         let f = parse(&bytes);
         let j = judge(f.as_ref(), [0; 16], |_| true, |_| true);
         assert_eq!(j.open, 4);
-        assert_eq!(j.last_lived_ms, 5_000);
+        assert_eq!(j.lives, [5_000, 3_000, 2_000, 0]);
+        assert!(!j.clean);
         // Run 1 was a suspect running alone: counted. Run 3 had no
         // suspicions before: only a suspicion.
         assert_eq!(j.counted, vec![rec(1, true)]);
@@ -717,7 +770,8 @@ mod tests {
         let j = judge(parse(&bytes).as_ref(), [0; 16], |_| true, |_| true);
         assert!(j.counted.is_empty());
         assert_eq!(j.table[&(rid(1), 0)].suspicions, 2);
-        assert_eq!((j.quiet_deaths, j.last_lived_ms), (0, 3_000));
+        assert_eq!((j.quiet_deaths, j.lives), (0, [3_000, 2_000, 0, 0]));
+        assert!(j.clean);
         // A step no longer current, or a slot from an older open, is ignored.
         let bytes = file(h, &[Some(rec(1, true))], &[(rid(1), 0, two)]);
         let j = judge(parse(&bytes).as_ref(), [0; 16], |_| false, |_| true);
@@ -734,6 +788,85 @@ mod tests {
         let j = judge(parse(&bytes).as_ref(), [2; 16], |_| true, |_| true);
         assert!(j.counted.is_empty());
         assert_eq!(j.table[&(rid(1), 0)].suspicions, 2);
+    }
+
+    /// A slot written under an older open than the header's (left by a
+    /// process before the last) is ignored, though its step is current.
+    #[test]
+    fn test_a_slot_of_an_older_open_is_ignored() {
+        let two = Suspect {
+            suspicions: 2,
+            since: 1,
+        };
+        let h = header(3, true, 1);
+        let mut bytes = file(h, &[], &[(rid(1), 0, two)]);
+        bytes[HEADER..HEADER + SLOT].copy_from_slice(&encode_slot(&rec(1, true), 2));
+        let j = judge(parse(&bytes).as_ref(), [0; 16], |_| true, |_| true);
+        assert!(j.counted.is_empty());
+        assert_eq!(j.table[&(rid(1), 0)].suspicions, 2);
+    }
+
+    /// Each unclean stop adds its life in front and drops the oldest of
+    /// four; a clean one adds none.
+    #[test]
+    fn test_the_header_keeps_the_last_four_unclean_lives() {
+        let mut h = header(3, true, 1);
+        h.lives = [4_000, 3_000, 2_000, 1_000];
+        let j = judge(
+            parse(&file(h, &[], &[])).as_ref(),
+            [0; 16],
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(j.lives, [5_000, 4_000, 3_000, 2_000]);
+        h.running = false;
+        let j = judge(
+            parse(&file(h, &[], &[])).as_ref(),
+            [0; 16],
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(j.lives, [4_000, 3_000, 2_000, 1_000]);
+        assert!(j.clean);
+        // Held to u32::MAX milliseconds, not wrapped.
+        h.lived_ms = u64::MAX;
+        assert_eq!(
+            Header::decode(&h.encode()).map(|h| h.lived_ms),
+            Some(u64::from(u32::MAX))
+        );
+    }
+
+    /// A file longer than the largest valid one is damaged, and is not
+    /// read.
+    #[test]
+    fn test_a_file_longer_than_the_largest_valid_one_is_damaged() -> std::io::Result<()> {
+        let dir = crate::ledger::tests::TempDir::new("slots-long");
+        std::fs::create_dir_all(dir.path())?;
+        let h = header(2, true, 2);
+        let mut b = file(h, &[Some(rec(1, false))], &[]);
+        std::fs::write(dir.path().join(FILE), &b)?;
+        assert!(matches!(read(dir.path()), Read::Found(_)));
+        b.resize(usize::try_from(MAX_LEN).unwrap_or(usize::MAX) + 1, 0);
+        std::fs::write(dir.path().join(FILE), &b)?;
+        assert!(matches!(read(dir.path()), Read::Damaged));
+        Ok(())
+    }
+
+    /// Once `stopped` is written, a tick writes nothing.
+    #[test]
+    fn test_no_tick_after_stopped() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = crate::ledger::tests::TempDir::new("slots-stopped");
+        std::fs::create_dir_all(dir.path())?;
+        let j = judge(None, [0; 16], |_| true, |_| true);
+        let f = SlotFile::create(dir.path(), 1, &j)?;
+        f.rewrite(&[])?;
+        f.tick(1_000);
+        f.stop(2_000);
+        f.tick(3_000);
+        let found = parse(&std::fs::read(dir.path().join(FILE))?).ok_or("unreadable")?;
+        assert!(!found.header.running);
+        assert_eq!(found.header.lived_ms, 2_000);
+        Ok(())
     }
 
     #[test]

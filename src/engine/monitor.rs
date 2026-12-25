@@ -68,6 +68,9 @@ pub(crate) struct Lease {
     pub(crate) taken: u64,
     /// Wall-clock milliseconds when the worker took it.
     pub(crate) taken_wall: u64,
+    /// The gate's closed time when it was taken (D-088): its deadlines
+    /// move later by what is added after.
+    pub(crate) closed: u64,
     pub(crate) spec: Arc<Spec>,
 }
 
@@ -249,13 +252,15 @@ impl Inner {
     }
 
     pub(crate) fn lease_of(&self, task: &Task) -> Lease {
+        let taken = self.mono();
         Lease {
             run: task.run,
             step: task.step,
             token: task.token.get(),
             attempt: task.attempt,
-            taken: self.mono(),
+            taken,
             taken_wall: now_ms(),
+            closed: self.alone.closed.at(taken),
             spec: Arc::clone(&task.spec),
         }
     }
@@ -643,11 +648,18 @@ impl Inner {
             let verdict = if slot.ended.load(Ordering::Acquire) {
                 Some(Verdict::Crashed)
             } else {
+                // Held back by the gate, a local task's clocks stand
+                // still (D-088).
+                let moved = super::alone::moved(
+                    self.alone.closed.at(now).saturating_sub(lease.closed),
+                    lease.watch().timeout_ms,
+                );
                 judge(
                     &lease,
                     slot.asks.quiet_since(),
                     slot.beats(),
                     now,
+                    moved,
                     &mut next,
                 )
             };
@@ -749,6 +761,7 @@ impl Inner {
                             attempt: s.attempt(),
                             taken: now,
                             taken_wall: now_ms(),
+                            closed: 0,
                             spec: Arc::clone(&r.spec),
                         });
                     } else {
@@ -1031,7 +1044,7 @@ impl Inner {
         }
         // A suspect running alone holds the others no more (D-088).
         if self.alone.hold.held().0 == lease.token {
-            self.alone_cut(lease.token, false);
+            self.alone_cut(lease.token, super::alone::Cut::Fenced);
         }
         self.publish(|| MonitorEvent::TaskFenced {
             run: lease.run,
@@ -1136,6 +1149,9 @@ impl Inner {
         slot.checkpoint.store(seq, Ordering::Relaxed);
         // A checkpoint is progress, and a heartbeat.
         slot.progress(task.token.get(), u64::MAX - seq, self.mono());
+        // A suspect running alone that makes progress loses its suspicions
+        // but one (D-088).
+        self.alone_progress(task, state);
         Ok(seq)
     }
 
@@ -1361,18 +1377,28 @@ pub(crate) fn fence_entries<'a>(
 /// The verdict on one task in hand, or its next deadline. `quiet` is its
 /// worker's requests to the core: `None` while one is held, when its
 /// heartbeat window stands still (D-087), else when the last one ended.
+/// `moved` is how much later its deadlines are, for the time the gate held
+/// local work back since it was taken (D-088).
 fn judge(
     lease: &Lease,
     quiet: Option<u64>,
     beats: (u64, u64, u64),
     now: u64,
+    moved: u64,
     next: &mut Option<u64>,
 ) -> Option<Verdict> {
     let w = lease.watch();
     let (beat, _, progress_at) = beats;
-    let timeout_at = lease.taken.saturating_add(w.timeout_ms);
+    let timeout_at = lease
+        .taken
+        .saturating_add(w.timeout_ms)
+        .saturating_add(moved);
     // Held: looked at again a window from now.
-    let frozen_at = quiet.map_or(u64::MAX, |q| beat.max(q).saturating_add(w.heartbeat_ms));
+    let frozen_at = quiet.map_or(u64::MAX, |q| {
+        beat.max(q)
+            .saturating_add(w.heartbeat_ms)
+            .saturating_add(moved)
+    });
     let again = if quiet.is_none() {
         now.saturating_add(w.heartbeat_ms)
     } else {
@@ -1381,7 +1407,7 @@ fn judge(
     let stalled_at = if progress_at == 0 {
         u64::MAX
     } else {
-        progress_at.saturating_add(w.stall_ms)
+        progress_at.saturating_add(w.stall_ms).saturating_add(moved)
     };
     if now >= timeout_at {
         return Some(Verdict::TimedOut);

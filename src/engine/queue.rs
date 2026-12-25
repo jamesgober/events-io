@@ -200,11 +200,12 @@ impl<T> Queue<T> {
 
     /// The first suspect held aside is next: workers take no task until
     /// every task taken is done, then one takes the suspect. Nothing
-    /// changes unless the gate is open and a suspect waits.
-    pub(crate) fn drain(&self) {
+    /// changes unless the gate is open and a suspect waits; true if the
+    /// gate closed.
+    pub(crate) fn drain(&self) -> bool {
         let mut st = lock(&self.state);
         if st.gate != Gate::Open || st.aside.is_empty() {
-            return;
+            return false;
         }
         st.gate = Gate::Draining;
         let now = st.active == 0;
@@ -212,17 +213,68 @@ impl<T> Queue<T> {
         if now {
             self.ready.notify_one();
         }
+        true
     }
 
-    /// The suspect no longer runs alone: tasks go to workers again.
-    pub(crate) fn reopen(&self) {
+    /// The drain took too long: tasks go to workers again, the suspect
+    /// still held aside. True if the gate was draining.
+    pub(crate) fn give_up(&self) -> bool {
         let mut st = lock(&self.state);
-        if st.gate != Gate::Alone {
-            return;
+        if st.gate != Gate::Draining {
+            return false;
         }
         st.gate = Gate::Open;
         drop(st);
         self.ready.notify_all();
+        true
+    }
+
+    /// The suspect no longer runs alone: tasks go to workers again. True
+    /// if the gate was closed for it.
+    pub(crate) fn reopen(&self) -> bool {
+        let mut st = lock(&self.state);
+        if st.gate != Gate::Alone {
+            return false;
+        }
+        st.gate = Gate::Open;
+        drop(st);
+        self.ready.notify_all();
+        true
+    }
+
+    /// Whether the gate holds tasks back (draining, or a suspect alone).
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.state).gate != Gate::Open
+    }
+
+    /// Whether the gate drains for a suspect.
+    pub(crate) fn draining(&self) -> bool {
+        lock(&self.state).gate == Gate::Draining
+    }
+
+    /// Drops the suspects held aside for which `stale` is true. A drain
+    /// left with no suspect opens the gate.
+    pub(crate) fn remove_aside(&self, stale: impl Fn(&T) -> bool) {
+        let mut st = lock(&self.state);
+        st.aside.retain(|(_, t)| !stale(t));
+        let open = st.aside.is_empty() && st.gate == Gate::Draining;
+        if open {
+            st.gate = Gate::Open;
+        }
+        drop(st);
+        if open {
+            self.ready.notify_all();
+        }
+    }
+
+    /// `f` of every suspect held aside, in order.
+    pub(crate) fn aside_keys<K>(&self, f: impl Fn(&T) -> K) -> Vec<K> {
+        lock(&self.state).aside.iter().map(|(_, t)| f(t)).collect()
+    }
+
+    /// How many tasks are taken and not done.
+    pub(crate) fn active(&self) -> usize {
+        lock(&self.state).active
     }
 
     /// Takes the first suspect held aside without waiting (the inline

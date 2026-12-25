@@ -2776,11 +2776,11 @@ impl Inner {
                     opened,
                 );
                 (
-                    alone::Alone::new(o.file, o.note, &o.table, o.found, hold_ms, 1),
+                    alone::Alone::new(o.file, o.note, &o.table, o.past, hold_ms),
                     o.stuck,
                 )
             }
-            None => (alone::Alone::off(not_counted, hold_ms, 1), Vec::new()),
+            None => (alone::Alone::off(not_counted, hold_ms), Vec::new()),
         };
         let crons = cursors
             .into_iter()
@@ -2880,6 +2880,8 @@ impl Inner {
         for s in counted {
             inner.note_stuck(s);
         }
+        // One engine counts at a time in a process (D-088).
+        inner.join_counting();
         {
             // The committer pokes the timer thread when the log outgrows the
             // compaction size, whatever wrote to it: emits that start no run
@@ -3891,6 +3893,7 @@ impl Inner {
             if self.alone.any()
                 && let Some(order) = self.alone.suspect(t.run, t.step)
             {
+                self.alone.held_aside(t.run, t.step, self.raw());
                 self.queue.push_aside(order, t);
                 self.mon.wake.poke();
                 continue;
@@ -4621,6 +4624,8 @@ impl Inner {
         };
         self.ledger.wait(ticket).map_err(CancelError::Ledger)?;
         if finished {
+            // Its suspects held aside run nothing now (D-088).
+            self.alone_run_ended(run);
             // A run that compensates lets its running steps finish; one
             // that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
@@ -5123,6 +5128,9 @@ impl Inner {
                 abandoned_workers: 0,
             });
         }
+        // A suspect running alone loses its mark before anything waits: a
+        // kill while the handlers finish is no fault of its own (D-088).
+        self.alone_quit();
         // No link brings anything new: the listener stops first, and the
         // requests it holds see the engine stopping.
         #[cfg(feature = "remote")]

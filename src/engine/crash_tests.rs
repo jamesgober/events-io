@@ -2887,7 +2887,7 @@ mod alone {
         }
         inner.slot_set(&task, &slot);
         if how == How::RanOut {
-            inner.alone_cut(task.token.get(), true);
+            inner.alone_cut(task.token.get(), crate::engine::alone::Cut::RanOut);
         }
         inner.die();
         drop(task);

@@ -2868,7 +2868,7 @@ mod deaths {
                         prop_assert_eq!(had >= 2, at != At::Queued, "{:?} took {}", at, t.run);
                         inner.slot_set(t, &slot);
                         if at == At::RanOut {
-                            inner.alone_cut(t.token.get(), true);
+                            inner.alone_cut(t.token.get(), crate::engine::alone::Cut::RanOut);
                         }
                         slotted = Some((t.run, at == At::Alone));
                     }
