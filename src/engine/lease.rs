@@ -595,6 +595,48 @@ mod loom_tests {
         });
     }
 
+    /// A request about lease A that has arrived and not yet found its lease,
+    /// waiting for a link thread, while the sweep looks: once the line has
+    /// put it on the list, the sweep sees A held, whether the request is
+    /// still waiting, holding A, or ended since. Fails if the sweep sees no
+    /// waiting request at all (D-087).
+    #[test]
+    #[cfg(feature = "remote")]
+    fn loom_a_request_waiting_for_a_link_thread_holds_its_lease() {
+        loom::model(|| {
+            let arrivals = Arc::new(Arrivals::default());
+            let asks = Arc::new(Asks::default());
+            let table = Arc::new(Mutex::new(()));
+            let queued = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+
+            let (a, k, t, q) = (
+                Arc::clone(&arrivals),
+                Arc::clone(&asks),
+                Arc::clone(&table),
+                Arc::clone(&queued),
+            );
+            let request = thread::spawn(move || {
+                a.arrived((1, 11));
+                q.store(true, Ordering::Release);
+                {
+                    let _t = lock(&t);
+                    k.begin();
+                }
+                k.end(5);
+                a.answered((1, 11));
+            });
+
+            {
+                let _t = lock(&table);
+                let was_queued = queued.load(Ordering::Acquire);
+                let held = asked(&arrivals).contains(&(1, 11)) || asks.quiet_since() != Some(0);
+                assert!(!was_queued || held, "a waiting request was missed");
+            }
+            request.join().ok();
+            assert!(asked(&arrivals).is_empty());
+        });
+    }
+
     /// A task taken while the monitor scans, or after it planned its sleep,
     /// is never slept through: either the scan sees its token, or the
     /// monitor is poked. loom's `wait_timeout` never times out, so a missed

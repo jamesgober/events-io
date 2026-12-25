@@ -311,8 +311,8 @@ impl Host for Hosted {
         }
     }
 
-    fn arrivals(&self, from: u64) -> Option<Arc<Arrivals>> {
-        self.inner.upgrade()?.link_arrivals(from)
+    fn arrivals(&self, from: u64, keep: Option<Arc<Arrivals>>) -> Option<Arc<Arrivals>> {
+        self.inner.upgrade()?.link_arrivals(from, keep)
     }
 
     fn welcome(&self) -> (u32, u32, Policy) {
