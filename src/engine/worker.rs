@@ -455,11 +455,12 @@ impl Worker {
                     for (token, r) in held.running.iter_mut() {
                         let (beat, progress, _) = r.slot.beats();
                         // A request out about the task stands its lease
-                        // still, as the engine holds it (D-087); the lease
-                        // runs again from the answer.
-                        let quiet = r.slot.asks.quiet_since();
-                        if let Some(q) = quiet
-                            && now.saturating_sub(r.renewed.max(q)) > r.lease_ms
+                        // still, as the engine holds it (D-087). Only an
+                        // answer renews it: a request that got none says
+                        // nothing of the engine, and checks the lease as
+                        // it fails (`lapse`).
+                        if r.slot.asks.quiet_since().is_some()
+                            && now.saturating_sub(r.renewed) > r.lease_ms
                         {
                             // The engine has not heard from the task for a
                             // whole lease: it fences it there too.
@@ -544,6 +545,18 @@ impl Worker {
         }
     }
 
+    /// A request about `token` got no answer: the task is fenced here if
+    /// its lease lapsed meanwhile, as the heartbeat timer would have while
+    /// the request was out (D-087).
+    fn lapse(&self, token: u64) {
+        let now = self.mono();
+        if let Some(r) = lock(&self.running).running.get(&token)
+            && now.saturating_sub(r.renewed) > r.lease_ms
+        {
+            r.slot.fence(token);
+        }
+    }
+
     /// The engine heard from these tasks at `at` (or later).
     fn renew(&self, tokens: &[u64], at: u64) {
         let mut held = lock(&self.running);
@@ -592,6 +605,15 @@ impl OnLink<'_> {
             .task_request(|req, out| encode(req, task).encode(out))
     }
 
+    /// The engine answered a request about the task: its lease runs again
+    /// from now. The engine ran it again from the moment the answer was
+    /// ready (D-087), so this outlasts the engine's by the answer's travel
+    /// time.
+    fn answered(&self) {
+        self.worker
+            .renew(&[self.task.token.get()], self.worker.mono());
+    }
+
     /// A result: sent until the engine answers it (`Recorded`, `Already` or
     /// `Refused`), or until the task is fenced here (its lease lapsed);
     /// then dropped either way. An engine that could not answer (its
@@ -611,11 +633,14 @@ impl OnLink<'_> {
                 .task_request(|req, out| msg(req, task, out))
             {
                 Ok(Reply::Error(_)) => {
+                    // The engine held the request and could not record
+                    // it: it heard from the task.
+                    self.answered();
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(ROUND_MAX);
                 }
                 Ok(_) | Err(ClientError::Closed | ClientError::Invalid(_)) => return,
-                Err(ClientError::Unavailable { .. }) => {}
+                Err(ClientError::Unavailable { .. }) => self.worker.lapse(token),
             }
         }
     }
@@ -646,9 +671,12 @@ impl OnLink<'_> {
             Ok(other) => CtxError::Ledger {
                 reason: format!("an unexpected reply from the engine: {other:?}"),
             },
-            Err(ClientError::Unavailable { after }) => CtxError::Ledger {
-                reason: format!("no reply from the engine within {} ms", after.as_millis()),
-            },
+            Err(ClientError::Unavailable { after }) => {
+                self.worker.lapse(self.task.token.get());
+                CtxError::Ledger {
+                    reason: format!("no reply from the engine within {} ms", after.as_millis()),
+                }
+            }
             Err(ClientError::Closed) => CtxError::Ledger {
                 reason: "the engine is closed".to_owned(),
             },
@@ -684,11 +712,10 @@ impl ToCore for OnLink<'_> {
     }
 
     fn hold(&self, _: &Task) -> (bool, bool) {
-        let at = self.worker.mono();
         match self.ask(|req, task| Msg::Hold { req, task }) {
             Ok(Reply::Held { holds, live }) => {
                 if holds {
-                    self.worker.renew(&[self.task.token.get()], at);
+                    self.answered();
                 }
                 (holds, live)
             }
@@ -697,20 +724,23 @@ impl ToCore for OnLink<'_> {
     }
 
     fn effect_started(&self, _: &Task) -> bool {
-        matches!(
+        let marked = matches!(
             self.ask(|req, task| Msg::EffectStarted { req, task }),
             Ok(Reply::Ack {
                 status: Status::Recorded,
                 ..
             })
-        )
+        );
+        if marked {
+            self.answered();
+        }
+        marked
     }
 
     fn checkpoint(&self, task: &Task, slot: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError> {
         if !slot.holds(task.token.get()) {
             return Err(CtxError::Fenced);
         }
-        let at = self.worker.mono();
         let t = self.task;
         let r = self.worker.client.task_request(|req, out| {
             Msg::Checkpoint {
@@ -726,7 +756,7 @@ impl ToCore for OnLink<'_> {
                 seq: Some(seq),
                 ..
             }) => {
-                self.worker.renew(&[t.token.get()], at);
+                self.answered();
                 Ok(seq)
             }
             other => Err(self.ctx_error(other)),
@@ -734,7 +764,6 @@ impl ToCore for OnLink<'_> {
     }
 
     fn subtask_recorded(&self, _: &Task, name: &str) -> Result<Option<Arc<[u8]>>, CtxError> {
-        let at = self.worker.mono();
         let t = self.task;
         let r = self
             .worker
@@ -746,7 +775,7 @@ impl ToCore for OnLink<'_> {
                 value,
                 ..
             }) => {
-                self.worker.renew(&[t.token.get()], at);
+                self.answered();
                 Ok(value.map(Arc::from))
             }
             other => Err(self.ctx_error(other)),
@@ -754,7 +783,6 @@ impl ToCore for OnLink<'_> {
     }
 
     fn subtask_done(&self, _: &Task, name: &str, output: Vec<u8>) -> Result<Arc<[u8]>, CtxError> {
-        let at = self.worker.mono();
         let t = self.task;
         let r = self.worker.client.task_request(|req, out| {
             Msg::SubtaskDone {
@@ -771,7 +799,7 @@ impl ToCore for OnLink<'_> {
                 value: Some(v),
                 ..
             }) => {
-                self.worker.renew(&[t.token.get()], at);
+                self.answered();
                 Ok(Arc::from(v))
             }
             other => Err(self.ctx_error(other)),
