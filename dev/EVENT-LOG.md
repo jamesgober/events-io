@@ -263,10 +263,10 @@ Not in 0.8.0. Keep-latest-per-key means rewriting the middle of the log, and eve
 |---|---|---|
 | Emit path, no kept topic | nothing: the tailer has no work | B-1 to B-4 and B-8 within 3% of 0.7.0 |
 | Choosing a record's format | the committer checks whether a record holds a format 3 entry | B-1 to B-4 within 3% |
-| Emit path, topics kept | no extra write or sync on the path; the tailer's CPU on another core; kept bytes written a second time, synced lazily | B-1, B-2, B-8 within 3% with every topic kept (new bench B-17) |
+| Emit path, topics kept | no extra write or sync on the path; the tailer's CPU on another core; kept bytes written a second time, synced lazily | B-1, B-2, B-8 within 3% with every topic kept (new bench B-18) |
 | Compaction | waits for the tailer and one event-log sync before its cut, on its own thread | R-1 within 5% |
 | Opening | the chunk list and the newest chunk, whatever is retained | under 1 s on R1 with `max_bytes` at 100 GB |
-| A commit | one small ledger entry per subscriber per group commit | reported in B-17 |
+| A commit | one small ledger entry per subscriber per group commit | reported in B-18 |
 | Reading | sequential chunk reads, decoded in batches | W-5 in [KAFKA-COMPARISON.md](KAFKA-COMPARISON.md) (10 million events from the start): faster than Kafka's measured consumer rate on the same machine and settings, with time to the first event reported beside it. 2 million events/s is a floor for development, not the target. |
 
 ## 14. Tests
@@ -281,7 +281,7 @@ Not in 0.8.0. Keep-latest-per-key means rewriting the middle of the log, and eve
   After recovery the event log is exactly the acknowledged kept events, with the same positions, and no gap except a recorded one.
 - **Fuzz:** `events_decode`, for the event-log record, header, footer and chunk list decoders.
 - **Loom:** the tailer's mark against registered readers, compaction's wait against the tailer, commit slots against the committer, and a chunk's removal against the readers holding it.
-- **Benchmarks:** B-17, the open time at 100 GB, and W-5 in the Kafka comparison, which then stops reporting replay as not supported.
+- **Benchmarks:** B-18, the open time at 100 GB, and W-5 in the Kafka comparison, which then stops reporting replay as not supported.
 
 ## 15. Changes to PLAN.md when 0.8.0 starts
 
