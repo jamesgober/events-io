@@ -1156,11 +1156,12 @@ fn test_a_hung_step_beside_a_suspect_that_never_drains_is_judged_in_bound() -> R
 }
 
 /// A hung suspect holds the others for half its timeout at most, and its
-/// clock stands still only that long: it is judged by 1.5 T.
+/// clock stands still only that long: with T of 4 s and the default hold
+/// of a minute, it holds 2 s and is judged by 1.5 T, 6 s.
 #[test]
 fn test_a_hung_suspect_is_judged_by_one_and_a_half_timeouts() -> R {
     let dir = TempDir::new("alone-hung-suspect");
-    let step = || Step::new("h").timeout(Duration::from_secs(2));
+    let step = || Step::new("h").timeout(Duration::from_secs(4));
     let k = make_suspect(&dir, &step)?;
     let hang = Hang::default();
     let engine = open(&dir, |b| b)?;
@@ -1169,11 +1170,14 @@ fn test_a_hung_suspect_is_judged_by_one_and_a_half_timeouts() -> R {
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     let since = Instant::now();
+    shows(&engine, "runs alone: ")?;
+    let said = alone_part(&engine)?.detail;
     let (v, after) = judged_after(&engine, k, since)?;
     kill(engine, &[&hang])?;
+    assert!(said.contains("runs alone: 2 s left of its hold"), "{said}");
     assert_eq!(v, Verdict::TimedOut);
-    assert!(after >= Duration::from_millis(1_900), "{after:?}");
-    assert!(after <= Duration::from_millis(3_000 + 1_500), "{after:?}");
+    assert!(after >= Duration::from_millis(3_900), "{after:?}");
+    assert!(after <= Duration::from_millis(6_000 + 1_200), "{after:?}");
     Ok(())
 }
 
@@ -1489,8 +1493,9 @@ fn test_a_remote_lease_does_not_move_while_the_gate_is_closed() -> R {
 }
 
 /// A slot is empty again after a condition skips its step, after a
-/// condition panics, and after an at-most-once step whose effect may have
-/// happened is refused.
+/// condition panics, and after an at-most-once step is refused: here its
+/// condition cancels the run, so the step no longer holds its place when
+/// its effect would be recorded.
 #[test]
 fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
     let dir = TempDir::new("alone-cleared-paths");
@@ -1513,6 +1518,13 @@ fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
     engine.handler("h", |_| Ok(()))?;
     engine.condition("no", |_| false)?;
     engine.condition("boom", |_| -> bool { std::panic::panic_any("boom") })?;
+    let weak = Arc::downgrade(engine.inner());
+    engine.condition("cancel", move |c| {
+        if let Some(inner) = weak.upgrade() {
+            let _ = inner.cancel(c.run_id());
+        }
+        true
+    })?;
     engine.pipeline(once())?;
     engine.pipeline(
         Pipeline::new("s")
@@ -1526,21 +1538,35 @@ fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
                 .retries(Retry::none()),
         ),
     )?;
+    engine.pipeline(
+        Pipeline::new("c").on("c").step(
+            Step::new("h")
+                .effect(crate::Effect::AtMostOnce)
+                .when(crate::Condition::named("cancel")),
+        ),
+    )?;
     let s = engine.emit("s", b"")?.runs[0];
     let b = engine.emit("b", b"")?.runs[0];
-    for run in [m, s, b] {
+    let c = engine.emit("c", b"")?.runs[0];
+    for run in [m, s, b, c] {
         wait_for("the run to end", || {
             Ok(detail(&engine, run)?.status != RunStatus::Running)
         })?;
     }
+    // The cancel ends the run inside the condition, before the worker
+    // reaches the refusal: the slot is cleared a moment after.
+    let cleared = wait_for("the slots to be empty", || {
+        Ok(slot_file(&dir)?.slots.iter().all(Option::is_none))
+    });
     let f = slot_file(&dir)?;
-    let st: Vec<RunStatus> = [m, s, b]
+    let st: Vec<RunStatus> = [m, s, b, c]
         .iter()
         .map(|r| detail(&engine, *r).map(|d| d.status))
         .collect::<Res<_>>()?;
     engine.shutdown(Duration::from_secs(5))?;
     assert_eq!(st[1], RunStatus::Completed, "{st:?}");
-    assert!(f.slots.iter().all(Option::is_none), "{st:?}: {:?}", f.slots);
+    assert_eq!(st[3], RunStatus::Cancelled, "{st:?}");
+    cleared.map_err(|e| format!("{e}: {st:?}: {:?}", f.slots))?;
     Ok(())
 }
 
