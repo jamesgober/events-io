@@ -151,7 +151,17 @@ A verdict on a task:
 3. abandons the worker if it is still inside the handler (`Frozen`, `Stalled`, `TimedOut`): its slot is marked retired and abandoned, it counts as a zombie until its handler returns, and its result, heartbeats and checkpoints are refused from then on;
 4. dispatches the step again (a new token) at once, without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
 
-Not counted yet: a handler that ends the engine's own process (an abort, `std::process::exit`, a fault in native code). The process dies before any verdict is recorded, so after each restart the step runs again with nothing counted, and such a step can take the engine down at every start. A remote worker whose process dies this way is counted: its lease lapses and it is judged.
+### A step that ends the process
+
+A handler that ends the engine's own process (an abort, `std::process::exit`, a fault in native code) leaves no verdict behind, so a durable engine keeps a small file beside its log, `slots` (D-088):
+
+- A 64-byte header: running or stopped, the open's number, how long this process has lived with no suspect running alone, the same for the last process, how many processes in a row died while a suspect waited, and on Linux the boot id.
+- One 64-byte slot per local worker thread (the inline runner has one): the run, step and token of the handler it runs, and an `alone` flag. A worker writes its slot before the handler and zeroes it as soon as the handler returns. Both are positioned writes with no flush: the page cache outlives the process, whatever ends it.
+- A table of up to 1,024 suspects: run, step and suspicions.
+
+At open, after the replay and before steps are readied, a file left `running` gives each slot whose step is still current under its token a suspicion. A slot marked `alone` whose step had two suspicions already is counted: the open records `TaskFenced { verdict: Crashed }` through the monitor's fence path, with its poison check, and waits for it to be durable. The file is then rewritten with one flush. A file left `stopped` counts nothing. A damaged record is ignored, a damaged file is treated as none, and a file that cannot be read or written turns counting off for that open; none is an open error. On Linux a file from another boot counts nothing: the system went down.
+
+A step with two suspicions is a suspect. Its task is held aside until the process has lived, with no suspect running alone, longer than the last process did (at least 10 s, at most 10 minutes): an application that ends itself at the same age every time never runs one alone. Then the workers take no other task until every task taken is done, and one worker takes the suspect. It marks its slot `alone` only if no abandoned handler runs, which might be what ends the process. Other local handlers start again when the suspect returns (it then loses its suspicions), when a verdict fences it, or when `alone_hold` passes, when the monitor clears the flag under the slot's lock, the lock the worker takes for its own clear. Only local handlers wait: emits, timers, remote tasks and the committer go on. A step that ends the process every time is dead-lettered after `max_replacements` plus 3 deaths. A memory engine and a standby engine keep no file and count nothing.
 
 A replacement is not a retry attempt: the step did not fail (D-015). A worker that ends abandoned leaves without joining anything; shutdown does not wait for it.
 

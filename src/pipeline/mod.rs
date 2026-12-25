@@ -421,10 +421,18 @@ impl Policy {
     /// never asked to hold it never ran its handler: judged lost or dead, it
     /// is sent again under a new token, and counts nothing.
     ///
-    /// Not counted yet: a handler that ends the engine's own process (an
-    /// abort, `std::process::exit`, a fault in native code). No verdict is
-    /// recorded before the process dies, so after each restart the step
-    /// runs again. A remote worker's process that dies this way is counted.
+    /// A handler that ends a durable engine's own process (an abort,
+    /// `std::process::exit`, a fault in native code) is counted too, with
+    /// a `crashed` verdict, once it is sure enough. Each step running when
+    /// the process ends without [`Engine::shutdown`](crate::Engine::shutdown)
+    /// gains a suspicion; a step with two runs alone, after the new process
+    /// has lived as long as the last one did (10 s to 10 minutes), for up
+    /// to [`Builder::alone_hold`](crate::Builder::alone_hold). Only a death
+    /// while it runs alone is counted. So a step that ends the process
+    /// every time it runs is dead-lettered after this many deaths plus 3:
+    /// 3 deaths for 0, 4 for 1, 6 for the default 3. A memory engine and
+    /// an engine in standby mode count no such death. A remote worker's
+    /// process that dies is judged by its connection.
     ///
     /// # Examples
     ///

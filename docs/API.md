@@ -109,6 +109,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
 | Remote mode | `Builder::listen`, `peer_key`, `remote_define`, `remote_resend_window`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`, `standby`; `Engine::listening`; `PeerKey`, `RemoteKey`, `Rights`; `SecuritySink`, `SecuritySignal`, `SecurityLog` (also feature `remote`); `MonitorError`; `Supervisor`, `Supervising`, `WorkerProcess`, `INSTANCE_ENV`; `RemoteWorker`, `Snapshot::remote_workers`, `MonitorEvent::LinkRefusal`, `RemoteDefine`, `RemoteWorkerJoined` and `RemoteWorkerLeft` | 0.6.0 |
+| Process deaths | `Builder::alone_hold`; the `local alone` health part; `Verdict::Crashed` for a step that ends the engine's own process (D-088) | 0.7.2 |
 | Not built | routes (`Builder::routes`, `[service]`, `DefineError::UnknownRoute`), replaced by serving from connected processes; the same-host link and TLS under the link (0.8.0); the public `Transport` and `Runner` seams (with the task-io runner). PLAN D-074, D-077 | |
 
 ---
@@ -130,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 **The guarantee:** an `emit` that returned `Ok` is never lost, and every step's completion is recorded at most once, so its effects run once per idempotency key wherever the target honours the key. Email cannot honour one, so an email step is at least once or at most once by its effect policy ([Built-in steps](#built-in-steps)).
 
-`open` takes the ledger lock, recovers every run that was in flight, and starts dispatching. `on` defines a one-step pipeline triggered by the topic. `emit` returns once the event and the runs it starts are durable. `shutdown` stops taking events, waits for running steps up to the deadline, and closes the ledger; anything still running is resumed at the next open.
+`open` takes the ledger lock, recovers every run that was in flight, and starts dispatching. `on` defines a one-step pipeline triggered by the topic. `emit` returns once the event and the runs it starts are durable. `shutdown` stops taking events, waits for running steps up to the deadline, and closes the ledger; anything still running is resumed at the next open. Shut the engine down, or drop it, before the process exits: a durable engine counts the steps running at an exit without it as suspects ([A step that ends the process](#a-step-that-ends-the-process)).
 
 ---
 
@@ -383,6 +384,7 @@ let engine = Engine::builder()
 | `health_every(d)` | 5 s, only while work is in flight; at least 10 ms | 0.3.0 |
 | `max_replacements(n)` | 3 | 0.3.0 |
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
+| `alone_hold(d)` | 5 min, at least 1 s: how long a suspect step holds the other local handlers ([A step that ends the process](#a-step-that-ends-the-process)) | 0.7.2 |
 | `seal_key(id, key)` | none | 0.5.0 |
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
@@ -422,7 +424,7 @@ engine.pipeline(
 | `max_replacements(n)` | 3 | yes | 0.3.0 |
 | `effect(Effect)` | `AtLeastOnce` | yes | 0.5.0 |
 
-Each setting resolves on its own: a step that sets only `stall_timeout` still takes its pipeline's `timeout` and the engine's retries. A duration must be more than zero and at most 365 days; `max_replacements` is 0 to 100 (0 sends the run to the dead-letter queue at the first verdict). `Builder::step_timeout`, `heartbeat_timeout`, `stall_timeout` and `max_replacements` above are shorthands for the engine's policy. The other builder settings belong to the engine as a whole and have no per-pipeline form: `workers`, `max_in_flight` and `zombie_cap` size shared resources; `dedupe_window` applies before an event is matched to any pipeline; `retention` and `compact_after` govern the one ledger.
+Each setting resolves on its own: a step that sets only `stall_timeout` still takes its pipeline's `timeout` and the engine's retries. A duration must be more than zero and at most 365 days; `max_replacements` is 0 to 100 (0 sends the run to the dead-letter queue at the first verdict); a step that ends a durable engine's own process every time is dead-lettered after `max_replacements` plus 3 deaths. `Builder::step_timeout`, `heartbeat_timeout`, `stall_timeout` and `max_replacements` above are shorthands for the engine's policy. The other builder settings belong to the engine as a whole and have no per-pipeline form: `workers`, `max_in_flight` and `zombie_cap` size shared resources; `dedupe_window` applies before an event is matched to any pipeline; `retention` and `compact_after` govern the one ledger.
 
 ---
 
@@ -746,7 +748,7 @@ impl Monitor {
 | `stuck: Vec<Stuck>` | the latest verdicts (up to 256): run, pipeline, step, verdict, worker, when, whether the run was dead-lettered |
 | `workers: Vec<WorkerInfo>`, `retired: Vec<RetiredWorker>`, `zombies` | each worker's state (`Idle`, `Busy`, `Retiring`, `Abandoned`) and counts; retired workers with their verdicts; abandoned threads still running |
 | `ledger: LedgerInfo` | size, size after the last compaction, whether a compaction is due, the failure if the ledger stopped |
-| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`, and with feature `remote` `remote rooms`: `Ok`, `Slow` or `Down`, with a detail. `remote rooms` is `Slow` while tasks wait for a remote worker whose rooms are held by tasks taken away whose handlers have not returned; the detail names the worker, and the fix is to restart it |
+| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`, `local alone`, and with feature `remote` `remote rooms`: `Ok`, `Slow` or `Down`, with a detail. `local alone` is `Slow` while a suspect step waits for the quiet time or runs alone, and names it ([A step that ends the process](#a-step-that-ends-the-process)); `queued` counts the tasks waiting behind it. `remote rooms` is `Slow` while tasks wait for a remote worker whose rooms are held by tasks taken away whose handlers have not returned; the detail names the worker, and the fix is to restart it |
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 | `remote_workers: Vec<RemoteWorker>` | feature `remote` (empty without it): each serving connection's worker number, key, supervisor instance, handlers, capacity, tasks held, and whether it is suspect or quarantined (0.6.0) |
@@ -755,7 +757,26 @@ impl Monitor {
 
 **Watch.** A sink is any `FnMut(&MonitorEvent) + Send + 'static` or an `mpsc::Sender<MonitorEvent>`. Events reach every sink in the order they happened, from one delivery thread, so a slow sink never slows a worker. When watchers fall 65,536 events behind, the newest are dropped and each sink then gets `MonitorEvent::Dropped { events }`. A sink that panics is removed. With no watcher, publishing costs one atomic load.
 
-**Verdicts.** The monitor sleeps until the earliest deadline of the tasks in hand and judges each one: `TimedOut` (it ran past the step's timeout), `Frozen` (no heartbeat for the heartbeat timeout), `Stalled` (progress reported, then not moving for the stall timeout), `Crashed` (the worker's thread ended outside its handler), `Lost` (the ledger says the step runs, but no worker holds it, in two health checks in a row) or `Misbehaving` (a worker whose failed attempts succeed on other workers, three times). `Dead` is for remote workers (0.6.0): a worker that answers no probe. A remote worker's connection is reported as `RemoteWorkerJoined` when it starts serving and `RemoteWorkerLeft` when it closes. The task is fenced (`TaskFenced` in the ledger), a worker still inside the handler is abandoned and replaced, and the step is dispatched again; it resumes from its last checkpoint with its sub-tasks kept. A replacement is not a retry attempt. Past `max_replacements` verdicts in one attempt series, or once `zombie_cap` abandoned threads are still running, the run goes to the dead-letter queue instead, with the verdicts in its reason.
+**Verdicts.** The monitor sleeps until the earliest deadline of the tasks in hand and judges each one: `TimedOut` (it ran past the step's timeout), `Frozen` (no heartbeat for the heartbeat timeout), `Stalled` (progress reported, then not moving for the stall timeout), `Crashed` (the worker's thread ended outside its handler, or the process ended while a suspect step ran alone), `Lost` (the ledger says the step runs, but no worker holds it, in two health checks in a row) or `Misbehaving` (a worker whose failed attempts succeed on other workers, three times). `Dead` is for remote workers (0.6.0): a worker that answers no probe. A remote worker's connection is reported as `RemoteWorkerJoined` when it starts serving and `RemoteWorkerLeft` when it closes. The task is fenced (`TaskFenced` in the ledger), a worker still inside the handler is abandoned and replaced, and the step is dispatched again; it resumes from its last checkpoint with its sub-tasks kept. A replacement is not a retry attempt. Past `max_replacements` verdicts in one attempt series, or once `zombie_cap` abandoned threads are still running, the run goes to the dead-letter queue instead, with the verdicts in its reason.
+
+### A step that ends the process
+
+*0.7.2 (D-088).* A handler that ends the engine's own process (an abort, `std::process::exit`, a fault in native code) is counted by a durable engine, though no verdict can be recorded before the process dies:
+
+- Each local worker notes the step it runs in a file in the ledger directory, `slots`, before the handler and clears it right after. The cost is two 64-byte writes per local task, with no flush.
+- A process that ends without `shutdown` or a drop leaves every step it was running a suspicion. A step with two suspicions is a suspect.
+- A suspect waits until the new process has lived as long as the last one did, at least 10 s and at most 10 minutes. Other work runs meanwhile. Then no other local handler starts until the ones running return, and the suspect runs alone, for up to `alone_hold` (5 minutes by default).
+- A death while it runs alone is counted at the next open, as a `Crashed` verdict. The step keeps its suspicions, so it runs alone again after the next quiet wait.
+- A suspect that returns while it runs alone was not the cause: it loses its suspicions, and its next retry runs with the others. One started while an abandoned handler still runs is not marked alone, so a death then counts nothing.
+- Emits, timers, remote tasks and the committer never wait.
+
+| `max_replacements` | Deaths before the dead-letter queue |
+|---|---|
+| 0 | 3 |
+| 1 | 4 |
+| 3 (default) | 6 |
+
+The `local alone` health part names the suspect and says whether it waits for the quiet time, waits for the other handlers, runs alone (with the hold time left), runs on after the hold ran out, or started without the alone mark. When processes keep dying before any suspect runs alone, it says how many times in a row, after about how long, and that nothing was counted. A damaged slot file is ignored and rewritten, and one that cannot be read or written turns counting off for that open; none ever fails an open. A memory engine and an engine in standby mode keep no file and count no such death. On Linux an open after a reboot counts nothing; on Windows a power loss while a suspect runs alone can count it once.
 
 ---
 
@@ -886,6 +907,7 @@ let engine = Engine::builder()
 - Every engine must see the directory at the same path, on storage where a flushed write is seen by the next open from any machine: a local disk, or NFS (close-to-open). SMB is expected to behave the same and is not tested here.
 - The lock decides between running standbys: two live engines never take the same directory at once.
 - The cost is one open and read of `owner` per group commit, in standby mode only. It is reopened each time because NFS shows another machine's write only to a new open. On Windows with an NVMe disk (B-16), a single emitter's durable acknowledgement goes from 414 to 542 us at the median, and 64 emitters from 85,500 to 72,300 events/s.
+- An engine in standby mode keeps no `slots` file and does not count a step that ends its own process ([A step that ends the process](#a-step-that-ends-the-process)): a new owner, often on another machine, cannot tell such a death from the old owner's machine going down.
 - Layout: `owner` (one record per takeover), `log-<term>/` (each term's log), `bound-<term>` (how far a fenced log is read). A takeover asks for a compaction at once, which drops the older logs. A 0.5.0 directory (`log/`) is taken over as it is; an engine without `standby(true)` refuses a directory in this layout.
 
 ---
@@ -1062,6 +1084,7 @@ pub trait MonitorSink: Send + 'static {                         // shipped in 0.
 | stall timeout | 60 s | longer than any one blocking call a handler should make between progress reports |
 | max replacements | 3 | a task that breaks three workers is the problem, not the workers |
 | zombie cap | 16 threads | a handler that hangs every thread cannot grow the process without limit |
+| alone hold | 5 min | as long as the default step timeout: a suspect step holds the other local handlers no longer than a step may run |
 | dedupe window | 24 h | covers client retries across a day |
 | max in flight | 100,000 runs | bounded memory; `EmitError::Busy` past it |
 | segment size | 64 MiB | compaction drops whole segments |
