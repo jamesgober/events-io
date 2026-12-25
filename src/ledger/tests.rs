@@ -138,6 +138,7 @@ impl Drop for TempDir {
 /// starts with a copy of this process's open files, the lock file among
 /// them, until it runs its program and closes them; on Linux and macOS the
 /// lock is held that long, though this process closed the file.
+#[cfg(not(events_io_loom))]
 pub(crate) fn reopened(
     build: impl Fn() -> Result<crate::Engine, crate::OpenError>,
 ) -> Result<crate::Engine, crate::OpenError> {
