@@ -600,8 +600,12 @@ fn test_model_a_link_emit_is_over_on_every_connection_when_it_returns() -> Resul
         vec![Fault::Slow(Duration::from_millis(1500))],
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(
-        carried, 2,
+    // At least once more. The client gives up on a connection silent for
+    // three heartbeats (30 ms here), so a busy machine that holds the
+    // second connection's thread that long has it resent on a third, as
+    // the answer is in `far`.
+    assert!(
+        carried >= 2,
         "the request was not resent on a second connection"
     );
     assert_eq!(em.runs.len(), 1, "{em:?}");
