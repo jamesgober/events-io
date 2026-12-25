@@ -503,6 +503,13 @@ impl Inner {
         }
     }
 
+    /// The quiet wait is over, for the power cut tests: their recoveries
+    /// run to idle, and a step that was in flight at two cuts waits for it.
+    #[cfg(all(test, outage, not(events_io_loom)))]
+    pub(crate) fn pass_quiet(&self) {
+        self.alone.released.store(true, Ordering::Release);
+    }
+
     /// Writes the worker's slot before `task`'s handler starts.
     pub(crate) fn slot_set(&self, task: &Task, worker: &WorkerSlot) {
         let Some(f) = &self.alone.file else {

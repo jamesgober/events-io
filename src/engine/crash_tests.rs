@@ -616,6 +616,9 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     // What the earlier runs made: an at-most-once step whose effect is here
     // started durably before it ran, so this recovery must not run it.
     let before = effects(dir)?;
+    // A step in flight at two cuts is a suspect: it runs alone after the
+    // quiet wait, which this recovery does not sit out (D-088).
+    engine.inner().pass_quiet();
     let mut rounds = 0;
     while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {
         rounds += 1;
@@ -1236,6 +1239,8 @@ mod email {
     }
 
     fn idle(engine: &Engine) -> Result<(), String> {
+        // A step in flight at two cuts runs alone, with no quiet wait.
+        engine.inner().pass_quiet();
         while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
         Ok(())
     }
@@ -1523,6 +1528,8 @@ mod http {
     }
 
     fn idle(engine: &Engine) -> Result<(), String> {
+        // A step in flight at two cuts runs alone, with no quiet wait.
+        engine.inner().pass_quiet();
         while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
         Ok(())
     }
@@ -1732,6 +1739,8 @@ mod seal {
     }
 
     fn idle(engine: &Engine) -> Result<(), String> {
+        // A step in flight at two cuts runs alone, with no quiet wait.
+        engine.inner().pass_quiet();
         while engine.run_until_idle().map_err(|x| x.to_string())? > 0 {}
         Ok(())
     }
