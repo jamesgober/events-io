@@ -1,0 +1,172 @@
+name: Durable A/B, 0.7.2
+
+# B-1, B-8 and R-1 for 0.7.2 on a GitHub Linux runner, old against new, with
+# benches/ab/ab.sh: both builds in one job on one machine, run alternately,
+# 9 rounds per set and three sets (ab.sh's repeats).
+#
+#   old  04b01c2 (main before 0.7.2)
+#   new  4946fe0 (the 0.7.2 pull request's head)
+#   benches/engine.rs is the same blob in both (d791c55).
+#
+# Both built the same way: Rust 1.95.0, --release (cargo bench), feature
+# remote, every function aligned to 64 bytes, one Cargo.lock for both.
+#
+# Before the counted rounds the job takes five device-flush readings (B-1 and
+# B-8, 3 s each, 140 s apart, new build) and writes them down. The median of
+# B-8's five flush p50 readings is the runner's quiet figure; a round is void
+# when a run's flush is more than 1.5 times it, and runs again.
+#
+# The rule, set before any result: the budget is 5%, the noise limit of a
+# shared runner, not the design's 3%. A metric more than 5% worse in all three
+# sets fails. A metric over in one or two sets gets one more run of this job,
+# three sets again, and that is the last: over in any of its three sets, it
+# counts as over. There is no third run.
+
+on:
+  push:
+    branches: [bench/0.7.2-durable-linux]
+    paths: [.github/workflows/bench-durable.yml]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+  OLD_SHA: 04b01c2b001f0f437d27ecb1007af59e976e76fe
+  NEW_SHA: 4946fe09eefc1e44243830a0494c6a877e5f2d83
+  BENCH_BLOB: d791c55677e5925118a59e0e39402a3d7a2abe2b
+
+jobs:
+  sets:
+    name: Three sets, old and new interleaved
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          path: repo
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - name: The two trees
+        shell: bash
+        run: |
+          set -eu
+          cd repo
+          git worktree add -q --detach ../new "$NEW_SHA"
+          git worktree add -q --detach ../old "$OLD_SHA"
+          cd ..
+          test "$(git -C new rev-parse HEAD:benches/engine.rs)" = "$BENCH_BLOB"
+          test "$(git -C old rev-parse HEAD:benches/engine.rs)" = "$BENCH_BLOB"
+          echo "old $(git -C old rev-parse HEAD)"
+          echo "new $(git -C new rev-parse HEAD)"
+      - name: Build both
+        shell: bash
+        env:
+          RUSTFLAGS: "-C llvm-args=-align-all-functions=6"
+        run: |
+          set -eu
+          build() {
+            (cd "$1" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-$1" \
+              cargo bench --features remote --bench engine --no-run --message-format=json |
+              sed -n 's/.*"executable":"\([^"]*engine-[^"]*\)".*/\1/p' | tail -1)
+          }
+          (cd new && cargo generate-lockfile)
+          cp new/Cargo.lock old/Cargo.lock
+          NEW=$(build new)
+          OLD=$(build old)
+          cmp new/Cargo.lock old/Cargo.lock
+          test -x "$OLD" && test -x "$NEW"
+          cp "$OLD" engine-old && cp "$NEW" engine-new
+          sha256sum engine-old engine-new
+      - name: Machine
+        shell: bash
+        run: |
+          mkdir -p out "$RUNNER_TEMP/bench"
+          {
+            echo "runner: ${{ runner.name }}, image ${ImageOS:-} ${ImageVersion:-}"
+            uname -srm
+            grep -m1 'model name' /proc/cpuinfo
+            echo "logical processors: $(nproc)"
+            free -g | head -2
+            lsblk -d -o NAME,MODEL,SIZE,ROTA
+            findmnt -T "$RUNNER_TEMP/bench" -o TARGET,SOURCE,FSTYPE,OPTIONS
+            rustc -V
+          } | tee out/machine.txt
+          if findmnt -n -T "$RUNNER_TEMP/bench" -o FSTYPE | grep -q tmpfs; then
+            echo "the bench directory is on tmpfs: no device flush to measure" >&2; exit 1
+          fi
+      - name: Flush readings
+        shell: bash
+        env:
+          EVENTS_IO_BENCH_SECS: "3"
+          EVENTS_IO_BENCH_WARMUP_SECS: "1"
+          EVENTS_IO_BENCH_ONLY: b1,b8
+        run: |
+          set -eu
+          export EVENTS_IO_BENCH_DIR="$RUNNER_TEMP/bench"
+          cores="0-$(($(nproc) - 1))"
+          to_us() {
+            awk -v s="$1" 'BEGIN {
+              if (s ~ /ms$/) { sub(/ms$/, "", s); print s * 1000 }
+              else if (s ~ /µs$/) { sub(/µs$/, "", s); print s + 0 }
+              else if (s ~ /ns$/) { sub(/ns$/, "", s); print s / 1000 }
+              else if (s ~ /s$/) { sub(/s$/, "", s); print s * 1000000 }
+            }'
+          }
+          : > out/flush-b8-us.txt
+          for i in 1 2 3 4 5; do
+            lines=$(taskset -c "$cores" ./engine-new --bench 2>&1 | grep -E '^B-(1|8) ')
+            b8=$(echo "$lines" | sed -n 's/^B-8 .*device flush p50 \([^,]*\),.*/\1/p')
+            b1=$(echo "$lines" | sed -n 's/^B-1 .*device flush p50 \([^,]*\),.*/\1/p')
+            echo "reading $i $(date -u +%H:%M:%SZ): B-8 flush p50 $b8, B-1 flush p50 $b1, $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a out/flush-readings.txt
+            to_us "$b8" >> out/flush-b8-us.txt
+            if [ "$i" -lt 5 ]; then sleep 140; fi
+          done
+          quiet=$(sort -n out/flush-b8-us.txt | sed -n 3p)
+          test -n "$quiet"
+          echo "quiet figure (median of B-8's five flush p50 readings): $quiet us; void bar at 1.5 times: $(awk -v q="$quiet" 'BEGIN { print q * 1.5 }') us" | tee -a out/flush-readings.txt
+          echo "FLUSH_QUIET=$quiet" >> "$GITHUB_ENV"
+      - name: Counted rounds
+        shell: bash
+        env:
+          ONLY: b1,b8,r1
+          ROUNDS: "9"
+          REPEATS: "3"
+          BASELINE: "16 emitters"
+          FLUSH: "16 emitters | device flush p50"
+          RATIO: "1.5"
+          BUDGET: "5"
+          WAIT: "1"
+          MEMCAP_GB: "12"
+        run: |
+          # The step's shell stops at the first failing command; ab.sh's own
+          # exit code is the result, so it is read, not stopped at.
+          set +e -u
+          export EVENTS_IO_BENCH_DIR="$RUNNER_TEMP/bench"
+          export CORES="0-$(($(nproc) - 1))"
+          export OUT="$GITHUB_WORKSPACE/out/ab"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-ab"
+          # The analysis program first, so no cargo runs beside the rounds.
+          (cd new/benches/ab && cargo build -q --release)
+          bash new/benches/ab/ab.sh "$GITHUB_WORKSPACE/engine-old" "$GITHUB_WORKSPACE/engine-new"
+          code=$?
+          echo "ab.sh exit $code" | tee out/exit-code.txt
+          echo "AB_EXIT=$code" >> "$GITHUB_ENV"
+      - name: Each set on its own
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          for k in 1 2 3; do
+            echo "== set $k"
+            "$GITHUB_WORKSPACE/target-ab/release/ab" report --budget 5 out/ab/repeat-$k.log || true
+          done | tee out/sets.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sets
+          path: out
+      - name: Result
+        shell: bash
+        run: exit "${AB_EXIT:-2}"
+
