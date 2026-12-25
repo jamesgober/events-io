@@ -15,7 +15,7 @@
 
 ### Added
 
-- `Builder::alone_hold`: how long a suspect step holds the other local handlers, 5 minutes by default and at least 1 s, or half the step's timeout if that is shorter (D-088).
+- `Builder::crash_window`: how long a suspect step holds the other local handlers, 5 minutes by default and at least 1 s, or half the step's timeout if that is shorter (D-088).
 - The `local alone` health part. It is `Slow` while a suspect step waits or runs. It names the first waiting suspect, how long it has waited and why: the quiet time with the time left, the other local handlers with how many run and how many waits for them gave up, the suspect running alone ahead of it, or why it would start without the alone mark. It counts the other suspects waiting. While processes keep dying with no suspect running alone, it says how many times in a row, and that nothing was counted. The snapshot's `queued` counts the tasks waiting behind a suspect that runs alone.
 
 ### Fixed
@@ -24,8 +24,8 @@
   - A durable engine notes each local step in a `slots` file in its ledger directory, before its condition or handler: two 64-byte positioned writes per task, and a header write about once a second while local work runs, none of them flushed.
   - A step running when the process ends without `shutdown` or a drop gains a suspicion; a step with two is a suspect.
   - After an unclean end a suspect waits until the new process has lived longer than the last four unclean lives (the longest plus a tenth plus 2 s, 10 s to 10 minutes). After a clean stop it waits for nothing.
-  - No other local handler then starts, and the engine waits for the running ones for at most the shorter of `alone_hold` and 10 s; if they have not returned, the others run for four times as long and the wait is tried again. This wait is not part of `alone_hold`.
-  - The suspect then runs alone, for up to `alone_hold` or half its timeout. A death then, a kill from outside included, is recorded at the next open as a `crashed` verdict. A step that ends the process every time is dead-lettered after 3 deaths with `max_replacements(0)`, 4 with 1, and 6 with the default 3.
+  - No other local handler then starts, and the engine waits for the running ones for at most the shorter of `crash_window` and 10 s; if they have not returned, the others run for four times as long and the wait is tried again. This wait is not part of `crash_window`.
+  - The suspect then runs alone, for up to `crash_window` or half its timeout. A death then, a kill from outside included, is recorded at the next open as a `crashed` verdict. A step that ends the process every time is dead-lettered after 3 deaths with `max_replacements(0)`, 4 with 1, and 6 with the default 3.
   - A suspect that returns while alone loses its suspicions, and one that writes a checkpoint with new data while alone goes back to one suspicion. One that runs beside an abandoned handler, while another durable engine is open in the process, after its hold, or once `shutdown` began, is not counted. `shutdown` and a drop take the alone mark off before they wait for handlers.
   - While local work is held back, a local task's timeout, heartbeat and stall deadlines move later by that time, by at most half the timeout plus 10 s.
   - A damaged, oversized or unreadable file never fails an open. A memory engine and an engine in standby mode count no such death. Shut the engine down before the process exits.

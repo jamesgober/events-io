@@ -226,7 +226,7 @@ pub enum Verdict {
     /// The worker's thread ended outside its handler, holding the task. Or
     /// the engine's process ended while the step ran alone, as a suspect,
     /// recorded at the next open of a durable engine
-    /// ([`Builder::alone_hold`](crate::Builder::alone_hold)).
+    /// ([`Builder::crash_window`](crate::Builder::crash_window)).
     Crashed,
     /// A remote worker answered no probe in time, or its connection is
     /// gone (feature `remote`).

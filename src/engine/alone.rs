@@ -8,7 +8,7 @@
 //! lived longer than the last four processes that ended uncleanly, plus a
 //! tenth and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean
 //! stop); then the workers stop taking other tasks, the ones running return
-//! (the drain, given up after the shorter of `alone_hold` and 10 s, and
+//! (the drain, given up after the shorter of `crash_window` and 10 s, and
 //! tried again later), and the suspect runs alone, its slot marked `alone`
 //! if no abandoned handler still runs and no other engine in this process
 //! counts. Only a death while that mark is set is counted, at the next
@@ -19,7 +19,7 @@
 //!
 //! Other local handlers start again when the suspect's handler returns or
 //! panics, when a verdict fences it, when the hold passes (the shorter of
-//! `alone_hold` and half the step's timeout), or when `shutdown` begins:
+//! `crash_window` and half the step's timeout), or when `shutdown` begins:
 //! then the mark is cleared, under the slot lock the suspect's worker also
 //! takes for its clear, so a slot the worker cleared is never set again.
 //! While the gate holds local work back, local leases do not run their
@@ -71,7 +71,7 @@ pub(crate) const QUIET_MAX_MS: u64 = 600_000;
 /// How often the header is rewritten while local work is in flight, and how
 /// long other handlers run between two suspects.
 pub(crate) const TICK_MS: u64 = 1_000;
-/// A drain stops the others for at most this long, if `alone_hold` is not
+/// A drain stops the others for at most this long, if `crash_window` is not
 /// shorter.
 pub(crate) const DRAIN_MS: u64 = 10_000;
 /// After a drain that gave up, the others run for four times as long as it
@@ -530,7 +530,7 @@ pub(crate) struct Alone {
     pub(crate) hold: Hold,
     /// The gate's closed time, on the judging clock.
     pub(crate) closed: Closed,
-    /// How long a suspect holds the others at most (`Builder::alone_hold`).
+    /// How long a suspect holds the others at most (`Builder::crash_window`).
     hold_ms: u64,
     /// How long the hold under way lasts: `hold_ms`, or half the step's
     /// timeout if shorter.
@@ -1271,7 +1271,7 @@ mod tests {
         let engine = Engine::builder()
             .inline()
             .dir(dir.path())
-            .alone_hold(hold)
+            .crash_window(hold)
             .build()?;
         engine.handler("h", |_| Ok(()))?;
         engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
@@ -1321,7 +1321,7 @@ mod tests {
         Ok(())
     }
 
-    /// A drain gives up after the shorter of `alone_hold` and 10 s, the
+    /// A drain gives up after the shorter of `crash_window` and 10 s, the
     /// others then run for four times as long (4 s at least), and the
     /// drain is tried again.
     #[test]

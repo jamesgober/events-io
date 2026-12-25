@@ -327,7 +327,7 @@ pub struct Builder {
     ledger: LedgerConfig,
     health_every: Duration,
     zombie_cap: usize,
-    alone_hold: Duration,
+    crash_window: Duration,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -420,7 +420,7 @@ impl Default for Builder {
             policy: Policy::new(),
             health_every: Duration::from_secs(5),
             zombie_cap: 16,
-            alone_hold: Duration::from_secs(300),
+            crash_window: Duration::from_secs(10),
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -492,7 +492,7 @@ impl Builder {
     /// default; a directory opened in standby mode is refused without it.
     ///
     /// An engine in standby mode keeps no slot file, so it does not count a
-    /// step that ends its own process ([`alone_hold`](Self::alone_hold)): a
+    /// step that ends its own process ([`crash_window`](Self::crash_window)): a
     /// new owner, often on another machine, cannot tell such a death from
     /// the old owner's machine going down.
     ///
@@ -761,7 +761,7 @@ impl Builder {
     /// The default replacement limit ([`Policy::max_replacements`], default
     /// 3). A step that ends the engine's own process every time it runs is
     /// dead-lettered after this many deaths plus 3, counted only while it
-    /// runs alone ([`alone_hold`](Self::alone_hold)).
+    /// runs alone ([`crash_window`](Self::crash_window)).
     ///
     /// # Examples
     ///
@@ -814,7 +814,7 @@ impl Builder {
     }
 
     /// How long a suspect step holds the other local handlers at most
-    /// (default 5 minutes; at least 1 second).
+    /// (default 10 seconds; at least 1 second).
     ///
     /// A durable engine notes the step each local worker runs in a small
     /// file in its ledger directory. When the process ends without
@@ -840,13 +840,13 @@ impl Builder {
     /// # Examples
     ///
     /// ```
-    /// let b = events_io::Engine::builder().alone_hold(std::time::Duration::from_secs(60));
+    /// let b = events_io::Engine::builder().crash_window(std::time::Duration::from_secs(60));
     /// # let _ = b;
     /// ```
     #[must_use]
-    pub fn alone_hold(mut self, d: Duration) -> Self {
-        self.owned.push("alone_hold");
-        self.alone_hold = d.max(Duration::from_secs(1));
+    pub fn crash_window(mut self, d: Duration) -> Self {
+        self.owned.push("crash_window");
+        self.crash_window = d.max(Duration::from_secs(1));
         self
     }
 
@@ -2185,7 +2185,7 @@ impl Engine {
     /// durable engine notes then that it stopped cleanly, and counts
     /// nothing against the steps still running. After an exit without it,
     /// every step that was running gains a suspicion, and a step with two
-    /// runs alone once ([`Builder::alone_hold`]).
+    /// runs alone once ([`Builder::crash_window`]).
     ///
     /// # Errors
     ///
@@ -2766,7 +2766,7 @@ impl Inner {
         }
         let opened = now_ms();
         let workers = b.workers.unwrap_or_else(default_workers);
-        let hold_ms = u64::try_from(b.alone_hold.as_millis()).unwrap_or(u64::MAX);
+        let hold_ms = u64::try_from(b.crash_window.as_millis()).unwrap_or(u64::MAX);
         // After the replay and before `after_recovery`, which readies the
         // steps a dead process was running.
         let (alone, counted) = match &slots_dir {

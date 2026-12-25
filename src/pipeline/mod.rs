@@ -435,7 +435,7 @@ impl Policy {
     /// suspicion; a step with two runs alone, after the new process has
     /// lived longer than the last unclean ones did (10 s to 10 minutes, or
     /// at once after a clean stop), for up to
-    /// [`Builder::alone_hold`](crate::Builder::alone_hold) or half its
+    /// [`Builder::crash_window`](crate::Builder::crash_window) or half its
     /// timeout. Only a death while it runs alone is counted, a kill from
     /// outside then included. So a step that ends the process every time
     /// it runs is dead-lettered after this many deaths plus 3: 3 deaths for

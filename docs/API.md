@@ -109,7 +109,7 @@ Where 0.3.0 differs from the draft approved at the design lock:
 | Files and sagas | `Engine::load`, `load_str`; `Step::when`, `compensate`; `Engine::cancel`; `Step::delay`, `wait_cron`; cron triggers | 0.4.0 |
 | Built-in steps | `Step::effect`, `Effect`, `StepError::unknown`, `DeadLetterKind`; `Step::db_write`, `Database`, `Write`, `MemoryDatabase`; `Step::notify`, `Notifier`, `Notification`, `Builder::notify_topic`; `Step::email`, `Email`, `Builder::smtp`, `Builder::wire_key` (feature `email`); `Step::http`, `Http`, `HttpConfig`, `EgressPolicy`, `SecuritySink` (feature `http`); `Pipeline::sealed`, `Builder::seal_key`, `Engine::unseal` (feature `seal`); `Builder::tenant_quota`, `tenant_quota_for`, `NO_TENANT` | 0.5.0 |
 | Remote mode | `Builder::listen`, `peer_key`, `remote_define`, `remote_resend_window`, `connect`, `remote_timeout`, `probe_timeout`, `quarantine_for`, `door_budget`, `standby`; `Engine::listening`; `PeerKey`, `RemoteKey`, `Rights`; `SecuritySink`, `SecuritySignal`, `SecurityLog` (also feature `remote`); `MonitorError`; `Supervisor`, `Supervising`, `WorkerProcess`, `INSTANCE_ENV`; `RemoteWorker`, `Snapshot::remote_workers`, `MonitorEvent::LinkRefusal`, `RemoteDefine`, `RemoteWorkerJoined` and `RemoteWorkerLeft` | 0.6.0 |
-| Process deaths | `Builder::alone_hold`; the `local alone` health part; `Verdict::Crashed` for a step that ends the engine's own process (D-088) | 0.7.2 |
+| Process deaths | `Builder::crash_window`; the `local alone` health part; `Verdict::Crashed` for a step that ends the engine's own process (D-088) | 0.7.2 |
 | Not built | routes (`Builder::routes`, `[service]`, `DefineError::UnknownRoute`), replaced by serving from connected processes; the same-host link and TLS under the link (0.8.0); the public `Transport` and `Runner` seams (with the task-io runner). PLAN D-074, D-077 | |
 
 ---
@@ -384,7 +384,7 @@ let engine = Engine::builder()
 | `health_every(d)` | 5 s, only while work is in flight; at least 10 ms | 0.3.0 |
 | `max_replacements(n)` | 3 | 0.3.0 |
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
-| `alone_hold(d)` | 5 min, at least 1 s: how long a suspect step holds the other local handlers, or half its timeout if shorter; the wait for the running handlers before it is not part of it ([A step that ends the process](#a-step-that-ends-the-process)) | 0.7.2 |
+| `crash_window(d)` | 5 min, at least 1 s: how long a suspect step holds the other local handlers, or half its timeout if shorter; the wait for the running handlers before it is not part of it ([A step that ends the process](#a-step-that-ends-the-process)) | 0.7.2 |
 | `seal_key(id, key)` | none | 0.5.0 |
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
@@ -766,8 +766,8 @@ impl Monitor {
 - Each local worker notes the step it runs in a file in the ledger directory, `slots`, before the condition or handler, and clears it right after. The cost is two 64-byte positioned writes per local task, and a header write about once a second while local work runs, none of them flushed. There is one flush per open and one per clean stop.
 - A process that ends without `shutdown` or a drop leaves every step it was running a suspicion. A step with two suspicions is a suspect.
 - After an unclean end, a suspect waits until the new process has lived longer than the last four unclean lives: the longest of them, plus a tenth, plus 2 s, at least 10 s and at most 10 minutes. After a clean stop it waits for nothing. Other work runs meanwhile.
-- Then no other local handler starts, and the engine waits for the running ones to return, for at most the shorter of `alone_hold` and 10 s. If they have not all returned, the others run for four times as long (at least 4 s) and the wait is tried again. This wait is not part of `alone_hold`.
-- The suspect then runs alone, for up to `alone_hold` (5 minutes by default) or half its step's timeout, whichever is shorter.
+- Then no other local handler starts, and the engine waits for the running ones to return, for at most the shorter of `crash_window` and 10 s. If they have not all returned, the others run for four times as long (at least 4 s) and the wait is tried again. This wait is not part of `crash_window`.
+- The suspect then runs alone, for up to `crash_window` (5 minutes by default) or half its step's timeout, whichever is shorter.
 - A death while it runs alone is counted at the next open, as a `Crashed` verdict. That includes a kill from outside that lands then: a deploy, the OOM killer, `SIGKILL`. The step keeps its suspicions, so it runs alone again after the next wait.
 - A suspect that returns while it runs alone was not the cause: it loses its suspicions, and its next retry runs with the others. One that writes a checkpoint with new data while it runs alone made progress: its suspicions go down to one, so a death after that is not counted. The same checkpoint written again is not progress. So a step that writes different data before every death, even a time or a counter that does not move it forward, is never counted, as on 0.7.1: write only real progress into a checkpoint.
 - A suspect is not marked alone, so a death counts nothing, while an abandoned handler still runs, while another durable engine is open in the same process, on a worker that has no slot in the file, with counting off, or once `shutdown` has begun. `shutdown` and a drop take the mark off before they wait for handlers.

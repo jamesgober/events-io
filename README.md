@@ -125,7 +125,7 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 - **A step that ends the engine's own process is counted:** an abort, `std::process::exit` or a fault in native code in a local handler or condition. A durable engine notes each local step in a `slots` file beside its log: two 64-byte writes per task and a header write about once a second while work runs, none flushed. A step running at two unclean ends is a suspect. It runs alone after the next open has lived longer than the last four unclean lives (at once after a clean stop), and a death then, a kill from outside included, is recorded as a `Crashed` verdict. A step that ends the process every time reaches the dead letters after `max_replacements` plus 3 deaths, instead of running again after every restart.
 - **Healthy steps are not charged:** a suspect that returns or makes progress while alone is cleared, nothing is counted while another durable engine is open in the process, and local tasks' clocks stand still while the engine holds their work back.
-- **`Builder::alone_hold`** bounds how long a suspect holds the other local handlers (5 minutes by default, or half its timeout), and the **`local alone`** health part names a waiting suspect, how long it has waited, and why.
+- **`Builder::crash_window`** bounds how long a suspect holds the other local handlers (5 minutes by default, or half its timeout), and the **`local alone`** health part names a waiting suspect, how long it has waited, and why.
 - **Shut the engine down, or drop it, before the process exits:** an exit without it gives every step still running a suspicion. See the [0.7.2 release notes](./docs/release/v0.7.2.md), which list the known limits.
 
 ## What shipped in 0.7.1

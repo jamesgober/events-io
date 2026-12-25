@@ -386,7 +386,7 @@ fn test_a_suspect_beside_an_abandoned_handler_is_not_counted() -> R {
     Ok(())
 }
 
-/// With `alone_hold` 1 s and a suspect that runs longer, the others start
+/// With `crash_window` 1 s and a suspect that runs longer, the others start
 /// again after 1 s, its slot loses the mark, and a death then counts
 /// nothing.
 #[test]
@@ -394,7 +394,7 @@ fn test_the_hold_runs_out_and_a_death_after_counts_nothing() -> R {
     let dir = TempDir::new("alone-hold");
     let k = make_suspect(&dir, &|| Step::new("h"))?;
     let (hang, long) = (Hang::default(), Hang::default());
-    let engine = open(&dir, |b| b.alone_hold(Duration::from_secs(1)))?;
+    let engine = open(&dir, |b| b.crash_window(Duration::from_secs(1)))?;
     let rx = handlers(&engine, &hang, &long)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     past_quiet(&engine);
@@ -731,7 +731,7 @@ fn test_a_second_suspect_does_not_stop_local_work_past_the_drain_limit() -> R {
         kill(engine, &[&hang])?;
     }
     let (hang, long) = (Hang::default(), Hang::default());
-    let engine = open(&dir, |b| b.workers(4).alone_hold(Duration::from_secs(1)))?;
+    let engine = open(&dir, |b| b.workers(4).crash_window(Duration::from_secs(1)))?;
     let rx = handlers(&engine, &hang, &long)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     past_quiet(&engine);
@@ -1133,7 +1133,7 @@ fn test_a_hung_step_beside_a_suspect_that_never_drains_is_judged_in_bound() -> R
     let dir = TempDir::new("alone-bound");
     make_suspect(&dir, &|| Step::new("h"))?;
     let hang = Hang::default();
-    let engine = open(&dir, |b| b.alone_hold(Duration::from_secs(1)))?;
+    let engine = open(&dir, |b| b.crash_window(Duration::from_secs(1)))?;
     let _rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     let xs = timed(&engine, &hang)?;
