@@ -170,7 +170,7 @@ Two positioned writes of 64 bytes per local task, with no flush: one before the 
 - **The suspect table keeps 1,024 entries.** A crash with more than 1,024 steps in flight needs more than 1,024 workers, so the table can only overflow over several crashes with different steps. Then the entry with the fewest suspicions goes first, and the steps closest to a count stay.
 - **One handler in flight is not alone at once.** A crash with one local handler in flight, and no other running, still gives it one suspicion, and it runs alone only with two. Counting it at once would cut the deaths in all for `max_replacements(0)` on one worker from 3 to 1, but it would also charge a step with the application's own crash.
 
-## 12. After the first review
+## 12. Whole lives, limits on the waits, and their costs
 
 The rule for everything here: **a step that is not to blame never ends worse off than on 0.7.1, and when in doubt nothing is counted.** Sections 3 to 9 are updated to match; where they still differ, this section holds.
 
