@@ -902,7 +902,8 @@ mod loom_tests {
     /// The monitor starts a suspect only once the time lived passes the
     /// quiet bound, read while another suspect's alone run stops the clock:
     /// a suspect never starts alone before the bound, and other tasks keep
-    /// starting meanwhile.
+    /// starting meanwhile. Past the bound with nothing in flight, the
+    /// suspect may start first.
     #[test]
     fn loom_no_suspect_starts_alone_before_the_quiet_bound() {
         use super::super::queue::Queue;
@@ -926,16 +927,28 @@ mod loom_tests {
                 }
                 past
             });
-            // A task starts whatever the monitor decides.
-            assert_eq!(q.take_unless(|| false), Some((1, false)));
-            q.done();
-            let past = monitor.join().unwrap_or(false);
-            let _ = earlier.join();
-            if past {
-                assert_eq!(q.take_unless(|| false), Some((9, true)));
-            } else {
-                assert_eq!(q.aside_len(), 1);
+            match q.take_unless(|| false) {
+                // The suspect first: the monitor drained with nothing in
+                // flight, which it does only past the bound.
+                Some((9, true)) => {
+                    q.done();
+                    q.reopen();
+                    assert!(monitor.join().unwrap_or(false));
+                    assert_eq!(q.take_unless(|| false), Some((1, false)));
+                }
+                // The other task first, whatever the monitor decides.
+                first => {
+                    assert_eq!(first, Some((1, false)));
+                    q.done();
+                    let past = monitor.join().unwrap_or(false);
+                    if past {
+                        assert_eq!(q.take_unless(|| false), Some((9, true)));
+                    } else {
+                        assert_eq!(q.aside_len(), 1);
+                    }
+                }
             }
+            let _ = earlier.join();
         });
     }
 
