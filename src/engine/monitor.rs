@@ -629,7 +629,13 @@ impl Inner {
             let verdict = if slot.ended.load(Ordering::Acquire) {
                 Some(Verdict::Crashed)
             } else {
-                judge(&lease, slot.beats(), now, &mut next)
+                judge(
+                    &lease,
+                    slot.asks.quiet_since(),
+                    slot.beats(),
+                    now,
+                    &mut next,
+                )
             };
             if let Some(v) = verdict {
                 let _ = self.fence(&lease, v, Some(slot));
@@ -824,6 +830,14 @@ impl Inner {
     /// before it asks.
     #[cfg(feature = "remote")]
     fn rooms_health(&self) -> ComponentHealth {
+        // A run another step ended (or the engine let go of) has nothing
+        // left to take back: its counts go (not on every run's end, which
+        // would take the table's lock on the hot path).
+        for run in self.serving.shown_runs() {
+            if !self.shard(&run).live.contains_key(&run) {
+                self.serving.ended(run);
+            }
+        }
         let rooms = self.serving.rooms();
         let mut parts = vec![format!("{} tasks waiting for a room", rooms.waiting)];
         if !rooms.held.is_empty() {
@@ -922,6 +936,16 @@ impl Inner {
             let r = sh.live.get(&lease.run)?;
             let st = r.steps.get(usize::from(lease.step))?;
             if st.state != (StepState::Running { token }) {
+                return None;
+            }
+            // A task judged silent is fenced only if it still is, read
+            // under this lock, which its worker's requests to the core take
+            // to check that it holds its step: either the request sees the
+            // fence, or this sees the request (D-087).
+            if verdict == Verdict::Frozen
+                && let Some(s) = slot
+                && !s.silent_for(self.mono(), lease.watch().heartbeat_ms)
+            {
                 return None;
             }
             if let Some(s) = slot
@@ -1264,9 +1288,12 @@ impl Inner {
     }
 }
 
-/// The verdict on one task in hand, or its next deadline.
+/// The verdict on one task in hand, or its next deadline. `quiet` is its
+/// worker's requests to the core: `None` while one is held, when its
+/// heartbeat window stands still (D-087), else when the last one ended.
 fn judge(
     lease: &Lease,
+    quiet: Option<u64>,
     beats: (u64, u64, u64),
     now: u64,
     next: &mut Option<u64>,
@@ -1274,7 +1301,13 @@ fn judge(
     let w = lease.watch();
     let (beat, _, progress_at) = beats;
     let timeout_at = lease.taken.saturating_add(w.timeout_ms);
-    let frozen_at = beat.saturating_add(w.heartbeat_ms);
+    // Held: looked at again a window from now.
+    let frozen_at = quiet.map_or(u64::MAX, |q| beat.max(q).saturating_add(w.heartbeat_ms));
+    let again = if quiet.is_none() {
+        now.saturating_add(w.heartbeat_ms)
+    } else {
+        u64::MAX
+    };
     let stalled_at = if progress_at == 0 {
         u64::MAX
     } else {
@@ -1289,7 +1322,7 @@ fn judge(
     if now >= stalled_at {
         return Some(Verdict::Stalled);
     }
-    let d = timeout_at.min(frozen_at).min(stalled_at);
+    let d = timeout_at.min(frozen_at).min(stalled_at).min(again);
     *next = Some(next.map_or(d, |n| n.min(d)));
     None
 }

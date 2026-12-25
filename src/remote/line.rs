@@ -26,7 +26,7 @@ use std::sync::{
 
 use crypt_io::Zeroizing;
 
-use crate::engine::serving::TaskSink;
+use crate::engine::{lease::Arrivals, serving::TaskSink};
 
 use super::{
     channel::{self, Channel, ChannelError},
@@ -236,6 +236,24 @@ enum State {
     Done,
 }
 
+/// A task request counted on its connection, by the lease it names, from
+/// its arrival until its answer is ready; dropped with the job, run or not
+/// (D-087).
+struct Arrived(Arc<Arrivals>, (u64, u64));
+
+impl Arrived {
+    fn new(a: Arc<Arrivals>, task: (u64, u64)) -> Self {
+        a.arrived(task);
+        Self(a, task)
+    }
+}
+
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        self.0.answered(self.1);
+    }
+}
+
 /// One listening connection.
 pub(crate) struct Line {
     host: Arc<dyn Host>,
@@ -259,6 +277,8 @@ pub(crate) struct Line {
     /// The connection's serving id and the guard that ends its serving when
     /// dropped, once it sent `Serve`.
     serving: Option<(u64, Box<dyn Send>)>,
+    /// The serving's count of task requests not answered yet (D-087).
+    arrivals: Option<Arc<Arrivals>>,
 }
 
 impl Drop for Line {
@@ -289,6 +309,7 @@ impl Line {
             taken: Vec::new(),
             watch: None,
             serving: None,
+            arrivals: None,
         }
     }
 
@@ -511,12 +532,22 @@ impl Line {
                         return self.send_encoded(&reply);
                     }
                     self.in_flight += 1;
+                    // A task request counts from here, waiting for a job
+                    // thread included: the engine's time (D-087).
+                    let arrived = match &job {
+                        Job::Task { task, .. } => self
+                            .arrivals
+                            .clone()
+                            .map(|a| Arrived::new(a, (task.token.get(), task.secret))),
+                        _ => None,
+                    };
                     let host = Arc::clone(&self.host);
                     let replies = Arc::clone(&self.replies);
                     let peer = self.peer;
                     self.pool.spawn(Box::new(move || {
                         let mut reply = Vec::new();
                         host.run(job, &key, peer, &mut reply);
+                        drop(arrived);
                         replies.push(reply);
                     }));
                     None
@@ -541,6 +572,10 @@ impl Line {
         self.serving = None;
         let sink: Arc<dyn TaskSink> = Arc::new(LinkTasks(Arc::clone(&self.replies)));
         self.serving = self.host.serve(key, capacity, handlers, instance, sink);
+        self.arrivals = self
+            .serving
+            .as_ref()
+            .and_then(|(id, _)| self.host.arrivals(*id));
     }
 
     /// Starts the connection's watch: answered `Done`, then its events.

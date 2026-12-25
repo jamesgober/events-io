@@ -31,6 +31,12 @@ pub(crate) struct SharedMem {
 }
 
 impl SharedMem {
+    /// Makes every sync from now on take `ms` milliseconds, as a slow
+    /// device's flush does.
+    pub(crate) fn slow_syncs(&self, ms: u64) {
+        self.sync_us.store(ms * 1_000, Ordering::Relaxed);
+    }
+
     /// Fails every sync from now on.
     pub(crate) fn fail_syncs(&self) {
         self.fail_sync.store(true, Ordering::Relaxed);

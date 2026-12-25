@@ -30,6 +30,79 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// No task: the token a slot holds when idle or after a fence.
 pub(crate) const IDLE: u64 = 0;
 
+/// The requests about one task that the engine holds (D-087): while one
+/// is held, the task's heartbeat window stands still, since the time is
+/// the engine's (a durable wait, a busy job thread, a shard lock), not the
+/// handler's. When the last one ends, the window starts again from then.
+///
+/// A request counts from [`begin`](Self::begin) to [`end`](Self::end); a
+/// judge reads [`quiet_since`](Self::quiet_since) and then decides under
+/// the lock the request's record is checked under, so either the judge
+/// sees the request, or the request sees the judge's fence and records
+/// nothing.
+#[derive(Default)]
+pub(crate) struct Asks {
+    held: AtomicU32,
+    /// When the last request ended, on the clock its holder judges on (0
+    /// before the first).
+    ended: AtomicU64,
+}
+
+impl Asks {
+    pub(crate) fn begin(&self) {
+        self.held.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The request ended at `now`. The time is stored first, so a judge
+    /// that sees the count drop sees the time too.
+    pub(crate) fn end(&self, now: u64) {
+        self.ended.fetch_max(now.max(1), Ordering::Release);
+        self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// `None` while a request is held; otherwise when the last one ended
+    /// (0 if none has).
+    pub(crate) fn quiet_since(&self) -> Option<u64> {
+        if self.held.load(Ordering::SeqCst) > 0 {
+            None
+        } else {
+            Some(self.ended.load(Ordering::Acquire))
+        }
+    }
+}
+
+/// The task requests a serving connection received and has not answered
+/// yet, by the lease each names: its token and secret (D-087). The sweep
+/// holds those leases and no other, so a request about nothing holds
+/// nothing, and a busy connection does not hold its silent tasks. The lock
+/// is the connection's own: its thread takes it as a request arrives, the
+/// job that answers it as the answer is ready, and the sweep once a round.
+#[cfg(feature = "remote")]
+#[derive(Default)]
+pub(crate) struct Arrivals(Mutex<Vec<(u64, u64)>>);
+
+#[cfg(feature = "remote")]
+impl Arrivals {
+    /// A request about the lease `task` (token, secret) arrived.
+    pub(crate) fn arrived(&self, task: (u64, u64)) {
+        lock(&self.0).push(task);
+    }
+
+    /// Its answer is ready, after its task's [`Asks::end`] if it found its
+    /// lease, so the sweep sees one or the other throughout.
+    pub(crate) fn answered(&self, task: (u64, u64)) {
+        let mut v = lock(&self.0);
+        if let Some(i) = v.iter().position(|t| *t == task) {
+            v.swap_remove(i);
+        }
+    }
+
+    /// Adds the leases asked about to `out`.
+    pub(crate) fn add_to(&self, out: &mut std::collections::HashSet<(u64, u64)>) {
+        out.extend(lock(&self.0).iter().copied());
+    }
+}
+
 /// One worker's lease slot.
 pub(crate) struct Slot<L> {
     /// The worker's number, as the monitor reports it. 0 for the inline
@@ -60,6 +133,8 @@ pub(crate) struct Slot<L> {
     pub(crate) suspect: AtomicU32,
     pub(crate) done: AtomicU64,
     pub(crate) failed: AtomicU64,
+    /// The requests its task's worker is waiting on: the engine's time.
+    pub(crate) asks: Asks,
     /// What the task in hand is: written before the token is published.
     lease: Mutex<Option<L>>,
 }
@@ -80,6 +155,7 @@ impl<L: Clone> Slot<L> {
             suspect: AtomicU32::new(0),
             done: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            asks: Asks::default(),
             lease: Mutex::new(None),
         }
     }
@@ -167,6 +243,19 @@ impl<L: Clone> Slot<L> {
     pub(crate) fn lease(&self, token: u64) -> Option<L> {
         let l = lock(&self.lease).clone();
         if self.holds(token) { l } else { None }
+    }
+
+    /// Whether the task in hand was silent for `window` at `now`: no
+    /// heartbeat, and no request to the core held or answered, in that
+    /// time (D-087).
+    pub(crate) fn silent_for(&self, now: u64, window: u64) -> bool {
+        self.asks.quiet_since().is_some_and(|q| {
+            now >= self
+                .beat
+                .load(Ordering::Relaxed)
+                .max(q)
+                .saturating_add(window)
+        })
     }
 
     /// (last heartbeat, last progress value, when progress last moved).
@@ -368,6 +457,141 @@ mod loom_tests {
                 *lock(&shard),
                 if fenced { State::Ready } else { State::Done }
             );
+        });
+    }
+
+    /// A worker's request to the core racing a fence for silence: either
+    /// the fence, rechecked under the shard lock, sees the request (held,
+    /// or ended within the window) and is refused, or the request sees the
+    /// fence there and records nothing (D-087).
+    #[test]
+    fn loom_a_request_and_a_fence_for_silence_are_ordered() {
+        loom::model(|| {
+            let slot: Arc<Slot<u64>> = Arc::new(Slot::new(1));
+            let shard = Arc::new(Mutex::new(State::Running(7)));
+            // Taken at 1, with a window of 10: silent by 20.
+            slot.take(7, 7, 1, 0);
+
+            let s = Arc::clone(&slot);
+            let sh = Arc::clone(&shard);
+            let worker = thread::spawn(move || {
+                s.asks.begin();
+                let recorded = {
+                    let st = lock(&sh);
+                    *st == State::Running(7) && s.holds(7)
+                };
+                s.asks.end(15);
+                recorded
+            });
+
+            let fenced = {
+                let mut st = lock(&shard);
+                if *st == State::Running(7) && slot.silent_for(20, 10) && slot.fence(7) {
+                    *st = State::Ready;
+                    true
+                } else {
+                    false
+                }
+            };
+            let recorded = worker.join().unwrap_or(false);
+            assert!(!(fenced && recorded), "a request recorded under a fence");
+            assert!(fenced || recorded, "a silent task neither fenced nor heard");
+        });
+    }
+
+    /// The sweep's view of the leases asked about on a connection, as
+    /// `Serving::sweep` builds it.
+    #[cfg(feature = "remote")]
+    fn asked(a: &Arrivals) -> std::collections::HashSet<(u64, u64)> {
+        let mut out = std::collections::HashSet::new();
+        a.add_to(&mut out);
+        out
+    }
+
+    /// Two leases on one connection, A (token 1, secret 11) asked about and
+    /// B (token 2, secret 12) silent. A request about A found its lease and
+    /// ends while the sweep looks: the sweep sees it held, or sees when it
+    /// ended, never neither. B is never held by it: a busy connection does
+    /// not hold its silent tasks (D-087).
+    #[test]
+    #[cfg(feature = "remote")]
+    fn loom_the_sweep_sees_every_request_held_and_no_other() {
+        loom::model(|| {
+            let arrivals = Arc::new(Arrivals::default());
+            let a_asks = Arc::new(Asks::default());
+            let b_asks = Asks::default();
+            let table = Arc::new(Mutex::new(()));
+            arrivals.arrived((1, 11));
+            {
+                let _t = lock(&table);
+                a_asks.begin();
+            }
+
+            let (a, k) = (Arc::clone(&arrivals), Arc::clone(&a_asks));
+            let first = thread::spawn(move || {
+                k.end(5);
+                a.answered((1, 11));
+            });
+
+            {
+                let _t = lock(&table);
+                let asked = asked(&arrivals);
+                let a_held = asked.contains(&(1, 11)) || a_asks.quiet_since().is_none();
+                assert!(
+                    a_held || a_asks.quiet_since() == Some(5),
+                    "an ended request was missed"
+                );
+                let b_held = asked.contains(&(2, 12)) || b_asks.quiet_since().is_none();
+                assert!(!b_held, "a silent lease held by another's request");
+            }
+            first.join().ok();
+            assert_eq!(a_asks.quiet_since(), Some(5));
+            assert!(asked(&arrivals).is_empty());
+        });
+    }
+
+    /// A request about lease A arriving while the sweep judges both leases
+    /// of its connection: either the sweep sees it and judges A not, or A
+    /// is gone when the request looks for it, and it is refused. B, which
+    /// nothing asks about, is judged either way (D-087).
+    #[test]
+    #[cfg(feature = "remote")]
+    fn loom_a_request_arriving_during_a_sweep_is_seen_or_refused() {
+        loom::model(|| {
+            let arrivals = Arc::new(Arrivals::default());
+            let asks = Arc::new(Asks::default());
+            // Lease A: present until judged.
+            let table = Arc::new(Mutex::new(true));
+
+            let (a, k, t) = (Arc::clone(&arrivals), Arc::clone(&asks), Arc::clone(&table));
+            let request = thread::spawn(move || {
+                a.arrived((1, 11));
+                let found = {
+                    let lease = lock(&t);
+                    if *lease {
+                        k.begin();
+                    }
+                    *lease
+                };
+                if found {
+                    k.end(5);
+                }
+                a.answered((1, 11));
+                found
+            });
+
+            let (judged_a, judged_b) = {
+                let mut lease = lock(&table);
+                let asked = asked(&arrivals);
+                let silent = !asked.contains(&(1, 11)) && asks.quiet_since() == Some(0);
+                if *lease && silent {
+                    *lease = false;
+                }
+                (silent, !asked.contains(&(2, 12)))
+            };
+            let found = request.join().unwrap_or(false);
+            assert!(!(judged_a && found), "a lease judged under a request");
+            assert!(judged_b, "a silent lease held by another's request");
         });
     }
 

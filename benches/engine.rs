@@ -422,6 +422,98 @@ fn b4() -> R {
     Ok(())
 }
 
+/// B-17: one-step runs on a remote worker over loopback, memory ledgers on
+/// both sides (feature `remote`): what a link adds to a dispatch, from the
+/// emit to the completion recorded. Batches of 200 runs, emitted and then
+/// waited for, for the window; then one run at a time, each timed alone.
+#[cfg(feature = "remote")]
+fn b17() -> R {
+    use events_io::{MonitorEvent, PeerKey, RemoteKey, Rights, SecurityLog};
+    let secret = [7u8; 32];
+    let owner = Engine::builder()
+        .memory()
+        .workers(1)
+        .listen("127.0.0.1:0")
+        .peer_key(PeerKey::new("bench", 1, &secret).rights(Rights::ALL))
+        .security_sink(Arc::new(SecurityLog::new()))
+        .build()?;
+    owner.pipeline(
+        Pipeline::new("remote")
+            .on("bench.remote")
+            .step(Step::new("h")),
+    )?;
+    let done = Arc::new(AtomicUsize::new(0));
+    let d = Arc::clone(&done);
+    let _watch = owner.monitor().watch(move |e: &MonitorEvent| {
+        if matches!(e, MonitorEvent::StepCompleted { .. }) {
+            d.fetch_add(1, Ordering::Release);
+        }
+    });
+    let addr = owner.listening()[0].to_string();
+    let worker = Engine::builder()
+        .connect(&[&addr], RemoteKey::new(1, &secret))
+        .workers(4)
+        .build()?;
+    worker.handler("h", |_ctx| Ok(()))?;
+    let until = |n: usize| -> R {
+        let start = Instant::now();
+        while done.load(Ordering::Acquire) < n {
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err("B-17: runs did not complete within 30 s".into());
+            }
+            thread::yield_now();
+        }
+        Ok(())
+    };
+    // The worker is serving once a first run completes.
+    owner.emit("bench.remote", b"")?;
+    until(1)?;
+    let (warm, run) = window();
+    let per = 200usize;
+    let (mut spent, mut n) = (Duration::ZERO, 0usize);
+    let mut target = 1usize;
+    let start = Instant::now();
+    while start.elapsed() < warm + run {
+        let counted = start.elapsed() >= warm;
+        let t = Instant::now();
+        for i in 0..per {
+            owner.emit("bench.remote", &i.to_le_bytes())?;
+        }
+        target += per;
+        until(target)?;
+        if counted {
+            spent += t.elapsed();
+            n += per;
+        }
+    }
+    println!(
+        "B-17 one-step run on a remote worker, loopback, memory: {:?}/run in batches of {per}, {:.0} runs/s",
+        spent / n as u32,
+        rate(n, spent)
+    );
+    let mut each = Hist::new();
+    let start = Instant::now();
+    while start.elapsed() < warm + run {
+        let counted = start.elapsed() >= warm;
+        let t = Instant::now();
+        owner.emit("bench.remote", b"")?;
+        target += 1;
+        until(target)?;
+        if counted {
+            each.add(t.elapsed());
+        }
+    }
+    println!(
+        "B-17 one-step run on a remote worker, loopback, memory, one at a time: p50 {:?}, p99 {:?}, mean {:?}",
+        each.pct(0.50),
+        each.pct(0.99),
+        each.mean()
+    );
+    worker.shutdown(Duration::from_secs(5))?;
+    owner.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
 /// B-5: durable step completions per second alone. Eight workers hold their
 /// first step until every run is queued, so the timing starts with the
 /// queue full and measures completions, not emits. A run leaves the live
@@ -1339,6 +1431,8 @@ fn main() -> R {
         ("b13", b13),
         #[cfg(feature = "seal")]
         ("b14", b14),
+        #[cfg(feature = "remote")]
+        ("b17", b17),
     ];
     cases.extend_from_slice(featured);
     for (name, case) in cases {

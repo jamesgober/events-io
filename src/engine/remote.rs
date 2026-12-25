@@ -13,9 +13,10 @@ use std::{
 use super::{
     Accept, Emitted, Inner, PipelineVersion, Ticket, check_emit,
     ctx::{self, FollowUp, HandlerFn, Task, panic_message},
+    lease::Arrivals,
     lock,
     monitor::WorkerSlot,
-    serving::{Cancel, Found, Limits, Placed, ServerId, TaskSink},
+    serving::{Asked, Cancel, Found, Limits, Placed, ServerId, TaskSink},
 };
 use crate::{
     RunId, StepError,
@@ -478,9 +479,11 @@ impl Inner {
     ) -> (TaskAnswer, Option<u32>) {
         let token = r.token.get();
         let now = self.mono();
-        let (task, worker) = match self.serving.find(token, r.secret, from) {
-            Found::Held((t, w)) if t.run == r.run && t.step == r.step => (t, w),
-            Found::Held(_) => return (refused(ask), None),
+        let held = match self.serving.ask(token, r.secret, from) {
+            Found::Held(a) => Holding {
+                inner: self,
+                asked: a,
+            },
             Found::Forged { key_id } => return (refused(ask), Some(key_id)),
             Found::Settled if settles(ask) => return (self.already(), None),
             Found::Settled => return (refused(ask), None),
@@ -492,6 +495,12 @@ impl Inner {
                 };
                 return (answer, None);
             }
+        };
+        // Held until the answer is ready, as the request was from its
+        // arrival: the task's heartbeat window stands still (D-087).
+        let (task, worker) = match &held.asked {
+            a if a.task.run == r.run && a.task.step == r.step => (Arc::clone(&a.task), a.worker),
+            _ => return (refused(ask), None),
         };
         if matches!(
             ask,
@@ -706,6 +715,39 @@ impl Inner {
         sweep.next
     }
 
+    /// Records sub-task `name` of the one task out on a link on another
+    /// thread, as a worker it replaced might, and returns once the record
+    /// is in memory: its sync may still be under way. For the tests.
+    #[cfg(test)]
+    pub(crate) fn record_subtask_aside(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        let task = self
+            .serving
+            .tasks()
+            .pop()
+            .ok_or_else(|| "no task out on a link".to_owned())?;
+        let (me, t, n) = (Arc::clone(self), Arc::clone(&task), name.to_owned());
+        let h = std::thread::spawn(move || {
+            let _ = me.subtask_done(&t, &n, b"aside".to_vec());
+        });
+        let start = std::time::Instant::now();
+        while !matches!(self.subtask_recorded(&task, name), Ok(Some(_))) {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err("the sub-task was not recorded".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(h)
+    }
+
+    /// The count of the task requests the connection `from` received and
+    /// has not answered (D-087).
+    pub(crate) fn link_arrivals(&self, from: ServerId) -> Option<Arc<Arrivals>> {
+        self.serving.arrivals(from)
+    }
+
     /// A probe's answer from the connection `from`: the worker runs
     /// `tokens`. The monitor acts on it at once.
     pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
@@ -755,6 +797,20 @@ impl Inner {
     /// resume at the next open.
     pub(crate) fn remote_stop(&self) {
         self.serving.drain();
+    }
+}
+
+/// A task request the engine holds, from its lease being found until its
+/// answer is ready (D-087); ended when dropped, so no error, refusal or
+/// panic leaves the task's window standing still.
+struct Holding<'a> {
+    inner: &'a Inner,
+    asked: Asked,
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        self.asked.end(self.inner.mono());
     }
 }
 
@@ -878,9 +934,10 @@ mod tests {
     }
 
     /// A worker that never asked to hold its task marks its start. Between
-    /// the lease being found and the start being noted, the lease lapses and
-    /// is judged lost, not started: it may be taken back without a fence, so
-    /// the mark is refused and nothing is recorded.
+    /// the lease being found and the start being noted, the lease lapses:
+    /// the request holds it, so it is not probed (D-087). It then passes its
+    /// step's timeout and is judged timed out, not started: it may be taken
+    /// back without a fence, so the mark is refused and nothing is recorded.
     #[test]
     fn test_a_mark_whose_lease_is_judged_after_it_was_found_is_refused() -> R {
         let engine = Engine::builder().memory().inline().serve_any().build()?;
@@ -896,23 +953,22 @@ mod tests {
         let _ = engine.emit("p.in", b"")?;
         let t = pushed(&sink)?;
         let token = t.token.get();
-        let judged = Arc::new(Mutex::new(None));
+        let judged = Arc::new(Mutex::new((0, None)));
         let (i, j) = (Arc::clone(&inner), Arc::clone(&judged));
         *crate::engine::lock(&inner.serving.after_find) = Some(Box::new(move || {
             let lapsed = i.mono() + 60_000;
-            let probe = i.serving.sweep(lapsed).probes.first().map(|(_, n)| *n);
-            if let Some(nonce) = probe {
-                let _ = i.serving.probed(from, nonce, &[], lapsed);
-            }
-            let sw = i.serving.sweep(lapsed + 1);
+            let sw = i.serving.sweep(lapsed);
+            let asked = sw.probes.len() + sw.judged.len();
+            // Past any timeout a step can have.
+            let sw = i.serving.sweep(i.mono() + 400 * 86_400_000);
             *j.lock().unwrap_or_else(PoisonError::into_inner) =
-                sw.judged.first().map(|x| (x.verdict, x.started));
+                (asked, sw.judged.first().map(|x| (x.verdict, x.started)));
         }));
         let (answer, forged) = inner.link_task(from, &t, &OwnedAsk::EffectStarted);
         assert!(forged.is_none());
         assert_eq!(
             *judged.lock().unwrap_or_else(PoisonError::into_inner),
-            Some((crate::Verdict::Lost, false))
+            (0, Some((crate::Verdict::TimedOut, false)))
         );
         assert_eq!(status(&answer), Some(Status::Refused));
         assert!(inner.serving.task(token).is_none());

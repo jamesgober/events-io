@@ -12,7 +12,11 @@ use super::{
     keys::PeerKey,
     wire::{FailKind, Msg, Operation, Query, TaskRef},
 };
-use crate::{RunId, engine::serving::TaskSink, pipeline::Policy};
+use crate::{
+    RunId,
+    engine::{lease::Arrivals, serving::TaskSink},
+    pipeline::Policy,
+};
 
 /// The requests a connection may have in flight at once. A client keeps
 /// below it; one past it is answered `TOO_MANY_REQUESTS` at once, so the
@@ -283,6 +287,14 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// The answer to the probe `nonce` from the serving connection `from`:
     /// the tasks its worker runs.
     fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]);
+
+    /// The count of the task requests the serving connection `from`
+    /// received and has not answered, which its line keeps from each
+    /// request's arrival (D-087). `None`: not counted.
+    fn arrivals(&self, from: u64) -> Option<Arc<Arrivals>> {
+        let _ = from;
+        None
+    }
 }
 
 /// Encodes an error reply. A subject or reason past the wire's limits is

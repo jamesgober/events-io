@@ -787,7 +787,9 @@ fn test_a_split_fences_the_far_side_and_its_late_result_is_dropped() -> R {
 /// A host that holds the `EffectStarted` of the first task it sees (resends
 /// after a reconnect included) until `released`, which the test sets once
 /// the engine has judged that task; at most 10 s. Marks of later tasks pass
-/// at once, so no later copy's lease can lapse while its mark is held.
+/// at once, so no later copy's lease can lapse while its mark is held. It
+/// counts no arrivals, so the engine does not know of a mark until it lets
+/// it through: as if it were held on the network, not by the engine.
 struct LateMark {
     host: Arc<dyn Host>,
     released: Arc<std::sync::atomic::AtomicBool>,
@@ -2584,11 +2586,15 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
     let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
-    let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
+    // Both runs are emitted before the worker serves, so both tasks reach
+    // its two threads together. Emitted while it serves, a sync as long as
+    // the window delays the second emit until the first task was judged,
+    // and its replacement takes the second thread.
     let runs = [
         owner.emit("p.in", b"1")?.runs[0],
         owner.emit("p.in", b"2")?.runs[0],
     ];
+    let _calls = stuck_first(&w, 2, Duration::from_secs(6), &flag())?;
     for r in runs {
         let first = verdicts_of(&owner, r, 1)?;
         assert!(first_judged(&first), "{first:?}");
@@ -2882,11 +2888,13 @@ fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement()
     let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
     let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
-    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
+    // Both runs are emitted before the worker serves, as in the test of
+    // the lost loop over a restart.
     let runs = [
         owner.emit("p.in", b"1")?.runs[0],
         owner.emit("p.in", b"2")?.runs[0],
     ];
+    let _calls = stuck_first(&w, 2, Duration::from_secs(5), &flag())?;
     for r in runs {
         assert_eq!(verdicts_of(&owner, r, 1)?, vec![crate::Verdict::Frozen]);
     }
@@ -3063,12 +3071,20 @@ fn test_a_take_back_survives_a_compaction_and_a_restart() -> R {
             c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })?;
-        assert_eq!(
-            ended(&owner, run)?,
-            RunStatus::Completed,
-            "compact {compact}"
-        );
+        let end = ended(&owner, run)?;
         let d = owner.monitor().run(run)?.ok_or("no run")?;
+        let dead: Vec<_> = owner
+            .dead_letters()
+            .list()?
+            .iter()
+            .map(|x| (x.kind, x.reason.clone()))
+            .collect();
+        assert_eq!(
+            end,
+            RunStatus::Completed,
+            "compact {compact}: verdicts {:?}, dead letters {dead:?}",
+            d.steps[0].verdicts
+        );
         assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
         w.shutdown(Duration::from_secs(1))?;
@@ -3230,5 +3246,477 @@ fn test_two_short_stalls_after_a_reconnect_do_not_dead_letter() -> R {
         seen.iter().all(|(e, _)| *e == RunStatus::Completed),
         "{seen:?}"
     );
+    Ok(())
+}
+
+// --------------------------------------------- requests the engine holds
+
+/// What a handler asks of the engine, for the tests of requests the engine
+/// holds (D-087).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Mark,
+    Checkpoint,
+    SubtaskDone,
+    SubtaskRecorded,
+}
+
+/// How one run went: how it ended, the verdicts on its step and its dead
+/// letters.
+type Outcome = (RunStatus, Vec<crate::Verdict>, Vec<String>);
+
+/// One run of a step with a 100 ms heartbeat window and no replacement
+/// allowed, on an owner whose syncs take `sync_ms` once its worker is
+/// ready. The handler, on a connected worker, makes `ask`, then stays
+/// silent for `hang` and returns. Fails if the request failed or the worker
+/// fenced the task while it waited, unless the handler hangs.
+fn held_request(
+    ask: Ask,
+    sync_ms: u64,
+    hang: Duration,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let store = crate::ledger::tests::SharedMem::default();
+    let log = Arc::new(SecurityLog::new());
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .ledger_store(store.clone())
+            .workers(1)
+            .health_every(Duration::from_millis(20))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    let effect = if ask == Ask::Mark {
+        Effect::AtMostOnce
+    } else {
+        Effect::AtLeastOnce
+    };
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .effect(effect)
+                .heartbeat_timeout(Duration::from_millis(100))
+                .max_replacements(0),
+        ),
+    )?;
+    let w = worker(&owner, 1)?;
+    let inner = Arc::clone(owner.inner());
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h = Arc::clone(&heard);
+    w.handler("h", move |ctx| {
+        let asked: Result<(), String> = match ask {
+            Ask::Mark => Ok(()),
+            Ask::Checkpoint => ctx.checkpoint(b"c").map_err(|e| e.to_string()),
+            Ask::SubtaskDone => ctx
+                .subtask("a", |_| Ok(b"a".to_vec()))
+                .map(|_| ())
+                .map_err(|e| e.reason().to_owned()),
+            // Recorded by another worker since the task was sent, its sync
+            // still under way: the answer waits for it.
+            Ask::SubtaskRecorded => match inner.record_subtask_aside("a") {
+                Ok(aside) => {
+                    let got = ctx.subtask("a", |_| Ok(b"run".to_vec()));
+                    let _ = aside.join();
+                    match got {
+                        Ok(o) if o == b"aside" => Ok(()),
+                        Ok(o) => Err(format!("the sub-task ran: {o:?}")),
+                        Err(e) => Err(e.reason().to_owned()),
+                    }
+                }
+                Err(e) => Err(e),
+            },
+        };
+        let mut heard = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = asked {
+            heard.push(e);
+        }
+        if ctx.is_fenced() {
+            heard.push("fenced while it waited".to_owned());
+        }
+        drop(heard);
+        std::thread::sleep(hang);
+        Ok(())
+    })?;
+    std::thread::sleep(Duration::from_millis(300));
+    store.slow_syncs(sync_ms);
+    let run = owner.emit("p.in", b"")?.runs[0];
+    let end = ended(&owner, run);
+    store.slow_syncs(0);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    let dead: Vec<String> = owner
+        .dead_letters()
+        .list()?
+        .iter()
+        .map(|x| format!("{:?}: {}", x.kind, x.reason))
+        .collect();
+    let heard = heard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    let verdicts = d.steps[0].verdicts.clone();
+    let end = end.map_err(|e| format!("{ask:?}: {e}; verdicts {verdicts:?}, dead {dead:?}"))?;
+    if hang.is_zero() && !heard.is_empty() {
+        return Err(format!("{ask:?}: the handler saw {heard:?}; verdicts {verdicts:?}").into());
+    }
+    Ok((end, verdicts, dead))
+}
+
+/// A request whose answer waits three heartbeat windows for a sync: the
+/// time is the engine's, so the task completes with no verdict.
+fn held_three_windows(ask: Ask) -> R {
+    let (end, verdicts, dead) = held_request(ask, 300, Duration::ZERO)?;
+    assert_eq!(
+        (end, verdicts.as_slice(), dead.as_slice()),
+        (RunStatus::Completed, &[][..], &[][..]),
+        "{ask:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_mark_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_three_windows(Ask::Mark)
+}
+
+#[test]
+fn test_a_checkpoint_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_three_windows(Ask::Checkpoint)
+}
+
+#[test]
+fn test_a_sub_task_record_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_three_windows(Ask::SubtaskDone)
+}
+
+#[test]
+fn test_a_sub_task_lookup_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_three_windows(Ask::SubtaskRecorded)
+}
+
+/// A handler that freezes once its mark is recorded is still judged
+/// frozen: the window runs again from the answer.
+#[test]
+fn test_a_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
+    let (end, verdicts, _) = held_request(Ask::Mark, 300, Duration::from_secs(2))?;
+    assert_eq!(end, RunStatus::DeadLettered, "{verdicts:?}");
+    assert_eq!(
+        verdicts.first(),
+        Some(&crate::Verdict::Frozen),
+        "{verdicts:?}"
+    );
+    Ok(())
+}
+
+/// A worker that dies while the engine holds its request is still
+/// replaced: once the answer is ready its window runs again, and with its
+/// connection gone the task is judged dead and sent to another worker.
+#[test]
+fn test_a_worker_that_dies_while_its_request_is_held_is_replaced() -> R {
+    let store = crate::ledger::tests::SharedMem::default();
+    let log = Arc::new(SecurityLog::new());
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .ledger_store(store.clone())
+            .workers(1)
+            .health_every(Duration::from_millis(20))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100))),
+    )?;
+    let c = Arc::new(raw(&owner, 1)?);
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    store.slow_syncs(300);
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let t = catch.got()[0];
+    assert!(hold(&c, t)?);
+    let c2 = Arc::clone(&c);
+    let asked = std::thread::spawn(move || {
+        c2.task_request(|req, out| {
+            Msg::Checkpoint {
+                req,
+                task: t,
+                state: b"s",
+            }
+            .encode(out)
+        })
+    });
+    // The checkpoint waits for its sync, and the worker dies meanwhile.
+    std::thread::sleep(Duration::from_millis(50));
+    c.close();
+    let _ = asked.join();
+    let w = worker(&owner, 1)?;
+    w.handler("h", |_| Ok(()))?;
+    let end = ended(&owner, run)?;
+    store.slow_syncs(0);
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    assert_eq!(d.steps[0].verdicts, vec![crate::Verdict::Dead], "{d:?}");
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// A step taken back twice, then its run dead-lettered by another step
+/// while no connection serves the first: nothing is left to take back, so
+/// health is `Ok` again.
+#[test]
+fn test_health_is_ok_again_when_another_step_ends_the_run() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let go = flag();
+    let g = Arc::clone(&go);
+    owner.handler("b", move |_| {
+        while !g.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(crate::StepError::permanent("no"))
+    })?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(100)))
+            .step(Step::new("b"))
+            .step(Step::new("last").after(["h", "b"])),
+    )?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    for round in 0..2 {
+        drop_before_asking(&owner, run, round, 0, false)?;
+    }
+    wait("two takes shown", || {
+        rooms(&owner).is_ok_and(|h| h.health == crate::Health::Slow)
+    })?;
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+    wait("health Ok again", || {
+        rooms(&owner).is_ok_and(|h| h.health == crate::Health::Ok)
+    })?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The engine goes out of reach after the handler's first beat, and gives
+/// the step to another worker. The handler works on, asking for a
+/// checkpoint each round and ignoring its errors, minding only
+/// `is_fenced`: the request that gets no answer renews nothing, so the
+/// task is fenced as that request fails (D-087).
+#[test]
+fn test_a_worker_that_lost_its_engine_stops_its_task() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(500))),
+    )?;
+    let sim = Arc::new(Sim::new(
+        sim_host_beating(&owner, &log, Duration::from_millis(50)),
+        Script::default(),
+    ));
+    let w = Engine::connected_over(
+        Arc::clone(&sim) as Arc<dyn super::client::Dialer>,
+        &crate::RemoteKey::new(1, &SECRET),
+        Duration::from_millis(1_000),
+    )?;
+    let began = flag();
+    let over = Arc::new(Mutex::new(None::<(Duration, bool)>));
+    let (b, o) = (Arc::clone(&began), Arc::clone(&over));
+    w.handler("h", move |ctx| {
+        ctx.heartbeat()?;
+        b.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        let at = Instant::now();
+        while !ctx.is_fenced() && at.elapsed() < Duration::from_secs(8) {
+            let _ = ctx.checkpoint(b"x");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *o.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((at.elapsed(), ctx.is_fenced()));
+        Ok(())
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the handler", || {
+        began.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    sim.split(true);
+    let second = worker(&owner, 1)?;
+    second.handler("h", |_| Ok(()))?;
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    let start = Instant::now();
+    let got = loop {
+        let g = *over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.is_some() || start.elapsed() > Duration::from_secs(10) {
+            break g;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    sim.split(false);
+    second.shutdown(Duration::from_secs(1))?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    let (took, fenced) = got.ok_or("the handler never stopped")?;
+    // The one request out may use its `remote_timeout` (1 s); no more.
+    assert!(fenced && took < Duration::from_millis(2_500), "{got:?}");
+    Ok(())
+}
+
+/// The engine is gone when the handler returns: the worker gives up the
+/// result once its lease lapsed, as the request that got no answer fails,
+/// and its thread is free (D-087).
+#[test]
+fn test_a_result_whose_engine_is_gone_is_given_up() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(500))),
+    )?;
+    let sim = Arc::new(Sim::new(
+        sim_host_beating(&owner, &log, Duration::from_millis(50)),
+        Script::default(),
+    ));
+    let w = Engine::connected_over(
+        Arc::clone(&sim) as Arc<dyn super::client::Dialer>,
+        &crate::RemoteKey::new(1, &SECRET),
+        Duration::from_millis(1_000),
+    )?;
+    let (began, go) = (flag(), flag());
+    let (b, g) = (Arc::clone(&began), Arc::clone(&go));
+    w.handler("h", move |_| {
+        b.store(true, std::sync::atomic::Ordering::SeqCst);
+        while !g.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    })?;
+    let _ = owner.emit("p.in", b"")?;
+    wait("the handler", || {
+        began.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    sim.split(true);
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Up to one `remote_timeout` (1 s) for the request out when the lease
+    // lapses (500 ms), then one more for the next.
+    std::thread::sleep(Duration::from_secs(3));
+    let report = w.shutdown(Duration::from_millis(300))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(report.busy_workers, 0, "still reporting the result");
+    Ok(())
+}
+
+/// A worker of many handlers, all checkpointing on a disk whose syncs take
+/// `sync_ms`, and one handler that hangs without a word (or, `dead`, a
+/// worker of the same key that holds a task and is gone). How long until
+/// that one is judged, with a 500 ms window? Requests about other tasks
+/// hold nothing of it (D-087).
+fn judged_beside_busy(sync_ms: u64, dead: bool) -> Result<Duration, Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let store = crate::ledger::tests::SharedMem::default();
+    let log = Arc::new(SecurityLog::new());
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .ledger_store(store.clone())
+            .workers(1)
+            .health_every(Duration::from_millis(20))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    for (n, ms) in [("hung", 500), ("busy", 5_000)] {
+        owner.pipeline(
+            Pipeline::new(n)
+                .on(&format!("{n}.in"))
+                .step(Step::new(n).heartbeat_timeout(Duration::from_millis(ms))),
+        )?;
+    }
+    let stop = flag();
+    let mut gone = None;
+    let mut run = None;
+    if dead {
+        let c = raw(&owner, 1)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["hung".to_owned()], catch.clone());
+        wait("the greeting", || !catch.probes().is_empty())?;
+        let _ = c.send_now(&Msg::ProbeReply {
+            nonce: catch.probes()[0],
+            tokens: Vec::new(),
+        });
+        run = Some(owner.emit("hung.in", b"")?.runs[0]);
+        wait("the task", || !catch.got().is_empty())?;
+        assert!(hold(&c, catch.got()[0])?);
+        gone = Some(c);
+    }
+    let w = worker(&owner, 80)?;
+    let s = Arc::clone(&stop);
+    w.handler("busy", move |ctx| {
+        while !s.load(SeqCst) {
+            ctx.checkpoint(b"x")?;
+        }
+        Ok(())
+    })?;
+    let s = Arc::clone(&stop);
+    if !dead {
+        w.handler("hung", move |_| {
+            while !s.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    for _ in 0..64 {
+        let _ = owner.emit("busy.in", b"")?;
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    store.slow_syncs(sync_ms);
+    let hung = match run {
+        Some(run) => run,
+        None => owner.emit("hung.in", b"")?.runs[0],
+    };
+    let at = Instant::now();
+    if let Some(c) = gone {
+        c.close();
+    }
+    let mut judged = None;
+    while at.elapsed() < Duration::from_secs(20) {
+        let d = owner.monitor().run(hung)?.ok_or("no run")?;
+        if !d.steps[0].verdicts.is_empty() {
+            judged = Some(at.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, SeqCst);
+    store.slow_syncs(0);
+    w.shutdown(Duration::from_secs(2))?;
+    owner.shutdown(Duration::from_secs(2))?;
+    Ok(judged.ok_or("not judged in 20 s")?)
+}
+
+#[test]
+fn test_a_hung_handler_beside_busy_ones_is_judged_within_its_window() -> R {
+    let took = judged_beside_busy(20, false)?;
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    Ok(())
+}
+
+#[test]
+fn test_a_dead_worker_beside_a_busy_one_of_its_key_is_judged_within_its_window() -> R {
+    let took = judged_beside_busy(20, true)?;
+    assert!(took < Duration::from_secs(5), "{took:?}");
     Ok(())
 }
