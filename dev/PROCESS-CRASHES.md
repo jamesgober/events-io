@@ -31,8 +31,8 @@ A durable engine keeps `slots` in its ledger directory, beside `log/`. A memory 
   - the state: `running` or `stopped`;
   - an open number, raised at every open;
   - the slot count;
-  - `lived_ms`: how long this process has lived with no suspect running alone (section 6), rewritten about once a second, with no flush;
-  - `last_lived_ms`: the `lived_ms` of the last process that died, set at open;
+  - `lived_ms`: how long this process has lived since its open (section 12.1), rewritten about once a second while local work runs, with no flush;
+  - `lives`: the last four lives that ended uncleanly, newest first, set at open (section 12.1);
   - `quiet_deaths`: how many processes in a row died while a suspect waited and none ran alone;
   - a check.
 - **One slot of 64 bytes per local worker thread**, from offset 64, each 64-byte aligned, so no write crosses a sector or a cache line. A slot holds:
@@ -77,18 +77,18 @@ The open reads `slots` after replaying the ledger, and before `after_recovery`.
 
 A step with two suspicions or more runs alone. Before it is given to a local worker:
 
-1. **The quiet wait.** It waits until this process has lived, with no suspect running alone, longer than the last process that died did: `lived_ms` must pass `last_lived_ms`, held to at least 10 s and at most 10 minutes. Everything else runs meanwhile, other runs and the suspect's own other steps alike. Once a process is past the bound, later suspects in it do not wait.
+1. **The quiet wait.** It waits until this process has lived longer than the longest of the last four lives that ended uncleanly, plus a tenth and 2 s, held to at least 10 s and at most 10 minutes (section 12.1). After a clean stop there is no wait (12.2). Everything else runs meanwhile, other runs and the suspect's own other steps alike. Once a process is past the bound, later suspects in it do not wait.
 2. The dispatcher stops starting other local handlers;
-3. It waits for the running ones to return;
+3. It waits for the running ones to return, for at most the shorter of `alone_hold` and 10 s; past that, the others run and the wait is tried again (12.3);
 4. It starts the suspect, with `alone` set in its slot only if no abandoned handler is running. An abandoned handler may be what ends the process, so a death beside one proves nothing. With one running, the suspect starts without the flag and stays a suspect. The others start again at once: a hold that can count nothing only costs. Counting waits for the next open, where no abandoned handler can run.
 
 Other local handlers start again when the first of these happens:
 - the suspect's handler returns or panics;
 - a verdict fences it (a step timeout, a heartbeat or a stall);
-- `alone_hold` passes: a builder setting, `Builder::alone_hold`, 5 minutes by default, at least 1 second. The monitor then clears `alone` in the suspect's slot, with no flush, and the suspect runs on as any step. A death after that adds a suspicion and is not counted.
+- `alone_hold` passes, or half the step's timeout if that is shorter (12.7): `Builder::alone_hold`, 5 minutes by default, at least 1 second. The monitor then clears `alone` in the suspect's slot, with no flush, and the suspect runs on as any step. A death after that adds a suspicion and is not counted.
 
 The time for the quiet wait:
-- **`lived_ms` counts only time with no suspect running alone.** It stops while one holds the others, and starts again when the hold ends. So a step that kills the process a minute into its alone run does not make every later wait a minute longer.
+- **`lived_ms` counts the whole life,** alone runs included (12.1).
 - **The monitor rewrites the header** about once a second while local work is in flight, and at once when local work starts after an idle time. A process can only make a suspect while it runs local work, so the value it leaves is at most a second old. The inline runner, which has no monitor, rewrites it between steps.
 
 A suspect that returns or panics while it ran alone loses its suspicions: its entry leaves the table. It has shown that it is not the cause, and a long step should not pay again at its next retry. A suspect that returns after the hold cleared its flag, or that started without it, keeps them.
@@ -126,7 +126,7 @@ A healthy step that happened to be running in two deaths waits for the quiet tim
   - A step that kills the process later in its run than `alone_hold` is not counted, and crashes at every start again. An application with such steps raises `alone_hold`, up to their timeout.
 
   Alone runs happen only after two unclean deaths with that step in flight, and health names the step while it holds the others.
-- **An application that crashes by itself.** A broken application under a supervisor that restarts it every few seconds dies with healthy steps in flight, again and again. Each death gives them a suspicion, so they soon have two. Without the quiet wait, each would run alone into the next crash: about six restarts would dead-letter one healthy run at the default limit, then the next, for as long as the application stays broken. With it, a suspect starts alone only once this process has outlived the last one. A process that dies at the same age every time dies before any alone run: no slot has `alone`, nothing is counted, and health says the process keeps ending with no suspect running alone. A process that dies at varying ages may still outlive the last one and then die while a suspect runs alone, and that counts as one death. The poison limit then needs one more than `max_replacements` of those for the same step.
+- **An application that crashes by itself.** A broken application under a supervisor that restarts it every few seconds dies with healthy steps in flight, again and again. Each death gives them a suspicion, so they soon have two. Without the quiet wait, each would run alone into the next crash: about six restarts would dead-letter one healthy run at the default limit, then the next, for as long as the application stays broken. With it, a suspect starts alone only once this process has outlived the longest of the last four unclean lives, with a margin (12.1). A process that dies at the same age every time, under 10 minutes, dies before any alone run: no slot has `alone`, nothing is counted, and health says the process keeps ending with no suspect running alone. A process that dies at varying ages may still outlive all four and then die while a suspect runs alone, and that counts as one death. So can a clean start (12.2). The poison limit then needs one more than `max_replacements` of those for the same step.
 - **Small limits.** Section 7. `max_replacements(0)` needs three deaths, not one: the first two could be anyone's.
 - **One worker, or the inline runner.** The same rule. Every step runs alone by nature, but the count still needs two suspicions first: the application's own code may be what ends the process (section 11).
 - **Abandoned workers.** A handler judged and left running keeps its slot until it returns. At open its token is no longer current, so it is never a suspect. A step that hangs and then kills the process is counted by its `frozen` or `timed out` verdicts. While any abandoned handler runs, no suspect starts with `alone` (section 6), so a death it causes is never counted against another step.
@@ -135,7 +135,7 @@ A healthy step that happened to be running in two deaths waits for the quiet tim
   - Handlers still running at that point are the application's choice: nothing is counted for them.
   - A process that exits without `shutdown` or a drop leaves the state `running`. At the next open, everything it was running becomes a suspect, and only a suspect, so nothing is counted unless it happens twice and then again while the step runs alone. The docs say: shut the engine down before exiting.
 - **A damaged slot file.** A record whose check fails is ignored. A file too short, with a wrong magic or an unknown version, is treated as no file and rewritten. A file that cannot be read or written turns counting off for that open and says so in health. None of these is ever an open error: the file can only add a count, never stop the engine.
-- **Power loss or a system crash.** Unflushed writes may be lost, so a slot may be empty that was set, and nothing is counted for it. It is also possible for a slot to be set that was cleared: the set reached the disk, and the clear did not. That suspect gains one suspicion it did not earn. A count needs the `alone` flag of a step that already had two suspicions, so a false count needs a power loss exactly while such a step runs alone, and one at most per power loss. A lost clear of a table entry leaves a step with suspicions it had lost: it runs alone once more, and nothing more. A lost `lived_ms` leaves an older, smaller value: the next wait is shorter, never under 10 s. On Linux the header also records `/proc/sys/kernel/random/boot_id`. An open on another boot ignores the slots, because the system went down. Windows has no boot identity that std can read without unsafe code, so there the rare false count remains.
+- **Power loss or a system crash.** Unflushed writes may be lost, so a slot may be empty that was set, and nothing is counted for it. It is also possible for a slot to be set that was cleared: the set reached the disk, and the clear did not. That suspect gains one suspicion it did not earn. A count needs the `alone` flag of a step that already had two suspicions, so a false count needs a power loss exactly while such a step runs alone, and one at most per power loss. An outside kill (a deploy, the OOM killer, SIGKILL) that lands while a suspect runs alone counts too: the file cannot tell it from the step. A lost clear of a table entry leaves a step with suspicions it had lost: it runs alone once more, and nothing more. A lost `lived_ms` leaves an older, smaller value: the next wait is shorter, never under 10 s. On Linux the header also records `/proc/sys/kernel/random/boot_id`. An open on another boot ignores the slots, because the system went down. Windows and macOS have no boot identity that std can read without unsafe code, so there the rare false count remains.
 - **Standby on shared storage.** Every standby open takes a new term, often on another machine. That machine may read the dead owner's file before the owner's machine has written its cache back, if that machine is still up at all. Neither is the step's fault, and the file cannot tell them apart.
   - **The first PR does not count in standby mode.** A standby engine keeps no `slots` file, and its docs say so.
   - **0.8 can add a file per instance,** with the `standby-<instance>` files of its standby work (EVENT-LOG.md section 7). An instance restarting on its own machine then reads only its own file.
@@ -169,3 +169,129 @@ Two positioned writes of 64 bytes per local task, with no flush: one before the 
 
 - **The suspect table keeps 1,024 entries.** A crash with more than 1,024 steps in flight needs more than 1,024 workers, so the table can only overflow over several crashes with different steps. Then the entry with the fewest suspicions goes first, and the steps closest to a count stay.
 - **One handler in flight is not alone at once.** A crash with one local handler in flight, and no other running, still gives it one suspicion, and it runs alone only with two. Counting it at once would cut the deaths in all for `max_replacements(0)` on one worker from 3 to 1, but it would also charge a step with the application's own crash.
+
+## 12. After the first review
+
+The rule for everything here: **a step that is not to blame never ends worse off than on 0.7.1, and when in doubt nothing is counted.** Sections 3 to 9 are updated to match; where they still differ, this section holds.
+
+### 12.1 The quiet wait learns whole lives, with a margin
+
+- `lived_ms` is how long this process has lived since its open, **the time a suspect runs alone included**. It is rewritten about once a second while local work is in flight, and at once when local work starts after an idle time.
+- The header keeps **the last four lives that ended uncleanly** (`lives`, newest first), in place of `last_lived_ms`. A clean stop adds none.
+- **The wait is the longest of those four, plus a tenth, plus 2 s,** held to at least 10 s and at most 10 minutes.
+
+Why each part:
+- **The whole life.** The first version stopped `lived_ms` while a suspect ran alone. After a counted death the file then kept the shorter age, the wait never grew past it, and an application that dies at a fixed age had nearly every later death counted against a healthy long step: dead-lettered at death 6, at ages from 11.6 s to 20.2 s.
+- **The margin.** The age is written once a second, so the value a death leaves is up to a second short. A process that waited for exactly that value started the suspect alone just before the age it would die at. The 2 s covers the second with a second to spare, and the tenth covers the jitter of a timer, a probe or a leak.
+- **The longest of four.** With the last life alone, deaths that alternate between a short age and a long one let every long life outlive the wait the short one set. With four, the wait stays past the longest recent age.
+- **What a real crasher pays.** Its life is the wait plus the time it takes to end the process, so each counted death raises the next wait by a tenth and 2 s: 10 s, 13 s, 16.3 s and 19.9 s before the first four counts. It is still dead-lettered after `max_replacements` plus 3 deaths.
+
+Still a limit: an application that dies at a fixed age past 10 minutes, the longest wait. It is documented.
+
+### 12.2 No quiet wait after a clean stop
+
+When the file says `stopped`, the open waits for nothing: the first suspect may run alone at once. The lives are kept, so a later unclean open waits as before.
+
+- **Why.** A process that opens, runs until idle and stops (a command-line tool, a scheduled job, an inline engine) never lives 10 s. A suspect never ran in it, and nothing would ever change that, so a step killed twice from outside was lost for good, with only health to say so. On 0.7.1 it runs at once. A clean stop shows that the last process was not caught in a crash loop at its end.
+- **What it costs.** Take an application that dies at a fixed age A and is sometimes stopped cleanly. After each clean start a suspect runs alone at once, and if it is still running at A, it is counted.
+  - A step shorter than A returns, and loses its suspicions.
+  - A step longer than A never completes on 0.7.1 either, unless it resumes from checkpoints. With checkpoints it can complete over several lives on 0.7.1. On 0.7.2 it can be counted once per clean start, and reach the dead letters after `max_replacements` plus 1 of them.
+  - The release notes say so.
+  - The alternative would mark the suspect only while the process is younger than every recorded unclean life, less the margin. That would also hide a real crasher that ends the process at about the same age, every second clean start, forever. It was not taken.
+
+### 12.3 The wait for the other handlers has a limit
+
+The dispatcher stops starting other local handlers, and waits for the running ones (section 6, steps 2 and 3). That wait (the drain) now gives up after **the shorter of `alone_hold` and 10 s**. The others then run for four times as long as the drain lasted, and at least 4 s. Then the drain is tried again.
+
+- Health says the suspect waits for the other local handlers, and how many drains have given up.
+- **Why.** Before, only the running handlers' own timeouts bounded the drain, and those can be days. Two long steps caught by two kills stopped all local work until the first returned.
+- The drain is not part of `alone_hold`, which starts when the suspect does. The docs say so.
+
+### 12.4 Why 12.2 and 12.3 cannot hide a crasher
+
+A suspect runs only when a worker takes it from the gate. While it waits, held aside, it runs nowhere, so it cannot end the process. After every open, a real crasher is in one of three states:
+
+1. **It runs alone and ends the process: counted.**
+2. **It waits, and the process lives.** It waits either for the quiet time, or for drains that keep giving up. Nothing crashes. `local alone` is `Slow`, and names the step and what it waits for.
+3. **It waits, and the process dies of something else.** That is not the crasher's doing. `quiet_deaths` grows, and health says the process keeps ending with nothing counted.
+
+- **12.2 only shortens a wait,** so it can only move a crasher from state 2 or 3 into state 1.
+- **12.3 never starts the suspect.** It lets the others run between drains, so a crasher stays in state 2 until a drain finishes, visible all that time. A drain finishes as soon as every handler running when it began has returned within the limit.
+- **A crasher runs unmarked, and so uncounted, in only three cases.** Each shows in health:
+  - beside an abandoned handler (section 6);
+  - while another engine counts in the same process (12.6);
+  - after its hold ran out.
+- **Each such unmarked run that ends the process** adds one suspicion and nothing else. It goes back to state 1 at the next open where the case does not hold.
+
+What stays uncounted, as in section 8:
+- a crash later than the hold;
+- a process that has an abandoned handler at every start;
+- a second engine open at every start;
+- a step that crashes the process only when other handlers run beside it. Running alone, it returns and loses its suspicions.
+
+Each repeats with the suspect shown in health, and none is worse than 0.7.1.
+
+### 12.5 `shutdown` takes the mark off first
+
+When `shutdown` (or a drop) begins, it ends the hold of a suspect running alone and clears `alone` in its slot. Only then does it wait for the handlers.
+
+- **Why.** A supervisor's SIGKILL after a grace period that is too short is an ordinary deploy, not the step's doing. Before, a kill while `shutdown` waited found the slot marked, and counted it.
+- The slot stays set without the mark, so a kill then adds one suspicion, as any outside kill does.
+
+### 12.6 One engine counts at a time in a process
+
+A process-wide list holds the open durable engines that keep a slot file.
+
+- **While it holds more than one, no suspect is marked `alone`.** An engine that opens beside another ends the other's hold first, under the list's lock, which the decision to mark also takes.
+- Health says counting is held back while another engine in this process counts.
+- **Why.** Each engine blames only its own suspect for a death. With a crasher in one engine and a healthy long step in the other, both waits end together. The healthy step was counted from death 3 on, and dead-lettered at death 6. One gate shared by several engines would need one hold across ledgers. Counting nothing while two are open costs only what 0.7.1 never had.
+- **Lock order:** the list's lock, then the slot lock. The slot lock stays a leaf, and nothing takes the list's lock while holding another of the engine's locks.
+
+### 12.7 Local work held back does not run a task's clocks
+
+- **A suspect's hold ends at half its step's timeout,** if that is shorter than `alone_hold`. A step that waits for other local work (it emits and waits for that run) gets the rest of its time with the others running.
+- **While the gate holds local work back** (draining, or a suspect alone), no local task is judged on time. The engine keeps the gate's closed time. A local task's timeout, heartbeat and stall deadlines move later by the closed time since it was taken.
+- **Why.**
+  - A suspect that waits for other local work held back the very work it waited for. It was judged `timed out`, kept its suspicions, and ran alone again until it was dead-lettered.
+  - A step that was never a suspect could be judged too, if it was waiting while the gate drained.
+  - On 0.7.1 neither happens. A verdict caused by the engine's own gate must not count toward the dead letters, so none is given.
+- The closed time is bounded: 10 s per drain, and a hold of at most `alone_hold`.
+- Remote tasks keep their clocks: their work is not held back.
+
+### 12.8 A condition runs inside the slot
+
+The slot is written before a step's `when` condition runs, and cleared when the condition skips the step or panics.
+
+- **Why.** A condition is the application's code too. A condition that ended the process left no slot, so such a step crashed the engine at every start, forever: the bug this release fixes.
+
+### 12.9 A suspect whose run ended leaves at once
+
+A suspect held aside whose run was cancelled, or ended in any other way, leaves the gate's queue when that happens. The next drain also skips one that is no longer current.
+
+- **Why.** Before, its task stayed queued, and the engine waited for every running handler in order to run nothing.
+
+### 12.10 A file larger than the largest valid one is damaged
+
+The open reads the file's length first. One longer than the largest valid file is treated as damaged and rewritten, without being read: 4,096 slots and the table, about 300 KB.
+
+- **Why.** A 3 GB file took 2.5 s to open, and all of it went into memory.
+
+### 12.11 Every guard has a test
+
+Each rule of sections 5, 6 and 12 has a test that fails when the rule is taken out, checked by taking each out in turn, among them:
+- the lives and their margin, and the 10-minute maximum;
+- a header fresh when work starts after an idle time;
+- the slot's open number;
+- a verdict ending the hold;
+- the second between two suspects;
+- no mark for a worker without a slot;
+- no header write after `stopped`;
+- the counts durable before the rewrite, and the rewrite after them. These two are tested by the crash suite: a cut between the counts and the rewrite counts each death once, never twice and never not at all.
+
+### 12.12 What the docs say, in full
+
+- **A kill from outside counts** if it lands while a suspect runs alone: a deploy, the OOM killer, SIGKILL.
+- **A power cut or a system crash while a suspect runs alone** can count it once on Windows and macOS. Only Linux and Android record the boot.
+- **The cost** is two positioned writes per local step (one before the handler or condition, one after) and a header write about once a second while local work runs, none of them flushed. There is one flush per open, and one per clean stop.
+- **The wait for the other handlers** (12.3) is not part of `alone_hold`.
+- "Never runs a suspect alone" and "is never counted" are kept only where they are true.
