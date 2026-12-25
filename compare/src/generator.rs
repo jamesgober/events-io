@@ -527,10 +527,12 @@ mod tests {
         let r = run(&p, &fake, Timing::Real(clock), false)?;
         let min = r.raw.iter().min().copied().unwrap_or(0);
         let max = r.raw.iter().max().copied().unwrap_or(0);
-        // A machine's sleep only ever runs long, so these are floors; the
-        // ceiling is loose enough for a busy test runner.
+        // A machine's sleep only ever runs long, so the delay and the stall
+        // show at least as large as they were made. A busy machine can make
+        // them any amount larger: the exact figures are checked on the
+        // virtual clock above, and the ceiling here only catches a hang.
         assert!(min >= 2 * MS, "min {min}");
-        assert!((102 * MS..400 * MS).contains(&max), "max {max}");
+        assert!((102 * MS..30_000 * MS).contains(&max), "max {max}");
         assert_eq!((r.acked, r.errors), (300, 0));
         Ok(())
     }
