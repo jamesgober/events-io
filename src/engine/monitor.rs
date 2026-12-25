@@ -830,6 +830,14 @@ impl Inner {
     /// before it asks.
     #[cfg(feature = "remote")]
     fn rooms_health(&self) -> ComponentHealth {
+        // A run another step ended (or the engine let go of) has nothing
+        // left to take back: its counts go (not on every run's end, which
+        // would take the table's lock on the hot path).
+        for run in self.serving.shown_runs() {
+            if !self.shard(&run).live.contains_key(&run) {
+                self.serving.ended(run);
+            }
+        }
         let rooms = self.serving.rooms();
         let mut parts = vec![format!("{} tasks waiting for a room", rooms.waiting)];
         if !rooms.held.is_empty() {
