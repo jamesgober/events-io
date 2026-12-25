@@ -33,11 +33,17 @@ documentation = "https://docs.rs/events-io"
 # Authors
 authors = ["James Gober <me@jamesgober.com>"]
 
-# Keep development-only paths out of the published package.
+# Keep development-only paths out of the published package (what .gitignore
+# keeps out of the repository stays out of it too).
 exclude = [
-    "/.dev",
-    "/.claude",
     "/.github",
+    "/.editorconfig",
+    "/.gitignore",
+    "/.gitattributes",
+    "/REPS.md",
+    "/clippy.toml",
+    "/deny.toml",
+    "/rustfmt.toml",
     "/dev",
     "/docs",
     "/benches",

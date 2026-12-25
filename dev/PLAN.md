@@ -776,7 +776,7 @@ Summary; the exit criteria are in [`ROADMAP.md`](./ROADMAP.md). Every version is
 
 ## 14. Release routine
 
-As LIBRARY-SPEC-STANDARD section 3, with one change for now: nothing is published to crates.io until I decide. Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes. `cargo publish` waits for approval.
+As LIBRARY-SPEC-STANDARD section 3. 0.7.1 is the first version published to crates.io (O-1). Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes; `cargo publish` from the tagged commit, each publish approved.
 
 ---
 
@@ -824,7 +824,7 @@ Raised with each crate; events-io does not edit them.
 
 | Id | Question | Proposed answer |
 |---|---|---|
-| O-1 | crates.io name and first publish | public repository since 2026-12-14; no crates.io publish yet |
+| O-1 | crates.io name and first publish | **decided 2026-12-24:** the name `events-io`, free on crates.io; first published with 0.7.1, from the release commit once its CI is green on every platform. Public repository since 2026-12-14 |
 | O-2 | Default features | `[]` (durable single-node engine with local handlers); WASP turns on `email`, `http`, `seal` |
 | O-3 | Replicated ledger for cluster mode | after 1.0, over raft-io, behind `WalStore`; the standby engine covers failover before then |
 | O-4 | Whether the task-io runner becomes the default local runner | yes, once G-T1 and G-T2 are closed and the task-io runner passes every suite |
