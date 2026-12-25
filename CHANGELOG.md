@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-25
+
 ### Added
 
 - `Builder::alone_hold`: how long a suspect step holds the other local handlers, 5 minutes by default and at least 1 s (D-088).
@@ -19,6 +21,10 @@
 ### Fixed
 
 - A step whose handler ends the engine's own process (an abort, `std::process::exit`, a fault in native code) is now counted against `max_replacements` and reaches the dead-letter queue (D-088). Before, no verdict was recorded before the process died, so the step ran again at every restart and could take the engine down at every start. A durable engine now notes each local handler's step in a `slots` file in its ledger directory, with two 64-byte writes per task and no flush. A step running when the process ends without `shutdown` or a drop gains a suspicion. A step with two waits until the new process has lived as long as the last one (10 s to 10 minutes), then runs alone, with no other local handler starting, for up to `alone_hold`. A death then is recorded at the next open as a `crashed` verdict. A step that ends the process every time is dead-lettered after 3 deaths with `max_replacements(0)`, 4 with 1, and 6 with the default 3. A suspect that returns while alone loses its suspicions. One started while an abandoned handler runs, or still running after its hold, is not counted. A damaged or unreadable file never fails an open. A memory engine and an engine in standby mode count no such death. Shut the engine down before the process exits.
+
+### Changed
+
+- `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.
 
 ## [0.7.1] - 2026-12-24
 
@@ -382,7 +388,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0

@@ -776,7 +776,7 @@ Summary; the exit criteria are in [`ROADMAP.md`](./ROADMAP.md). Every version is
 
 ## 14. Release routine
 
-As LIBRARY-SPEC-STANDARD section 3. 0.7.1 is the first version published to crates.io (O-1). Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes; `cargo publish` from the tagged commit, each publish approved.
+As LIBRARY-SPEC-STANDARD section 3. 0.7.1 is the first version published to crates.io (O-1). Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; name the version in the README, in its status line and its release section ("What ships in X.Y.Z", the one before it becoming "What shipped in"); write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes; `cargo publish` from the tagged commit, each publish approved.
 
 ---
 
