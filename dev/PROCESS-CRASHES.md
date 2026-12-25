@@ -254,6 +254,7 @@ When `shutdown` (or a drop) begins, it ends the hold of a suspect running alone 
 
 - **Why.** A supervisor's SIGKILL after a grace period that is too short is an ordinary deploy, not the step's doing. Before, a kill while `shutdown` waited found the slot marked, and counted it.
 - The slot stays set without the mark, so a kill then adds one suspicion, as any outside kill does.
+- The gate stays closed when the hold ends this way. The queue stops a moment later, and a task held back must not start in between: it would run, and complete, in a life that is stopping, and a test that killed the engine then and expected the task at the next open found it done.
 
 ### 12.6 One engine counts at a time in a process
 
@@ -302,7 +303,7 @@ The open reads the file's length first. One longer than the largest valid file i
 
 ### 12.11 Every guard has a test
 
-Each rule of sections 5, 6 and 12 has a test that fails when the rule is taken out. Each of 43 was taken out in turn, in a copy of the tree, and the tests of the feature run (the crash suite too, for the write order). The table names the tests that failed.
+Each rule of sections 5, 6 and 12 has a test that fails when the rule is taken out. Each of 44 was taken out in turn, in a copy of the tree, and the tests of the feature run (the crash suite too, for the write order). The table names the tests that failed.
 
 | # | Rule taken out | Fails |
 |---|---|---|
@@ -349,6 +350,7 @@ Each rule of sections 5, 6 and 12 has a test that fails when the rule is taken o
 | 41 | 12.10: a file longer than the largest valid one is damaged | a file longer than the largest valid one is damaged |
 | 42 | 12.2: new progress alone lowers the suspicions | new progress alone lowers the suspicions; a checkpointing step with clean starts is never dead-lettered |
 | 43 | 12.2: the same checkpoint again is no progress | the same checkpoint again is no progress |
+| 44 | 12.5: the gate stays closed when shutdown ends the hold | shutdown takes the mark off and starts nothing held back |
 
 Three rules first failed no test: the lives in the wait (only the 10 s minimum mattered), the hold at half the timeout (the bound checked was too loose), and the slot cleared before a refusal (no test reached it: the refusal comes only when the step lost its place between the condition and the effect). Each has a test now, and taking the rule out again fails it. One rule still fails none, the 4 s floor of the rest, because it never binds.
 

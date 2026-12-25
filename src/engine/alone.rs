@@ -943,7 +943,11 @@ impl Inner {
                 }
             }
         }
-        self.alone_ended();
+        // At shutdown the gate stays closed: the queue stops a moment
+        // later, and no task held back starts in between.
+        if why != Cut::Stopping {
+            self.alone_ended();
+        }
     }
 
     /// The hold ended: the other local handlers run again.
@@ -1392,6 +1396,30 @@ mod tests {
             "{}",
             inner.alone_health().detail
         );
+        Ok(())
+    }
+
+    /// shutdown takes the mark off and leaves the gate closed, so no task
+    /// held back starts before the queue stops.
+    #[test]
+    fn test_shutdown_takes_the_mark_off_and_starts_nothing_held_back() -> R {
+        let (dir, engine) = inline("alone-quit", Duration::from_secs(60), 2)?;
+        let inner = engine.inner();
+        let a = inner.queue.try_pop().ok_or("no task")?;
+        inner.queue.push_aside(0, a);
+        tick(inner);
+        let (mut t, alone) = inner.queue.take_unless(|| false).ok_or("no suspect")?;
+        assert!(alone);
+        inner.alone_start(&mut t, &WorkerSlot::placed(0, 0));
+        inner.slot_set(&t, &WorkerSlot::placed(0, 0));
+        assert_ne!(inner.alone.hold.held().0, 0, "not marked");
+        inner.alone_quit();
+        assert_eq!(inner.alone.hold.held().0, 0);
+        let Read::Found(f) = slots::read(dir.path()) else {
+            return Err("no slot file".into());
+        };
+        assert!(f.slots.iter().flatten().all(|(r, _)| !r.alone));
+        assert!(inner.queue.closed(), "the gate opened at shutdown");
         Ok(())
     }
 
