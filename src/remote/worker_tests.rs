@@ -3201,12 +3201,17 @@ fn test_a_flapping_link_loses_nothing_and_runs_no_effect_twice() -> R {
 
 /// A link that stands still twice for a moment after a reconnect, each time
 /// over a question, as on a slow machine: the runs still complete.
+///
+/// The link beats every 150 ms, so the worker drops it after 450 ms of
+/// silence: inside each 650 ms stall, but not when a busy machine holds a
+/// thread for a moment before the test cuts the link. At 50 ms a 150 ms
+/// pause dropped it, and the tasks were judged `Dead` instead of `Frozen`.
 #[test]
 fn test_two_short_stalls_after_a_reconnect_do_not_dead_letter() -> R {
     let log = Arc::new(SecurityLog::new());
     let owner = slow_owner(&log, 3)?;
     let sim = Arc::new(Sim::new(
-        sim_host_beating(&owner, &log, Duration::from_millis(50)),
+        sim_host_beating(&owner, &log, Duration::from_millis(150)),
         Script::default(),
     ));
     let _dials = Dials(Arc::clone(&sim));
