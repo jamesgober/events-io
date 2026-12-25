@@ -26,7 +26,7 @@ pub(crate) enum Entry<'a> {
         key_id: u32,
         key_name: &'a str,
     },
-    /// An event was accepted.
+    /// An event was accepted, or (`restated`) a snapshot restates one.
     EventAccepted {
         id: EventId,
         at_ms: u64,
@@ -36,6 +36,10 @@ pub(crate) enum Entry<'a> {
         payload: &'a [u8],
         /// Whether its payload bytes are sealed in the ledger (D-062).
         sealed: bool,
+        /// Whether a snapshot restates it, so the event log does not take
+        /// it as new (format 3, tag 31; EVENT-LOG.md section 2). Never set
+        /// in a ledger with no kept topic.
+        restated: bool,
     },
     /// A run started.
     RunStarted {
@@ -141,8 +145,14 @@ pub(crate) enum Entry<'a> {
     DeadLetterDiscarded { run: RunId, actor: &'a str },
     /// A snapshot starts here (written as its own record).
     SnapshotBegin { epoch: u32 },
-    /// The snapshot that began at log position `begin` is complete.
-    SnapshotEnd { begin: u64 },
+    /// The snapshot that began at log position `begin` is complete. With
+    /// `events`, the event log's next number and kept set at `begin` (format
+    /// 3, tag 32); without, tag 21 as before, which is all a ledger with no
+    /// `EventsStarted` ever holds.
+    SnapshotEnd {
+        begin: u64,
+        events: Option<SnapshotEvents<'a>>,
+    },
     /// A dedupe key still inside its window, restated by a snapshot: the
     /// event it was accepted with and the runs that event started.
     DedupeKept {
@@ -153,6 +163,158 @@ pub(crate) enum Entry<'a> {
         /// Whether its payload bytes are sealed in the ledger (D-062).
         sealed: bool,
     },
+    // The format 3 entries (EVENT-LOG.md section 10). A record holding one
+    // is written in format 3; every other record stays format 2.
+    /// The topics the event log keeps from here on, and its limits. An
+    /// empty list of patterns stops keeping.
+    EventsKept(Kept<'a>),
+    /// The event log's identity and secret, written once when it is created
+    /// and restated in snapshots.
+    EventsStarted { id: [u8; 16], secret: LogSecret },
+    /// The bound of an earlier term's event log, recorded by the engine that
+    /// took over: where that term's next event would have been, or `None`
+    /// when the term wrote no event log.
+    EventsBound { term: u64, end: Option<BoundEnd> },
+    /// A subscriber's committed position.
+    SubscriberAt {
+        scope: Scope,
+        name: &'a str,
+        /// The reader's index within the subscriber: 0 in this version.
+        reader: u16,
+        position: EventPos,
+    },
+    /// A subscriber was removed.
+    SubscriberRemoved { scope: Scope, name: &'a str },
+    /// Events from ledger position `from` up to `to` (not included) were
+    /// given up: `count` kept events, numbered from `first`.
+    EventsSkipped {
+        from: LedgerPos,
+        to: LedgerPos,
+        first: u64,
+        count: u64,
+        reason: SkipReason,
+        /// The operator's reason for `SkipEvents`; empty for the engine's
+        /// own codes.
+        note: &'a str,
+    },
+    /// Events whose `header` digests to one of `digests` (one per key that
+    /// may have digested it), at or before `upto`, are erased.
+    EventsErased {
+        header: &'a str,
+        digests: &'a [[u8; 32]],
+        upto: LedgerPos,
+    },
+}
+
+/// A ledger position: a term's ledger, and a position in it. Each term's
+/// ledger is a log of its own that starts at 0 (EVENT-LOG.md section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LedgerPos {
+    pub(crate) term: u64,
+    pub(crate) position: u64,
+}
+
+/// A position in the event log as the ledger records it: the term that
+/// wrote it, the event's number, and the anchor, the id of the event just
+/// before that number. Number 0 has no event before it, and its anchor is
+/// all zeros. The log id is not repeated: the ledger names it once, in
+/// `EventsStarted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventPos {
+    pub(crate) term: u64,
+    pub(crate) number: u64,
+    pub(crate) anchor: [u8; 16],
+}
+
+/// Where an earlier term's event log ends: the position its next event would
+/// have had, and the ledger position that matches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundEnd {
+    pub(crate) next: EventPos,
+    pub(crate) ledger: LedgerPos,
+}
+
+/// The topics the event log keeps, and its limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kept<'a> {
+    pub(crate) patterns: Vec<&'a str>,
+    /// `max_age`, in milliseconds.
+    pub(crate) max_age_ms: u64,
+    pub(crate) max_bytes: u64,
+    /// The name of the header that identifies a person, for erasure.
+    pub(crate) erase_by: Option<&'a str>,
+}
+
+/// What a `SnapshotEnd` says of the event log at its snapshot's beginning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotEvents<'a> {
+    /// The number the event log had reached.
+    pub(crate) next: u64,
+    /// The kept set in force.
+    pub(crate) kept: Kept<'a>,
+}
+
+/// Whose subscriber: the engine's own process, or a remote key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Local,
+    Key(u32),
+}
+
+/// The event log's secret. Its `Debug` prints no byte of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogSecret(pub(crate) [u8; 32]);
+
+impl std::fmt::Debug for LogSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogSecret(..)")
+    }
+}
+
+/// Why events were skipped. A code this version does not know reads as
+/// `Other` with its number, and is written back as it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkipReason {
+    /// An operator called `skip_events`.
+    SkipEvents,
+    /// Lost at takeover.
+    LostAtTakeover,
+    /// Restored without these events.
+    RestoredWithout,
+    /// A seal key a chunk needs is missing.
+    SealKeyMissing,
+    /// A code this version does not know: never 1 to 4.
+    Other(u8),
+}
+
+impl SkipReason {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::SkipEvents => 1,
+            Self::LostAtTakeover => 2,
+            Self::RestoredWithout => 3,
+            Self::SealKeyMissing => 4,
+            Self::Other(code) => code,
+        }
+    }
+
+    /// Every code reads: the known ones as themselves, any other as
+    /// `Other`.
+    pub(crate) const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::SkipEvents,
+            2 => Self::LostAtTakeover,
+            3 => Self::RestoredWithout,
+            4 => Self::SealKeyMissing,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Whether this value has a form: `Other` only with a number this
+    /// version does not know.
+    pub(crate) const fn is_canonical(self) -> bool {
+        !matches!(self, Self::Other(1..=4))
+    }
 }
 
 /// One event header.
@@ -336,5 +498,25 @@ mod tests {
         assert_eq!(OutboxKind::from_code(0), None);
         assert_eq!(Verdict::from_code(8), None);
         assert_eq!(RunEnd::from_code(200), None);
+    }
+
+    #[test]
+    fn test_every_skip_reason_code_reads_and_writes_back_the_same_byte() {
+        for code in 0..=u8::MAX {
+            let r = SkipReason::from_code(code);
+            assert_eq!(r.code(), code);
+            assert!(r.is_canonical());
+            assert_eq!(matches!(r, SkipReason::Other(_)), !(1..=4).contains(&code));
+        }
+        assert!(!SkipReason::Other(2).is_canonical());
+    }
+
+    #[test]
+    fn test_the_log_secret_is_not_in_debug_output() {
+        let s = format!("{:?}", LogSecret([0xab; 32]));
+        assert!(
+            !s.contains("171") && !s.to_lowercase().contains("ab"),
+            "{s}"
+        );
     }
 }

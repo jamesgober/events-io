@@ -89,6 +89,7 @@ impl Event {
             headers: self.headers(),
             payload: &self.payload,
             sealed,
+            restated: false,
         }
     }
 
