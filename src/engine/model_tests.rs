@@ -2637,7 +2637,11 @@ mod deaths {
     use proptest::prelude::*;
 
     use super::{Engine, Pipeline, RunStatus, Step, Verdict, cases};
-    use crate::{engine::monitor::WorkerSlot, id::RunId, ledger::tests::TempDir};
+    use crate::{
+        engine::monitor::WorkerSlot,
+        id::RunId,
+        ledger::tests::{TempDir, reopened},
+    };
 
     /// Deaths alone it takes to dead-letter a step: one more than this.
     const MAX: u32 = 1;
@@ -2737,10 +2741,7 @@ mod deaths {
 
     fn open(dir: &TempDir) -> Result<Engine, TestCaseError> {
         let fail = |e: String| TestCaseError::fail(e);
-        let engine = Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .build()
+        let engine = reopened(|| Engine::builder().inline().dir(dir.path()).build())
             .map_err(|e| fail(e.to_string()))?;
         engine
             .handler("h", |_| Ok(()))

@@ -132,6 +132,27 @@ impl Drop for TempDir {
     }
 }
 
+/// An engine from `build`, built again while its directory is locked, for
+/// up to 5 s: for the tests that drop an engine and open its directory
+/// again at once. A child process that another test spawns in the meantime
+/// starts with a copy of this process's open files, the lock file among
+/// them, until it runs its program and closes them; on Linux and macOS the
+/// lock is held that long, though this process closed the file.
+pub(crate) fn reopened(
+    build: impl Fn() -> Result<crate::Engine, crate::OpenError>,
+) -> Result<crate::Engine, crate::OpenError> {
+    let mut tries = 0;
+    loop {
+        match build() {
+            Err(crate::OpenError::Locked { .. }) if tries < 250 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            built => return built,
+        }
+    }
+}
+
 /// An owned copy of what replay passed to `apply`, for assertions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
