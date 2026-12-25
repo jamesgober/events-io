@@ -2798,3 +2798,240 @@ mod remote_workers {
         }
     }
 }
+
+/// The slot file through power cuts (D-088): a step that kills its process
+/// is noted in its slot, suspected, run alone and counted; it then dies
+/// started beside an abandoned handler, and after its hold ran out (a
+/// suspicion only each time); then runs alone again and returns, losing its
+/// suspicions; a healthy run completes beside it, and the engine is shut
+/// down. On every crash state an open never
+/// fails, a count is never invented (slot writes are not flushed, so a cut
+/// may lose a count, never make one), a count acknowledged is kept, and a
+/// healthy step is never counted.
+mod alone {
+    use std::{path::Path, time::Duration};
+
+    use outage::{Acks, Budget, Outage};
+
+    use super::{SEGMENT, model, serial};
+    use crate::{
+        Engine, RunId, RunStatus, Verdict,
+        engine::monitor::WorkerSlot,
+        pipeline::{Pipeline, Step},
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Ack {
+        /// An emit started this run: 1 kills its process, 2 is healthy.
+        Run(RunId, u8),
+        /// The open counted the killer's death while it ran alone.
+        Counted(RunId),
+        /// The run completed, durably.
+        Done(RunId),
+    }
+
+    fn open(dir: &Path) -> Result<Engine, String> {
+        let engine = Engine::builder()
+            .inline()
+            .dir(dir)
+            .segment_size(SEGMENT)
+            .build()
+            .map_err(|e| format!("open: {e}"))?;
+        engine
+            .handler("h", |_| Ok(()))
+            .map_err(|e| e.to_string())?;
+        engine
+            .pipeline(Pipeline::new("p").on("go").step(Step::new("h")))
+            .map_err(|e| e.to_string())?;
+        Ok(engine)
+    }
+
+    /// How the step was started when its process died.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum How {
+        /// From the queue, with the others.
+        Queued,
+        /// Alone, its slot marked.
+        Alone,
+        /// As a suspect while an abandoned handler runs: no mark.
+        Abandoned,
+        /// Alone, until its hold ran out and the mark was cleared.
+        RanOut,
+    }
+
+    /// The process dies inside `run`'s handler: its slot is written, then
+    /// nothing more reaches the file, and the engine goes.
+    fn die_in(engine: Engine, run: RunId, how: How) -> Result<(), String> {
+        let inner = engine.inner();
+        let slot = WorkerSlot::placed(0, 0);
+        let task = if how == How::Queued {
+            inner.queue.try_pop().ok_or("no task")?
+        } else {
+            inner.jump(700_000);
+            if how == How::Abandoned {
+                inner.pretend_abandoned();
+            }
+            let mut t = inner.alone_inline().ok_or("no suspect to run alone")?;
+            inner.alone_start(&mut t, &slot);
+            t
+        };
+        if task.run != run {
+            return Err(format!("{} came, not {run}", task.run));
+        }
+        inner.slot_set(&task, &slot);
+        if how == How::RanOut {
+            inner.alone_cut(task.token.get(), true);
+        }
+        inner.die();
+        drop(task);
+        drop(engine);
+        Ok(())
+    }
+
+    fn crashed(engine: &Engine, run: RunId) -> Result<usize, String> {
+        let d = engine
+            .monitor()
+            .run(run)
+            .map_err(|e| e.to_string())?
+            .ok_or("no such run")?;
+        Ok(d.steps[0]
+            .verdicts
+            .iter()
+            .filter(|v| **v == Verdict::Crashed)
+            .count())
+    }
+
+    fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let engine = open(dir)?;
+        let k = engine.emit("go", &[1]).map_err(|e| e.to_string())?.runs[0];
+        acks.push(Ack::Run(k, 1));
+        // Two deaths make it a suspect; the third, alone, is counted.
+        die_in(engine, k, How::Queued)?;
+        die_in(open(dir)?, k, How::Queued)?;
+        die_in(open(dir)?, k, How::Alone)?;
+        let engine = open(dir)?;
+        if crashed(&engine, k)? == 1 {
+            acks.push(Ack::Counted(k));
+        }
+        // Beside an abandoned handler, and after its hold: not counted.
+        die_in(engine, k, How::Abandoned)?;
+        die_in(open(dir)?, k, How::RanOut)?;
+        let engine = open(dir)?;
+        if crashed(&engine, k)? != 1 {
+            return Err("a death with no alone mark was counted".into());
+        }
+        // Alone again, and it returns: no longer a suspect.
+        engine.inner().jump(700_000);
+        let h = engine.emit("go", &[2]).map_err(|e| e.to_string())?.runs[0];
+        acks.push(Ack::Run(h, 2));
+        while engine.run_until_idle().map_err(|e| e.to_string())? > 0 {}
+        for run in [k, h] {
+            let d = engine
+                .monitor()
+                .run(run)
+                .map_err(|e| e.to_string())?
+                .ok_or("no such run")?;
+            if d.status == RunStatus::Completed {
+                acks.push(Ack::Done(run));
+            }
+        }
+        if engine.inner().suspicions(k, 0) != 0 {
+            return Err("the suspect returned alone and kept its suspicions".into());
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        // Stopped: the next open counts nothing.
+        let engine = open(dir)?;
+        while engine.run_until_idle().map_err(|e| e.to_string())? > 0 {}
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The check runs nothing alone (the quiet wait never passes in it), so
+    /// a cut during a recovery adds no count. The killer may hold two: its
+    /// death while alone, and a cut while it ran alone again. A healthy run
+    /// in flight at two cuts (one may cut a recovery) is a suspect, and
+    /// waits for the quiet time instead of completing; it is never counted,
+    /// since it never runs alone.
+    fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        let engine = open(dir)?;
+        while engine.run_until_idle().map_err(|e| e.to_string())? > 0 {}
+        let suspect = |run: RunId| engine.inner().suspicions(run, 0) >= 2;
+        let mut waiting = 0;
+        for a in acked {
+            let run = match a {
+                Ack::Run(run, _) | Ack::Counted(run) | Ack::Done(run) => *run,
+            };
+            let d = engine
+                .monitor()
+                .run(run)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("acknowledged run {run} is gone"))?;
+            let counted = crashed(&engine, run)?;
+            match a {
+                Ack::Run(_, tag) => {
+                    if *tag == 1 && (counted > 2 || d.status == RunStatus::DeadLettered) {
+                        return Err(format!("run {run} was counted {counted} times"));
+                    }
+                    if *tag != 1 && counted > 0 {
+                        return Err(format!("healthy run {run} was counted"));
+                    }
+                    if d.status == RunStatus::Running && suspect(run) {
+                        waiting += 1;
+                    } else if *tag != 1 && d.status != RunStatus::Completed {
+                        return Err(format!("healthy run {run} is {:?}", d.status));
+                    }
+                }
+                Ack::Counted(_) => {
+                    if counted == 0 {
+                        return Err(format!("the count of {run} was lost"));
+                    }
+                }
+                Ack::Done(_) => {
+                    if d.status != RunStatus::Completed {
+                        return Err(format!("completed run {run} is {:?}", d.status));
+                    }
+                }
+            }
+        }
+        // Only suspects may wait, aside, for the quiet time.
+        let (live, _) = engine.inner().counts();
+        if live > waiting {
+            return Err(format!("{live} runs are stuck after recovery"));
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_alone_never_invents_a_count_and_keeps_one_acknowledged() {
+        let _serial = serial();
+        match Outage::new().model(model()).run(workload, check) {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 20, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_crash_alone_recovery_crashes_too() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .seed(41)
+            .budget(Budget::new(4, 400))
+            .recovery(Budget::new(8, 2_000))
+            .run(workload, check)
+        {
+            Ok(r) => println!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
