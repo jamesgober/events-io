@@ -5299,6 +5299,8 @@ mod alone_tests;
 mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod lives_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]

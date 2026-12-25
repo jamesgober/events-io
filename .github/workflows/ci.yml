@@ -64,6 +64,13 @@ jobs:
       - name: Process tests at real ages
         if: runner.os == 'Linux' && matrix.rust == 'stable'
         run: cargo test --lib -- --ignored process_tests::test_process_at_real_ages
+      # Lives of a real process: a crasher beside a healthy step, a step
+      # that makes progress between deaths, lives of 60 s and 5 s in turn,
+      # and a tool that stops cleanly. About half an hour, so once, on
+      # Linux.
+      - name: Lives of a real process
+        if: runner.os == 'Linux' && matrix.rust == 'stable'
+        run: cargo test --lib -- --ignored --test-threads=8 lives_tests::test_lives
       # What a wait that begins pays for its suspend count on Linux.
       - name: Cost of a /proc/uptime read
         if: runner.os == 'Linux' && matrix.rust == 'stable'
