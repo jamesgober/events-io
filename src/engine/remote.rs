@@ -401,7 +401,15 @@ impl Inner {
     ) -> ServerId {
         let id = self
             .serving
-            .open(key_id, capacity, handlers, instance, sink);
+            .open(key_id, capacity, handlers, instance, Arc::clone(&sink));
+        // Asked first what its worker still runs; given tasks once answered.
+        if let Some(nonce) = self.serving.greet(id, self.mono()) {
+            let mut frame = Vec::new();
+            if (Msg::Probe { nonce }).encode(&mut frame).is_ok() {
+                let _ = sink.push(frame);
+            }
+            self.mon.wake.poke();
+        }
         self.publish(|| crate::MonitorEvent::RemoteWorkerJoined {
             worker: super::serving::worker_id(id),
             key_id,
@@ -491,11 +499,38 @@ impl Inner {
         ) {
             let _ = self.serving.renew(token, r.secret, from, now, None);
         }
+        #[cfg(test)]
+        if let Some(f) = lock(&self.serving.after_find).take() {
+            f();
+        }
+        // A worker asks to hold a task before its handler runs, but a task
+        // that records anything has run whether it asked or not: noted as
+        // started, so it is never taken back without a fence. A lease judged
+        // since it was found may be taken back without one, so the request
+        // is refused, as `Hold` is: nothing is recorded for a task that is
+        // sent again.
+        if matches!(
+            ask,
+            OwnedAsk::EffectStarted
+                | OwnedAsk::Checkpoint(_)
+                | OwnedAsk::SubtaskRecorded(_)
+                | OwnedAsk::SubtaskDone(..)
+        ) && !self.serving.started(token, r.secret)
+        {
+            return (refused(ask), None);
+        }
         let slot = standin(&task, now, worker);
         let answer = match ask {
             OwnedAsk::Hold => {
-                let (holds, live) = self.current(&task);
-                TaskAnswer::Held { holds, live }
+                // Noted on its lease first: a task whose worker asked to hold
+                // it may have started, and counts if it is replaced. A lease
+                // already judged is gone, and the answer is no.
+                if self.serving.started(token, r.secret) {
+                    let (holds, live) = self.current(&task);
+                    TaskAnswer::Held { holds, live }
+                } else {
+                    refused(ask)
+                }
             }
             OwnedAsk::EffectStarted => ack(if self.mark_effect(&task) {
                 Status::Recorded
@@ -650,7 +685,13 @@ impl Inner {
         }
         for j in sweep.judged {
             let lease = self.lease_of(&j.task);
-            let _ = self.fence(&lease, j.verdict, None);
+            // Never started: no attempt to count, only a task to send again.
+            if j.started || !self.withdraw(&lease) {
+                let _ = self.fence(&lease, j.verdict, None);
+                if !self.shard(&lease.run).live.contains_key(&lease.run) {
+                    self.serving.ended(lease.run);
+                }
+            }
             if let Some(c) = &j.cancel {
                 send_cancel(c);
             }
@@ -750,13 +791,30 @@ mod tests {
         fn close(&self) {}
     }
 
+    /// The first task pushed to `f`.
     fn pushed(f: &Frames) -> Result<TaskRef, Box<dyn std::error::Error>> {
         let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let frame = frames.first().ok_or("no task was pushed")?;
-        match Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
-            Msg::Task { task, .. } => Ok(task),
-            _ => Err("the first frame is not a task".into()),
+        for frame in frames.iter() {
+            if let Msg::Task { task, .. } = Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+                return Ok(task);
+            }
         }
+        Err("no task was pushed".into())
+    }
+
+    /// Answers the first probe sent to the new connection `from`: its
+    /// worker runs nothing yet.
+    fn greet(inner: &super::Inner, from: super::ServerId, f: &Frames) -> R {
+        let nonce = {
+            let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let frame = frames.first().ok_or("no probe was sent")?;
+            match Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+                Msg::Probe { nonce } => nonce,
+                _ => return Err("the first frame is not a probe".into()),
+            }
+        };
+        inner.link_probed(from, nonce, &[]);
+        Ok(())
     }
 
     fn status(a: &TaskAnswer) -> Option<Status> {
@@ -783,8 +841,10 @@ mod tests {
             let inner = engine.inner();
             let sink = Arc::new(Frames::default());
             let from = inner.serve_open(1, 1, &["h"], None, sink.clone());
+            greet(inner, from, &sink)?;
             let _ = engine.emit("p.in", b"")?;
             let t = pushed(&sink)?;
+            assert!(inner.serving.started(t.token.get(), t.secret));
             let ask = OwnedAsk::Fail {
                 kind,
                 reason: "no".to_owned(),
@@ -814,6 +874,82 @@ mod tests {
             );
             engine.shutdown(Duration::from_secs(1))?;
         }
+        Ok(())
+    }
+
+    /// A worker that never asked to hold its task marks its start. Between
+    /// the lease being found and the start being noted, the lease lapses and
+    /// is judged lost, not started: it may be taken back without a fence, so
+    /// the mark is refused and nothing is recorded.
+    #[test]
+    fn test_a_mark_whose_lease_is_judged_after_it_was_found_is_refused() -> R {
+        let engine = Engine::builder().memory().inline().serve_any().build()?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("p.in")
+                .step(Step::new("h").effect(crate::Effect::AtMostOnce)),
+        )?;
+        let inner = Arc::clone(engine.inner());
+        let sink = Arc::new(Frames::default());
+        let from = inner.serve_open(1, 1, &["h"], None, sink.clone());
+        greet(&inner, from, &sink)?;
+        let _ = engine.emit("p.in", b"")?;
+        let t = pushed(&sink)?;
+        let token = t.token.get();
+        let judged = Arc::new(Mutex::new(None));
+        let (i, j) = (Arc::clone(&inner), Arc::clone(&judged));
+        *crate::engine::lock(&inner.serving.after_find) = Some(Box::new(move || {
+            let lapsed = i.mono() + 60_000;
+            let probe = i.serving.sweep(lapsed).probes.first().map(|(_, n)| *n);
+            if let Some(nonce) = probe {
+                let _ = i.serving.probed(from, nonce, &[], lapsed);
+            }
+            let sw = i.serving.sweep(lapsed + 1);
+            *j.lock().unwrap_or_else(PoisonError::into_inner) =
+                sw.judged.first().map(|x| (x.verdict, x.started));
+        }));
+        let (answer, forged) = inner.link_task(from, &t, &OwnedAsk::EffectStarted);
+        assert!(forged.is_none());
+        assert_eq!(
+            *judged.lock().unwrap_or_else(PoisonError::into_inner),
+            Some((crate::Verdict::Lost, false))
+        );
+        assert_eq!(status(&answer), Some(Status::Refused));
+        assert!(inner.serving.task(token).is_none());
+        engine.shutdown(Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    /// A fleet of single-room workers, every task cancelled at once while one
+    /// more waits: a connected engine must still be able to read the snapshot.
+    #[test]
+    fn test_the_snapshot_of_a_large_fleet_still_encodes() -> R {
+        let engine = Engine::builder().memory().workers(1).serve_any().build()?;
+        engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
+        let inner = engine.inner();
+        const N: usize = 1_000;
+        for i in 0..N {
+            let name = format!("ab12-{i}-1");
+            let _ = inner.serve_open(1, 1, &["h"], Some(&name), Arc::new(Frames::default()));
+        }
+        let runs = (0..=N)
+            .map(|_| engine.emit("p.in", b"").map(|e| e.runs[0]))
+            .collect::<Result<Vec<_>, _>>()?;
+        for r in &runs[..N] {
+            engine.cancel(*r)?;
+        }
+        let s = engine.monitor().snapshot()?;
+        let rooms = s
+            .health
+            .iter()
+            .find(|h| h.component == "remote rooms")
+            .ok_or("no part")?;
+        println!("queued {}, detail {} bytes", s.queued, rooms.detail.len());
+        let r = crate::remote::view::encode_snapshot(&s)
+            .map(|b| b.len())
+            .map_err(|e| e.reason);
+        engine.shutdown(Duration::from_secs(1))?;
+        assert!(r.is_ok(), "{r:?}");
         Ok(())
     }
 }

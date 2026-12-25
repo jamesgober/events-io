@@ -1864,6 +1864,21 @@ fn test_an_unknown_outcome_or_a_panic_dead_letters_an_at_most_once_step() -> R {
     Ok(())
 }
 
+/// A retry with no backoff runs in the same `run_until_idle` though the
+/// count its wait begins on is larger than the one it is checked by, as
+/// on Linux when a suspend lies between the two slacks (D-084).
+#[test]
+fn test_a_retry_with_no_backoff_is_due_at_once_whatever_the_begin_count() -> R {
+    let engine = inline()?;
+    engine.inner().suspended.begin_ahead(22);
+    let calls = effect_pipeline(&engine, Effect::AtLeastOnce, &[1, 0])?;
+    let run = engine.emit("send", b"")?.runs[0];
+    engine.run_until_idle()?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(status(&engine, run), Some(RunStatus::Completed));
+    Ok(())
+}
+
 #[test]
 fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
     for act in [1u8, 2] {
@@ -1882,6 +1897,37 @@ fn test_an_unknown_outcome_or_a_panic_retries_an_at_least_once_step() -> R {
     assert_eq!(
         engine.dead_letters().list()?[0].kind,
         DeadLetterKind::StepFailed
+    );
+    Ok(())
+}
+
+/// A sub-task whose record failed to sync is not answered recorded when
+/// its worker sends it again: the record is in memory but may not be on
+/// disk. Nor is one sent for a step whose completion failed to sync.
+#[test]
+fn test_a_subtask_sent_again_after_its_sync_failed_is_not_answered_recorded() -> R {
+    let store = crate::ledger::tests::SharedMem::default();
+    let engine = Engine::builder()
+        .inline()
+        .ledger_store(store.clone())
+        .build()?;
+    engine.on("work", |_ctx| Ok(()))?;
+    engine.emit("work", b"")?;
+    let task = engine.inner().queue.try_pop().ok_or("no task")?;
+    store.fail_syncs();
+    assert!(
+        engine
+            .inner()
+            .subtask_done(&task, "label", b"L".to_vec())
+            .is_err(),
+        "a sub-task whose sync failed was answered recorded"
+    );
+    assert!(
+        engine
+            .inner()
+            .subtask_done(&task, "label", b"L".to_vec())
+            .is_err(),
+        "a sub-task sent again after its sync failed was answered recorded"
     );
     Ok(())
 }
@@ -2523,7 +2569,8 @@ mod email {
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
-        assert!(dead[0].attempts > 1, "a temporary failure was not retried");
+        let d = dead.first().ok_or("the run was not dead-lettered")?;
+        assert!(d.attempts > 1, "a temporary failure was not retried: {d:?}");
         assert!(server.received().is_empty());
 
         let server = TestServer::builder()
@@ -2537,9 +2584,11 @@ mod email {
         engine.emit("order.paid", b"user@example.org")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
+        let d = dead.first().ok_or("the run was not dead-lettered")?;
         assert_eq!(
-            (dead[0].kind, dead[0].attempts),
-            (DeadLetterKind::StepFailed, 1)
+            (d.kind, d.attempts),
+            (DeadLetterKind::StepFailed, 1),
+            "a refusal was retried: {d:?}"
         );
 
         // An address that does not parse, and an input that is not an
@@ -2552,10 +2601,16 @@ mod email {
         engine.emit("raw", b"not an email")?;
         engine.run_until_idle()?;
         let dead = engine.dead_letters().list()?;
-        assert_eq!(dead.len(), 2);
-        assert!(dead.iter().all(|d| d.attempts == 1));
-        assert!(dead.iter().any(|d| d.reason.contains("cannot be built")));
-        assert!(dead.iter().any(|d| d.reason.contains("not an email")));
+        assert_eq!(dead.len(), 2, "{dead:?}");
+        assert!(dead.iter().all(|d| d.attempts == 1), "{dead:?}");
+        assert!(
+            dead.iter().any(|d| d.reason.contains("cannot be built")),
+            "{dead:?}"
+        );
+        assert!(
+            dead.iter().any(|d| d.reason.contains("not an email")),
+            "{dead:?}"
+        );
         assert_eq!(server.connections(), 0);
         Ok(())
     }
@@ -4016,7 +4071,7 @@ fn test_a_relative_wait_never_ends_before_its_length() {
     // passed. A wait of nothing is due at once (the inline loop runs a
     // retry with no backoff in the same call).
     let mono = |hundredths: u64| hundredths / 100 + 1;
-    assert_eq!(super::due_after(7, 0), 7);
+    assert_eq!(super::due_after(7, 0), 0);
     for left in [0u64, 1, 200, 1_500] {
         for begun in 1_000..1_100u64 {
             let due = super::due_after(mono(begun), left);

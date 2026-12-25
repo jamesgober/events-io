@@ -651,6 +651,72 @@ fn test_the_watchdog_restarts_a_failed_monitor() -> R {
     Ok(())
 }
 
+/// The monitor hangs while the only task's handler is silent, and the only
+/// other reader of the clock is an operator reading the monitor less often
+/// than the gap the judging clock leaves out (D-085). Each read's gap is
+/// left out, so on the judging clock alone the monitor never looks overdue:
+/// the watchdog must still restart it.
+#[test]
+fn test_the_watchdog_restarts_a_hung_monitor_read_less_often_than_the_gap() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("work"))?;
+    let faults = &engine.inner().mon.faults;
+    let (scan_reached_tx, scan_reached) = mpsc::channel();
+    let (scan_release, scan_release_rx) = mpsc::channel();
+    *lock(&faults.scan_hold) = Some((scan_reached_tx, scan_release_rx));
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    scan_reached.recv_timeout(Duration::from_secs(20))?;
+    // 30 ms health checks leave out gaps over 1,060 ms.
+    let mut restarts = 0;
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(1_500));
+        restarts = engine.monitor().snapshot()?.monitor_restarts;
+        if restarts > 0 {
+            break;
+        }
+    }
+    let _ = scan_release.send(());
+    gate.store(true, Ordering::Release);
+    assert!(restarts >= 1, "the hung monitor was never restarted");
+    wait_for("the run to complete", || {
+        status(&engine, run) == Some(RunStatus::Completed)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A machine that sleeps an hour, wakes, and sleeps again before the monitor
+/// has run: the monitor is not hung and is not restarted.
+#[test]
+fn test_two_sleeps_in_a_row_do_not_restart_the_monitor() -> R {
+    let mut restarted = 0u64;
+    for _ in 0..40 {
+        let engine = Engine::builder().memory().workers(1).build()?;
+        engine.on("w.in", |_| {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(())
+        })?;
+        engine.emit("w.in", b"")?;
+        std::thread::sleep(Duration::from_millis(15));
+        let inner = engine.inner();
+        inner.jump(3_600_000);
+        inner.watchdog(inner.mono());
+        inner.jump(3_600_000);
+        inner.watchdog(inner.mono());
+        std::thread::sleep(Duration::from_millis(20));
+        restarted += engine.monitor().snapshot()?.monitor_restarts;
+        engine.shutdown(Duration::from_secs(2))?;
+    }
+    assert_eq!(restarted, 0);
+    Ok(())
+}
+
 #[test]
 fn test_watch_pushes_events_in_order_and_stops_when_dropped() -> R {
     let engine = Engine::builder().inline().build()?;

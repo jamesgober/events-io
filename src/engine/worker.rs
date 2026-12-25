@@ -177,6 +177,9 @@ pub(crate) struct Worker {
     threads: Mutex<Vec<JoinHandle<()>>>,
     started: AtomicBool,
     epoch: Instant,
+    /// Added to its clock, as Windows adds a sleep, for the tests.
+    #[cfg(test)]
+    skew: AtomicU64,
 }
 
 /// Where the client hands the worker its tasks and pongs.
@@ -225,12 +228,25 @@ impl Worker {
             threads: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
             epoch: Instant::now(),
+            #[cfg(test)]
+            skew: AtomicU64::new(0),
         })
     }
 
     /// Monotonic milliseconds since the worker was made.
     fn mono(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let mono = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let mono = mono.saturating_add(self.skew.load(Ordering::Acquire));
+        mono
+    }
+
+    /// Moves its clock on by `ms` at once, as Windows' does over a sleep,
+    /// for the tests.
+    #[cfg(test)]
+    pub(crate) fn jump(&self, ms: u64) {
+        self.skew.fetch_add(ms, Ordering::AcqRel);
+        self.tick.notify_all();
     }
 
     /// Serves `name` with `f` from now on. The first handler starts the

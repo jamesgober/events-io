@@ -119,8 +119,17 @@ pub(crate) struct Faults {
 pub(crate) struct Monitoring {
     pub(crate) wake: Wake,
     generation: AtomicU64,
-    /// Monotonic milliseconds of the monitor's last wake-up.
+    /// Monotonic milliseconds of the monitor's last wake-up, on the
+    /// judging clock.
     beat: AtomicU64,
+    /// The same wake-up on the monotonic clock itself.
+    beat_raw: AtomicU64,
+    /// The beat the watchdog found late on the monotonic clock, and when
+    /// (0: none), so it can tell a hung monitor from one poked awake.
+    late_beat: AtomicU64,
+    late_since: AtomicU64,
+    /// That beat was found late a second time, and poked again.
+    late_again: AtomicBool,
     /// The current monitor thread ended (it panicked).
     pub(crate) ended: AtomicBool,
     restarts: AtomicU64,
@@ -149,6 +158,10 @@ impl Monitoring {
             wake: Wake::new(),
             generation: AtomicU64::new(0),
             beat: AtomicU64::new(0),
+            beat_raw: AtomicU64::new(0),
+            late_beat: AtomicU64::new(0),
+            late_since: AtomicU64::new(0),
+            late_again: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             restarts: AtomicU64::new(0),
             handle: Mutex::new(None),
@@ -436,7 +449,10 @@ impl Inner {
         let mut h = lock(&self.mon.handle);
         let generation = self.mon.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.mon.ended.store(false, Ordering::Release);
+        self.mon.beat_raw.store(self.raw(), Ordering::Release);
         self.mon.beat.store(self.mono(), Ordering::Release);
+        self.mon.late_since.store(0, Ordering::Release);
+        self.mon.late_again.store(false, Ordering::Release);
         let me = Arc::clone(self);
         let t = std::thread::Builder::new()
             .name("events-io-monitor".into())
@@ -460,7 +476,8 @@ impl Inner {
             || self
                 .mon
                 .wake
-                .overdue(now, self.mon.beat.load(Ordering::Acquire), grace);
+                .overdue(now, self.mon.beat.load(Ordering::Acquire), grace)
+            || self.late_on_raw(now, grace);
         if dead {
             // Checked again under the handle's lock, so one caller restarts.
             let h = lock(&self.mon.handle);
@@ -468,7 +485,8 @@ impl Inner {
                 || self
                     .mon
                     .wake
-                    .overdue(self.mono(), self.mon.beat.load(Ordering::Acquire), grace);
+                    .overdue(self.mono(), self.mon.beat.load(Ordering::Acquire), grace)
+                || self.late_on_raw(self.mono(), grace);
             drop(h);
             if still && self.start_monitor().is_ok() {
                 self.mon.restarts.fetch_add(1, Ordering::AcqRel);
@@ -482,6 +500,60 @@ impl Inner {
                 self.mon.wake.poke();
             }
         }
+    }
+
+    /// Whether the monitor is late on the monotonic clock itself, where the
+    /// judging clock may not show it: it leaves out gaps no thread read it
+    /// in (D-085), and a hung monitor beside silent handlers, read by an
+    /// operator less often than that, leaves gaps all the time. Late once,
+    /// the monitor is poked, as a sleeping monitor whose wait stood still
+    /// through a sleep of the machine wakes at that. Still on the same beat
+    /// a while later, it is poked once more: the machine may have slept
+    /// again before the monitor ran. Still on it a while after that, it is
+    /// taken for hung.
+    ///
+    /// `now` is the judging clock, read just before: with the time left out
+    /// added, it bounds the monotonic clock from above, so a monitor on time
+    /// costs no read of the clock here.
+    fn late_on_raw(&self, now: u64, grace: u64) -> bool {
+        let beat = self.mon.beat.load(Ordering::Acquire);
+        let Some(after) = self.mon.wake.planned_after(beat) else {
+            return false;
+        };
+        let due = self
+            .mon
+            .beat_raw
+            .load(Ordering::Acquire)
+            .saturating_add(after)
+            .saturating_add(grace);
+        if now.saturating_add(self.running.left_out()) <= due {
+            return false;
+        }
+        let raw = self.raw();
+        if raw <= due {
+            return false;
+        }
+        let since = self.mon.late_since.load(Ordering::Acquire);
+        if since != 0 && self.mon.late_beat.load(Ordering::Acquire) == beat {
+            if raw < since.saturating_add(grace.max(1_000)) {
+                return false;
+            }
+            if self.mon.late_again.load(Ordering::Acquire) {
+                return true;
+            }
+            // The time first, then the flag: a reader at the same moment
+            // that sees the flag sees the new time too, and its recheck
+            // under the handle's lock finds the monitor not late enough.
+            self.mon.late_since.store(raw.max(1), Ordering::Release);
+            self.mon.late_again.store(true, Ordering::Release);
+            self.mon.wake.poke();
+            return false;
+        }
+        self.mon.late_beat.store(beat, Ordering::Release);
+        self.mon.late_since.store(raw.max(1), Ordering::Release);
+        self.mon.late_again.store(false, Ordering::Release);
+        self.mon.wake.poke();
+        false
     }
 
     fn monitor_loop(self: Arc<Self>, generation: u64) {
@@ -503,6 +575,7 @@ impl Inner {
             }
             self.mon.wake.begin();
             let now = self.mono();
+            self.mon.beat_raw.store(self.raw(), Ordering::Release);
             self.mon.beat.store(now, Ordering::Release);
             #[cfg(test)]
             if self.mon.faults.monitor.swap(false, Ordering::AcqRel) {
@@ -738,7 +811,91 @@ impl Inner {
             },
             detail: format!("restarted {restarts} times"),
         });
+        #[cfg(feature = "remote")]
+        out.push(self.rooms_health());
         out
+    }
+
+    /// The rooms on links: slow while tasks wait and a connection serving
+    /// their handler has rooms held by tasks taken away whose handlers have
+    /// not returned. Only its worker can free them, by returning or by
+    /// being restarted. Slow too while a step's tasks keep being taken back
+    /// without their worker asking to hold them: a worker may be dying
+    /// before it asks.
+    #[cfg(feature = "remote")]
+    fn rooms_health(&self) -> ComponentHealth {
+        let rooms = self.serving.rooms();
+        let mut parts = vec![format!("{} tasks waiting for a room", rooms.waiting)];
+        if !rooms.held.is_empty() {
+            // A few are enough to act on, and a detail has a size limit on a
+            // link.
+            let more = rooms.held.len().saturating_sub(16);
+            let mut workers: Vec<String> = rooms
+                .held
+                .iter()
+                .take(16)
+                .map(|h| {
+                    let name = h.instance.as_deref().map_or_else(
+                        || format!("worker {:#x}", h.worker),
+                        |i| format!("worker {i}"),
+                    );
+                    format!(
+                        "{name}: {} of {} rooms held by tasks taken away, {} tasks waiting",
+                        h.stopped, h.capacity, h.waiting
+                    )
+                })
+                .collect();
+            if more > 0 {
+                workers.push(format!("and {more} more workers"));
+            }
+            parts.push(workers.join("; "));
+            parts.push(
+                "a handler taken away has not returned: if this lasts, restart its worker".into(),
+            );
+        }
+        if !rooms.taken_back.is_empty() {
+            let more = rooms.taken_back.len().saturating_sub(8);
+            let mut steps: Vec<String> = rooms
+                .taken_back
+                .iter()
+                .take(8)
+                .map(|(pipeline, step, times)| format!("{pipeline}/{step}: {times} times"))
+                .collect();
+            if more > 0 {
+                steps.push(format!("and {more} more steps"));
+            }
+            parts.push(format!(
+                "tasks taken back without their worker asking to hold them: {}; a worker may be ending before it asks, and from {} times in a row each counts against the poison limit",
+                steps.join(", "),
+                crate::engine::serving::MAX_TAKEN_BACK + 1
+            ));
+        }
+        let slow = !rooms.held.is_empty() || !rooms.taken_back.is_empty();
+        ComponentHealth {
+            component: "remote rooms",
+            health: if slow { Health::Slow } else { Health::Ok },
+            detail: parts.join("; "),
+        }
+    }
+
+    /// Takes back a remote task that never started: its worker never asked
+    /// to hold it, so its handler never ran. The step runs again under a new
+    /// token, and no fence is recorded or counted against the poison limit.
+    /// Returns whether the step still ran the task.
+    #[cfg(feature = "remote")]
+    pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
+        let ready: Vec<u16> = {
+            let mut sh = self.shard(&lease.run);
+            let Some(r) = sh.live.get_mut(&lease.run) else {
+                return false;
+            };
+            if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
+                return false;
+            }
+            r.ready().collect()
+        };
+        self.dispatch(lease.run, &ready);
+        true
     }
 
     /// Takes a task away from its worker with `verdict`: records the fence,
@@ -1015,11 +1172,24 @@ impl Inner {
             else {
                 return Ok(output.into());
             };
-            if matches!(st.state, StepState::Done { .. }) {
-                return Ok(output.into());
-            }
-            if let Some(o) = st.subtask(name) {
-                return Ok(Arc::clone(o));
+            // Already done, or already recorded: in memory, which runs
+            // ahead of the disk, so the answer waits until everything
+            // submitted so far is durable (and fails if a sync failed).
+            // `Some(None)`: done, and the answer is the output sent.
+            let known: Option<Option<Arc<[u8]>>> = if matches!(st.state, StepState::Done { .. }) {
+                Some(None)
+            } else {
+                st.subtask(name).map(|o| Some(Arc::clone(o)))
+            };
+            if let Some(o) = known {
+                let ticket = self.ledger.submit(&[]).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                drop(sh);
+                self.ledger.wait(ticket).map_err(|e| CtxError::Ledger {
+                    reason: e.to_string(),
+                })?;
+                return Ok(o.unwrap_or_else(|| output.into()));
             }
             let bytes: usize = st.subtasks.iter().map(|(_, o)| o.len()).sum();
             if st.subtasks.len() >= super::MAX_SUBTASKS
@@ -1122,6 +1292,19 @@ fn judge(
     let d = timeout_at.min(frozen_at).min(stalled_at);
     *next = Some(next.map_or(d, |n| n.min(d)));
     None
+}
+
+/// Tasks waiting for a room on a link: queued too, though not in the local
+/// queue.
+fn remote_waiting(inner: &Inner) -> usize {
+    #[cfg(feature = "remote")]
+    let n = inner.serving.rooms().waiting;
+    #[cfg(not(feature = "remote"))]
+    let n = {
+        let _ = inner;
+        0
+    };
+    n
 }
 
 fn step_name(spec: &Spec, step: u16) -> String {
@@ -1482,7 +1665,7 @@ impl Monitor {
             at_ms: now_ms(),
             live_runs,
             dead_letters,
-            queued: inner.queue.len(),
+            queued: inner.queue.len() + remote_waiting(inner),
             pipelines,
             tasks: Self::tasks_of(inner, &TaskFilter::new()),
             stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
@@ -2290,7 +2473,8 @@ pub struct Snapshot {
     pub live_runs: usize,
     /// Runs in the dead-letter queue.
     pub dead_letters: usize,
-    /// Tasks waiting for a worker.
+    /// Tasks waiting for a worker: in the local queue, and waiting for a
+    /// room on a link.
     pub queued: usize,
     /// Runs by pipeline.
     pub pipelines: Vec<PipelineRuns>,

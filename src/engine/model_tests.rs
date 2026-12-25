@@ -1583,6 +1583,48 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
 /// `EVENTS_IO_MODEL_REPEAT` times (default once). Every failing round is
 /// printed, with the state of the runs left unfinished, before the test
 /// fails.
+/// The case that found a remote step replaced until it was dead-lettered:
+/// a worker with one room whose one thread runs a task silently past its
+/// lease (`Op::Far(4)`), with restarts and compactions around it.
+#[cfg(feature = "remote")]
+#[test]
+fn test_model_a_silent_handler_holding_the_only_room_is_judged_once() -> Result<(), String> {
+    let far = |payload: u8| Op::Emit {
+        topic: 11,
+        payload: vec![payload],
+        key: None,
+        via: 0,
+    };
+    let ops = vec![
+        far(0),
+        Op::Far(4),
+        far(1),
+        Op::Far(12),
+        Op::Compact,
+        far(0),
+        Op::Reopen,
+        Op::Far(4),
+        Op::Far(0),
+    ];
+    run(&ops, Store::Mem(Shared::default())).map_err(|e| e.to_string())
+}
+
+/// Two far runs: when the silent handler returns, its room goes to the
+/// other run's task, which was waiting first.
+#[cfg(feature = "remote")]
+#[test]
+fn test_model_a_room_freed_by_a_silent_handler_goes_to_the_task_waiting_first() -> Result<(), String>
+{
+    let far = Op::Emit {
+        topic: 11,
+        payload: vec![0],
+        key: None,
+        via: 0,
+    };
+    let ops = vec![far.clone(), far, Op::Far(156), Op::Far(0), Op::Far(0)];
+    run(&ops, Store::Mem(Shared::default())).map_err(|e| e.to_string())
+}
+
 #[test]
 fn test_model_the_case_that_once_left_a_run_unfinished() {
     let ops = vec![
@@ -1738,8 +1780,10 @@ mod far {
         payload: Vec<u8>,
     }
 
+    /// The tasks pushed, and the probes sent to the connection serving
+    /// now.
     #[derive(Default)]
-    struct Catch(Mutex<Vec<Pushed>>);
+    struct Catch(Mutex<Vec<Pushed>>, Mutex<Vec<u64>>);
 
     impl Served for Catch {
         fn task(&self, msg: &Msg<'_>) {
@@ -1761,8 +1805,45 @@ mod far {
             }
         }
         fn pong(&self, _: u64) {}
-        fn probe(&self, _: u64) {}
+        fn probe(&self, nonce: u64) {
+            self.1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(nonce);
+        }
         fn cancel(&self, _: &TaskRef) {}
+    }
+
+    /// Answers the first probe the new serving connection `c` is sent,
+    /// recorded in `probes`: the far worker runs nothing the engine must
+    /// wait for. The engine gives the connection tasks only after it.
+    fn greet(c: &Client, probes: &Mutex<Vec<u64>>) -> Result<(), TestCaseError> {
+        until("the first probe", || {
+            !probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        })?;
+        let nonce = probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(0);
+        if !c.send_now(&Msg::ProbeReply {
+            nonce,
+            tokens: Vec::new(),
+        }) {
+            return Err(fail("the first probe's answer was not sent"));
+        }
+        barrier(c)
+    }
+
+    /// Asks to hold `task` on `c`, as a worker does before it runs the
+    /// handler: a task asked for counts if it is replaced.
+    fn hold(c: &Client, task: TaskRef) -> Result<(), TestCaseError> {
+        match ask(c, |req, o| Msg::Hold { req, task }.encode(o))? {
+            Reply::Held { holds: true, .. } => Ok(()),
+            r => Err(fail(format!("a pushed task was not held: {r:?}"))),
+        }
     }
 
     /// A worker's connection that records the probes it is sent and the
@@ -1950,7 +2031,13 @@ mod far {
         before_lapse: impl Fn(&Arc<Sim>) -> Result<(), TestCaseError>,
     ) -> Result<Vec<Pushed>, TestCaseError> {
         let c = steady(engine)?;
+        far.catch
+            .1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         c.serve(64, vec!["far".to_owned()], far.catch.clone());
+        greet(&c, &far.catch.1)?;
         match c.query(Query::Snapshot) {
             Ok(Reply::Answer(_)) => {}
             other => return Err(fail(format!("barrier: {other:?}"))),
@@ -1958,6 +2045,15 @@ mod far {
         let start = Instant::now();
         let mut judged = std::collections::HashSet::new();
         let out = loop {
+            // A connection the client makes again is asked first too.
+            let probes =
+                std::mem::take(&mut *far.catch.1.lock().unwrap_or_else(PoisonError::into_inner));
+            for nonce in probes {
+                let _ = c.send_now(&Msg::ProbeReply {
+                    nonce,
+                    tokens: Vec::new(),
+                });
+            }
             let want = pending(engine);
             let got: Vec<Pushed> = want
                 .iter()
@@ -2161,9 +2257,9 @@ mod far {
         let c = steady(engine)?;
         let seen = Arc::new(Probed::default());
         c.serve(1, vec!["far".to_owned()], seen.clone());
+        greet(&c, &seen.probes)?;
         // Connected and serving; then a heartbeat from this connection
         // moves the lease to it.
-        barrier(&c)?;
         if !c.send_now(&Msg::Heartbeat {
             task: p.task,
             progress: None,
@@ -2171,6 +2267,21 @@ mod far {
             return Err(fail("the heartbeat was not sent"));
         }
         barrier(&c)?;
+        // Mostly the worker asked to hold it first, as a worker does. One
+        // it never asked for, lost or dead, is taken back: no fence, and
+        // the step is sent again.
+        let started = (n / 24).is_multiple_of(2);
+        if started {
+            hold(&c, p.task)?;
+        }
+        let fences = || {
+            let run = p.task.run;
+            let sh = engine.inner().shard(&run);
+            sh.find(&run)
+                .and_then(|r| r.steps.first())
+                .map_or(0, |s| s.fences.len())
+        };
+        let before = fences();
         let Some(task) = inner.serving.task(token) else {
             return Err(fail("a running task has no lease"));
         };
@@ -2211,7 +2322,12 @@ mod far {
         if inner.serving.task(token).is_some() {
             return Err(fail(format!("a task judged {verdict} kept its lease")));
         }
-        {
+        let taken_back = !started && verdict != Verdict::Frozen;
+        if taken_back {
+            if fences() != before {
+                return Err(fail(format!("a task never asked for was fenced {verdict}")));
+            }
+        } else {
             let run = p.task.run;
             let sh = inner.shard(&run);
             let last = sh
@@ -2249,6 +2365,108 @@ mod far {
         }
     }
 
+    /// A worker with one room whose one thread runs `p` silently past its
+    /// lease: it asked to hold it, then sends nothing, and every probe's
+    /// answer lists it. It is judged frozen once. Its replacement waits,
+    /// since the old handler holds the only room, and nothing more is
+    /// judged while answers keep listing the old task. Once an answer no
+    /// longer lists it, the next waiting task goes to that worker (the
+    /// replacement, or an older far task waiting for a room) and is
+    /// answered.
+    fn silent(engine: &Engine, p: &Pushed, done: &Done) -> Result<(), TestCaseError> {
+        let inner = engine.inner();
+        let token = p.task.token.get();
+        let c = steady(engine)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["far".to_owned()], catch.clone());
+        greet(&c, &catch.1)?;
+        if !c.send_now(&Msg::Heartbeat {
+            task: p.task,
+            progress: None,
+        }) {
+            return Err(fail("the heartbeat was not sent"));
+        }
+        barrier(&c)?;
+        hold(&c, p.task)?;
+        let run = p.task.run;
+        let fences = || {
+            let sh = engine.inner().shard(&run);
+            sh.find(&run)
+                .and_then(|r| r.steps.first())
+                .map_or(0, |s| s.fences.len())
+        };
+        let before = fences();
+        let Some(task) = inner.serving.task(token) else {
+            return Err(fail("a running task has no lease"));
+        };
+        let silence = task.spec.steps[usize::from(task.step)].watch.heartbeat_ms;
+        // Asks and their answers: the worker lists `tokens`.
+        let asked = |at: u64, tokens: Vec<crate::Token>| -> Result<(), TestCaseError> {
+            let probes = |c: &Catch| c.1.lock().unwrap_or_else(PoisonError::into_inner).len();
+            let had = probes(&catch);
+            let _ = inner.remote_sweep(at);
+            until("the probe", || probes(&catch) > had)?;
+            let nonce = catch
+                .1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last()
+                .copied()
+                .unwrap_or(0);
+            if !c.send_now(&Msg::ProbeReply { nonce, tokens }) {
+                return Err(fail("the probe's answer was not sent"));
+            }
+            barrier(&c)?;
+            let _ = inner.remote_sweep(at);
+            inner.settle().map_err(fail)
+        };
+        let mut at = inner.mono().saturating_add(silence).saturating_add(1);
+        asked(at, vec![p.task.token])?;
+        if fences() != before + 1 {
+            return Err(fail("a silent handler was not judged once"));
+        }
+        // The old handler still runs: the replacement waits, and is never
+        // sent behind it or judged.
+        for _ in 0..3 {
+            at = at.saturating_add(silence.max(1_000));
+            asked(at, vec![p.task.token])?;
+            if fences() != before + 1 {
+                return Err(fail(
+                    "a task was judged while the old handler held the room",
+                ));
+            }
+            if !catch
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            {
+                return Err(fail("a task was sent behind a handler that still runs"));
+            }
+        }
+        // The old handler returns: its room goes to the next task waiting.
+        at = at.saturating_add(silence.max(1_000));
+        asked(at, Vec::new())?;
+        until("the next task", || {
+            !catch
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        })?;
+        let next = catch
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(0);
+        if next.task.token == p.task.token {
+            return Err(fail("the old task was sent again"));
+        }
+        hold(&c, next.task)?;
+        c.close();
+        answer(engine, &next, Fault::None, done)
+    }
+
     /// One `Far` operation.
     pub(super) fn act(
         engine: &Engine,
@@ -2277,6 +2495,8 @@ mod far {
             lose(engine, p, fault(n))
         } else if n % 8 == 5 {
             probe(engine, p, n)
+        } else if n % 8 == 4 {
+            silent(engine, p, done)
         } else {
             answer(engine, p, fault(n), done)
         }
@@ -2298,8 +2518,9 @@ mod far {
         // A connection takes the task and closes: the step is running with
         // its lease on a closed connection, and nobody has it.
         let c = client(&engine, Fault::None)?;
-        c.serve(1, vec!["far".to_owned()], Arc::new(Probed::default()));
-        barrier(&c)?;
+        let seen = Arc::new(Probed::default());
+        c.serve(1, vec!["far".to_owned()], seen.clone());
+        greet(&c, &seen.probes)?;
         until("the far task to be placed", || {
             pending(&engine).iter().any(|(_, t)| t.is_some())
         })?;

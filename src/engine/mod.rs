@@ -1163,6 +1163,23 @@ impl Builder {
     /// `Frozen`, one it does not `Lost`, and no answer in time `Dead`, which
     /// also closes the connection. Each verdict sends the step again.
     ///
+    /// A worker whose process stands still for longer than this just after a
+    /// handler's window lapsed is judged `Dead` though it is alive: on a
+    /// slow or overcommitted machine (a shared virtual machine, a container
+    /// with a small CPU share, a laptop under load), a pause of a few
+    /// seconds is enough at the default. A supervisor then kills that
+    /// worker. On such machines, raise this to well above the longest pause
+    /// the workers see (5 to 10 seconds), and give steps heartbeat windows
+    /// that leave room for it too.
+    ///
+    /// A short break in the network is judged by the window, not by this: a
+    /// worker gives up on a link after 3 heartbeats of silence (3 s at the
+    /// default 1 s) and dials again, and a lease that lapses while its
+    /// connection is closed is judged `Dead` without a probe. So a step
+    /// whose heartbeat window is shorter than about 3 link heartbeats plus
+    /// a reconnect is judged `Dead` by a short network break, whatever this
+    /// is set to.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2168,6 +2185,15 @@ impl Engine {
         })
     }
 
+    /// Moves a connected engine's worker clock on by `ms`, as Windows' does
+    /// over a sleep, for the tests.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn jump_worker(&self, ms: u64) {
+        if let Side::Connected(c) = &self.side {
+            c.jump_worker(ms);
+        }
+    }
+
     /// The core, in tests of an engine that owns it.
     #[cfg(test)]
     #[allow(clippy::panic)]
@@ -2519,12 +2545,14 @@ impl Arm {
     }
 }
 
-/// When a wait of `left` milliseconds begun at `mono` on the monotonic
-/// clock (whole milliseconds, read at any point within one) is due: never
-/// before `left` has passed. A wait of nothing is due at once.
+/// When a wait of `left` milliseconds begun at `mono` on the wait clock
+/// (whole milliseconds, read at any point within one) is due: never before
+/// `left` has passed. A wait of nothing is due at once, on any reading: the
+/// count a wait begins on may be larger than the one it is checked by
+/// (D-084), and a wait of nothing must not wait for that.
 fn due_after(mono: u64, left: u64) -> u64 {
     if left == 0 {
-        return mono;
+        return 0;
     }
     mono.saturating_add(left).saturating_add(1)
 }
@@ -2819,16 +2847,15 @@ impl Inner {
     fn resume(&self) {
         let mut ready: Vec<(RunId, Vec<u16>)> = Vec::new();
         let mut outbox: Vec<RunId> = Vec::new();
+        // Read once, before any shard lock: the wait clock may read a file.
+        let (wall, wait_clock) = (self.wall(), self.wait_clock());
         for sh in self.shards.iter() {
             let sh = lock(sh);
             for r in sh.live.values() {
                 for (i, s) in r.steps.iter().enumerate() {
                     if let StepState::Retry { at_ms } = s.state {
                         let step = u16::try_from(i).unwrap_or(u16::MAX);
-                        self.arm(
-                            r.id,
-                            Arm::relative(at_ms, step, self.wall(), self.wait_clock()),
-                        );
+                        self.arm(r.id, Arm::relative(at_ms, step, wall, wait_clock));
                     }
                 }
                 let steps: Vec<u16> = r.ready().collect();
@@ -3558,7 +3585,10 @@ impl Inner {
             return;
         }
         let mut tasks = Vec::with_capacity(steps.len());
-        let mut timers: Vec<(Ticket, Arm)> = Vec::new();
+        // Timer steps begun: the ticket, the deadline, the step, and for a
+        // relative wait the wall clock when it began. Armed once the shard
+        // lock is released, so the wait clock is not read under it.
+        let mut timers: Vec<(Ticket, u64, u16, Option<u64>)> = Vec::new();
         {
             let mut sh = self.shard(&run);
             // An at-most-once step that started and has no result, after a
@@ -3664,16 +3694,8 @@ impl Inner {
                     for e in &entries {
                         sh.apply(e);
                     }
-                    let arm = if matches!(wait, crate::pipeline::Wait::Cron(_)) {
-                        Arm {
-                            at: deadline,
-                            step,
-                            due: None,
-                        }
-                    } else {
-                        Arm::relative(deadline, step, now, self.wait_clock())
-                    };
-                    timers.push((ticket, arm));
+                    let began = (!matches!(wait, crate::pipeline::Wait::Cron(_))).then_some(now);
+                    timers.push((ticket, deadline, step, began));
                     continue;
                 }
                 let handler_name = Arc::clone(&spec.steps[usize::from(step)].handler);
@@ -3777,8 +3799,22 @@ impl Inner {
             }
             self.queue.deliver(t);
         }
-        // Armed once the deadline is durable, as a retry is.
-        for (ticket, arm) in timers {
+        // Armed once the deadline is durable, as a retry is. A relative wait
+        // counts from the wall clock read when it began and the wait clock
+        // read now, a little later, so it ends late by that much at most.
+        let wait_clock = timers
+            .iter()
+            .any(|t| t.3.is_some())
+            .then(|| self.wait_clock());
+        for (ticket, deadline, step, began) in timers {
+            let arm = match (began, wait_clock) {
+                (Some(wall), Some(mono)) => Arm::relative(deadline, step, wall, mono),
+                _ => Arm {
+                    at: deadline,
+                    step,
+                    due: None,
+                },
+            };
             self.after(Act {
                 ticket,
                 run,
@@ -4271,19 +4307,20 @@ impl Inner {
         }
     }
 
-    /// The clock delays and retries wait on (D-084): the monotonic clock
-    /// plus the time the machine spent suspended, read fresh, so a wait that
-    /// begins now never ends early.
+    /// The clock delays and retries begin to wait on (D-084): the
+    /// monotonic clock plus the time the machine spent suspended, read fresh
+    /// with the count for beginning a wait, so a wait that begins now never
+    /// ends early. Used where a wait begins: dispatch, retry and resume.
     pub(crate) fn wait_clock(&self) -> u64 {
-        let raw = self.raw();
-        raw.saturating_add(self.suspended.at(raw, true))
+        let (raw, suspended) = self.suspended.begin(|| self.raw());
+        raw.saturating_add(suspended)
     }
 
     /// The wait clock with a suspend count up to `clock::CHECK_MS` old: for
     /// looking at what is due, where a stale count only delays a wait.
     fn wait_clock_seen(&self) -> u64 {
-        let raw = self.raw();
-        raw.saturating_add(self.suspended.at(raw, false))
+        let (raw, suspended) = self.suspended.at(|| self.raw(), false);
+        raw.saturating_add(suspended)
     }
 
     /// Counts `ms` of suspend, as if the machine had slept that long, for

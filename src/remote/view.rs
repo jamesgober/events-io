@@ -33,7 +33,13 @@ const TEXT_MAX: usize = 64 * 1024;
 const LIST_MAX: usize = 1 << 20;
 
 /// The health checks' components, as the engine names them.
-const COMPONENTS: [&str; 4] = ["monitor", "ledger", "workers", "acknowledger"];
+const COMPONENTS: [&str; 5] = [
+    "monitor",
+    "ledger",
+    "workers",
+    "acknowledger",
+    "remote rooms",
+];
 
 /// The link refusals' signal paths.
 const PATHS: [&str; 11] = [
