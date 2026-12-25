@@ -7,6 +7,8 @@
 </h1>
 
 <div align="center">
+    <a href="https://crates.io/crates/events-io"><img alt="crates.io" src="https://img.shields.io/crates/v/events-io.svg"></a>
+    <a href="https://docs.rs/events-io"><img alt="docs.rs" src="https://docs.rs/events-io/badge.svg"></a>
     <a href="https://github.com/jamesgober/events-io/actions"><img alt="CI" src="https://github.com/jamesgober/events-io/actions/workflows/ci.yml/badge.svg"></a>
     <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.89%2B-blue"></a>
 </div>
@@ -29,7 +31,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: optimisation and benchmarks (<code>0.7.0</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: optimisation and benchmarks (<code>0.7.1</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -102,10 +104,10 @@ The default build is pure Rust. The `email` and `http` features bring in TLS (tl
 
 ```toml
 [dependencies]
-events-io = { git = "https://github.com/jamesgober/events-io", tag = "v0.7.0", features = ["email", "http", "prebuilt-nasm"] }
+events-io = { version = "0.7", features = ["email", "http", "prebuilt-nasm"] }
 ```
 
-events-io is not on crates.io; depend on a release tag as above.
+With no features, `cargo add events-io` is enough. 0.7.1 is the first version on crates.io; earlier versions are release tags in this repository.
 
 | Feature | Default | Adds |
 |---|---|---|

@@ -736,6 +736,7 @@ A failure that does not repeat is still a bug until it is found. Each one is lis
 | `engine::tests::http::test_a_reply_lost_after_the_request_is_resent_with_the_same_key_or_dead_lettered` | 2026-12-20, local (all features, Windows, release), the full suite | `left: Some(DeadLettered)`, `right: Some(Completed)` at the first run's status | The pipeline allows three attempts and the server drops the first two on purpose, so any third failure (a connect or read timeout under load) dead-letters the run. Not reproduced in 8 runs alone and 6 full suites. The assertion now prints the step's attempts and failures and how many requests the server got. 2026-12-21, release gate (all features, stable, other sessions' builds on the machine): it printed the cause. The second attempt failed to connect with `os error 10055` (WSAENOBUFS, Windows out of socket buffers), so the third deliberate drop dead-lettered the run. The engine was right (a connect that fails is retried as nothing was sent); the test assumed the loopback never fails. Fixed: the run gets eight attempts, and the test counts the server's two drops apart from connects the machine failed to open. |
 | `remote::process_tests::test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once` | 2026-12-21, release gate (all features, stable, Windows), in the same run as the HTTP row above | `Error: Os { code: 10055, kind: Uncategorized, ... }`: a socket could not be created (WSAENOBUFS) before the test's logic ran | Same machine-level cause as the two rows above: 650 TCP sockets in use when checked after, so the buffers ran short during the suite's burst of loopback connections, not from a leak. The 1.89 suite passed straight after. Open. |
 | `engine::tests::http::test_an_http_step_survives_a_restart_with_its_request` | 2026-12-20 (Ubuntu, 1.89) | `Error: Locked { dir: "/tmp/events-io-http-restart-..." }` on the reopen right after `shutdown` | The directory lock is freed when the last engine handle drops, and a replaced monitor thread can hold one past `shutdown`. Fix to come in its own change, with a test that fails on the old code. Failed once more on 2026-12-21 (Windows, all features, full suite on a loaded machine; its message was not kept), then passed alone and in three full suites. |
+| `remote::worker_tests::test_an_at_most_once_handler_waits_for_its_mark` | 2026-12-24, CI (macOS Intel, 1.89), on the suspend-count change | `left: [Dead, Frozen]`: the run was dead-lettered as outcome unknown | Found: a race in the test, not the engine. Its host held every copy's `EffectStarted`, later copies included, so on a slow machine a later copy's lease could lapse while its own mark was held, and once let through, the copy was found running with its start recorded: outcome unknown, correctly dead-lettered. The host now holds only the first copy's mark, and the other order has a test of its own (#77). Closed for 0.7.1. |
 
 ---
 
@@ -775,7 +776,7 @@ Summary; the exit criteria are in [`ROADMAP.md`](./ROADMAP.md). Every version is
 
 ## 14. Release routine
 
-As LIBRARY-SPEC-STANDARD section 3, with one change for now: nothing is published to crates.io until I decide. Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes. `cargo publish` waits for approval.
+As LIBRARY-SPEC-STANDARD section 3. 0.7.1 is the first version published to crates.io (O-1). Per version: finish the roadmap entry; bump the version everywhere; roll the changelog; write the release notes; local gate; push to a `feature/` branch and open a pull request; CI green on every platform; squash-merge; tag `vX.Y.Z`; GitHub pre-release with the notes; `cargo publish` from the tagged commit, each publish approved.
 
 ---
 
@@ -823,7 +824,7 @@ Raised with each crate; events-io does not edit them.
 
 | Id | Question | Proposed answer |
 |---|---|---|
-| O-1 | crates.io name and first publish | public repository since 2026-12-14; no crates.io publish yet |
+| O-1 | crates.io name and first publish | **decided 2026-12-24:** the name `events-io`, free on crates.io; first published with 0.7.1, from the release commit once its CI is green on every platform. Public repository since 2026-12-14 |
 | O-2 | Default features | `[]` (durable single-node engine with local handlers); WASP turns on `email`, `http`, `seal` |
 | O-3 | Replicated ledger for cluster mode | after 1.0, over raft-io, behind `WalStore`; the standby engine covers failover before then |
 | O-4 | Whether the task-io runner becomes the default local runner | yes, once G-T1 and G-T2 are closed and the task-io runner passes every suite |

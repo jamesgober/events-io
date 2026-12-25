@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-24
+
 Delays and retries wait differently from 0.7.0. They wait on the monotonic clock plus any suspend the system shows, not on the wall clock (D-083, D-084):
 - A wall clock set back or forward no longer moves them.
 - After a suspend, one whose time has passed ends within a second of waking on Linux, Android and Windows.
@@ -20,6 +22,7 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
 ### Fixed
 
 - A step whose at-most-once mark, checkpoint or sub-task took longer than its heartbeat window to become durable is no longer judged frozen. Each waits until its record is durable, and nothing renewed the task meanwhile, so a slow disk's flush or a busy engine had the task replaced, or dead-lettered with no replacements left, and a remote worker fenced its own task. While the engine holds a request about a task, the task's heartbeat window now stands still on both sides, and runs again in full from the answer (D-087). A request holds only the task it names, from its arrival, including while it waits for a link thread when its worker registers another handler. On the worker only an answer renews the task, an error answer included, so a worker cut off from its engine still stops its task. Timeouts and stall timeouts keep counting.
+- `Cargo.toml` asks for wal-db 1.9, the first version with what the ledger's store implements. 0.6.0 and 0.7.0 asked for 1.8 and do not build with it: a lockfile that had resolved wal-db 1.8 failed to compile. A CI job now builds and tests with the lowest version of each direct dependency that `Cargo.toml` allows.
 - A remote worker that sends a finished sub-task again after the ledger failed to sync it is no longer told it was recorded. The engine answered from memory, which runs ahead of the disk, so a crash could lose a sub-task the worker had been told was durable. It now waits until everything before the answer is durable, and fails if a sync failed.
 - A worker abandoned by the monitor whose handler returned just before the mark leaves at once. It used to wait on the queue until the next task came, counted as an abandoned worker still running, in health and against the zombie cap (#59).
 - A remote step whose attempt was judged frozen is no longer replaced over and over until it is dead-lettered as a poison task. The engine freed the attempt's room on its connection at once, though the worker's thread still ran the old handler; the replacement, sent to the same worker, waited behind it without a heartbeat, its lease lapsed, the probe found it not running, and it was judged `Lost` and sent there again. A task taken away now keeps its room until the worker's answer to a probe no longer lists it. The connection is asked within a second, and every second until then, so a handler that returns gives its room back within about a second. After a reconnect or an engine restart, a task the worker's answer lists from before holds its room too. A new serving connection is asked what its worker still runs before it is given any task, so a task is no longer sent to wait behind a handler from before a reconnect or restart. A remote task judged lost, dead or timed out whose worker never asked to hold it, and so never ran its handler, is sent again and no longer counts against the poison limit (`max_replacements`): a link that kept dropping could put a run in the dead letters. The connection that dropped it gets no task for a second, so the next copy goes elsewhere first without idling a worker that has free rooms. A step taken back this way more than 4 times in a row counts again, so a payload that ends its worker before the worker asks still reaches the dead letters; any task of the step its worker asks to hold starts the count over, and a run that ends drops its counts. A probe that goes unanswered judges a lapsed lease's worker dead even when the lease waited behind a question about tasks taken away; a worker asked only about such tasks is judged dead once it has answered nothing for a whole heartbeat window. A handler that never returns holds its room until its worker is restarted: the new `remote rooms` health part turns `Slow` and names the worker while tasks wait behind a handler that an answer showed still running, and those tasks count in the snapshot's `queued`.
@@ -370,7 +373,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/events-io/compare/v0.4.1...v0.5.0

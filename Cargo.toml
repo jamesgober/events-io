@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "events-io"
-version = "0.7.0"
+version = "0.7.1"
 
 # Minimum Supported Rust Version (MSRV). 1.89 for std's File::try_lock, the
 # ledger's single-writer lock (dev/PLAN.md D-003).
@@ -33,11 +33,17 @@ documentation = "https://docs.rs/events-io"
 # Authors
 authors = ["James Gober <me@jamesgober.com>"]
 
-# Keep development-only paths out of the published package.
+# Keep development-only paths out of the published package (what .gitignore
+# keeps out of the repository stays out of it too).
 exclude = [
-    "/.dev",
-    "/.claude",
     "/.github",
+    "/.editorconfig",
+    "/.gitignore",
+    "/.gitattributes",
+    "/REPS.md",
+    "/clippy.toml",
+    "/deny.toml",
+    "/rustfmt.toml",
     "/dev",
     "/docs",
     "/benches",
@@ -83,7 +89,8 @@ prebuilt-nasm = ["smtp-net?/prebuilt-nasm", "tls-net?/prebuilt-nasm", "crypt-io?
 # First-party crates only, by published version (dev/PLAN.md section 5.8).
 [dependencies]
 # The ledger: lock-free appends, group commit, segmented files, head truncation.
-wal-db = "1.8"
+# 1.9 is the first with `SyncedMark`, which the ledger's store implements.
+wal-db = "1.9"
 # Random id prefixes and jitter.
 mod-rand = "1.1"
 # The email step (feature `email`): SMTP submission over tls-net 0.13 with

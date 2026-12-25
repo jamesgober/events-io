@@ -421,6 +421,11 @@ impl Policy {
     /// never asked to hold it never ran its handler: judged lost or dead, it
     /// is sent again under a new token, and counts nothing.
     ///
+    /// Not counted yet: a handler that ends the engine's own process (an
+    /// abort, `std::process::exit`, a fault in native code). No verdict is
+    /// recorded before the process dies, so after each restart the step
+    /// runs again. A remote worker's process that dies this way is counted.
+    ///
     /// # Examples
     ///
     /// ```
