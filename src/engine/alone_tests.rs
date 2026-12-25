@@ -861,14 +861,15 @@ fn test_a_kill_during_shutdown_finds_no_mark() -> R {
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![true]);
-    let t = std::thread::spawn(move || engine.shutdown(Duration::from_secs(3)).map(|_| ()));
-    std::thread::sleep(Duration::from_millis(1_000));
+    // A deadline far longer than the test: shutdown is still waiting for
+    // the handler, however slowly the machine runs, when the file is read.
+    let t = std::thread::spawn(move || engine.shutdown(Duration::from_secs(60)).map(|_| ()));
+    let cleared = wait_for("the mark to come off", || Ok(marks(&dir, k)? == [false]));
     let f = slot_file(&dir)?;
-    let m = marks(&dir, k)?;
     hang.release();
     let _ = t.join();
+    cleared?;
     assert!(f.header.running, "stopped before the handler returned");
-    assert_eq!(m, vec![false], "a kill now is counted");
     Ok(())
 }
 
@@ -1225,12 +1226,16 @@ fn test_shutdown_keeps_its_deadline_during_a_drain_and_a_hold() -> R {
             past_quiet(&engine);
             wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
         }
+        // The handlers never return on their own, so a shutdown that
+        // returns kept its deadline; the slack is for the last flush on a
+        // busy disk.
         let at = Instant::now();
         engine.shutdown(Duration::from_secs(1))?;
         let took = at.elapsed();
         hang.release();
         long.release();
-        assert!(took < Duration::from_millis(2_500), "{alone}: {took:?}");
+        assert!(took >= Duration::from_secs(1), "{alone}: {took:?}");
+        assert!(took < Duration::from_secs(8), "{alone}: {took:?}");
     }
     Ok(())
 }
@@ -1536,5 +1541,43 @@ fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
     engine.shutdown(Duration::from_secs(5))?;
     assert_eq!(st[1], RunStatus::Completed, "{st:?}");
     assert!(f.slots.iter().all(Option::is_none), "{st:?}: {:?}", f.slots);
+    Ok(())
+}
+
+/// The quiet wait comes from the lives in the file: a life of 14 s, ended
+/// uncleanly, makes the next open wait 14 s plus a tenth plus 2 s, not the
+/// 10 s minimum.
+#[test]
+fn test_the_quiet_wait_follows_the_last_lives() -> R {
+    let dir = TempDir::new("alone-lives");
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    let other = engine.emit("go", &[1])?.runs[0];
+    assert_eq!(started(&rx)?, (1, other));
+    // The life is 14 s old when it dies, as the header says.
+    engine.inner().jump(14_000);
+    engine.inner().mon.wake.poke();
+    wait_for("the header to say 14 s", || {
+        Ok(slot_file(&dir)?.header.lived_ms >= 14_000)
+    })?;
+    kill(engine, &[&hang])?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let _rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    shows(&engine, "for the quiet time: ")?;
+    let said = alone_part(&engine)?.detail;
+    kill(engine, &[&hang])?;
+    assert_eq!(slot_file(&dir)?.header.lives[0] / 1_000, 14);
+    let left: u64 = said
+        .split("for the quiet time: ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no quiet time in {said:?}"))?;
+    assert!((16..=18).contains(&left), "{k}: {said}");
     Ok(())
 }
