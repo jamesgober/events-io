@@ -131,7 +131,8 @@ jobs:
 
   # 0.7.0 and 0.7.1 open a ledger directory that this version left with its
   # `slots` file (D-088), and this version opens it again after them. The
-  # check is `tests/compat/compat.rs`, built against each version.
+  # checks are `tests/compat/compat.rs` and `tests/compat/poison.rs`, built
+  # against each version.
   compat:
     name: Older versions open this version's directory
     if: github.event_name != 'schedule'
@@ -145,7 +146,7 @@ jobs:
             tests/compat/new -> ../../../target
             tests/compat/v070 -> ../../../target
             tests/compat/v071 -> ../../../target
-      - name: Build the check against this checkout, v0.7.0 and 0.7.1
+      - name: Build the checks against this checkout, v0.7.0 and 0.7.1
         run: |
           for v in new v070 v071; do
             cargo build --release --manifest-path tests/compat/$v/Cargo.toml --target-dir target
@@ -166,6 +167,30 @@ jobs:
           target/release/compat-v071 finish "$dir" "$RUNNER_TEMP/compat/after-0.7.1"
           abort
           target/release/compat-new finish "$dir" "$RUNNER_TEMP/compat/after-this"
+      # This version dead-letters a step that aborts its process, with
+      # max_replacements(0): each life must end by SIGABRT (exit status 134)
+      # until an open finds the step in the dead letters. 0.7.0 and 0.7.1
+      # then list it with its crashed verdict and replay it, each on a copy.
+      - name: A step dead-lettered for aborting, listed and replayed by each older version
+        run: |
+          set -u
+          dir="$RUNNER_TEMP/poison/dir"
+          done=0
+          for life in 1 2 3 4 5 6; do
+            status=0
+            target/release/poison-new crash "$dir" || status=$?
+            if [ "$status" -eq 0 ]; then done=1; break; fi
+            if [ "$status" -ne 134 ]; then
+              echo "life $life ended with status $status, not 134 (SIGABRT)"; exit 1
+            fi
+          done
+          if [ "$done" -ne 1 ]; then echo "the step was never dead-lettered"; exit 1; fi
+          for v in v070 v071; do
+            cp -r "$dir" "$RUNNER_TEMP/poison/$v"
+            target/release/poison-$v list "$RUNNER_TEMP/poison/$v"
+            target/release/poison-$v replay "$RUNNER_TEMP/poison/$v"
+          done
+          target/release/poison-new replay "$dir"
 
   # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
   # needs neither NASM nor CMake: both are removed here before building.

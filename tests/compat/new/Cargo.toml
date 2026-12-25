@@ -1,4 +1,4 @@
-# The compat check (compat.rs) built against this checkout. Its own workspace, never a
+# The compat checks (compat.rs, poison.rs) built against this checkout. Its own workspace, never a
 # dependency of events-io, and not published.
 [package]
 name = "events-io-compat-new"
@@ -9,6 +9,10 @@ publish = false
 [[bin]]
 name = "compat-new"
 path = "../compat.rs"
+
+[[bin]]
+name = "poison-new"
+path = "../poison.rs"
 
 [dependencies]
 events-io = { path = "../../.." }
