@@ -1,0 +1,16 @@
+# The compat check (compat.rs) built against this checkout. Its own workspace, never a
+# dependency of events-io, and not published.
+[package]
+name = "events-io-compat-new"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "compat-new"
+path = "../compat.rs"
+
+[dependencies]
+events-io = { path = "../../.." }
+
+[workspace]

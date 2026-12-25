@@ -123,6 +123,44 @@ jobs:
       - name: Test (no default features)
         run: cargo test --no-default-features
 
+  # 0.7.0 and 0.7.1 open a ledger directory that this version left with its
+  # `slots` file (D-088), and this version opens it again after them. The
+  # check is `tests/compat/compat.rs`, built against each version.
+  compat:
+    name: Older versions open this version's directory
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tests/compat/new -> ../../../target
+            tests/compat/v070 -> ../../../target
+            tests/compat/v071 -> ../../../target
+      - name: Build the check against this checkout, v0.7.0 and 0.7.1
+        run: |
+          for v in new v070 v071; do
+            cargo build --release --manifest-path tests/compat/$v/Cargo.toml --target-dir target
+          done
+      - name: Abort a step, then open with each older version and again with this one
+        run: |
+          set -u
+          dir="$RUNNER_TEMP/compat/dir"
+          abort() {
+            if target/release/compat-new abort "$dir"; then
+              echo "the aborting step did not end the process"; exit 1
+            fi
+            test -f "$dir/slots"
+          }
+          abort
+          target/release/compat-v070 finish "$dir" "$RUNNER_TEMP/compat/after-0.7.0"
+          abort
+          target/release/compat-v071 finish "$dir" "$RUNNER_TEMP/compat/after-0.7.1"
+          abort
+          target/release/compat-new finish "$dir" "$RUNNER_TEMP/compat/after-this"
+
   # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
   # needs neither NASM nor CMake: both are removed here before building.
   windows-bare:

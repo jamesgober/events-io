@@ -1,0 +1,16 @@
+# The compat check (compat.rs) built against the v0.7.0 tag. Its own workspace, never a
+# dependency of events-io, and not published.
+[package]
+name = "events-io-compat-v070"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "compat-v070"
+path = "../compat.rs"
+
+[dependencies]
+events-io = { git = "https://github.com/jamesgober/events-io", tag = "v0.7.0" }
+
+[workspace]
