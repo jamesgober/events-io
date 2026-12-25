@@ -384,7 +384,7 @@ let engine = Engine::builder()
 | `health_every(d)` | 5 s, only while work is in flight; at least 10 ms | 0.3.0 |
 | `max_replacements(n)` | 3 | 0.3.0 |
 | `zombie_cap(n)` | 16 abandoned threads | 0.3.0 |
-| `alone_hold(d)` | 5 min, at least 1 s: how long a suspect step holds the other local handlers ([A step that ends the process](#a-step-that-ends-the-process)) | 0.7.2 |
+| `alone_hold(d)` | 5 min, at least 1 s: how long a suspect step holds the other local handlers, or half its timeout if shorter; the wait for the running handlers before it is not part of it ([A step that ends the process](#a-step-that-ends-the-process)) | 0.7.2 |
 | `seal_key(id, key)` | none | 0.5.0 |
 | `notifier(impl Notifier)`, `notify_topic(topic)`, `database(impl Database)` | none | 0.5.0 |
 | `smtp(smtp_net::Server, message_id_domain)`, `wire_key(&[u8; 32])` (feature `email`) | none | 0.5.0 |
@@ -748,7 +748,7 @@ impl Monitor {
 | `stuck: Vec<Stuck>` | the latest verdicts (up to 256): run, pipeline, step, verdict, worker, when, whether the run was dead-lettered |
 | `workers: Vec<WorkerInfo>`, `retired: Vec<RetiredWorker>`, `zombies` | each worker's state (`Idle`, `Busy`, `Retiring`, `Abandoned`) and counts; retired workers with their verdicts; abandoned threads still running |
 | `ledger: LedgerInfo` | size, size after the last compaction, whether a compaction is due, the failure if the ledger stopped |
-| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`, `local alone`, and with feature `remote` `remote rooms`: `Ok`, `Slow` or `Down`, with a detail. `local alone` is `Slow` while a suspect step waits for the quiet time or runs alone, and names it ([A step that ends the process](#a-step-that-ends-the-process)); `queued` counts the tasks waiting behind it. `remote rooms` is `Slow` while tasks wait for a remote worker whose rooms are held by tasks taken away whose handlers have not returned; the detail names the worker, and the fix is to restart it |
+| `health: Vec<ComponentHealth>` | `ledger`, `workers`, `acknowledger`, `monitor`, `local alone`, and with feature `remote` `remote rooms`: `Ok`, `Slow` or `Down`, with a detail. `local alone` is `Slow` while a suspect step waits or runs, and names it with how long it has waited and why ([A step that ends the process](#a-step-that-ends-the-process)); `queued` counts the tasks waiting behind it. `remote rooms` is `Slow` while tasks wait for a remote worker whose rooms are held by tasks taken away whose handlers have not returned; the detail names the worker, and the fix is to restart it |
 | `monitor_restarts`, `watch_dropped` | watchdog restarts; events dropped because watchers fell behind |
 | `latency: Vec<StepLatency>` | per pipeline and step: count, p50, p90, p99 and max handler time in microseconds, within 25% |
 | `remote_workers: Vec<RemoteWorker>` | feature `remote` (empty without it): each serving connection's worker number, key, supervisor instance, handlers, capacity, tasks held, and whether it is suspect or quarantined (0.6.0) |
@@ -761,14 +761,17 @@ impl Monitor {
 
 ### A step that ends the process
 
-*0.7.2 (D-088).* A handler that ends the engine's own process (an abort, `std::process::exit`, a fault in native code) is counted by a durable engine, though no verdict can be recorded before the process dies:
+*0.7.2 (D-088).* A handler, or a step's `when` condition, that ends the engine's own process (an abort, `std::process::exit`, a fault in native code) is counted by a durable engine, though no verdict can be recorded before the process dies:
 
-- Each local worker notes the step it runs in a file in the ledger directory, `slots`, before the handler and clears it right after. The cost is two 64-byte writes per local task, with no flush.
+- Each local worker notes the step it runs in a file in the ledger directory, `slots`, before the condition or handler, and clears it right after. The cost is two 64-byte positioned writes per local task, and a header write about once a second while local work runs, none of them flushed. There is one flush per open and one per clean stop.
 - A process that ends without `shutdown` or a drop leaves every step it was running a suspicion. A step with two suspicions is a suspect.
-- A suspect waits until the new process has lived as long as the last one did, at least 10 s and at most 10 minutes. Other work runs meanwhile. Then no other local handler starts until the ones running return, and the suspect runs alone, for up to `alone_hold` (5 minutes by default).
-- A death while it runs alone is counted at the next open, as a `Crashed` verdict. The step keeps its suspicions, so it runs alone again after the next quiet wait.
-- A suspect that returns while it runs alone was not the cause: it loses its suspicions, and its next retry runs with the others. One started while an abandoned handler still runs is not marked alone, so a death then counts nothing.
-- Emits, timers, remote tasks and the committer never wait.
+- After an unclean end, a suspect waits until the new process has lived longer than the last four unclean lives: the longest of them, plus a tenth, plus 2 s, at least 10 s and at most 10 minutes. After a clean stop it waits for nothing. Other work runs meanwhile.
+- Then no other local handler starts, and the engine waits for the running ones to return, for at most the shorter of `alone_hold` and 10 s. If they have not all returned, the others run for four times as long (at least 4 s) and the wait is tried again. This wait is not part of `alone_hold`.
+- The suspect then runs alone, for up to `alone_hold` (5 minutes by default) or half its step's timeout, whichever is shorter.
+- A death while it runs alone is counted at the next open, as a `Crashed` verdict. That includes a kill from outside that lands then: a deploy, the OOM killer, `SIGKILL`. The step keeps its suspicions, so it runs alone again after the next wait.
+- A suspect that returns while it runs alone was not the cause: it loses its suspicions, and its next retry runs with the others. One that writes a checkpoint with new data while it runs alone made progress: its suspicions go down to one, so a death after that is not counted. The same checkpoint written again is not progress.
+- A suspect is not marked alone, so a death counts nothing, while an abandoned handler still runs, while another durable engine is open in the same process, on a worker that has no slot in the file, with counting off, or once `shutdown` has begun. `shutdown` and a drop take the mark off before they wait for handlers.
+- While local work is held back, local tasks' timeout, heartbeat and stall deadlines move later by that time, by at most half the timeout plus 10 s. A hung local task is judged by 1.25 times its timeout plus 10 s at the latest. Emits, timers, cancels, remote tasks and the committer never wait.
 
 | `max_replacements` | Deaths before the dead-letter queue |
 |---|---|
@@ -776,7 +779,7 @@ impl Monitor {
 | 1 | 4 |
 | 3 (default) | 6 |
 
-The `local alone` health part names the suspect and says whether it waits for the quiet time, waits for the other handlers, runs alone (with the hold time left), runs on after the hold ran out, or started without the alone mark. When processes keep dying before any suspect runs alone, it says how many times in a row, after about how long, and that nothing was counted. A damaged slot file is ignored and rewritten, and one that cannot be read or written turns counting off for that open; none ever fails an open. A memory engine and an engine in standby mode keep no file and count no such death. On Linux an open after a reboot counts nothing; on Windows a power loss while a suspect runs alone can count it once.
+The `local alone` health part is `Slow` while a suspect waits or runs. It names the first waiting: its pipeline and step, how long it has waited, and why (the quiet time, with the time left; the other local handlers, with how many still run and how many waits for them gave up; or the suspect running alone ahead of it), and whether it would start without the alone mark and why. It gives the number of other suspects waiting. For a suspect that runs it says whether it runs alone (with the hold time left), runs on after the hold ran out, or started or runs on without the alone mark, and why. When processes keep dying before any suspect runs alone, it says how many times in a row, after about how long, and that nothing was counted. A damaged slot file, or one longer than the largest valid one, is ignored and rewritten, and one that cannot be read or written turns counting off for that open; none ever fails an open. A memory engine and an engine in standby mode keep no file and count no such death. On Linux and Android an open after a reboot counts nothing; on Windows and macOS a power cut or a system crash while a suspect runs alone can count it once.
 
 ---
 
@@ -1084,7 +1087,7 @@ pub trait MonitorSink: Send + 'static {                         // shipped in 0.
 | stall timeout | 60 s | longer than any one blocking call a handler should make between progress reports |
 | max replacements | 3 | a task that breaks three workers is the problem, not the workers |
 | zombie cap | 16 threads | a handler that hangs every thread cannot grow the process without limit |
-| alone hold | 5 min | as long as the default step timeout: a suspect step holds the other local handlers no longer than a step may run |
+| alone hold | 5 min | as long as the default step timeout: a suspect step holds the other local handlers no longer than a step may run; the hold also ends at half the step's own timeout |
 | dedupe window | 24 h | covers client retries across a day |
 | max in flight | 100,000 runs | bounded memory; `EmitError::Busy` past it |
 | segment size | 64 MiB | compaction drops whole segments |

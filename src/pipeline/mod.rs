@@ -427,18 +427,24 @@ impl Policy {
     /// never asked to hold it never ran its handler: judged lost or dead, it
     /// is sent again under a new token, and counts nothing.
     ///
-    /// A handler that ends a durable engine's own process (an abort,
-    /// `std::process::exit`, a fault in native code) is counted too, with
-    /// a `crashed` verdict, once it is sure enough. Each step running when
-    /// the process ends without [`Engine::shutdown`](crate::Engine::shutdown)
-    /// gains a suspicion; a step with two runs alone, after the new process
-    /// has lived as long as the last one did (10 s to 10 minutes), for up
-    /// to [`Builder::alone_hold`](crate::Builder::alone_hold). Only a death
-    /// while it runs alone is counted. So a step that ends the process
-    /// every time it runs is dead-lettered after this many deaths plus 3:
-    /// 3 deaths for 0, 4 for 1, 6 for the default 3. A memory engine and
-    /// an engine in standby mode count no such death. A remote worker's
-    /// process that dies is judged by its connection.
+    /// A handler or condition that ends a durable engine's own process (an
+    /// abort, `std::process::exit`, a fault in native code) is counted too,
+    /// with a `crashed` verdict, once it is sure enough. Each step running
+    /// when the process ends without
+    /// [`Engine::shutdown`](crate::Engine::shutdown) or a drop gains a
+    /// suspicion; a step with two runs alone, after the new process has
+    /// lived longer than the last unclean ones did (10 s to 10 minutes, or
+    /// at once after a clean stop), for up to
+    /// [`Builder::alone_hold`](crate::Builder::alone_hold) or half its
+    /// timeout. Only a death while it runs alone is counted, a kill from
+    /// outside then included. So a step that ends the process every time
+    /// it runs is dead-lettered after this many deaths plus 3: 3 deaths for
+    /// 0, 4 for 1, 6 for the default 3. One that writes a checkpoint with
+    /// new data while it runs alone is not counted at that death. A memory
+    /// engine and an engine in standby mode count no such death, and
+    /// neither does an engine while another durable engine is open in the
+    /// same process. A remote worker's process that dies is judged by its
+    /// connection.
     ///
     /// # Examples
     ///

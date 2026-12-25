@@ -760,7 +760,8 @@ impl Builder {
 
     /// The default replacement limit ([`Policy::max_replacements`], default
     /// 3). A step that ends the engine's own process every time it runs is
-    /// dead-lettered after this many deaths plus 3 ([`alone_hold`](Self::alone_hold)).
+    /// dead-lettered after this many deaths plus 3, counted only while it
+    /// runs alone ([`alone_hold`](Self::alone_hold)).
     ///
     /// # Examples
     ///
@@ -817,14 +818,24 @@ impl Builder {
     ///
     /// A durable engine notes the step each local worker runs in a small
     /// file in its ledger directory. When the process ends without
-    /// [`Engine::shutdown`], each step that was running gains a suspicion;
-    /// a step with two is a suspect. After the open has lived as long as
-    /// the process that died (10 seconds to 10 minutes), a suspect runs
-    /// alone: no other local handler starts until it returns, a verdict
-    /// takes it away, or this time passes. Only a death while a suspect
-    /// runs alone is counted, as a [`Verdict::Crashed`], against
-    /// [`Policy::max_replacements`]. After this time the other handlers run
-    /// again beside it, and a death from then on counts nothing.
+    /// [`Engine::shutdown`] or a drop, each step that was running gains a
+    /// suspicion; a step with two is a suspect. After an unclean end the
+    /// open first waits until it has lived longer than the last four
+    /// unclean lives (the longest, plus a tenth, plus 2 seconds; 10 seconds
+    /// to 10 minutes); after a clean stop it waits for nothing. No other
+    /// local handler then starts, and the engine waits for the running ones
+    /// to return, for at most the shorter of this time and 10 seconds; if
+    /// they have not, the others run for four times as long and the wait is
+    /// tried again. That wait is not part of this time.
+    ///
+    /// The suspect then runs alone until it returns, a verdict takes it
+    /// away, or this time passes, or half its step's timeout if that is
+    /// shorter. A death while it runs alone is counted, as a
+    /// [`Verdict::Crashed`], against [`Policy::max_replacements`]: an abort,
+    /// and also a kill from outside that lands then. After the hold the
+    /// other handlers run again beside it, and a death from then on counts
+    /// nothing. While local work is held back, local tasks' deadlines move
+    /// later by that time, by at most half their timeout plus 10 seconds.
     ///
     /// # Examples
     ///
