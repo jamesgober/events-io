@@ -132,6 +132,12 @@ impl Retry {
     /// zero (retry at once); `min` may not exceed `max`, and `max` may not
     /// exceed 365 days.
     ///
+    /// With no backoff, one bad worker can spend every attempt before it is
+    /// retired. A worker that fails at once is free again at once and takes
+    /// the retry, and it is retired only once three of its failed attempts
+    /// were followed by a success on another worker before it succeeded
+    /// itself (`Verdict::Misbehaving`). Use a backoff.
+    ///
     /// # Examples
     ///
     /// ```
