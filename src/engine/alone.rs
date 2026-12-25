@@ -702,6 +702,13 @@ impl Inner {
         }
     }
 
+    /// Flushes the slot file, for the power cut tests that need a slot on
+    /// the disk.
+    #[cfg(all(test, outage, not(events_io_loom)))]
+    pub(crate) fn sync_slots(&self) -> std::io::Result<()> {
+        self.alone.file.as_ref().map_or(Ok(()), SlotFile::sync)
+    }
+
     /// The quiet wait is over, for the power cut tests: their recoveries
     /// run to idle, and a step that was in flight at two cuts waits for it.
     #[cfg(all(test, outage, not(events_io_loom)))]

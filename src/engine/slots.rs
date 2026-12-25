@@ -651,6 +651,13 @@ impl SlotFile {
     pub(crate) fn die(&self) {
         self.off.store(true, Ordering::Relaxed);
     }
+
+    /// Flushes what was written, for the power cut tests that need a slot
+    /// on the disk.
+    #[cfg(all(test, outage))]
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
 }
 
 #[cfg(all(test, not(events_io_loom)))]

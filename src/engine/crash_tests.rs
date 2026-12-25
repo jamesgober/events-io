@@ -2869,6 +2869,12 @@ mod alone {
     /// The process dies inside `run`'s handler: its slot is written, then
     /// nothing more reaches the file, and the engine goes.
     fn die_in(engine: Engine, run: RunId, how: How) -> Result<(), String> {
+        die_and_sync(engine, run, how, false)
+    }
+
+    /// As [`die_in`]; with `sync`, the slot file is flushed after the slot
+    /// is written, so the death is on the disk.
+    fn die_and_sync(engine: Engine, run: RunId, how: How, sync: bool) -> Result<(), String> {
         let inner = engine.inner();
         let slot = WorkerSlot::placed(0, 0);
         let task = if how == How::Queued {
@@ -2888,6 +2894,9 @@ mod alone {
         inner.slot_set(&task, &slot);
         if how == How::RanOut {
             inner.alone_cut(task.token.get(), crate::engine::alone::Cut::RanOut);
+        }
+        if sync {
+            inner.sync_slots().map_err(|e| e.to_string())?;
         }
         inner.die();
         drop(task);
@@ -3013,6 +3022,60 @@ mod alone {
             .shutdown(Duration::from_secs(1))
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// A death while alone that is on the disk, then the open that counts
+    /// it: a cut between the counts and the slot file's rewrite, or any
+    /// other, leaves the death counted exactly once.
+    fn once_workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let engine = open(dir)?;
+        let k = engine.emit("go", &[1]).map_err(|e| e.to_string())?.runs[0];
+        acks.push(Ack::Run(k, 1));
+        die_in(engine, k, How::Queued)?;
+        die_in(open(dir)?, k, How::Queued)?;
+        die_and_sync(open(dir)?, k, How::Alone, true)?;
+        acks.push(Ack::Counted(k));
+        let engine = open(dir)?;
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        let engine = open(dir)?;
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn once_check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        let engine = open(dir)?;
+        for a in acked {
+            if let Ack::Counted(run) = a {
+                let n = crashed(&engine, *run)?;
+                if n != 1 {
+                    return Err(format!("the death of {run} was counted {n} times"));
+                }
+            }
+        }
+        engine
+            .shutdown(Duration::from_secs(1))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_crash_alone_a_death_on_the_disk_is_counted_exactly_once() {
+        let _serial = serial();
+        match Outage::new()
+            .model(model())
+            .recovery(Budget::new(4, 400))
+            .run(once_workload, once_check)
+        {
+            Ok(r) => {
+                println!("{r}");
+                assert!(r.states_checked > 10, "{r}");
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 
     #[test]
