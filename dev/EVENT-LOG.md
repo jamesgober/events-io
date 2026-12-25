@@ -71,7 +71,7 @@ wal-db makes no promise about many logs open in one process beyond what it makes
   - A remote reader can only tell whether two positions are equal. No order is promised between them.
   - Positions are dense inside the engine. Position n is the n-th kept event in ledger order. Each record carries the ledger position it came from, so a tail lost in a crash is derived again from that position, with the same numbers.
 - **Snapshots carry the next number and the kept set.** `SnapshotEnd` gains `events_next`, the number the tailer had reached at the snapshot's `SnapshotBegin`, and the kept set in force at `begin`. Compaction already waits for the tailer to pass `begin` (section 6), so both are known when `SnapshotEnd` is written. A ledger replayed from a snapshot knows the next number and the set to derive under at `begin` without the entries before it. Without the set, an event accepted after `begin` under a set that changed before `SnapshotEnd` could be lost from the event log's unsynced tail and never derived again.
-- **The log has an identity and a secret.** At creation it gets a random 128-bit id and a random 256-bit secret, written in the ledger (`EventsStarted { id, secret }`, restated in snapshots). The id is also in each chunk's header; the secret is only in the ledger. The secret keys sealed positions, and the subject digests of events that are not sealed (section 9). A fetch carries a position, which names the log and the anchor. Only a fetch from the very start, or one that resolves `Earliest`, has no anchor. `Latest`, `Since` and a committed position are resolved by the engine, which returns a position. Two refusals follow:
+- **The log has an identity and a secret.** At creation it gets a random 128-bit id and a random 256-bit secret, written in the ledger (`EventsStarted { id, secret }`, restated in snapshots). The id is also in each chunk's header; the secret is only in the ledger. The secret keys sealed positions, and the subject digests of events that are not sealed (section 9). Section 10 says what a copy of the files gives with it, and that it cannot be replaced in 0.8.0. A fetch carries a position, which names the log and the anchor. Only a fetch from the very start, or one that resolves `Earliest`, has no anchor. `Latest`, `Since` and a committed position are resolved by the engine, which returns a position. Two refusals follow:
   - A position from another log is refused (`ReadError::OtherLog`; over the link it does not open, so it is `BadPosition`), so a position from another engine is never read as this one's.
   - An anchor that does not match the event before that position is refused (`ReadError::Diverged { at }`). This history is not the one the reader was following (a restore from backup, section 7), and `at` is where it can restart. A reader exactly at the earliest retained event still has its anchor: each chunk's header holds the anchor of the event before its first, so retention never drops it.
 - **A fetch past the end is refused at once** with `ReadError::PastEnd { next }`, never left waiting, and so is a fetch at or past the end without an anchor. After a restore, that is exactly the reader that would otherwise wait for numbers the older history has not reached, then read different events under them. Only a fetch at the next position, with an anchor that matches the last event, waits for new events.
@@ -172,7 +172,7 @@ The docs of `max_ledger` and `ledger_reserve` say what each stage does, what an 
 
 - **A standby shares the directory** (D-076, its storage assumptions unchanged), so the event log is already there when it takes over. Like the ledger, the event log is written per term: term t writes `events-<t>/`, and a chunk of an earlier term is never appended to again.
 - **The old owner's last append.** A paused old owner that wakes is already fenced from the ledger by the owner check. Its tailer runs the same check before each event-log append, but a check before an append is not atomic with it: the old owner can pause between the two and append after the taker has read the old log's end.
-  - So the taker does not trust the old log's end as it finds it. It measures it, flushes it up to there, and records it in its own ledger, durably and before anything else reads the old log: `EventsBound { term, end }`, restated in snapshots. `end` is the old term's next number and the ledger position it matches, or `None` when that term wrote no event log.
+  - So the taker does not trust the old log's end as it finds it. It measures it, flushes it up to there, and records it in its own ledger, durably and before anything else reads the old log: `EventsBound { term, end }`, restated in snapshots. `end` is the old term's next position (term, number and the anchor of the event before it) and the ledger position it matches, or `None` when that term wrote no event log.
   - **Every earlier term gets a bound**, `None` included, and a term whose bound is recorded is never measured again. Otherwise an old owner that paused before creating its first chunk could create one after a later taker found nothing, and a still later taker would find an event log with no bound. The ledger's `bound-<t>` files already work this way.
   - Readers never read an old term's log past its bound. An append the paused owner makes later lands past the bound, is never served, and goes when the old log is dropped.
   - The catch-up then starts exactly at the bound, so no event is served from both logs.
@@ -252,7 +252,7 @@ An event log that keeps events for weeks has to be able to forget one person on 
 - **`erase_by` is a feature of its own,** `erase`, which turns on crypt-io.
   - A build without it still respects erasures already recorded: finding a match compares stored digests and needs no hashing.
   - It refuses to keep events while `erase_by` is set: an open whose kept set names one is refused, naming the feature, because it could not digest new events.
-- **`Engine::erase_events(value)`** (and an operate message, under `OPERATE`) records `EventsErased { header, digests, upto }` in the ledger. `header` is the header's name. `digests` holds one digest of the value per key that may have digested it: the log's secret, and each seal key a retained chunk names, since after a key rotation one person has several digests. `upto` is the (term, position) of the call. The ledger keeps digests, never the value.
+- **`Engine::erase_events(value)`** (and an operate message, under `OPERATE`) records `EventsErased { header, digests, upto }` in the ledger. `header` is the header's name. `digests` holds one digest of the value per key that may have digested it: the log's secret, and each seal key a retained chunk names, since after a key rotation one person has several digests. `upto` is the (term, position) of the call. The ledger keeps digests, never the value. A digest under the log's secret can still be checked against a guessed value by anyone with a copy of the files, because the secret is in the ledger too (section 10); a digest under a seal key cannot.
 - **From then on no reader gets those events.** A matching event at or before `upto` is delivered as an `Erased` marker at its position, like `Withheld`, with no topic, key, headers, payload or digest. The tailer applies the entry when it derives again after a crash, so an erased event is never derived back.
 - **Every build that serves the event log respects this.** Markers, chunk generations and `EventsErased` are read from the first build that reads the event log, before the API is public (E3 and E6 in the plan). So no 0.8.0 engine that opens a directory where events were erased serves them again. Only the call and the rewriting below come later.
 - **The bytes go by rewriting chunks.** Each chunk that holds a match is copied forward into its next generation with the matching events' key, headers, payload and digest replaced by the marker, then the old generation is removed (section 3's rewrite). The newest chunk is closed first. Positions do not change.
@@ -269,12 +269,12 @@ An event log that keeps events for weeks has to be able to forget one person on 
 
 ## 10. Formats and versions
 
-- 0.8.0 writes ledger records in format 3 (the new entries above) and a new event-log format. A record is written in format 3 only when it holds a new entry; otherwise it stays format 2.
-- **The format 3 entries, all fixed in the first step:**
+- 0.8.0 writes ledger records in format 3 (the new entries above) and a new event-log format. A record is written in format 3 only when it holds a new entry; otherwise it stays format 2. An engine that never keeps a topic writes no format 3 record.
+- **The format 3 entries, all fixed in the first step** (E1 in the plan). Their names and fields are final, with the layouts and limits below:
   - `EventsKept { patterns, max_age, max_bytes, erase_by }`;
   - `EventsStarted { id, secret }`: the log's 128-bit id and 256-bit secret;
-  - `EventsBound { term, end }`, where `end` is the next number with its (term, position), or `None` when the term wrote no event log;
-  - `SubscriberAt { scope, name, reader, position }`, and `SubscriberRemoved { scope, name }`;
+  - `EventsBound { term, end }`, where `end` is the old term's next position (term, number and anchor) with the ledger position it matches, or `None` when the term wrote no event log;
+  - `SubscriberAt { scope, name, reader, position }`, where `position` is the term, the number and the anchor, and `SubscriberRemoved { scope, name }`;
   - `EventsSkipped { from, to, first, count, reason }`;
   - `EventsErased { header, digests, upto }`: the header's name, a list of digests with one per key, and the (term, position) of the call;
   - the restated flag on `EventAccepted`;
@@ -289,6 +289,137 @@ An event log that keeps events for weeks has to be able to forget one person on 
   - In standby mode it refuses too, but only after taking a term (section 7).
 - 0.8.0 opens 0.7.0 ledgers as today. The event log starts at the end of an older ledger, without backfill.
 - 0.7.0 needs wal-db 1.9 (its `Cargo.toml` asked for 1.8 until 0.7.1). The event log uses nothing newer.
+
+### Byte layouts and limits
+
+The format 3 entries follow the codec's rules, as formats 1 and 2 do. An entry is a tag byte and its fields, in the order of the tables below. Integers and lengths are LEB128 in their shortest form. Text and byte strings are a length, then the bytes. An optional field is a presence byte (0 or 1), then the field. Ids, secrets and digests have a fixed width and are written as their bytes, with no length. A code is one byte. Every count and length is checked against its limit, and a count also against the bytes left in the record, before anything is read or allocated. The encoder refuses what the decoder would refuse, so nothing written can fail to read back.
+
+| Tag | Entry |
+|---|---|
+| 24 | `EventsKept` |
+| 25 | `EventsStarted` |
+| 26 | `EventsBound` |
+| 27 | `SubscriberAt` |
+| 28 | `SubscriberRemoved` |
+| 29 | `EventsSkipped` |
+| 30 | `EventsErased` |
+| 31 | `EventAccepted`, restated: the fields and limits of tag 3, and the sealed bit (D-062) as tag 3 takes it |
+| 32 | `SnapshotEnd` with the event log: `begin`, `events_next` and the kept set |
+
+- **A new tag is refused in a record of format 2 or 1,** as format 1 refuses `PipelineDefinedBy`. A format 3 record may also hold every older entry.
+- **Tag 21 stays.** A `SnapshotEnd` in a ledger with no `EventsStarted` is still tag 21 with `begin` alone, so a 0.8.0 engine that never kept a topic writes only format 2 records, and 0.7.0 still opens its ledger.
+- **A ledger position** is (term, position): the term and the position as two varints, each up to 64 bits (a term is 64-bit in the `owner` file).
+- **A position** in an entry is (term, number, anchor): the term and the number as varints up to 64 bits, then the anchor as 16 bytes, the id of the event just before that number.
+  - Number 0 has no event before it. Its anchor is 16 zero bytes, and any other anchor with number 0 is refused, so every position has one form.
+  - The log id is not repeated in a position. The ledger names it once, in `EventsStarted`, and one ledger holds one log.
+  - This is the ledger's own encoding of a position, not `Position::to_bytes` (section 4), so E1 does not wait for E6 to fix that encoding.
+  - `SubscriberAt.position` holds the anchor because `Start::Committed` resolves to it, and section 4 promises `Diverged` for an anchor that does not match. Without the anchor, a committed position after a restore could not be told apart from the same number in another history.
+  - `EventsBound.end` holds it so that the position at the bound is exact in the ledger alone: the taker's first chunk header needs the anchor of the event before it (section 3), and a reader at the bound is checked against it, whatever later happens to the old term's chunks.
+- **A scope** is a presence byte: 0 for `Local`, or 1 then the key id as a varint up to 32 bits (key ids are 32-bit, as in `PipelineDefinedBy`).
+
+**`EventsKept`** (tag 24)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `patterns` | a count, then each pattern as text | at most 256 patterns, each at most 128 bytes |
+| `max_age` | varint, in milliseconds | 64 bits |
+| `max_bytes` | varint, in bytes | 64 bits |
+| `erase_by` | presence byte, then the header's name as text | 128 bytes |
+
+- An empty list of patterns stops keeping (sections 2 and 6).
+- 128 bytes is the longest topic or pattern the topic rules allow, and the codec's limit for a header name on an event. A longer pattern matches no topic, and a longer name names no header.
+- 256 patterns is four times what one subscription or one grant may hold (64, section 8). The kept set serves every reader at once, but a pattern stands for many topics (`orders.#`), and `max_topics` bounds the topics themselves. `keep_events` refuses more, naming the limit. At its limits the entry is about 33 KiB, and it is restated in each `SnapshotEnd`.
+
+**`EventsStarted`** (tag 25)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `id` | 16 bytes | fixed |
+| `secret` | 32 bytes | fixed |
+
+**`EventsBound`** (tag 26)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `term` | varint | 64 bits |
+| `end` | presence byte; then the position (term, number, anchor) the old term's next event would have, then the ledger position (term, position) it matches | fixed fields |
+
+**`SubscriberAt`** (tag 27)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `scope` | a scope | key id up to 32 bits |
+| `name` | text | 128 bytes |
+| `reader` | varint | 16 bits; 0.8.0 writes 0 |
+| `position` | a position (term, number, anchor) | fixed fields |
+
+- 128 bytes is the codec's limit for names, as pipeline and key names have. A scope holds at most `max_subscribers` names (16 by default), so the limit is for readable names, not for room.
+- The reader index is read up to 16 bits now, so section 11 needs no format change.
+
+**`SubscriberRemoved`** (tag 28)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `scope` | a scope | key id up to 32 bits |
+| `name` | text | 128 bytes |
+
+**`EventsSkipped`** (tag 29)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `from` | a ledger position: the first in the range | fixed fields |
+| `to` | a ledger position: the first past the range | fixed fields |
+| `first` | varint: the first event number in the range | 64 bits |
+| `count` | varint: the kept events in the range | 64 bits |
+| `reason` | a code byte, then a note as text | note at most 1024 bytes |
+
+- The codes are numbers: 1 for `skip_events`, whose note is the operator's reason; 2 for `lost at takeover` (section 7); 3 for `restored without these events` (section 7); 4 for `seal key missing` (section 8). The engine's own codes have an empty note.
+- **Any other code decodes as other, keeping its number,** and is written back as it was read. So a later version can add a reason without a new record format, and a 0.8.0 engine still opens that ledger and gives the reader the number. This is the one code in the ledger read that way: an unknown outbox kind, verdict or run end is still refused. The encoder writes other only with a number this version does not know, so every value has one form.
+- 1024 bytes is the codec's limit for failure and finish reasons.
+
+**`EventsErased`** (tag 30)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `header` | text | 128 bytes |
+| `digests` | a count, then each digest as 32 bytes | at most 256 digests |
+| `upto` | a ledger position | fixed fields |
+
+- A digest is 32 bytes: keyed BLAKE3's full output, the same length as the digests in chunks (section 3). A shorter one would let one person's erasure match other people's events.
+- 256 digests is one for the log's secret and one for each seal key a retained chunk names. 255 seal keys inside one retention window is beyond any rotation schedule (weekly for almost five years). A call that needs more writes several entries with the same `header` and `upto`. Their digests apply together, so this needs no other entry. At its limit the entry is about 8 KiB.
+- 128 bytes is the codec's limit for a header name, as in `EventsKept`.
+
+**`EventAccepted`, restated** (tag 31): the fields, encodings and limits of `EventAccepted` (tag 3), sealed or not.
+
+**`SnapshotEnd` with the event log** (tag 32)
+
+| Field | Encoding | Limit |
+|---|---|---|
+| `begin` | varint | 64 bits |
+| `events_next` | varint | 64 bits |
+| the kept set in force at `begin` | the four fields of `EventsKept`, in its order | `EventsKept`'s limits |
+
+### The log's secret
+
+- **`EventsStarted` holds the secret in plain text.** Sealing (D-062) covers the payload fields of five entries (`EventAccepted`, `Checkpoint`, `SubtaskDone`, `StepCompleted` and `DedupeKept`), never this one. So the secret is in the clear in every ledger, with seal keys or without, and in every copy of the directory. The docs of `keep_events` say so.
+- **What a copy of the files gives with it.** Whoever holds a copy holds the secret, and with it can:
+  - open any sealed position, and see the term, number and anchor inside;
+  - make a sealed position for any key id. A made position reads only what that key's `READ` grant allows, and only over that key's own connection, as any position does;
+  - compute the digest of a value under the log's secret, and so check a guessed value against the digests of events that are not sealed, in chunks and in `EventsErased`.
+- **Nothing more.** The seal keys are not in the files, so sealed events, their header values and their digests stay closed (section 9). The link's keys are not derived from the secret, so it lets no one connect, read or emit. For someone who already holds the files, an opened position shows nothing they cannot count in the chunks, and a chunk's digest shows nothing the event beside it does not (section 9).
+  - The one exception: an `EventsErased` digest under the log's secret outlives the events it erased. With the secret, a guessed value (an e-mail address) can be checked against it, so the copy shows that this person's events were erased. That lasts while the entry is restated and while its bytes stay in a ledger segment (section 9).
+- **If the secret leaks** to someone without the files (a remote reader, say), they can open the positions they are given and learn what section 4 hides from them: how many kept events other topics carry between two of their own. A position they make still reads only inside their own grant.
+- **The secret cannot be replaced in 0.8.0.** Replacing it would need each sealed position to name the secret it was sealed under, each chunk header to name the secret of its digests, and snapshots to restate every secret still in use. That changes `EventsStarted` and two other formats, so it is not in E1's entries.
+  - So positions handed out stay valid under a leaked secret for the life of the log, and digests under it stay checkable.
+  - The only way to a new secret is a new log, which means a new engine directory. Every stored position is then refused (`OtherLog`, or `BadPosition` over the link), and readers start again from `Earliest` or `Since`.
+  - A later version can add replacement as an entry of its own, in a newer format.
+
+### Bytes every later version reads
+
+- **The format 3 bytes are pinned in a file.** `tests/fixtures/ledger-format-3.bin`, beside the seal envelope's `sealed-v1.bin`, holds one format 3 record with at least one of each entry above: every new tag, `EventsBound` with `None` and with an end, `EventsErased` with several digests, `EventsSkipped` with a code this version does not know, a restated `EventAccepted` sealed and one plain, and `SnapshotEnd` with the event log.
+  - A test in the codec's tests builds the same entries from fixed values, and checks that they encode to the file byte for byte and that the file decodes to them.
+  - Every later version keeps the file and the test as they are. A change to either means ledgers already written no longer read.
+- **Every new decoder is fuzzed from the PR that adds it.** The fuzz target `ledger_decode` reaches each new tag's decoder, seeded with one record per new entry and with the pinned file. Its check, that whatever decodes encodes back to the same bytes, covers an unknown reason code kept with its number.
 
 ## 11. Parallel reading of one subscriber, later
 
@@ -329,7 +460,7 @@ Not in 0.8.0. Keep-latest-per-key means rewriting the middle of the log, and eve
   - a cut at every operation of: the tailer, its sync, creating, closing, removing and rewriting a chunk, the chunk list and its cut, the age hold's entry, a commit, compaction's wait before its cut, `skip_events`, `erase_events`, a takeover's catch-up, and a restore's open.
 
   After recovery the event log is exactly the acknowledged kept events, with the same positions, and no gap except a recorded one.
-- **Fuzz:** `events_decode`, for the event-log record, header, footer and chunk list decoders, and the position's decoder, in the process and sealed.
+- **Fuzz:** `ledger_decode` reaches every format 3 tag, seeded with one record per entry (in E1's PR). `events_decode`, for the event-log record, header, footer and chunk list decoders, and the position's decoder, in the process and sealed.
 - **Loom:** the tailer's mark against registered readers, the tailer's reads against the ledger's head cut, compaction's wait against the tailer, commit slots against the committer, and a chunk's removal against the readers holding it.
 - **Benchmarks:** B-18, the open time at 100 GB, and W-5 in the Kafka comparison, which then stops reporting replay as not supported.
 
