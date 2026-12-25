@@ -47,6 +47,7 @@ A durable engine keeps `slots` in its ledger directory, beside `log/`. A memory 
 Writes are positioned (`FileExt::write_at` on Unix, `seek_write` on Windows) on one handle shared by the workers. Each worker writes only its own slot, so they take no lock. There are two exceptions, each with its own small lock:
 - The monitor clears the `alone` flag of a suspect whose hold ran out (section 6). The suspect's worker and the monitor then take that slot's lock. Only a worker running a suspect alone takes it, so other tasks never do.
 - The header is written at open, by the monitor's tick, and by `shutdown`. These take the header's lock.
+- **Both are leaf locks.** Nothing else is taken while one is held: no other lock of the engine's, not the other of these two, and no wait for the ledger. Each is held for one positioned write and nothing more. So neither can be part of a deadlock, and a worker holding a slot's lock never waits on the monitor.
 
 ## 4. The worker's path
 
