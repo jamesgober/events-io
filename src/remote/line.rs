@@ -572,10 +572,13 @@ impl Line {
         self.serving = None;
         let sink: Arc<dyn TaskSink> = Arc::new(LinkTasks(Arc::clone(&self.replies)));
         self.serving = self.host.serve(key, capacity, handlers, instance, sink);
+        // One list for the line: requests still queued from the old serving
+        // are on it, and go on counting for the new one.
+        let keep = self.arrivals.take();
         self.arrivals = self
             .serving
             .as_ref()
-            .and_then(|(id, _)| self.host.arrivals(*id));
+            .and_then(|(id, _)| self.host.arrivals(*id, keep));
     }
 
     /// Starts the connection's watch: answered `Done`, then its events.
@@ -734,6 +737,10 @@ mod tests {
         beats: Mutex<Vec<(u64, u64)>>,
         /// The probe answers it got: connection, nonce, tokens.
         probes: Mutex<Vec<(u64, u64, Vec<u64>)>>,
+        /// Each serving's list of requests not answered, by serving id; the
+        /// next id, from 7.
+        lists: Mutex<HashMap<u64, Arc<Arrivals>>>,
+        next: std::sync::atomic::AtomicU64,
     }
 
     impl TestHost {
@@ -806,7 +813,12 @@ mod tests {
                 .tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
-            Some((7, Box::new(())))
+            let id = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.lists
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, Arc::default());
+            Some((id, Box::new(())))
         }
         fn heartbeat(
             &self,
@@ -826,6 +838,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((from, nonce, tokens.iter().map(|t| t.get()).collect()));
+        }
+        fn arrivals(&self, from: u64, keep: Option<Arc<Arrivals>>) -> Option<Arc<Arrivals>> {
+            let mut lists = self
+                .lists
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = lists.get_mut(&from)?;
+            if let Some(k) = keep {
+                *list = k;
+            }
+            Some(Arc::clone(list))
         }
     }
 
@@ -857,6 +880,8 @@ mod tests {
             tasks: Mutex::new(None),
             beats: Mutex::new(Vec::new()),
             probes: Mutex::new(Vec::new()),
+            lists: Mutex::new(HashMap::new()),
+            next: std::sync::atomic::AtomicU64::new(7),
         });
         let replies = Arc::new(Replies::new(Box::new(|| true)));
         let jobs = Arc::new(Jobs {
@@ -935,6 +960,47 @@ mod tests {
 
     fn ping(n: u64) -> Msg<'static> {
         Msg::Ping { nonce: n }
+    }
+
+    /// A worker that registers another handler serves again on the same
+    /// link: a request still waiting for a job thread goes on counting for
+    /// the new serving, so its lease stays held (D-087).
+    #[test]
+    fn test_a_request_queued_when_the_link_serves_again_still_counts() -> R {
+        let (mut line, host) = new_line(Rights::ALL, true);
+        let mut ch = handshake(&mut line, &SECRET)?;
+        let serve = |handlers: Vec<&'static str>| Msg::Serve {
+            capacity: 2,
+            handlers,
+            instance: None,
+        };
+        assert_eq!(line.input(&sealed(&mut ch, &serve(vec!["h"]))?), Next::Go);
+        let task = TaskRef {
+            run: crate::RunId::from_bytes([1; 16]),
+            step: 0,
+            token: crate::Token::from_u64(5),
+            secret: 55,
+        };
+        let checkpoint = Msg::Checkpoint {
+            req: 3,
+            task,
+            state: b"s",
+        };
+        assert_eq!(line.input(&sealed(&mut ch, &checkpoint)?), Next::Go);
+        assert_eq!(line.in_flight(), 1, "the request waits for a job thread");
+        assert_eq!(
+            line.input(&sealed(&mut ch, &serve(vec!["h", "g"]))?),
+            Next::Go
+        );
+        let lists = host
+            .lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = lists.get(&8).ok_or("no second serving")?;
+        let mut asked = std::collections::HashSet::new();
+        new.add_to(&mut asked);
+        assert!(asked.contains(&(5, 55)), "{asked:?}");
+        Ok(())
     }
 
     #[test]

@@ -667,7 +667,12 @@ impl OnLink<'_> {
                 status: Status::Refused,
                 ..
             }) => CtxError::Fenced,
-            Ok(Reply::Error(w)) => CtxError::Ledger { reason: w.reason },
+            Ok(Reply::Error(w)) => {
+                // The engine held the request and could not record it: an
+                // answer, from which its window runs again (D-087).
+                self.answered();
+                CtxError::Ledger { reason: w.reason }
+            }
             Ok(other) => CtxError::Ledger {
                 reason: format!("an unexpected reply from the engine: {other:?}"),
             },

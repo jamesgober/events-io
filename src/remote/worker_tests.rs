@@ -3725,3 +3725,79 @@ fn test_a_dead_worker_beside_a_busy_one_of_its_key_is_judged_within_its_window()
     assert!(took < Duration::from_secs(5), "{took:?}");
     Ok(())
 }
+
+/// A handler whose request the engine holds for 1 s, past its 400 ms
+/// window, and that then stays silent for most of a window: whether its
+/// worker fenced it. `error`: the request is a sub-task over the step's
+/// limit, answered with an error; otherwise a checkpoint, recorded.
+fn answered_then_silent(error: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_millis(400))),
+    )?;
+    let w = worker(&owner, 1)?;
+    let inner = Arc::clone(owner.inner());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fenced = Arc::new(AtomicBool::new(false));
+    let (c, f) = (Arc::clone(&calls), Arc::clone(&fenced));
+    w.handler("h", move |ctx| {
+        if c.fetch_add(1, SeqCst) > 0 {
+            return Ok(());
+        }
+        let as_expected = if error {
+            for n in 0..crate::MAX_SUBTASKS {
+                ctx.subtask(&format!("s{n}"), |_| Ok(Vec::new()))?;
+            }
+            let i = Arc::clone(&inner);
+            ctx.subtask("over", move |_| {
+                i.hold_next_request(Duration::from_secs(1));
+                Ok(Vec::new())
+            })
+            .is_err()
+        } else {
+            inner.hold_next_request(Duration::from_secs(1));
+            ctx.checkpoint(b"s").is_ok()
+        };
+        let at = Instant::now();
+        while at.elapsed() < Duration::from_millis(250) && !ctx.is_fenced() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        f.store(ctx.is_fenced(), SeqCst);
+        if as_expected {
+            Ok(())
+        } else {
+            Err(StepError::permanent(
+                "the request did not end as the test meant",
+            ))
+        }
+    })?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    let end = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    assert_eq!(calls.load(SeqCst), 1);
+    Ok(fenced.load(SeqCst))
+}
+
+/// An answer renews the worker's lease: a checkpoint held past the window,
+/// then a silent handler, is not fenced before its own window ends.
+#[test]
+fn test_a_checkpoint_held_past_the_window_renews_the_workers_lease() -> R {
+    assert!(!answered_then_silent(false)?, "fenced after the answer");
+    Ok(())
+}
+
+/// An error answer renews it too: the engine held the request and heard
+/// from the task.
+#[test]
+fn test_an_error_answer_to_a_sub_task_renews_the_workers_lease() -> R {
+    assert!(!answered_then_silent(true)?, "fenced after the error");
+    Ok(())
+}
