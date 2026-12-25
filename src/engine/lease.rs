@@ -108,6 +108,8 @@ pub(crate) struct Slot<L> {
     /// The worker's number, as the monitor reports it. 0 for the inline
     /// runner.
     pub(crate) id: u32,
+    /// The worker's slot in the slot file (D-088), or `u32::MAX` for none.
+    pub(crate) place: u32,
     /// The token of the task the worker holds, or [`IDLE`].
     token: AtomicU64,
     /// Monotonic milliseconds of the last heartbeat (or of the take).
@@ -141,8 +143,15 @@ pub(crate) struct Slot<L> {
 
 impl<L: Clone> Slot<L> {
     pub(crate) fn new(id: u32) -> Self {
+        Self::placed(id, u32::MAX)
+    }
+
+    /// A slot for worker `id`, whose handlers are noted in slot `place` of
+    /// the slot file (D-088).
+    pub(crate) fn placed(id: u32, place: u32) -> Self {
         Self {
             id,
+            place,
             token: AtomicU64::new(IDLE),
             beat: AtomicU64::new(0),
             progress: AtomicU64::new(0),

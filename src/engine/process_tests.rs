@@ -1,0 +1,386 @@
+//! A step that kills the engine's own process (D-088), with real
+//! processes: each child is this test binary run again (`--ignored --exact
+//! engine::process_tests::child`), with `EVENTS_IO_TEST_ROLE` choosing what
+//! it does, and it ends by `std::process::abort`.
+//!
+//! The first test uses only what the engine offered before the slot file,
+//! so it runs on older code too, where it fails: nothing counted such a
+//! death, and the step was run again after every restart.
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use crate::{Engine, Pipeline, RunId, RunStatus, Step, Verdict, ledger::tests::TempDir};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const ROLE: &str = "EVENTS_IO_TEST_ROLE";
+/// The ledger directory a child opens.
+const DIR: &str = "EVENTS_IO_TEST_DIR";
+/// Where a child writes what it did, one file per process.
+const MARKS: &str = "EVENTS_IO_TEST_MARKS";
+
+// ------------------------------------------------------------ children
+
+/// What a child process does, chosen by the test that starts it.
+#[test]
+#[ignore = "run as a child process by the process tests"]
+fn child() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    let r = match role.as_str() {
+        "killer" => killer_child(),
+        "stopper" => stopper_child(),
+        "restarts" => restarts_child(),
+        _ => Ok(()),
+    };
+    if let Err(e) = r {
+        eprintln!("child {role}: {e}");
+        std::process::exit(4);
+    }
+}
+
+/// Appends one line to this process's marks file.
+fn mark(line: &str) -> std::io::Result<()> {
+    let Ok(dir) = std::env::var(MARKS) else {
+        return Ok(());
+    };
+    let path = Path::new(&dir).join(format!("{}.txt", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    f.sync_all()
+}
+
+/// The runs of the test, written by the first child, read by the others.
+fn runs_file() -> Res<PathBuf> {
+    Ok(Path::new(&std::env::var(MARKS)?).join("runs"))
+}
+
+fn save_runs(runs: &[RunId]) -> R {
+    let line: Vec<String> = runs.iter().map(ToString::to_string).collect();
+    std::fs::write(runs_file()?, line.join(" "))?;
+    Ok(())
+}
+
+fn load_runs(path: &Path) -> Res<Vec<RunId>> {
+    let s = std::fs::read_to_string(path)?;
+    s.split_whitespace()
+        .map(|r| r.parse::<RunId>().map_err(|e| format!("{e:?}").into()))
+        .collect()
+}
+
+fn child_engine() -> Res<Engine> {
+    Ok(Engine::builder()
+        .dir(std::env::var(DIR)?)
+        .workers(2)
+        .health_every(Duration::from_millis(20))
+        .build()?)
+}
+
+/// A pipeline whose step, by its payload: 1 aborts the process 300 ms
+/// after it starts, every time; 2 takes 2 s and completes; 3 completes at
+/// once. With two workers, a 3 emitted after a 1 and a 2 waits in the
+/// queue while they run. Runs until the 1 is dead-lettered and the others
+/// completed.
+fn killer_child() -> R {
+    let engine = child_engine()?;
+    engine.handler("h", |ctx| {
+        match ctx.input().first() {
+            Some(1) => {
+                let _ = mark("kill");
+                std::thread::sleep(Duration::from_millis(300));
+                std::process::abort();
+            }
+            Some(2) => {
+                let _ = mark("healthy");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            _ => {
+                let _ = mark("queued");
+            }
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("h").max_replacements(1)),
+    )?;
+    let runs = if runs_file()?.exists() {
+        load_runs(&runs_file()?)?
+    } else {
+        let mut runs = Vec::new();
+        for tag in [1u8, 2, 3] {
+            runs.extend(engine.emit("go", &[tag])?.runs);
+        }
+        save_runs(&runs)?;
+        runs
+    };
+    let start = Instant::now();
+    loop {
+        let mut ended = 0;
+        for run in &runs {
+            let d = engine.monitor().run(*run)?.ok_or("no such run")?;
+            if !matches!(d.status, RunStatus::Running | RunStatus::Compensating) {
+                ended += 1;
+            }
+        }
+        if ended == runs.len() {
+            let _ = mark("ended");
+            engine.shutdown(Duration::from_secs(5))?;
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(120) {
+            return Err("the runs did not end".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Starts a step that takes 30 s, shuts the engine down while it runs,
+/// then aborts.
+fn stopper_child() -> R {
+    let engine = child_engine()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    engine.handler("h", move |_| {
+        let _ = tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send(());
+        std::thread::sleep(Duration::from_secs(30));
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    let runs = engine.emit("go", &[1])?.runs;
+    save_runs(&runs)?;
+    rx.recv_timeout(Duration::from_secs(30))?;
+    engine.shutdown(Duration::ZERO)?;
+    mark("stopped")?;
+    std::process::abort();
+}
+
+/// Two steps that take 10 s each; the process aborts 2 s after every open,
+/// after writing what the `local alone` health part says.
+fn restarts_child() -> R {
+    let engine = child_engine()?;
+    engine.handler("h", |_| {
+        std::thread::sleep(Duration::from_secs(10));
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    if !runs_file()?.exists() {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            runs.extend(engine.emit("go", b"")?.runs);
+        }
+        save_runs(&runs)?;
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let part = engine
+        .monitor()
+        .snapshot()?
+        .health
+        .into_iter()
+        .find(|h| h.component == "local alone")
+        .map(|h| h.detail)
+        .unwrap_or_default();
+    mark(&format!("health {part}"))?;
+    std::process::abort();
+}
+
+// ------------------------------------------------------------ the tests
+
+/// This test binary as a child with `role`, on `dir`, writing marks to
+/// `marks`.
+fn spawn(role: &str, dir: &Path, marks: &Path) -> Res<Child> {
+    Ok(Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "engine::process_tests::child",
+            "--test-threads=1",
+            "-q",
+        ])
+        .env(ROLE, role)
+        .env(DIR, dir)
+        .env(MARKS, marks)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+/// Waits for a child to end; true if it ended by itself with success.
+fn ended(mut child: Child, secs: u64) -> Res<bool> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if start.elapsed() > Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("a child did not end".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Every line every child wrote.
+fn marks(dir: &Path) -> Res<Vec<String>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let path = e?.path();
+        if path.extension().is_some_and(|x| x == "txt") {
+            out.extend(std::fs::read_to_string(path)?.lines().map(str::to_owned));
+        }
+    }
+    Ok(out)
+}
+
+struct Dirs {
+    _tmp: TempDir,
+    ledger: PathBuf,
+    marks: PathBuf,
+}
+
+fn dirs(name: &str) -> Res<Dirs> {
+    let tmp = TempDir::new(name);
+    let ledger = tmp.path().join("ledger");
+    let marks = tmp.path().join("marks");
+    std::fs::create_dir_all(&ledger)?;
+    std::fs::create_dir_all(&marks)?;
+    Ok(Dirs {
+        _tmp: tmp,
+        ledger,
+        marks,
+    })
+}
+
+/// A step that aborts its process every time it runs, with
+/// `max_replacements(1)`, is dead-lettered after four deaths, with two
+/// `crashed` verdicts. A healthy run that was running beside it at each of
+/// the first deaths, and one queued behind both, complete with no verdict.
+#[test]
+fn test_process_a_step_that_aborts_its_process_is_dead_lettered() -> R {
+    let d = dirs("process-abort")?;
+    let mut deaths = 0;
+    let mut done = false;
+    while deaths < 8 {
+        if ended(spawn("killer", &d.ledger, &d.marks)?, 180)? {
+            done = true;
+            break;
+        }
+        deaths += 1;
+    }
+    let kills = marks(&d.marks)?.iter().filter(|l| *l == "kill").count();
+    assert!(
+        done,
+        "the step that aborts its process was never dead-lettered: {deaths} deaths, \
+         {kills} starts"
+    );
+    assert_eq!(deaths, 4);
+    assert_eq!(kills, 4);
+    let runs = load_runs(&d.marks.join("runs"))?;
+    let engine = Engine::builder().dir(&d.ledger).workers(1).build()?;
+    let detail = |run: RunId| -> Res<_> { Ok(engine.monitor().run(run)?.ok_or("no such run")?) };
+    let killer = detail(runs[0])?;
+    assert_eq!(killer.status, RunStatus::DeadLettered);
+    assert_eq!(killer.steps[0].verdicts, vec![Verdict::Crashed; 2]);
+    for run in &runs[1..] {
+        let healthy = detail(*run)?;
+        assert_eq!(healthy.status, RunStatus::Completed, "{run}");
+        assert!(healthy.steps[0].verdicts.is_empty(), "{run}");
+    }
+    let letters = engine.dead_letters().list()?;
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].run, runs[0]);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A process that ends after `shutdown` returned, while a handler still
+/// runs past the deadline, leaves `stopped` in the file: the step gets no
+/// suspicion.
+#[test]
+fn test_process_an_exit_after_shutdown_leaves_no_suspect() -> R {
+    let d = dirs("process-stopped")?;
+    assert!(!ended(spawn("stopper", &d.ledger, &d.marks)?, 120)?);
+    assert_eq!(marks(&d.marks)?, vec!["stopped".to_owned()]);
+    match super::slots::read(&d.ledger) {
+        super::slots::Read::Found(f) => {
+            assert!(!f.header.running);
+            assert_eq!(f.slots.iter().flatten().count(), 1);
+        }
+        other => return Err(format!("no slot file: {other:?}").into()),
+    }
+    let runs = load_runs(&d.marks.join("runs"))?;
+    let engine = Engine::builder().dir(&d.ledger).workers(1).build()?;
+    assert_eq!(engine.inner().suspicions(runs[0], 0), 0);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// An application that aborts itself 2 s after every open, while two long
+/// healthy steps run, restarted 30 times: no slot is ever marked `alone`,
+/// nothing is dead-lettered or given a verdict, and health says the
+/// process ended that many times in a row with nothing counted.
+#[test]
+fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
+    let d = dirs("process-restarts")?;
+    for life in 0..30 {
+        assert!(!ended(spawn("restarts", &d.ledger, &d.marks)?, 120)?);
+        match super::slots::read(&d.ledger) {
+            super::slots::Read::Found(f) => {
+                assert!(
+                    f.slots.iter().flatten().all(|(r, _)| !r.alone),
+                    "life {life}: a slot marked alone"
+                );
+            }
+            other => return Err(format!("life {life}: no slot file: {other:?}").into()),
+        }
+    }
+    let runs = load_runs(&d.marks.join("runs"))?;
+    let health: Vec<String> = marks(&d.marks)?
+        .into_iter()
+        .filter(|l| l.starts_with("health "))
+        .collect();
+    assert_eq!(health.len(), 30);
+    assert!(
+        health.iter().any(|l| l.contains("ended 27 times in a row")),
+        "{health:?}"
+    );
+    let engine = Engine::builder().dir(&d.ledger).workers(2).build()?;
+    for run in &runs {
+        assert!(
+            engine.monitor().run(*run)?.ok_or("no such run")?.steps[0]
+                .verdicts
+                .is_empty()
+        );
+        assert_eq!(engine.inner().suspicions(*run, 0), 2);
+    }
+    assert!(engine.dead_letters().list()?.is_empty());
+    let part = engine
+        .monitor()
+        .snapshot()?
+        .health
+        .into_iter()
+        .find(|h| h.component == "local alone")
+        .ok_or("no local alone part")?;
+    assert!(
+        part.detail.contains("ended 28 times in a row"),
+        "{}",
+        part.detail
+    );
+    drop(engine);
+    Ok(())
+}

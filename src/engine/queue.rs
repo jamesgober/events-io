@@ -33,9 +33,26 @@ struct QueueState<T> {
     stopped: bool,
     /// Tasks taken by `pop` and not yet `done`.
     active: usize,
+    /// Suspects held aside until they may run alone (D-088), in the order
+    /// they became suspects.
+    aside: VecDeque<(u64, T)>,
+    gate: Gate,
     /// Workers waiting in `pop_unless`, for the tests.
     #[cfg(test)]
     waiting: usize,
+}
+
+/// Whether workers may take tasks (D-088). Read under the queue's lock, so
+/// an open gate costs a task nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Tasks go to workers as they come.
+    Open,
+    /// A suspect is next: no task is taken until every task taken is done,
+    /// and then the suspect goes to one worker.
+    Draining,
+    /// A suspect runs alone: no task is taken until [`Queue::reopen`].
+    Alone,
 }
 
 /// A first-in, first-out queue of tasks for the worker threads.
@@ -52,6 +69,8 @@ impl<T> Queue<T> {
                 items: VecDeque::new(),
                 stopped: false,
                 active: 0,
+                aside: VecDeque::new(),
+                gate: Gate::Open,
                 #[cfg(test)]
                 waiting: 0,
             }),
@@ -84,22 +103,46 @@ impl<T> Queue<T> {
     ///
     /// [`wake_all`]: Self::wake_all
     pub(crate) fn pop_unless(&self, leave: impl Fn() -> bool) -> Option<T> {
+        self.take_unless(leave).map(|(item, _)| item)
+    }
+
+    /// As [`pop_unless`](Self::pop_unless), through the gate (D-088): with
+    /// a suspect next, no task is taken until every task taken is done; the
+    /// suspect then goes to one worker, marked `true`, and no other task is
+    /// taken until [`reopen`](Self::reopen).
+    pub(crate) fn take_unless(&self, leave: impl Fn() -> bool) -> Option<(T, bool)> {
         let mut st = lock(&self.state);
         loop {
             if st.stopped {
                 return None;
             }
             if leave() {
-                let pass = !st.items.is_empty();
+                let pass = !st.items.is_empty() || st.gate == Gate::Draining;
                 drop(st);
                 if pass {
                     self.ready.notify_one();
                 }
                 return None;
             }
-            if let Some(item) = st.items.pop_front() {
-                st.active += 1;
-                return Some(item);
+            match st.gate {
+                Gate::Open => {
+                    if let Some(item) = st.items.pop_front() {
+                        st.active += 1;
+                        return Some((item, false));
+                    }
+                }
+                Gate::Draining if st.active == 0 => match st.aside.pop_front() {
+                    Some((_, item)) => {
+                        st.gate = Gate::Alone;
+                        st.active += 1;
+                        return Some((item, true));
+                    }
+                    None => {
+                        st.gate = Gate::Open;
+                        continue;
+                    }
+                },
+                Gate::Draining | Gate::Alone => {}
             }
             #[cfg(test)]
             {
@@ -131,10 +174,81 @@ impl<T> Queue<T> {
         let mut st = lock(&self.state);
         st.active = st.active.saturating_sub(1);
         let idle = st.active == 0;
+        // The last task done before a suspect: a worker takes it.
+        let suspect = idle && st.gate == Gate::Draining;
         drop(st);
         if idle {
             self.idle.notify_all();
         }
+        if suspect {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Holds a suspect aside (D-088), in the place `order` gives it among
+    /// the others; it waits there until [`drain`](Self::drain) and a worker
+    /// takes it, or the inline runner does. Ignored once the queue is
+    /// stopped, as [`push`](Self::push) is.
+    pub(crate) fn push_aside(&self, order: u64, item: T) {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return;
+        }
+        let at = st.aside.partition_point(|(o, _)| *o <= order);
+        st.aside.insert(at, (order, item));
+    }
+
+    /// The first suspect held aside is next: workers take no task until
+    /// every task taken is done, then one takes the suspect. Nothing
+    /// changes unless the gate is open and a suspect waits.
+    pub(crate) fn drain(&self) {
+        let mut st = lock(&self.state);
+        if st.gate != Gate::Open || st.aside.is_empty() {
+            return;
+        }
+        st.gate = Gate::Draining;
+        let now = st.active == 0;
+        drop(st);
+        if now {
+            self.ready.notify_one();
+        }
+    }
+
+    /// The suspect no longer runs alone: tasks go to workers again.
+    pub(crate) fn reopen(&self) {
+        let mut st = lock(&self.state);
+        if st.gate != Gate::Alone {
+            return;
+        }
+        st.gate = Gate::Open;
+        drop(st);
+        self.ready.notify_all();
+    }
+
+    /// Takes the first suspect held aside without waiting (the inline
+    /// runner, where every step runs alone).
+    pub(crate) fn take_aside(&self) -> Option<T> {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return None;
+        }
+        st.aside.pop_front().map(|(_, item)| item)
+    }
+
+    /// How many suspects are held aside.
+    pub(crate) fn aside_len(&self) -> usize {
+        lock(&self.state).aside.len()
+    }
+
+    /// `f` of the first suspect held aside, if any.
+    pub(crate) fn peek_aside<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        lock(&self.state).aside.front().map(|(_, item)| f(item))
+    }
+
+    /// Whether any task is queued, held aside or taken and not done.
+    pub(crate) fn busy(&self) -> bool {
+        let st = lock(&self.state);
+        st.active > 0 || !st.items.is_empty() || !st.aside.is_empty()
     }
 
     /// Takes the next task without waiting (the inline runner).
@@ -151,6 +265,7 @@ impl<T> Queue<T> {
         let mut st = lock(&self.state);
         st.stopped = true;
         st.items.clear();
+        st.aside.clear();
         drop(st);
         self.ready.notify_all();
     }
@@ -193,13 +308,17 @@ impl<T> Queue<T> {
         st.active
     }
 
+    /// Tasks queued, suspects held aside included.
     pub(crate) fn len(&self) -> usize {
-        lock(&self.state).items.len()
+        let st = lock(&self.state);
+        st.items.len() + st.aside.len()
     }
 
-    /// Visits every queued task (not the ones taken).
+    /// Visits every queued task, suspects held aside included (not the ones
+    /// taken).
     pub(crate) fn for_each(&self, mut f: impl FnMut(&T)) {
-        for t in &lock(&self.state).items {
+        let st = lock(&self.state);
+        for t in st.items.iter().chain(st.aside.iter().map(|(_, t)| t)) {
             f(t);
         }
     }
@@ -517,6 +636,88 @@ mod loom_tests {
         });
     }
 
+    /// The gate (D-088): with a suspect next, no task is taken while one
+    /// taken is not done; the suspect goes to one worker once every task
+    /// taken is done, and no other task is taken until the gate reopens. A
+    /// lost wake-up deadlocks the model.
+    #[test]
+    fn loom_a_suspect_runs_alone_and_the_others_wait_for_it() {
+        use loom::sync::atomic::{AtomicUsize, Ordering};
+        loom::model(|| {
+            let q = Arc::new(Queue::new());
+            // How many tasks run now.
+            let running = Arc::new(AtomicUsize::new(1));
+            q.push(1u8);
+            assert_eq!(q.pop(), Some(1));
+            q.push_aside(0, 9u8);
+            q.push(2u8);
+            q.drain();
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (q, running) = (Arc::clone(&q), Arc::clone(&running));
+                    thread::spawn(move || {
+                        let got = q.take_unless(|| false);
+                        let beside = running.fetch_add(1, Ordering::AcqRel);
+                        if let Some((t, suspect)) = got {
+                            assert_eq!(suspect, t == 9);
+                            assert_eq!(beside, 0, "{t} ran beside another task");
+                            running.fetch_sub(1, Ordering::AcqRel);
+                            if suspect {
+                                q.reopen();
+                            }
+                            q.done();
+                        }
+                        got.map(|(t, _)| t)
+                    })
+                })
+                .collect();
+            // Task 1 ends.
+            running.fetch_sub(1, Ordering::AcqRel);
+            q.done();
+            let mut all: Vec<u8> = workers
+                .into_iter()
+                .filter_map(|w| w.join().ok().flatten())
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, vec![2, 9]);
+        });
+    }
+
+    /// A task abandoned by a verdict is done before its handler returns:
+    /// the suspect may then be taken while that handler still runs, so the
+    /// worker reads the abandoned count, raised before `done`, and starts
+    /// it marked `alone` only if no abandoned handler runs.
+    #[test]
+    fn loom_a_suspect_is_marked_alone_only_with_no_abandoned_handler() {
+        use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        loom::model(|| {
+            let q = Arc::new(Queue::new());
+            let zombies = Arc::new(AtomicUsize::new(0));
+            let handler = Arc::new(AtomicBool::new(true));
+            q.push(1u8);
+            assert_eq!(q.pop(), Some(1));
+            q.push_aside(0, 9u8);
+            q.drain();
+            // The worker takes the suspect once the abandoned task is done.
+            let (q1, z1, h1) = (Arc::clone(&q), Arc::clone(&zombies), Arc::clone(&handler));
+            let worker = thread::spawn(move || {
+                let got = q1.take_unless(|| false);
+                assert!(matches!(got, Some((9, true))), "{got:?}");
+                let marked = z1.load(Ordering::Acquire) == 0;
+                if marked {
+                    assert!(!h1.load(Ordering::Acquire), "marked beside a running handler");
+                }
+            });
+            // The fence: the count goes up before the task is done.
+            zombies.fetch_add(1, Ordering::AcqRel);
+            q.done();
+            // The abandoned handler returns later.
+            handler.store(false, Ordering::Release);
+            zombies.fetch_sub(1, Ordering::AcqRel);
+            let _ = worker.join();
+        });
+    }
+
     #[test]
     fn loom_an_earlier_deadline_or_stop_wakes_the_timer_thread() {
         loom::model(|| {
@@ -571,6 +772,51 @@ mod tests {
         assert_eq!(h.join().ok().flatten(), None);
         q.push(3);
         assert_eq!(q.try_pop(), None);
+    }
+
+    #[test]
+    fn test_a_suspect_waits_for_the_tasks_taken_then_runs_alone() {
+        let q = Arc::new(Queue::new());
+        q.push(1);
+        assert_eq!(q.take_unless(|| false), Some((1, false)));
+        // Suspects wait in their order, whatever order they come in.
+        q.push_aside(5, 50);
+        q.push_aside(3, 30);
+        q.push(2);
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.aside_len(), 2);
+        assert_eq!(q.peek_aside(|t| *t), Some(30));
+        q.drain();
+        // One task is still taken: nothing is handed out.
+        let q2 = Arc::clone(&q);
+        let h = thread::spawn(move || q2.take_unless(|| false));
+        thread::sleep(Duration::from_millis(30));
+        assert!(!h.is_finished());
+        q.done();
+        assert_eq!(h.join().ok().flatten(), Some((30, true)));
+        // Alone: no task is taken until the gate reopens.
+        let q3 = Arc::clone(&q);
+        let h = thread::spawn(move || q3.take_unless(|| false));
+        thread::sleep(Duration::from_millis(30));
+        assert!(!h.is_finished());
+        assert!(q.busy());
+        q.reopen();
+        assert_eq!(h.join().ok().flatten(), Some((2, false)));
+        q.done();
+        q.done();
+        // The next suspect, after the next drain.
+        assert_eq!(q.aside_len(), 1);
+        q.drain();
+        assert_eq!(q.take_unless(|| false), Some((50, true)));
+        q.reopen();
+        q.done();
+        assert!(!q.busy());
+        // The inline runner takes them without the gate.
+        q.push_aside(1, 7);
+        assert_eq!(q.take_aside(), Some(7));
+        q.push_aside(1, 8);
+        q.stop();
+        assert_eq!(q.aside_len(), 0);
     }
 
     #[test]

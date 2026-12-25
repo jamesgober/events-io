@@ -9,6 +9,7 @@
 //! the order of the changes, and a snapshot that restates that state under
 //! the same lock sees each change either before it or after it.
 
+mod alone;
 mod clock;
 #[cfg(feature = "remote")]
 mod connected;
@@ -20,6 +21,7 @@ mod queue;
 mod quota;
 #[cfg(feature = "remote")]
 mod remote;
+mod slots;
 #[cfg(feature = "remote")]
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
@@ -325,6 +327,7 @@ pub struct Builder {
     ledger: LedgerConfig,
     health_every: Duration,
     zombie_cap: usize,
+    alone_hold: Duration,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -417,6 +420,7 @@ impl Default for Builder {
             policy: Policy::new(),
             health_every: Duration::from_secs(5),
             zombie_cap: 16,
+            alone_hold: Duration::from_secs(300),
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -486,6 +490,11 @@ impl Builder {
     /// on storage where a flushed write is seen by the next open from any
     /// machine (a local disk, or NFS under its close-to-open rule). Off by
     /// default; a directory opened in standby mode is refused without it.
+    ///
+    /// An engine in standby mode keeps no slot file, so it does not count a
+    /// step that ends its own process ([`alone_hold`](Self::alone_hold)): a
+    /// new owner, often on another machine, cannot tell such a death from
+    /// the old owner's machine going down.
     ///
     /// # Examples
     ///
@@ -750,7 +759,8 @@ impl Builder {
     }
 
     /// The default replacement limit ([`Policy::max_replacements`], default
-    /// 3).
+    /// 3). A step that ends the engine's own process every time it runs is
+    /// dead-lettered after this many deaths plus 3 ([`alone_hold`](Self::alone_hold)).
     ///
     /// # Examples
     ///
@@ -799,6 +809,33 @@ impl Builder {
     pub fn zombie_cap(mut self, n: usize) -> Self {
         self.owned.push("zombie_cap");
         self.zombie_cap = n;
+        self
+    }
+
+    /// How long a suspect step holds the other local handlers at most
+    /// (default 5 minutes; at least 1 second).
+    ///
+    /// A durable engine notes the step each local worker runs in a small
+    /// file in its ledger directory. When the process ends without
+    /// [`Engine::shutdown`], each step that was running gains a suspicion;
+    /// a step with two is a suspect. After the open has lived as long as
+    /// the process that died (10 seconds to 10 minutes), a suspect runs
+    /// alone: no other local handler starts until it returns, a verdict
+    /// takes it away, or this time passes. Only a death while a suspect
+    /// runs alone is counted, as a [`Verdict::Crashed`], against
+    /// [`Policy::max_replacements`]. After this time the other handlers run
+    /// again beside it, and a death from then on counts nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().alone_hold(std::time::Duration::from_secs(60));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn alone_hold(mut self, d: Duration) -> Self {
+        self.owned.push("alone_hold");
+        self.alone_hold = d.max(Duration::from_secs(1));
         self
     }
 
@@ -1598,6 +1635,8 @@ pub(crate) struct Inner {
     /// nothing.
     any_sealed: AtomicBool,
     mon: Monitoring,
+    /// The slot file and the suspects that run alone (D-088).
+    alone: alone::Alone,
     /// The link listener, while the engine listens (D-069).
     #[cfg(feature = "remote")]
     listening: Mutex<Option<crate::remote::listen::Listening>>,
@@ -2130,6 +2169,12 @@ impl Engine {
     /// In a connected process (feature `remote`), stops taking tasks, waits
     /// up to `deadline` for the running ones and closes the link; the
     /// engine sends a task that did not finish again.
+    ///
+    /// Shut the engine down (or drop it) before the process exits. A
+    /// durable engine notes then that it stopped cleanly, and counts
+    /// nothing against the steps still running. After an exit without it,
+    /// every step that was running gains a suspicion, and a step with two
+    /// runs alone once ([`Builder::alone_hold`]).
     ///
     /// # Errors
     ///
@@ -2674,6 +2719,17 @@ impl Inner {
                 reason: "standby mode needs a ledger directory (Builder::dir)".to_owned(),
             });
         }
+        // A durable engine counts a step that kills its process (D-088);
+        // a memory engine, a custom store or a standby has no slot file.
+        let slots_dir = match &b.backend {
+            Backend::Dir(dir) if !b.standby => Some(dir.clone()),
+            _ => None,
+        };
+        let not_counted = match &b.backend {
+            Backend::Dir(_) => "not counted: an engine in standby mode keeps no slot file",
+            Backend::Memory => "not counted: a memory engine keeps nothing across a restart",
+            Backend::Store(_) => "not counted: a custom store has no ledger directory",
+        };
         let (ledger, recovered) = match b.backend {
             Backend::Dir(dir) if b.standby => {
                 Ledger::open_dir_standby(&dir, cfg, sealer.clone(), hook, &mut apply)?
@@ -2698,6 +2754,34 @@ impl Inner {
             });
         }
         let opened = now_ms();
+        let workers = b.workers.unwrap_or_else(default_workers);
+        let hold_ms = u64::try_from(b.alone_hold.as_millis()).unwrap_or(u64::MAX);
+        // After the replay and before `after_recovery`, which readies the
+        // steps a dead process was running.
+        let (alone, counted) = match &slots_dir {
+            Some(dir) => {
+                let places = if b.inline {
+                    1
+                } else {
+                    workers
+                        .saturating_add(b.zombie_cap)
+                        .saturating_add(2)
+                        .min(alone::MAX_PLACES)
+                };
+                let o = alone::open_slots(
+                    dir,
+                    u32::try_from(places).unwrap_or(1),
+                    &mut shards,
+                    &ledger,
+                    opened,
+                );
+                (
+                    alone::Alone::new(o.file, o.note, &o.table, o.found, hold_ms, 1),
+                    o.stuck,
+                )
+            }
+            None => (alone::Alone::off(not_counted, hold_ms, 1), Vec::new()),
+        };
         let crons = cursors
             .into_iter()
             .map(|(name, cursor)| {
@@ -2789,9 +2873,13 @@ impl Inner {
                 u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
                 SHARDS,
             ),
+            alone,
             #[cfg(feature = "remote")]
             listening: Mutex::new(None),
         });
+        for s in counted {
+            inner.note_stuck(s);
+        }
         {
             // The committer pokes the timer thread when the log outgrows the
             // compaction size, whatever wrote to it: emits that start no run
@@ -2802,7 +2890,6 @@ impl Inner {
                 .on_growth(inner.compact_at(), Box::new(move || timers.poke()));
         }
         if !b.inline {
-            let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
             if recovered.fenced_logs > 0 {
                 inner.timers.poke();
@@ -3785,6 +3872,7 @@ impl Inner {
                     check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
+                    alone: false,
                     #[cfg(feature = "remote")]
                     asks: lease::Asks::default(),
                 };
@@ -3797,6 +3885,14 @@ impl Inner {
             #[cfg(feature = "remote")]
             if Arc::ptr_eq(&t.handler, &self.served) {
                 self.send_remote(t);
+                continue;
+            }
+            // A suspect waits aside until it may run alone (D-088).
+            if self.alone.any()
+                && let Some(order) = self.alone.suspect(t.run, t.step)
+            {
+                self.queue.push_aside(order, t);
+                self.mon.wake.poke();
                 continue;
             }
             self.queue.deliver(t);
@@ -4945,7 +5041,7 @@ impl Inner {
 
     fn run_until_idle(&self) -> Result<usize, RunError> {
         let mut ran = 0usize;
-        let slot = WorkerSlot::new(0);
+        let slot = WorkerSlot::placed(0, 0);
         loop {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
@@ -4968,6 +5064,15 @@ impl Inner {
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;
+            }
+            // A suspect runs alone once the quiet wait is over (D-088):
+            // inline, every step does.
+            if let Some(mut task) = self.alone_inline() {
+                self.alone_start(&mut task, &slot);
+                self.run_on(&task, &slot);
+                self.alone_finish(&task);
+                ran += 1;
+                continue;
             }
             match self.queue.try_pop() {
                 Some(task) => {
@@ -5034,6 +5139,8 @@ impl Inner {
         self.stop_monitor();
         let until = std::time::Instant::now() + deadline;
         let still = self.queue.wait_idle(deadline);
+        // Nothing still running is counted at the next open (D-088).
+        self.alone_stop();
         // Nothing more is dispatched; the acts of what completed are carried
         // out (follow-ups sent) within the deadline, and any left are redone
         // at the next open.
@@ -5167,6 +5274,8 @@ fn replay_entry(
     Ok(())
 }
 
+#[cfg(all(test, not(events_io_loom)))]
+mod alone_tests;
 #[cfg(test)]
 mod clock_tests;
 #[cfg(all(test, outage))]
@@ -5175,6 +5284,8 @@ mod crash_tests;
 mod model_tests;
 #[cfg(test)]
 mod monitor_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod process_tests;
 #[cfg(test)]
 mod standby_tests;
 #[cfg(test)]
