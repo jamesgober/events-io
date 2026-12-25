@@ -983,7 +983,15 @@ impl Inner {
             } else {
                 None
             };
-            let entries = fence_entries(lease.run, lease.step, token, verdict, now, compensation, why.as_deref());
+            let entries = fence_entries(
+                lease.run,
+                lease.step,
+                token,
+                verdict,
+                now,
+                compensation,
+                why.as_deref(),
+            );
             let pipeline = Arc::clone(&r.spec.name);
             let step = spec.name.to_string();
             let Ok(ticket) = self.ledger.submit(&entries) else {

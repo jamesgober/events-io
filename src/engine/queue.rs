@@ -705,7 +705,10 @@ mod loom_tests {
                 assert!(matches!(got, Some((9, true))), "{got:?}");
                 let marked = z1.load(Ordering::Acquire) == 0;
                 if marked {
-                    assert!(!h1.load(Ordering::Acquire), "marked beside a running handler");
+                    assert!(
+                        !h1.load(Ordering::Acquire),
+                        "marked beside a running handler"
+                    );
                 }
             });
             // The fence: the count goes up before the task is done.

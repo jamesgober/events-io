@@ -657,7 +657,10 @@ mod tests {
             suspicions: 2,
             since: 5,
         };
-        assert_eq!(decode_entry(&encode_entry(rid(1), 3, s)), Some((rid(1), 3, s)));
+        assert_eq!(
+            decode_entry(&encode_entry(rid(1), 3, s)),
+            Some((rid(1), 3, s))
+        );
         assert_eq!(decode_entry(&[0u8; ENTRY]), None);
     }
 

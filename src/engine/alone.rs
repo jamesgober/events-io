@@ -442,7 +442,8 @@ impl Alone {
     pub(crate) fn suspect(&self, run: RunId, step: u16) -> Option<u64> {
         let t = lock(&self.table);
         let (s, index) = t.get(&(run, step))?;
-        (s.suspicions >= SUSPECT).then(|| s.since.saturating_mul(2048).saturating_add(*index as u64))
+        (s.suspicions >= SUSPECT)
+            .then(|| s.since.saturating_mul(2048).saturating_add(*index as u64))
     }
 
     /// The suspicions of `step` of `run`, for the tests.
@@ -569,7 +570,11 @@ impl Inner {
             token: task.token.get(),
             pipeline: Arc::clone(&task.spec.name),
             step,
-            phase: if marked { Phase::Alone } else { Phase::Unmarked },
+            phase: if marked {
+                Phase::Alone
+            } else {
+                Phase::Unmarked
+            },
         });
         if marked {
             task.alone = true;
@@ -862,9 +867,7 @@ mod loom_tests {
             let cutters: Vec<_> = (0..2)
                 .map(|_| {
                     let (hold, slot) = (Arc::clone(&hold), Arc::clone(&slot));
-                    thread::spawn(move || {
-                        hold.cut(7, |_| slot.store(UNMARKED, Ordering::Release))
-                    })
+                    thread::spawn(move || hold.cut(7, |_| slot.store(UNMARKED, Ordering::Release)))
                 })
                 .collect();
             let returned = hold.returned(7, || slot.store(EMPTY, Ordering::Release));

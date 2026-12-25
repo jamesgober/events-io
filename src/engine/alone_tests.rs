@@ -280,7 +280,11 @@ fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
     let engine = open(&dir, |b| b)?;
     let rx = handlers(&engine, &hang, &long)?;
     engine.pipeline(pipeline(Step::new("h")))?;
-    engine.pipeline(Pipeline::new("t").on("tick").step(Step::delay("d", 10 * MS)))?;
+    engine.pipeline(
+        Pipeline::new("t")
+            .on("tick")
+            .step(Step::delay("d", 10 * MS)),
+    )?;
     assert_eq!(engine.inner().suspicions(k, 0), 2);
     shows(&engine, "p/h waits for the quiet time")?;
     assert_eq!(alone_part(&engine)?.health, Health::Slow);
@@ -654,7 +658,9 @@ fn test_the_inline_runner_counts_too() -> R {
         let task = if life == 2 {
             assert_eq!(engine.inner().queue.try_pop().map(|t| t.run), None);
             let mut t = engine.inner().alone_inline().ok_or("no suspect")?;
-            engine.inner().alone_start(&mut t, &WorkerSlot::placed(0, 0));
+            engine
+                .inner()
+                .alone_start(&mut t, &WorkerSlot::placed(0, 0));
             t
         } else {
             engine.inner().queue.try_pop().ok_or("no task")?
@@ -662,7 +668,10 @@ fn test_the_inline_runner_counts_too() -> R {
         engine.inner().slot_set(&task, &WorkerSlot::placed(0, 0));
         engine.inner().die();
         let f = slot_file(&dir)?;
-        assert_eq!(f.slots[0].map(|(r, _)| (r.run, r.alone)), Some((k, life == 2)));
+        assert_eq!(
+            f.slots[0].map(|(r, _)| (r.run, r.alone)),
+            Some((k, life == 2))
+        );
         drop(task);
         drop(engine);
         wait_for("the engine to let go", || Ok(weak.upgrade().is_none()))?;

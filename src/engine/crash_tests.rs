@@ -2846,9 +2846,7 @@ mod alone {
             .segment_size(SEGMENT)
             .build()
             .map_err(|e| format!("open: {e}"))?;
-        engine
-            .handler("h", |_| Ok(()))
-            .map_err(|e| e.to_string())?;
+        engine.handler("h", |_| Ok(())).map_err(|e| e.to_string())?;
         engine
             .pipeline(Pipeline::new("p").on("go").step(Step::new("h")))
             .map_err(|e| e.to_string())?;

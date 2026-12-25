@@ -2766,11 +2766,7 @@ mod deaths {
                 .count();
             let want = r.crashed.get(run).copied().unwrap_or(0) as usize;
             prop_assert_eq!(crashed, want, "crashed verdicts of {}", run);
-            prop_assert_eq!(
-                d.steps[0].verdicts.len(),
-                crashed,
-                "only crashed verdicts"
-            );
+            prop_assert_eq!(d.steps[0].verdicts.len(), crashed, "only crashed verdicts");
             prop_assert_eq!(
                 engine.inner().suspicions(*run, 0),
                 r.suspicions.get(run).copied().unwrap_or(0),
