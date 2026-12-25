@@ -742,10 +742,22 @@ impl Inner {
         Ok(h)
     }
 
-    /// The count of the task requests the connection `from` received and
-    /// has not answered (D-087).
-    pub(crate) fn link_arrivals(&self, from: ServerId) -> Option<Arc<Arrivals>> {
-        self.serving.arrivals(from)
+    /// The task requests the connection `from` received and has not
+    /// answered (D-087); given `keep`, it counts on that list instead.
+    pub(crate) fn link_arrivals(
+        &self,
+        from: ServerId,
+        keep: Option<Arc<Arrivals>>,
+    ) -> Option<Arc<Arrivals>> {
+        self.serving.arrivals(from, keep)
+    }
+
+    /// Holds the next request about a task, once it has found its lease,
+    /// for `d` before it is answered: an engine wait as long as a test
+    /// needs. For the tests.
+    #[cfg(test)]
+    pub(crate) fn hold_next_request(&self, d: Duration) {
+        *lock(&self.serving.after_find) = Some(Box::new(move || std::thread::sleep(d)));
     }
 
     /// A probe's answer from the connection `from`: the worker runs

@@ -422,13 +422,21 @@ impl Serving {
         id
     }
 
-    /// The count of the task requests connection `id` received and has not
-    /// answered: its line counts each from its arrival (D-087).
-    pub(crate) fn arrivals(&self, id: ServerId) -> Option<Arc<Arrivals>> {
-        lock(&self.table)
-            .servers
-            .get(&id)
-            .map(|s| Arc::clone(&s.arrivals))
+    /// The task requests connection `id` received and has not answered:
+    /// its line counts each from its arrival (D-087). Given `keep`, the
+    /// connection counts on that list from now on: its line served again,
+    /// and requests queued before are still on it.
+    pub(crate) fn arrivals(
+        &self,
+        id: ServerId,
+        keep: Option<Arc<Arrivals>>,
+    ) -> Option<Arc<Arrivals>> {
+        let mut t = lock(&self.table);
+        let s = t.servers.get_mut(&id)?;
+        if let Some(k) = keep {
+            s.arrivals = k;
+        }
+        Some(Arc::clone(&s.arrivals))
     }
 
     /// Asks the new connection `id` what its worker runs before it is given
@@ -2106,7 +2114,7 @@ mod tests {
         for n in 1..=3 {
             s.place(&handler(), task(n)?, 10 + n, lim(100, 10_000), 0);
         }
-        let arrivals = s.arrivals(a).ok_or("no connection")?;
+        let arrivals = s.arrivals(a, None).ok_or("no connection")?;
         arrivals.arrived((1, 11));
         arrivals.arrived((2, 99));
         arrivals.arrived((7, 17));
@@ -2126,6 +2134,35 @@ mod tests {
         let nonce = nonce_of(&sw)?;
         assert!(s.probed(a, nonce, &[1], 1_200).judged);
         assert_eq!(verdicts(&s.sweep(1_210)), vec![(1, Verdict::Frozen, true)]);
+        Ok(())
+    }
+
+    /// A line that serves again keeps its list of waiting requests: the new
+    /// connection counts on it, so a request queued before still holds its
+    /// lease once the lease moves there and the old connection is gone.
+    #[test]
+    fn test_a_list_kept_by_a_line_that_serves_again_still_holds_its_lease() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(100, 10_000), 0);
+        let list = s.arrivals(a, None).ok_or("no connection")?;
+        list.arrived((1, 11));
+        let b = s.open(1, 2, &["h", "g"], None, Arc::new(Frames::default()));
+        let kept = s
+            .arrivals(b, Some(Arc::clone(&list)))
+            .ok_or("no connection")?;
+        assert!(Arc::ptr_eq(&kept, &list));
+        let nonce = s.greet(b, 10).ok_or("no greeting")?;
+        let _ = s.probed(b, nonce, &[1], 20);
+        assert!(matches!(s.renew(1, 11, b, 30, None), Found::Held(())));
+        let _ = s.close(a);
+        let sw = s.sweep(500);
+        assert!(sw.probes.is_empty(), "{:?}", sw.probes.len());
+        assert!(sw.judged.is_empty());
+        assert_eq!(s.held_by(b), vec![1]);
         Ok(())
     }
 

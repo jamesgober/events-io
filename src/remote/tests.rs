@@ -811,8 +811,12 @@ impl Host for LateWatch {
         self.host.probed(from, nonce, tokens);
     }
 
-    fn arrivals(&self, from: u64) -> Option<Arc<crate::engine::lease::Arrivals>> {
-        self.host.arrivals(from)
+    fn arrivals(
+        &self,
+        from: u64,
+        keep: Option<Arc<crate::engine::lease::Arrivals>>,
+    ) -> Option<Arc<crate::engine::lease::Arrivals>> {
+        self.host.arrivals(from, keep)
     }
 }
 

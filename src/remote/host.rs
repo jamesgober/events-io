@@ -288,11 +288,13 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// the tasks its worker runs.
     fn probed(&self, from: u64, nonce: u64, tokens: &[crate::Token]);
 
-    /// The count of the task requests the serving connection `from`
-    /// received and has not answered, which its line keeps from each
-    /// request's arrival (D-087). `None`: not counted.
-    fn arrivals(&self, from: u64) -> Option<Arc<Arrivals>> {
-        let _ = from;
+    /// The task requests the serving connection `from` received and has
+    /// not answered, which its line keeps from each request's arrival
+    /// (D-087). Given `keep`, the connection counts on that list instead: a
+    /// line that serves again keeps its list, so requests still queued
+    /// from before go on counting. `None`: not counted.
+    fn arrivals(&self, from: u64, keep: Option<Arc<Arrivals>>) -> Option<Arc<Arrivals>> {
+        let _ = (from, keep);
         None
     }
 }
