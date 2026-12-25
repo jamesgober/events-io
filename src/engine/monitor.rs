@@ -1270,6 +1270,13 @@ impl Inner {
     pub(crate) fn note_stuck(&self, stuck: Stuck) {
         push_recent(&self.mon.stuck, stuck);
     }
+
+    /// Counts one abandoned handler more, as a verdict that leaves one
+    /// running does, for the tests that have no real one.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn pretend_abandoned(&self) {
+        self.mon.zombies.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// The reason a fence of `step` of run `r` with `verdict` makes it a poison
