@@ -82,13 +82,14 @@ pub(super) trait ToCore: Send + Sync {
     /// The peer's monotonic clock, in milliseconds, for its leases.
     fn mono(&self) -> u64;
 
-    /// The handler of `task` starts on `worker`: a durable engine notes the
-    /// step in the worker's slot of its slot file (D-088). Nothing for a
-    /// peer in another process, which cannot end the engine's.
+    /// The condition or handler of `task` starts on `worker`: a durable
+    /// engine notes the step in the worker's slot of its slot file
+    /// (D-088). Nothing for a peer in another process, which cannot end
+    /// the engine's.
     fn handler_starts(&self, _task: &Task, _worker: &WorkerSlot) {}
 
-    /// The handler of `task` returned or panicked: its slot is cleared,
-    /// before the result is recorded.
+    /// The condition or handler of `task` returned or panicked: its slot
+    /// is cleared, before the result is recorded.
     fn handler_ended(&self, _task: &Task, _worker: &WorkerSlot) {}
 }
 
@@ -197,15 +198,20 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         }
         (false, _) => return,
     }
+    // The condition is the application's code too: it runs inside the
+    // slot (D-088).
+    core.handler_starts(task, slot);
     if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
         let check = ctx::Check::new(task);
         match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
             Ok(true) => {}
             Ok(false) => {
+                core.handler_ended(task, slot);
                 asking(core, slot, || core.skip(task));
                 return;
             }
             Err(p) => {
+                core.handler_ended(task, slot);
                 let reason = format!("the step's condition panicked: {}", panic_message(&*p));
                 asking(core, slot, || {
                     core.fail(task, slot, &StepError::retry(reason))
@@ -216,11 +222,11 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
     }
     let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
     if at_most_once && !asking(core, slot, || core.effect_started(task)) {
+        core.handler_ended(task, slot);
         return;
     }
     let started = Instant::now();
     let mut ctx = Ctx::new(task, core, slot);
-    core.handler_starts(task, slot);
     let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
     core.handler_ended(task, slot);
     let outcome = match result {
