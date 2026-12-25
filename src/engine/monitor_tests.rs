@@ -916,3 +916,123 @@ fn test_a_subtask_recorded_first_by_another_worker_wins() -> R {
     assert_eq!(status(&engine, run), Some(RunStatus::Completed));
     Ok(())
 }
+
+// ------------------------------------------- requests the engine holds
+
+/// What a local handler asks of the core, for the tests of requests the
+/// engine holds (D-087). A sub-task lookup reads memory and waits for no
+/// sync, so it is not among them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Mark,
+    Checkpoint,
+    SubtaskDone,
+}
+
+/// One run of a step with a 100 ms heartbeat window and no replacement
+/// allowed, on an engine whose syncs take `sync_ms` once it is ready. The
+/// handler makes `ask`, then stays silent for `hang` and returns. How the
+/// run ended and its verdicts; fails if the request failed or the task was
+/// fenced while it waited, unless the handler hangs.
+fn held_locally(
+    ask: Ask,
+    sync_ms: u64,
+    hang: Duration,
+) -> Result<(RunStatus, Vec<Verdict>), Box<dyn std::error::Error>> {
+    let store = crate::ledger::tests::SharedMem::default();
+    let engine = Engine::builder()
+        .ledger_store(store.clone())
+        .workers(1)
+        .health_every(20 * MS)
+        .build()?;
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h = Arc::clone(&heard);
+    engine.handler("h", move |ctx| {
+        let asked: Result<(), String> = match ask {
+            Ask::Mark => Ok(()),
+            Ask::Checkpoint => ctx.checkpoint(b"c").map_err(|e| e.to_string()),
+            Ask::SubtaskDone => ctx
+                .subtask("a", |_| Ok(b"a".to_vec()))
+                .map(|_| ())
+                .map_err(|e| e.reason().to_owned()),
+        };
+        let mut heard = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = asked {
+            heard.push(e);
+        }
+        if ctx.is_fenced() {
+            heard.push("fenced while it waited".to_owned());
+        }
+        drop(heard);
+        std::thread::sleep(hang);
+        Ok(())
+    })?;
+    let effect = if ask == Ask::Mark {
+        crate::Effect::AtMostOnce
+    } else {
+        crate::Effect::AtLeastOnce
+    };
+    one_step(
+        &engine,
+        Step::new("h")
+            .effect(effect)
+            .heartbeat_timeout(100 * MS)
+            .max_replacements(0),
+    )?;
+    std::thread::sleep(100 * MS);
+    store.slow_syncs(sync_ms);
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    let ended = wait_for("the run to end", || {
+        !matches!(status(&engine, run), Some(RunStatus::Running) | None)
+    });
+    store.slow_syncs(0);
+    let v = verdicts(&engine, run);
+    let end = status(&engine, run);
+    let heard = heard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    engine.shutdown(Duration::from_secs(1))?;
+    ended.map_err(|e| format!("{ask:?}: {e}; verdicts {v:?}"))?;
+    if hang.is_zero() && !heard.is_empty() {
+        return Err(format!("{ask:?}: the handler saw {heard:?}; verdicts {v:?}").into());
+    }
+    Ok((end.ok_or("no run")?, v))
+}
+
+/// A request whose answer waits three heartbeat windows for a sync: the
+/// time is the engine's, so the task completes with no verdict.
+fn held_locally_three_windows(ask: Ask) -> R {
+    let (end, v) = held_locally(ask, 300, Duration::ZERO)?;
+    assert_eq!(
+        (end, v.as_slice()),
+        (RunStatus::Completed, &[][..]),
+        "{ask:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_local_mark_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_locally_three_windows(Ask::Mark)
+}
+
+#[test]
+fn test_a_local_checkpoint_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_locally_three_windows(Ask::Checkpoint)
+}
+
+#[test]
+fn test_a_local_sub_task_record_held_for_a_slow_sync_does_not_count_against_the_window() -> R {
+    held_locally_three_windows(Ask::SubtaskDone)
+}
+
+/// A local handler that freezes once its mark is recorded is still judged
+/// frozen: the window runs again from the answer.
+#[test]
+fn test_a_local_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
+    let (end, v) = held_locally(Ask::Mark, 300, Duration::from_secs(2))?;
+    assert_eq!(end, RunStatus::DeadLettered, "{v:?}");
+    assert_eq!(v.first(), Some(&Verdict::Frozen), "{v:?}");
+    Ok(())
+}

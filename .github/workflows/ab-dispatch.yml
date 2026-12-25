@@ -1,0 +1,74 @@
+name: Dispatch A/B
+
+# The local and remote dispatch benchmarks of a change against its base, in
+# one job on one runner, by benches/ab/ab.sh (dev/PLAN-0.7.md section 3):
+# B-4 (one-step runs, inline), B-8 (three-step runs, durable, with workers)
+# and B-17 (one-step runs on a remote worker over loopback). Both builds use
+# the change's benches/engine.rs, so both run the same cases. A shared
+# runner is noisy: the report is read, not judged, and its logs are kept as
+# the run's artifact.
+
+on:
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - "src/engine/**"
+      - "src/remote/**"
+      - "src/ledger/**"
+      - "benches/engine.rs"
+      - ".github/workflows/ab-dispatch.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "The commit to compare against"
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  ab:
+    name: Dispatch A/B (Linux, B-4, B-8, B-17)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+        run: |
+          set -euo pipefail
+          git worktree add "$RUNNER_TEMP/base" "$BASE"
+          cp benches/engine.rs "$RUNNER_TEMP/base/benches/engine.rs"
+          bin() {
+            cargo bench --features remote --bench engine --no-run --message-format=json |
+              sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1
+          }
+          old=$(cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/old" bin)
+          new=$(CARGO_TARGET_DIR="$RUNNER_TEMP/new" bin)
+          test -x "$old" && test -x "$new"
+          echo "OLD=$old" >> "$GITHUB_ENV"
+          echo "NEW=$new" >> "$GITHUB_ENV"
+          echo "old: $BASE, new: $(git rev-parse HEAD)"
+      - name: A/B
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/ab
+          ONLY: b4,b8,b17
+          BASELINE: "B-4 one-step run, memory, inline"
+          ROUNDS: "9"
+          REPEATS: "3"
+          WAIT: "1"
+          EVENTS_IO_BENCH_SECS: "3"
+          EVENTS_IO_BENCH_WARMUP_SECS: "1"
+        run: benches/ab/ab.sh "$OLD" "$NEW"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dispatch-ab
+          path: ${{ runner.temp }}/ab

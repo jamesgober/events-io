@@ -13,7 +13,7 @@ mod clock;
 #[cfg(feature = "remote")]
 mod connected;
 mod ctx;
-mod lease;
+pub(crate) mod lease;
 mod link;
 pub(crate) mod monitor;
 mod queue;
@@ -3785,6 +3785,8 @@ impl Inner {
                     check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
+                    #[cfg(feature = "remote")]
+                    asks: lease::Asks::default(),
                 };
                 tasks.push(task);
             }

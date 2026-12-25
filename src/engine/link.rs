@@ -164,16 +164,18 @@ impl ToCore for Inner {
 /// whose run went to the dead-letter queue while it waited records a
 /// failure instead.
 pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
-    match core.hold(task) {
+    match asking(core, slot, || core.hold(task)) {
         (true, true) => {}
         (true, false) => {
-            core.fail(
-                task,
-                slot,
-                &StepError::permanent(
-                    "not run: the run went to the dead-letter queue while this step waited",
-                ),
-            );
+            asking(core, slot, || {
+                core.fail(
+                    task,
+                    slot,
+                    &StepError::permanent(
+                        "not run: the run went to the dead-letter queue while this step waited",
+                    ),
+                );
+            });
             return;
         }
         (false, _) => return,
@@ -183,18 +185,20 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
             Ok(true) => {}
             Ok(false) => {
-                core.skip(task);
+                asking(core, slot, || core.skip(task));
                 return;
             }
             Err(p) => {
                 let reason = format!("the step's condition panicked: {}", panic_message(&*p));
-                core.fail(task, slot, &StepError::retry(reason));
+                asking(core, slot, || {
+                    core.fail(task, slot, &StepError::retry(reason))
+                });
                 return;
             }
         }
     }
     let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
-    if at_most_once && !core.effect_started(task) {
+    if at_most_once && !asking(core, slot, || core.effect_started(task)) {
         return;
     }
     let started = Instant::now();
@@ -212,6 +216,7 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
     };
     drop(ctx);
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let _asking = Asking::new(core, slot);
     match outcome {
         Ok(_) if task.spec.steps[usize::from(task.step)].undoes.is_some() => {
             core.compensated(task, slot, micros);
@@ -219,6 +224,40 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         Ok((output, emits)) => core.complete(task, slot, output.as_deref(), &emits, micros),
         Err(e) => core.fail(task, slot, &e),
     }
+}
+
+/// A request the worker waits on, counted on its slot from before it goes
+/// out until its answer is back: the time is the engine's, not the
+/// handler's, so the task's heartbeat window stands still (D-087). Ended
+/// when dropped, so an error or a panic cannot leave it held. The inline
+/// runner's slot (number 0) is not counted: nothing judges its tasks.
+pub(super) struct Asking<'a> {
+    core: &'a dyn ToCore,
+    slot: Option<&'a WorkerSlot>,
+}
+
+impl<'a> Asking<'a> {
+    pub(super) fn new(core: &'a dyn ToCore, slot: &'a WorkerSlot) -> Self {
+        let slot = (slot.id != 0).then_some(slot);
+        if let Some(s) = slot {
+            s.asks.begin();
+        }
+        Self { core, slot }
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.slot {
+            s.asks.end(self.core.mono());
+        }
+    }
+}
+
+/// Runs `f`, a request to the core, as an [`Asking`].
+pub(super) fn asking<T>(core: &dyn ToCore, slot: &WorkerSlot, f: impl FnOnce() -> T) -> T {
+    let _asking = Asking::new(core, slot);
+    f()
 }
 
 #[cfg(test)]
