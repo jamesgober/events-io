@@ -2840,8 +2840,11 @@ mod alone {
     }
 
     fn open(dir: &Path) -> Result<Engine, String> {
+        // The inline runner marks no one; these tests drive the marks by
+        // hand through it.
         let engine = Engine::builder()
             .inline()
+            .inline_marks()
             .dir(dir)
             .segment_size(SEGMENT)
             .build()
