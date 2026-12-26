@@ -311,7 +311,22 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
         let mut marks: Vec<(usize, f64, f64)> = Vec::new();
         if mark && !check {
             let open = i as u64 + 1;
-            let mut t = q;
+            // No quiet wait when no suspect could be marked in this life.
+            let any = sus.iter().any(|s| {
+                rules::eligible(
+                    &Cand {
+                        run: run_id(*s),
+                        step: 0,
+                        suspicions: steps[*s].suspicions,
+                        since: 0,
+                        age_ms: (steps[*s].last * 1000.0).ceil() as u64,
+                        marked: steps[*s].marked,
+                    },
+                    WINDOW_MS,
+                    open,
+                )
+            });
+            let mut t = if any { q } else { 0.0 };
             loop {
                 let waiting: Vec<usize> = sus
                     .iter()
@@ -674,10 +689,12 @@ fn checked_scenarios() -> Vec<Scenario> {
             || vec![st("S", 120.0, Crash::Never)],
             10_000,
         ),
+        // At 1,000 runs the share dead-lettered moved by a few in 1,000
+        // with each change of the rules, more than the change itself.
         kills(
             "The same, a step of 300 s",
             || vec![st("S", 300.0, Crash::Never)],
-            1000,
+            10_000,
         ),
     ]
 }
@@ -830,7 +847,15 @@ const SWEEP_APP: [f64; 6] = [0.2, 0.7, 2.0, 5.0, 12.0, 60.0];
 /// How long a check before each start lives, in s.
 const SWEEP_CHECKS: [Option<f64>; 5] = [None, Some(0.005), Some(0.3), Some(1.2), Some(6.0)];
 /// How long a job that stops cleanly lives, in s.
-const SWEEP_JOBS: [Option<f64>; 4] = [None, Some(3.0), Some(9.0), Some(60.0)];
+const SWEEP_JOBS: [Option<f64>; 7] = [
+    None,
+    Some(3.0),
+    Some(9.0),
+    Some(12.0),
+    Some(15.0),
+    Some(35.0),
+    Some(60.0),
+];
 /// How far into its run the crasher ends the process, in s.
 const SWEEP_CRASHERS: [f64; 2] = [1.0, 6.0];
 
@@ -974,9 +999,10 @@ struct Outcome {
     /// unclean lives, not only their saved ages.
     counted_after_waiver: bool,
     /// Lives of the application that marked with the step a suspect, and
-    /// those of them that ended before it started, after its last count.
+    /// those of them in which it did not end the process, after its last
+    /// count: the life ended before it started, or before its crash.
     marking_runs: usize,
-    cut_in_wait: usize,
+    no_crash: usize,
     /// The kinds of the lives, with what each did, for a trace.
     trace: Vec<String>,
 }
@@ -1034,18 +1060,24 @@ fn sweep_run(case: &Case, rule: Rule) -> Outcome {
                 age_ms,
                 marked: marked_in,
             };
-            (at.max(SWEEP_START), rules::eligible(&c, WINDOW_MS, open))
+            // A suspect that could not be marked in this life has no
+            // quiet wait: it starts at once, unmarked.
+            if rules::eligible(&c, WINDOW_MS, open) {
+                (at.max(SWEEP_START), true)
+            } else {
+                (SWEEP_START, false)
+            }
         } else {
             (SWEEP_START, false)
         };
         let started = t0 < end;
+        let crash_at = crash.map(|c| t0 + c).filter(|t| started && *t < end);
         if mark && suspect && kind != Kind::Check {
             o.marking_runs += 1;
-            if !started {
-                o.cut_in_wait += 1;
+            if crash_at.is_none() {
+                o.no_crash += 1;
             }
         }
-        let crash_at = crash.map(|c| t0 + c).filter(|t| started && *t < end);
         let x = crash_at.unwrap_or(end);
         let clean = clean_end && crash_at.is_none();
         let finished = started && t0 + work <= x;
@@ -1088,7 +1120,7 @@ fn sweep_run(case: &Case, rule: Rule) -> Outcome {
                 let poisoned = rules::poisoned(counted, MAX);
                 counted += 1;
                 o.marking_runs = 0;
-                o.cut_in_wait = 0;
+                o.no_crash = 0;
                 what.push_str(&format!(", counted ({counted})"));
                 if poisoned {
                     o.dead = Some((i + 1, app_lives));
@@ -1146,9 +1178,9 @@ enum Worse {
     DeadLetteredOther,
     /// Not worse than 0.7.1, which counts no crasher: a crasher that ends
     /// the process is never dead-lettered, because no life of the
-    /// application that marked it outlived the quiet wait after its last
-    /// count. The application died on its own, or stopped cleanly, while
-    /// it waited. A known limit.
+    /// application that marked it outlived the quiet wait and its crash
+    /// after its last count. The application died on its own, or stopped
+    /// cleanly, while it waited or before its crash came. A known limit.
     CrasherWaits,
     /// A crasher is never dead-lettered some other way.
     CrasherOther,
@@ -1184,7 +1216,7 @@ fn sweep() -> Vec<(Worse, Case, Outcome, Outcome)> {
             },
             // A crasher that never ends the process is no crasher here.
             Probe::Crasher(_) if old.crashes > 0 && code.dead.is_none() => {
-                Some(if code.cut_in_wait == code.marking_runs {
+                Some(if code.no_crash == code.marking_runs {
                     Worse::CrasherWaits
                 } else {
                     Worse::CrasherOther
@@ -1256,10 +1288,12 @@ fn print_the_sweep() {
 }
 
 /// The whole sweep, every case against 0.7.1: no healthy step 0.7.1
-/// finishes is dead-lettered or finishes much later, and every case that
-/// differs has a known cause: a clean life that outlasted the
-/// application's unclean ones waived the wait, or a crasher never outlived
-/// the quiet wait in a marking life, as on 0.7.1.
+/// finishes is dead-lettered, never finishes, or finishes more than 3
+/// lives of the application later, and every case that differs has a
+/// known cause: a clean life that outlasted the application's unclean
+/// ones waived the wait, or a crasher never outlived the quiet wait and
+/// its crash in a marking life, as on 0.7.1. Its lives repeat with no
+/// life at the end that lasts.
 #[test]
 fn test_the_sweep_finds_no_case_worse_than_0_7_1_but_the_known_limits() {
     let worse = sweep();

@@ -506,7 +506,8 @@ pub(crate) struct Alone {
     /// What health says when nothing is counted, or what the open found.
     note: Option<String>,
     /// Whether suspects are held aside: a marking life, before its marks
-    /// are over, with a suspect in the table. One load per local task.
+    /// are over, with a suspect in the table that could be marked in it.
+    /// One load per local task.
     any: AtomicBool,
     /// Whether the table has any entry, so that a return or progress looks
     /// it up: one load per local task while it has none.
@@ -582,7 +583,22 @@ impl Alone {
             .enumerate()
             .map(|(i, (run, step, s))| ((*run, *step), (*s, i)))
             .collect();
-        let any = marking && table.values().any(|(s, _)| s.suspicions >= SUSPECT);
+        // Decided once, from every suspect in the table, whether its step
+        // runs now, waits for a retry or is not due yet: when none could be
+        // marked in this life, a quiet wait would protect no mark, so there
+        // is none, and suspects run at once, unmarked.
+        let any = marking
+            && table.iter().any(|((run, step), (s, _))| {
+                let c = Cand {
+                    run: *run,
+                    step: *step,
+                    suspicions: s.suspicions,
+                    since: s.since,
+                    age_ms: s.age_ms,
+                    marked: s.marked,
+                };
+                rules::eligible(&c, window_ms, open)
+            });
         let entries = file.is_some() && !table.is_empty();
         Self {
             file,

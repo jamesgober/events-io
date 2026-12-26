@@ -897,10 +897,11 @@ fn test_a_check_before_each_start_keeps_the_quiet_wait() -> R {
 }
 
 /// A step whose two deaths came 12 s into its run, too late for a window
-/// of 10 s: health names it with that age and says a larger crash_window
-/// would count it, while it waits in a marking life, while it runs
-/// unmarked once the marks are over, and while it runs in a free life;
-/// once it returns, health no longer names it.
+/// of 10 s: no suspect could be marked in the marking life that follows,
+/// so it has no quiet wait and the step starts at once, unmarked. Health
+/// names it with that age and says a larger crash_window would count it,
+/// while it runs in that marking life and in a free life; once it
+/// returns, health no longer names it.
 #[test]
 fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
     const LATE: &str = "came about 12 s into its run";
@@ -922,17 +923,16 @@ fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
         kill(engine, &[&hang])?;
     }
     let k = run.ok_or("no run")?;
-    // A marking life: it waits for the quiet time, then starts unmarked.
+    // A marking life with no suspect it could mark: no quiet wait, and
+    // the step starts at once, unmarked.
     let hang = Hang::default();
     let engine = open(&dir, |b| b)?;
     let rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     assert!(slot_file(&dir)?.header.marking);
-    shows(&engine, "for the quiet time: ")?;
-    let said = alone_part(&engine)?.detail;
-    assert!(said.contains(LATE) && said.contains(LARGER), "{said}");
-    past_quiet(&engine);
-    assert_eq!(started(&rx)?, (1, k));
+    // Well inside the shortest quiet wait, of 10 s.
+    assert_eq!(rx.recv_timeout(2_000 * MS)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![false]);
     shows(
         &engine,
         "p/h runs without the alone mark: its last death came about 12 s",
@@ -2047,6 +2047,9 @@ fn test_the_quiet_wait_follows_the_last_lives() -> R {
             wait_for("the header to say 14 s", || {
                 Ok(slot_file(&dir)?.header.lived_ms >= 14_000)
             })?;
+            // By hand: the step started when the process died, so it can
+            // be marked, and the life after waits for it.
+            slots::set_start(dir.path(), k, slot_file(&dir)?.header.lived_ms)?;
         }
         kill(engine, &[&hang])?;
     }
@@ -2262,5 +2265,92 @@ fn test_a_worker_crash_after_an_epoch_change_and_other_entries_stays_one() -> R 
     engine.shutdown(Duration::from_secs(5))?;
     assert_eq!(live, (vec![false], 1));
     assert_eq!(replayed, live);
+    Ok(())
+}
+
+/// Two suspects: `late`, whose last death came 12 s into its run, too late
+/// for the window, on pipeline `p`; and `early`, whose last death came at
+/// its start, on pipeline `q` (topic `go2`). Both die twice, together.
+fn late_and_early(dir: &TempDir) -> Res<(RunId, RunId)> {
+    let mut runs = None;
+    for life in 0..2 {
+        let hang = Hang::default();
+        let engine = open(dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        engine.pipeline(Pipeline::new("q").on("go2").step(Step::new("h")))?;
+        let (late, early) = match runs {
+            Some(r) => r,
+            None => (
+                engine.emit("go", &[1])?.runs[0],
+                engine.emit("go2", &[1])?.runs[0],
+            ),
+        };
+        runs = Some((late, early));
+        started(&rx)?;
+        started(&rx)?;
+        lived(&engine, dir, 12_000)?;
+        if life == 1 {
+            // By hand: the early one started when the process died.
+            slots::set_start(dir.path(), early, slot_file(dir)?.header.lived_ms)?;
+        }
+        kill(engine, &[&hang])?;
+    }
+    runs.ok_or_else(|| "no runs".into())
+}
+
+/// A suspect too late for the window beside one that can be marked: the
+/// quiet wait stays, and both wait in it; health names the late one with
+/// the age of its last death while it waits. Then the early one gets the
+/// mark, and the late one waits until the marks are over.
+#[test]
+fn test_a_late_suspect_beside_an_eligible_one_keeps_the_quiet_wait() -> R {
+    let dir = TempDir::new("alone-late-beside");
+    let (late, early) = late_and_early(&dir)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    engine.pipeline(Pipeline::new("q").on("go2").step(Step::new("h")))?;
+    assert!(slot_file(&dir)?.header.marking);
+    shows(&engine, "for the quiet time: ")?;
+    let said = alone_part(&engine)?.detail;
+    assert!(said.contains("came about 12 s into its run"), "{said}");
+    assert!(
+        rx.recv_timeout(200 * MS).is_err(),
+        "a suspect ran in the wait"
+    );
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, early));
+    assert_eq!(marks(&dir, early)?, vec![true]);
+    assert!(marks(&dir, late)?.is_empty());
+    kill(engine, &[&hang])?;
+    Ok(())
+}
+
+/// The open looks at every suspect in the table, not only those whose
+/// step is due: here only the late one is due at the open, and the early
+/// one comes due 3 s into the quiet wait, when its pipeline is defined.
+/// The wait stays for it, and it gets the mark when the wait ends.
+#[test]
+fn test_an_eligible_suspect_that_comes_due_in_the_quiet_wait_is_marked() -> R {
+    let dir = TempDir::new("alone-due-later");
+    let (late, early) = late_and_early(&dir)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    shows(&engine, "for the quiet time: ")?;
+    assert!(
+        rx.recv_timeout(200 * MS).is_err(),
+        "the late one ran in the wait"
+    );
+    engine.inner().jump(3_000);
+    engine.pipeline(Pipeline::new("q").on("go2").step(Step::new("h")))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, early));
+    assert_eq!(marks(&dir, early)?, vec![true]);
+    assert!(marks(&dir, late)?.is_empty());
+    kill(engine, &[&hang])?;
     Ok(())
 }

@@ -614,12 +614,12 @@ fn test_lives_a_crasher_started_with_a_healthy_step_never_gets_it_counted() -> R
 
 /// The same crasher spares the process in lives 3 and 5, which then end
 /// by an abort at 30 s. On 0.7.1 the healthy step finishes in life 3,
-/// started with the crasher at once. Here life 3 is the first that marks:
-/// both died 15 s into their runs, too late for the window, so both start
-/// once the quiet wait is over, at 18.5 s, and the abort at 30 s cuts the
-/// healthy step off. No one was marked, so lives 4 and 5 run everything
-/// at once, and the healthy step finishes in life 5, the next life the
-/// crasher spares, with no verdict.
+/// started with the crasher at once. Here life 3 is the first that marks,
+/// but both died 15 s into their runs, too late for the window: no
+/// suspect could be marked, so there is no quiet wait, both start at
+/// once, and the healthy step finishes in life 3 too, with no verdict.
+/// When the life waited, until 18.5 s, the abort at 30 s cut the healthy
+/// step off, and it finished in life 5, the next life the crasher spares.
 #[test]
 #[ignore = "lives of a real process: run on Linux by CI"]
 fn test_lives_a_healthy_step_finishes_by_the_next_free_life_the_crasher_spares() -> R {
@@ -642,7 +642,7 @@ fn test_lives_a_healthy_step_finishes_by_the_next_free_life_the_crasher_spares()
         }
     }
     let done = done.ok_or("the healthy step never finished")?;
-    assert!(done <= 5, "finished in life {done}");
+    assert_eq!(done, 3, "finished in life {done}");
     Ok(())
 }
 
@@ -985,8 +985,9 @@ fn test_lives_the_inline_runner_counts_no_healthy_step() -> R {
 /// deaths come too late for a window of 10 s, so it is never counted, as
 /// on 0.7.1. In every life in which it runs as a suspect (from the third),
 /// health names it while it runs, with the age of its last death, and
-/// says a larger crash_window would count it: in the marking life after
-/// the quiet wait, and at once in the free lives. 0.7.1 names nothing.
+/// says a larger crash_window would count it: at once in every life,
+/// since no suspect could be marked and a marking life has no quiet wait.
+/// 0.7.1 names nothing.
 #[test]
 #[ignore = "lives of a real process: run on Linux by CI"]
 fn test_lives_health_names_a_crasher_too_late_for_the_window() -> R {
@@ -1169,5 +1170,18 @@ fn test_lives_a_step_cut_off_by_short_jobs_gets_its_free_life() -> R {
 fn test_lives_a_long_step_cut_off_by_long_jobs_gets_its_free_life() -> R {
     let done = cut_off_by_clean_stops("lives-cut-long", THIRTY, 2_000, 35_000)?;
     assert_eq!(done, Some(3), "the step never finished in a job");
+    Ok(())
+}
+
+/// A step of 30 s whose two deaths came 12 s in, too late for the window,
+/// in jobs of 35 s, a check before each. No suspect could be marked, so a
+/// job has no quiet wait: the step starts at once, unmarked, and finishes
+/// in the first job, as on 0.7.1. When the job waited, about 15 s, the
+/// step started too late to end before the job, in all 12 jobs.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_late_suspect_has_no_quiet_wait_and_finishes_in_the_first_job() -> R {
+    let done = cut_off_by_clean_stops("lives-late", THIRTY, 12_000, 35_000)?;
+    assert_eq!(done, Some(1), "the step did not finish in the first job");
     Ok(())
 }
