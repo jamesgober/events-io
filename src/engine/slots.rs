@@ -401,7 +401,8 @@ pub(crate) struct Judged {
     /// The last four unclean lives, newest first, the one that just ended
     /// included.
     pub(crate) lives: [u64; LIVES],
-    /// The last process stopped cleanly (`stopped`): no quiet wait.
+    /// The last process stopped cleanly (`stopped`) and lived at least as
+    /// long as the longest of the last unclean lives: no quiet wait.
     pub(crate) clean: bool,
     pub(crate) quiet_deaths: u32,
     /// What this life starts with: whether it may mark ([`rules::marks`]).
@@ -442,11 +443,13 @@ pub(crate) fn judge(
         }
     }
     let h = &f.header;
+    let waives = rules::waives_wait(!h.running, h.lived_ms, &h.lives);
     let next = rules::next_life(Ended {
         marking: h.marking,
         marked: h.marked,
         waiting: h.waiting,
         clean: !h.running,
+        short: !h.running && !waives,
         owed: h.owed,
         waited: h.waited,
     });
@@ -455,11 +458,11 @@ pub(crate) fn judge(
         table,
         counted: Vec::new(),
         lives: f.header.lives,
-        clean: !f.header.running,
+        clean: waives,
         quiet_deaths: 0,
         next,
     };
-    if !f.header.running {
+    if !h.running {
         return j;
     }
     // The life that just ended uncleanly, newest first; the oldest goes.

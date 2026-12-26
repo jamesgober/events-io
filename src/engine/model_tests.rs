@@ -2692,9 +2692,12 @@ mod deaths {
     /// a marking life that ended uncleanly is followed by one free life if
     /// a suspect got the mark in it, by two if none did; two marking lives
     /// in a row that each left a suspect waiting are followed by one; a
-    /// life marks only if none is owed and a suspect is left.
+    /// life marks only if none is owed and a suspect is left, and never in
+    /// the inline runner unless the test switch lets it.
     #[derive(Default)]
     struct Reference {
+        /// The engine's lives may mark (the inline runner's test switch).
+        marks: bool,
         suspicions: HashMap<RunId, u16>,
         crashed: HashMap<RunId, u32>,
         ended: HashMap<RunId, RunStatus>,
@@ -2744,17 +2747,22 @@ mod deaths {
             } else if waited {
                 self.quiet_deaths += 1;
             }
-            self.ended_life(false);
+            self.ended_life(false, false);
             self.opened();
         }
 
-        fn stopped(&mut self) {
+        /// A clean stop; `short` if the life did not outlive the last
+        /// unclean ones, as the header measured them.
+        fn stopped(&mut self, short: bool) {
             self.quiet_deaths = 0;
-            self.ended_life(true);
+            self.ended_life(true, short);
             self.opened();
         }
 
-        fn ended_life(&mut self, clean: bool) {
+        fn ended_life(&mut self, clean: bool, short: bool) {
+            if !self.marking && short {
+                return;
+            }
             if !self.marking {
                 self.owed = self.owed.saturating_sub(1);
                 return;
@@ -2783,16 +2791,21 @@ mod deaths {
                 .filter(|(_, s)| **s >= 2)
                 .map(|(run, _)| *run)
                 .collect();
-            self.marking = self.owed == 0 && !suspects.is_empty();
+            self.marking = self.marks && self.owed == 0 && !suspects.is_empty();
             self.marked = false;
             self.aside = if self.marking { suspects } else { Vec::new() };
         }
     }
 
-    fn open(dir: &TempDir) -> Result<Engine, TestCaseError> {
+    /// An inline engine on `dir`, whose lives mark suspects only if
+    /// `marks` (the test switch).
+    fn open(dir: &TempDir, marks: bool) -> Result<Engine, TestCaseError> {
         let fail = |e: String| TestCaseError::fail(e);
-        let engine = reopened(|| Engine::builder().inline().dir(dir.path()).build())
-            .map_err(|e| fail(e.to_string()))?;
+        let engine = reopened(|| {
+            let b = Engine::builder().inline().dir(dir.path());
+            if marks { b.inline_marks() } else { b }.build()
+        })
+        .map_err(|e| fail(e.to_string()))?;
         engine
             .handler("h", |_| Ok(()))
             .map_err(|e| fail(e.to_string()))?;
@@ -2849,12 +2862,15 @@ mod deaths {
         Ok(())
     }
 
-    fn run(ops: &[Op]) -> Result<(), TestCaseError> {
+    fn run(ops: &[Op], marks: bool) -> Result<(), TestCaseError> {
         let fail = |e: String| TestCaseError::fail(e);
         let dir = TempDir::new("model-deaths");
-        let mut r = Reference::default();
+        let mut r = Reference {
+            marks,
+            ..Reference::default()
+        };
         let mut runs: Vec<RunId> = Vec::new();
-        let mut engine = open(&dir)?;
+        let mut engine = open(&dir, marks)?;
         let slot = WorkerSlot::placed(0, 0);
         for op in ops {
             match *op {
@@ -2900,8 +2916,13 @@ mod deaths {
                     engine
                         .shutdown(std::time::Duration::from_secs(1))
                         .map_err(|e| fail(e.to_string()))?;
-                    r.stopped();
-                    engine = open(&dir)?;
+                    let h = match crate::engine::slots::read(dir.path()) {
+                        crate::engine::slots::Read::Found(f) => f.header,
+                        _ => return Err(fail("no slot file after a stop".into())),
+                    };
+                    let waives = crate::engine::rules::waives_wait(true, h.lived_ms, &h.lives);
+                    r.stopped(!waives);
+                    engine = open(&dir, marks)?;
                     check(&engine, &runs, &r)?;
                 }
                 Op::Die(at) => {
@@ -2948,7 +2969,7 @@ mod deaths {
                     drop(inner);
                     drop(engine);
                     r.died(slotted);
-                    engine = open(&dir)?;
+                    engine = open(&dir, marks)?;
                     check(&engine, &runs, &r)?;
                 }
             }
@@ -2968,7 +2989,8 @@ mod deaths {
         for _ in 0..12 {
             ops.push(Op::Die(At::Queued));
         }
-        run(&ops)
+        run(&ops, true)?;
+        run(&ops, false)
     }
 
     proptest! {
@@ -2979,8 +3001,9 @@ mod deaths {
         #[test]
         fn prop_model_deaths_count_only_from_a_marked_slot(
             ops in proptest::collection::vec(op(), 1..40),
+            marks in proptest::bool::weighted(0.75),
         ) {
-            run(&ops)?;
+            run(&ops, marks)?;
         }
     }
 }

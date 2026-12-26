@@ -650,12 +650,67 @@ fn test_standby_and_memory_engines_count_nothing() -> R {
     Ok(())
 }
 
-/// The inline runner notes its steps in slot 0 and runs a suspect alone
-/// once the quiet wait is over; a death while it does is counted.
+/// The inline runner marks no one: it has no monitor, so no window would
+/// end, and the header's age stands still while a step runs, so a death
+/// would count at any age. A step that died twice in its slot is queued
+/// at once in the next life, as on 0.7.1, health says why, and a third
+/// death with it in its slot adds a suspicion and counts nothing.
 #[test]
-fn test_the_inline_runner_counts_too() -> R {
+fn test_the_inline_runner_marks_no_one_and_counts_nothing() -> R {
+    let dir = TempDir::new("alone-inline-none");
+    let mut run = None;
+    for life in 0..4 {
+        let engine = Engine::builder().inline().dir(dir.path()).build()?;
+        let weak = Arc::downgrade(engine.inner());
+        engine.handler("h", |_| Ok(()))?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        };
+        run = Some(k);
+        if life == 3 {
+            assert!(verdicts(&engine, k)?.is_empty());
+            assert_eq!(engine.inner().suspicions(k, 0), 3);
+            assert!(!slot_file(&dir)?.header.marking);
+            break;
+        }
+        engine.inner().jump(700_000);
+        assert!(engine.inner().alone_inline().is_none());
+        if life == 2 {
+            assert!(!slot_file(&dir)?.header.marking);
+            let part = alone_part(&engine)?;
+            assert!(
+                part.detail.contains("the inline runner marks no suspect"),
+                "{}",
+                part.detail
+            );
+        }
+        let task = engine.inner().queue.try_pop().ok_or("no task")?;
+        assert!(!task.alone);
+        engine.inner().slot_set(&task, &WorkerSlot::placed(0, 0));
+        engine.inner().die();
+        drop(task);
+        drop(engine);
+        wait_for("the engine to let go", || Ok(weak.upgrade().is_none()))?;
+    }
+    Ok(())
+}
+
+/// With the test switch, the inline runner notes its steps in slot 0 and
+/// marks a suspect once the quiet wait is over; a death while it holds
+/// the mark is counted. The tests that drive the marks by hand rely on
+/// this.
+#[test]
+fn test_the_inline_runner_counts_when_a_test_lets_it_mark() -> R {
     let dir = TempDir::new("alone-inline");
-    let inline = |dir: &TempDir| Engine::builder().inline().dir(dir.path()).build();
+    let inline = |dir: &TempDir| {
+        Engine::builder()
+            .inline()
+            .inline_marks()
+            .dir(dir.path())
+            .build()
+    };
     let mut run = None;
     for life in 0..4 {
         let engine = inline(&dir)?;
@@ -703,26 +758,277 @@ fn test_the_inline_runner_counts_too() -> R {
 // ------------------------------------------------- section 12 of the design
 
 /// An inline engine that a short job opens, runs to idle and shuts down:
-/// after the first clean stop there is no quiet wait, and the suspect runs.
+/// the inline runner marks no one, so the suspect runs in the first life.
+/// With the test switch, which lets it mark as the workers do, a clean
+/// life shorter than the last unclean ones keeps the quiet wait: the
+/// first two lives each leave the suspect waiting, and the third, free
+/// after two such lives, runs it.
 #[test]
 fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
-    let dir = TempDir::new("alone-inline-short");
-    let k = make_suspect(&dir, &|| Step::new("h"))?;
-    for life in 0..5 {
-        let engine = Engine::builder().inline().dir(dir.path()).build()?;
-        engine.handler("h", |_| Ok(()))?;
+    for marks in [false, true] {
+        let dir = TempDir::new("alone-inline-short");
+        let k = make_suspect(&dir, &|| Step::new("h"))?;
+        let mut done = None;
+        for life in 0..5 {
+            let b = Engine::builder().inline().dir(dir.path());
+            let engine = if marks { b.inline_marks() } else { b }.build()?;
+            engine.handler("h", |_| Ok(()))?;
+            engine.pipeline(pipeline(Step::new("h")))?;
+            engine.run_until_idle()?;
+            let st = detail(&engine, k)?.status;
+            engine.shutdown(Duration::from_secs(5))?;
+            if st == RunStatus::Completed {
+                done = Some(life);
+                break;
+            }
+        }
+        assert_eq!(done, Some(if marks { 2 } else { 0 }), "marks {marks}");
+    }
+    Ok(())
+}
+
+/// The life grows `ms` older, and the header says so.
+fn lived(engine: &Engine, dir: &TempDir, ms: u64) -> R {
+    let to = engine.inner().raw().saturating_add(ms);
+    engine.inner().jump(ms);
+    engine.inner().mon.wake.poke();
+    wait_for("the header to say the age", || {
+        Ok(slot_file(dir)?.header.lived_ms >= to)
+    })
+}
+
+/// A check, a migration or an admin tool opens the directory and shuts
+/// down before each start of an application that dies 5 s after every
+/// start, for its own reasons; a healthy step that both first deaths
+/// caught. A clean life shorter than the longest of the last unclean ones
+/// keeps the quiet wait, so the step is never marked in a life of 5 s and
+/// never counted. It runs in the free lives, and finishes in the first
+/// life that lasts. Before, the check's clean stop waived the wait: the
+/// step was marked at once in the next life, and each death 5 s in was
+/// counted, until it was dead-lettered.
+#[test]
+fn test_a_check_before_each_start_keeps_the_quiet_wait() -> R {
+    let dir = TempDir::new("alone-check");
+    let mut run = None;
+    for _ in 0..2 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
         engine.pipeline(pipeline(Step::new("h")))?;
-        engine.run_until_idle()?;
-        let st = detail(&engine, k)?.status;
-        engine.shutdown(Duration::from_secs(5))?;
-        if st == RunStatus::Completed {
-            // The first life follows an unclean stop and waits; the second
-            // follows a clean one.
-            assert_eq!(life, 1);
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        run = Some(k);
+        assert_eq!(started(&rx)?, (1, k));
+        lived(&engine, &dir, 5_000)?;
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    let mut ran = 0;
+    for turn in 0..4 {
+        // The check: no handler, a clean stop at once.
+        let engine = open(&dir, |b| b)?;
+        assert!(verdicts(&engine, k)?.is_empty(), "turn {turn}");
+        assert_ne!(detail(&engine, k)?.status, RunStatus::DeadLettered);
+        engine.shutdown(Duration::from_secs(1))?;
+        // The application, 5 s.
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let free = !slot_file(&dir)?.header.marking;
+        if free {
+            assert_eq!(started(&rx)?, (1, k), "turn {turn}");
+            ran += 1;
+        }
+        lived(&engine, &dir, 5_000)?;
+        let h = slot_file(&dir)?.header;
+        assert!(!h.marked, "turn {turn}: marked in a life of 5 s");
+        if !free {
+            assert!(rx.try_recv().is_err(), "turn {turn}: started in the wait");
+        }
+        kill(engine, &[&hang])?;
+    }
+    assert!(ran >= 1, "the step never ran in a free life");
+    // A life that lasts.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    hang.release();
+    wait_for("the step to finish", || {
+        Ok(detail(&engine, k)?.status == RunStatus::Completed)
+    })?;
+    assert!(verdicts(&engine, k)?.is_empty());
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A step whose two deaths came 12 s into its run, too late for a window
+/// of 10 s: health names it with that age and says a larger crash_window
+/// would count it, while it waits in a marking life, while it runs
+/// unmarked once the marks are over, and while it runs in a free life;
+/// once it returns, health no longer names it.
+#[test]
+fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
+    const LATE: &str = "came about 12 s into its run";
+    const LARGER: &str = "a larger crash_window would count them";
+    let dir = TempDir::new("alone-late-health");
+    let mut run = None;
+    for _ in 0..2 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        run = Some(k);
+        assert_eq!(started(&rx)?, (1, k));
+        lived(&engine, &dir, 12_000)?;
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    // A marking life: it waits for the quiet time, then starts unmarked.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    assert!(slot_file(&dir)?.header.marking);
+    shows(&engine, "for the quiet time: ")?;
+    let said = alone_part(&engine)?.detail;
+    assert!(said.contains(LATE) && said.contains(LARGER), "{said}");
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    shows(
+        &engine,
+        "p/h runs without the alone mark: its last death came about 12 s",
+    )?;
+    let part = alone_part(&engine)?;
+    assert_eq!(part.health, Health::Slow);
+    assert!(part.detail.contains(LARGER), "{}", part.detail);
+    lived(&engine, &dir, 12_000)?;
+    kill(engine, &[&hang])?;
+    // Nobody was marked: a free life, where it runs at once.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    assert!(!slot_file(&dir)?.header.marking);
+    assert_eq!(started(&rx)?, (1, k));
+    shows(
+        &engine,
+        "p/h runs without the alone mark: its last death came about 12 s",
+    )?;
+    assert!(alone_part(&engine)?.detail.contains(LARGER));
+    hang.release();
+    wait_for("the step to finish", || {
+        Ok(detail(&engine, k)?.status == RunStatus::Completed)
+    })?;
+    let part = alone_part(&engine)?;
+    assert!(!part.detail.contains(LATE), "{}", part.detail);
+    assert!(verdicts(&engine, k)?.is_empty());
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// At replay, an epoch begins the stretch in which a `crashed` fence of an
+/// older epoch's token is an app crash, with the dead letters those cause;
+/// a cron tick, a snapshot or any other entry ends it.
+#[test]
+fn test_at_replay_a_cron_tick_or_a_snapshot_ends_the_stretch_of_app_crashes() {
+    use crate::ledger::entry::{Entry, RunEnd};
+    let run = |n: u8| RunId::from_bytes([n; 16]);
+    let fenced = |n: u8| Entry::TaskFenced {
+        run: run(n),
+        step: 0,
+        token: crate::id::Token::from_u64((1 << 32) | 5),
+        verdict: Verdict::Crashed,
+    };
+    let app = |f: &mut super::ReplayFences, e: &Entry<'_>| {
+        let c = f.see(e);
+        crate::engine::rules::app_crash(Verdict::Crashed, (1 << 32) | 5, c.epoch, c.fresh)
+    };
+    let epoch = Entry::Epoch { epoch: 2 };
+    // Right after the epoch, one app crash after another, with the dead
+    // letter of the first between them.
+    let mut f = super::ReplayFences::default();
+    f.see(&epoch);
+    assert!(app(&mut f, &fenced(1)));
+    f.see(&Entry::RunFinished {
+        run: run(1),
+        at_ms: 1,
+        end: RunEnd::DeadLettered,
+        reason: "poison",
+    });
+    assert!(app(&mut f, &fenced(2)));
+    // A cron tick ends it.
+    let mut f = super::ReplayFences::default();
+    f.see(&epoch);
+    f.see(&Entry::CronTick {
+        pipeline: "c",
+        tick_ms: 1,
+    });
+    assert!(!app(&mut f, &fenced(1)));
+    // So does a snapshot, and the end of another run.
+    let mut f = super::ReplayFences::default();
+    f.see(&epoch);
+    f.see(&Entry::SnapshotBegin { epoch: 2 });
+    assert!(!app(&mut f, &fenced(1)));
+    let mut f = super::ReplayFences::default();
+    f.see(&epoch);
+    assert!(app(&mut f, &fenced(1)));
+    f.see(&Entry::RunFinished {
+        run: run(3),
+        at_ms: 1,
+        end: RunEnd::Completed,
+        reason: "",
+    });
+    assert!(!app(&mut f, &fenced(2)));
+}
+
+/// A tool that lives 5 s and stops cleanly, and a crasher that ends the
+/// process 1 s after it starts: a clean life of 5 s outlives the deaths at
+/// 1 s, so it waives the quiet wait, the next life marks the crasher at
+/// once, and its death is counted. With `max_replacements(1)` it is
+/// dead-lettered within a dozen lives.
+#[test]
+fn test_a_tool_that_stops_cleanly_still_catches_an_early_crasher() -> R {
+    let dir = TempDir::new("alone-tool");
+    let mut run = None;
+    let step = || Step::new("h").max_replacements(1);
+    for life in 0..14 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(step()))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        run = Some(k);
+        if detail(&engine, k)?.status == RunStatus::DeadLettered {
+            assert_eq!(verdicts(&engine, k)?, vec![Verdict::Crashed; 2]);
+            engine.shutdown(Duration::from_secs(1))?;
             return Ok(());
         }
+        if rx.recv_timeout(Duration::from_millis(1_500)).is_ok() {
+            // It started: it ends the process 1 s in.
+            lived(&engine, &dir, 1_000)?;
+            kill(engine, &[&hang])?;
+        } else {
+            // It waits: the tool stops cleanly at 5 s.
+            lived(&engine, &dir, 5_000)?;
+            engine.shutdown(Duration::ZERO)?;
+            hang.release();
+        }
+        let _ = life;
     }
-    Err("the suspect never ran in five clean lives".into())
+    Err("the crasher was never dead-lettered".into())
 }
 
 /// Kills two lives with `n` runs of `h` (tag 1) in their handlers: each is

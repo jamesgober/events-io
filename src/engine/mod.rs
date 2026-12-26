@@ -329,6 +329,10 @@ pub struct Builder {
     health_every: Duration,
     zombie_cap: usize,
     crash_window: Duration,
+    /// The inline runner marks suspects as the workers do, for the tests
+    /// that drive the marks by hand.
+    #[cfg(test)]
+    inline_marks: bool,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -422,6 +426,8 @@ impl Default for Builder {
             health_every: Duration::from_secs(5),
             zombie_cap: 16,
             crash_window: Duration::from_secs(10),
+            #[cfg(test)]
+            inline_marks: false,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -575,7 +581,8 @@ impl Builder {
 
     /// No worker threads: steps run on the caller's thread inside
     /// [`Engine::run_until_idle`], in a deterministic order. For tests and
-    /// simulations.
+    /// simulations. A durable inline engine counts no step that ends the
+    /// process: it marks no suspect (see [`crash_window`](Self::crash_window)).
     ///
     /// # Examples
     ///
@@ -830,7 +837,8 @@ impl Builder {
     /// **A crash later in a step's run than this less 2 seconds is not
     /// counted.** With the default, a step that ends the process after
     /// about 8 s, such as one whose memory runs out after 30 s, runs again
-    /// at every start, as on 0.7.1. The `local alone` health part names it.
+    /// at every start, as on 0.7.1. The `local alone` health part names it,
+    /// with the age of its last death, while it waits and while it runs.
     /// A larger window catches it. A step that itself causes the memory
     /// shortage can be dead-lettered, if the kill lands while it holds the
     /// mark: [`max_replacements`](Self::max_replacements) is the control for
@@ -844,17 +852,26 @@ impl Builder {
     /// checkpoint with new data, or a sub-task recorded for the first
     /// time), takes all its suspicions away.
     ///
+    /// An engine built with [`inline`](Self::inline) marks no suspect: it
+    /// has no monitor to end a window, so its suspects run at once and its
+    /// crashes are not counted, as on 0.7.1.
+    ///
     /// Each life of the process marks suspects or is free. A life with no
     /// suspect is free. A life that marked is followed by one free life if
     /// it ended uncleanly, and by two if no suspect got the mark; two
     /// marking lives in a row that each left a suspect waiting are
     /// followed by one. In a free life suspects run at once, unmarked, and
-    /// nothing is counted.
+    /// nothing is counted. A free life that stops cleanly before it
+    /// outlived the last unclean ones, such as a check, uses up no free
+    /// life.
     ///
     /// In a marking life, suspects wait until this process has lived
     /// longer than the last four that ended uncleanly (the longest, plus a
     /// tenth, plus 2 seconds; 10 seconds to 10 minutes). After a clean stop
-    /// they wait for nothing. Nothing else waits. Then each suspect whose
+    /// they wait for nothing, if that life lasted at least as long as the
+    /// longest of those four; a shorter clean life, such as a check or a
+    /// migration that opens the directory and shuts down, keeps the wait.
+    /// Nothing else waits. Then each suspect whose
     /// last death came no later in its run than this window less 2 seconds
     /// gets the mark in turn, the least recently marked first: it runs
     /// beside the other handlers, its slot marked, for this window at most.
@@ -868,7 +885,14 @@ impl Builder {
     /// the mark while an abandoned handler still runs, while another
     /// durable engine is open in the same process, on a worker that has no
     /// slot in the file, with counting off, or once `shutdown` has begun;
-    /// suspects then run at once.
+    /// suspects then run at once. A second durable engine opened even for a
+    /// moment while suspects wait ends marking for that whole life.
+    ///
+    /// A crasher that arrives in a life after its marks are over is not
+    /// counted, as on 0.7.1. The marks end before it arrives only when a
+    /// waiting suspect is too late for the window, and only where no quiet
+    /// wait holds them open: after a clean stop of a life at least as long
+    /// as the last unclean ones, or more than 10 minutes in.
     ///
     /// Compared with 0.7.1, which counts no such death, a healthy step is
     /// very rarely worse off, and then it can be replayed from the dead
@@ -920,6 +944,17 @@ impl Builder {
     pub fn history(mut self, runs: usize) -> Self {
         self.owned.push("history");
         self.history = runs;
+        self
+    }
+
+    /// The inline runner marks suspects, as the workers do, for the tests
+    /// that drive the marks by hand. Its windows never end early and the
+    /// header's age stands still while a step runs, so outside the tests
+    /// an inline engine marks no one.
+    #[cfg(test)]
+    pub(crate) fn inline_marks(mut self) -> Self {
+        self.owned.push("inline_marks");
+        self.inline_marks = true;
         self
     }
 
@@ -2188,6 +2223,10 @@ impl Engine {
     /// nothing is ready and no timer is due. Only for an engine built with
     /// [`Builder::inline`]. Returns the number of steps run.
     ///
+    /// The inline runner has no monitor, so no window can end while a step
+    /// runs: it marks no suspect, and a step that ends the process is not
+    /// counted, as on 0.7.1. Its suspects run at once.
+    ///
     /// # Errors
     ///
     /// [`RunError::NotInline`] for an engine with workers, or
@@ -2727,20 +2766,13 @@ impl Inner {
         let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
         let mut fences = ReplayFences::default();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
+            let ctx = fences.see(e);
             if let Entry::CronTick { pipeline, tick_ms } = e {
                 let c = cursors.entry((*pipeline).into()).or_insert(0);
                 *c = (*c).max(*tick_ms);
-                fences.ctx.fresh = false;
                 return Ok(());
             }
-            replay_entry(
-                e,
-                &mut shards,
-                &mut registry,
-                &mut dedupe,
-                &mut last,
-                &mut fences,
-            )
+            replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last, ctx)
         };
         let mut names: Vec<&str> = b.tenant_quotas.iter().map(|(n, _)| n.as_str()).collect();
         if let Some(long) = names.iter().find(|n| n.len() > TENANT_MAX) {
@@ -2827,15 +2859,23 @@ impl Inner {
                         .saturating_add(2)
                         .min(alone::MAX_PLACES)
                 };
+                // The inline runner has no monitor: no window would end,
+                // and the header's age stands still while a step runs, so
+                // a death would count at any age. Its lives mark no one.
+                #[cfg(test)]
+                let marks = !b.inline || b.inline_marks;
+                #[cfg(not(test))]
+                let marks = !b.inline;
                 let o = alone::open_slots(
                     dir,
                     u32::try_from(places).unwrap_or(1),
                     &mut shards,
                     &ledger,
                     opened,
+                    marks,
                 );
                 (
-                    alone::Alone::new(o.file, o.note, &o.table, o.past, hold_ms),
+                    alone::Alone::new(o.file, o.note, &o.table, o.past, hold_ms, marks),
                     o.stuck,
                 )
             }
@@ -5246,7 +5286,6 @@ impl Inner {
     }
 }
 
-/// Applies one replayed entry to the state being recovered.
 /// What replay knows to tell an app crash's fence from another (D-088):
 /// the newest epoch, whether only app crashes were recorded since it began,
 /// and the run of the last one, whose dead letter may follow it.
@@ -5256,57 +5295,73 @@ struct ReplayFences {
     app_run: Option<RunId>,
 }
 
+impl ReplayFences {
+    /// Notes the replayed entry `e`, and returns what a fence in it is
+    /// judged in. An open records its counts right after its epoch, before
+    /// anything else, each with the dead letter its poison check may add:
+    /// an epoch begins that stretch, and a snapshot, a cron tick or any
+    /// other entry ends it.
+    fn see(&mut self, e: &Entry<'_>) -> FenceCtx {
+        let ctx = self.ctx;
+        let fresh = match e {
+            Entry::Epoch { epoch } => {
+                self.ctx.epoch = self.ctx.epoch.max(*epoch);
+                self.ctx.fresh = true;
+                self.app_run = None;
+                return self.ctx;
+            }
+            Entry::SnapshotBegin { epoch } => {
+                self.ctx.epoch = self.ctx.epoch.max(*epoch);
+                self.ctx.fresh = false;
+                return self.ctx;
+            }
+            Entry::CronTick { .. } => false,
+            Entry::TaskFenced {
+                run,
+                token,
+                verdict,
+                ..
+            } => {
+                let app = rules::app_crash(*verdict, token.get(), self.ctx.epoch, self.ctx.fresh);
+                if app {
+                    self.app_run = Some(*run);
+                }
+                app
+            }
+            Entry::StepFailed {
+                run,
+                retry_at_ms: None,
+                ..
+            }
+            | Entry::RunFinished { run, .. } => self.app_run == Some(*run),
+            _ => false,
+        };
+        if !fresh {
+            self.ctx.fresh = false;
+        }
+        ctx
+    }
+}
+
+/// Applies one replayed entry to the state being recovered.
 fn replay_entry(
     e: &Entry<'_>,
     shards: &mut [Shard],
     registry: &mut Registry,
     dedupe: &mut Dedupe,
     last: &mut Option<Arc<Event>>,
-    fences: &mut ReplayFences,
+    fences: FenceCtx,
 ) -> Result<(), OpenError> {
     let corrupt = |reason: &str| OpenError::Corrupt {
         offset: 0,
         reason: reason.to_owned(),
     };
-    // An open records its counts right after its epoch, before anything
-    // else, each with the dead letter its poison check may add.
-    let fresh = match e {
-        Entry::Epoch { epoch } => {
-            fences.ctx.epoch = fences.ctx.epoch.max(*epoch);
-            fences.ctx.fresh = true;
-            fences.app_run = None;
-            return Ok(());
-        }
-        Entry::SnapshotBegin { epoch } => {
-            fences.ctx.epoch = fences.ctx.epoch.max(*epoch);
-            fences.ctx.fresh = false;
-            return Ok(());
-        }
-        Entry::TaskFenced {
-            run,
-            token,
-            verdict,
-            ..
-        } => {
-            let app = rules::app_crash(*verdict, token.get(), fences.ctx.epoch, fences.ctx.fresh);
-            if app {
-                fences.app_run = Some(*run);
-            }
-            app
-        }
-        Entry::StepFailed {
-            run,
-            retry_at_ms: None,
-            ..
-        }
-        | Entry::RunFinished { run, .. } => fences.app_run == Some(*run),
-        _ => false,
-    };
-    if let Some(run) = run_of(e) {
-        shards[shard_of(&run)].fences = fences.ctx;
+    if matches!(e, Entry::Epoch { .. } | Entry::SnapshotBegin { .. }) {
+        return Ok(());
     }
-    if !fresh {
-        fences.ctx.fresh = false;
+    // What tells an app crash's fence from another (D-088).
+    if let Some(run) = run_of(e) {
+        shards[shard_of(&run)].fences = fences;
     }
     match e {
         Entry::PipelineDefined {

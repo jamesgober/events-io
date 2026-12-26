@@ -118,6 +118,8 @@ impl Mt {
 // ------------------------------------------------------------ the model
 
 const INF: f64 = 1e12;
+/// How long a check that opens the directory lives, in s.
+const CHECK: f64 = 0.2;
 /// The window, `crash_window`'s default.
 const WINDOW_MS: u64 = 10_000;
 /// `max_replacements`'s default.
@@ -157,6 +159,12 @@ enum End {
     Deploys,
     /// Random kills with this mean gap.
     Kills(f64),
+    /// A check that opens the directory and stops cleanly 0.2 s later
+    /// before every start, then a life that dies at the first age, or with
+    /// the chance at the second.
+    Checked(f64, f64, f64),
+    /// A check before every start, then random kills with this mean gap.
+    CheckedKills(f64),
 }
 
 impl End {
@@ -170,7 +178,15 @@ impl End {
                 (age, rng.random() < 0.5)
             }
             Self::Kills(mean) => (rng.expo(mean), false),
+            Self::Checked(..) | Self::CheckedKills(_) if i % 2 == 0 => (CHECK, true),
+            Self::Checked(die, p, long) => (if rng.random() < p { long } else { die }, false),
+            Self::CheckedKills(mean) => (rng.expo(mean), false),
         }
+    }
+
+    /// Whether life `i` is a check.
+    fn check(self, i: usize) -> bool {
+        matches!(self, Self::Checked(..) | Self::CheckedKills(_)) && i % 2 == 0
     }
 }
 
@@ -226,13 +242,16 @@ enum Rule {
     Code,
 }
 
-/// The quiet wait in s after `lives` (s), as the engine computes it.
-fn quiet(lives: &[f64], clean: bool) -> f64 {
+/// The quiet wait in s after the unclean `lives` (s), when the last life
+/// lived `lived` s and stopped cleanly if `clean`, as the engine computes
+/// it.
+fn quiet(lives: &[f64], clean: bool, lived: f64) -> f64 {
     let mut ms = [0u64; LIVES];
     for (k, l) in lives.iter().rev().take(LIVES).enumerate() {
         ms[k] = (l * 1000.0).round() as u64;
     }
-    quiet_need(&ms, clean) as f64 / 1000.0
+    let lived = (lived * 1000.0).round() as u64;
+    quiet_need(&ms, rules::waives_wait(clean, lived, &ms)) as f64 / 1000.0
 }
 
 fn run_id(i: usize) -> RunId {
@@ -247,6 +266,7 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
     let mut lives: Vec<f64> = hist.to_vec();
     let mut next = Next::default();
     let mut clean = false;
+    let mut lived = 0.0;
     let mut deaths = 0usize;
     for i in 0..n {
         let live: Vec<usize> = (0..steps.len())
@@ -256,17 +276,19 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             break;
         }
         let (e, ce) = end.draw(i, rng);
+        // A check starts nothing: it registers no handler.
+        let check = end.check(i);
         let sus: Vec<usize> = live
             .iter()
             .copied()
             .filter(|s| steps[*s].suspicions >= rules::SUSPECT)
             .collect();
         let mark = rule == Rule::Code && rules::marks(next, !sus.is_empty());
-        let q = quiet(&lives, clean);
+        let q = quiet(&lives, clean, lived);
         let mut start: Vec<(usize, f64)> = live
             .iter()
             .copied()
-            .filter(|s| !(mark && steps[*s].suspicions >= rules::SUSPECT))
+            .filter(|s| !check && !(mark && steps[*s].suspicions >= rules::SUSPECT))
             .map(|s| (s, 0.0))
             .collect();
         let mut cr: Vec<Option<f64>> = vec![None; steps.len()];
@@ -287,7 +309,7 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             b
         };
         let mut marks: Vec<(usize, f64, f64)> = Vec::new();
-        if mark {
+        if mark && !check {
             let open = i as u64 + 1;
             let mut t = q;
             loop {
@@ -337,12 +359,13 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
                 steps[*s].at = Some((i + 1, deaths));
             }
         }
-        let waiting = sus.iter().any(|s| {
-            start
-                .iter()
-                .find(|(x, _)| x == s)
-                .is_none_or(|(_, t0)| *t0 >= x)
-        });
+        let waiting = !check
+            && sus.iter().any(|s| {
+                start
+                    .iter()
+                    .find(|(x, _)| x == s)
+                    .is_none_or(|(_, t0)| *t0 >= x)
+            });
         if !cl {
             for (s, t0) in &start {
                 if steps[*s].state == State::Live && *t0 < x {
@@ -369,16 +392,23 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             lives.push(x);
         }
         if rule == Rule::Code {
+            let mut ms = [0u64; LIVES];
+            for (k, l) in lives.iter().rev().take(LIVES).enumerate() {
+                ms[k] = (l * 1000.0).round() as u64;
+            }
+            let waives = rules::waives_wait(cl, (x.min(INF) * 1000.0).round() as u64, &ms);
             next = rules::next_life(Ended {
                 marking: mark,
                 marked: !marks.is_empty(),
                 waiting: mark && waiting,
                 clean: cl,
+                short: cl && !waives,
                 owed: next.owed,
                 waited: next.waited,
             });
         }
         clean = cl;
+        lived = x.min(INF);
     }
 }
 
@@ -598,6 +628,125 @@ fn scenarios() -> Vec<Scenario> {
             hist: &[],
         },
     ]
+}
+
+/// A check that opens the directory and stops 0.2 s later before every
+/// start of an application that dies at a steady age, or is killed at
+/// random: whether the short clean lives, which keep the quiet wait but
+/// use up a free life owed, starve a healthy step or get it counted. The
+/// steps are suspects from two deaths at the life's age before the first
+/// check.
+fn checked_scenarios() -> Vec<Scenario> {
+    let steady = |title: &'static str, die: f64, hist: &'static [f64]| Scenario {
+        title,
+        steps: || vec![st("S", 8.0, Crash::Never)],
+        end: End::Checked(die, 0.2, 60.0),
+        n: 400,
+        reps: 2000,
+        hist,
+    };
+    let kills = |title: &'static str, steps: fn() -> Vec<St>, reps: u64| Scenario {
+        title,
+        steps,
+        end: End::CheckedKills(60.0),
+        n: 12_000,
+        reps,
+        hist: &[60.0, 60.0],
+    };
+    vec![
+        steady(
+            "A check before every start, the app dies at 3 s (one life in five lasts 60 s), a step of 8 s",
+            3.0,
+            &[3.0, 3.0],
+        ),
+        steady("The same, the app dies at 5 s", 5.0, &[5.0, 5.0]),
+        steady("The same, the app dies at 9 s", 9.0, &[9.0, 9.0]),
+        steady("The same, the app dies at 14 s", 14.0, &[14.0, 14.0]),
+        steady("The same, the app dies at 20 s", 20.0, &[20.0, 20.0]),
+        steady("The same, the app dies at 30 s", 30.0, &[30.0, 30.0]),
+        kills(
+            "A check before every start, random kills 60 s apart on average, a step of 30 s",
+            || vec![st("S", 30.0, Crash::Never)],
+            10_000,
+        ),
+        kills(
+            "The same, a step of 120 s",
+            || vec![st("S", 120.0, Crash::Never)],
+            10_000,
+        ),
+        kills(
+            "The same, a step of 300 s",
+            || vec![st("S", 300.0, Crash::Never)],
+            1000,
+        ),
+    ]
+}
+
+/// A scenario's healthy steps: the share that finished, the share
+/// dead-lettered, the share ever counted, the mean count, and the median
+/// life they finished in (checks included).
+fn counts_table(sc: &Scenario, reps: u64) -> Vec<String> {
+    let mut out = vec![format!("## {}", sc.title)];
+    for (rule, name) in [(Rule::Old, "old"), (Rule::Code, "code")] {
+        let mut all: Vec<St> = Vec::new();
+        for k in 0..reps {
+            let mut rng = Mt::seeded(k);
+            let mut steps = (sc.steps)();
+            sim(&mut steps, sc.end, rule, sc.n, sc.hist, &mut rng);
+            all.extend(steps);
+        }
+        let n = all.len() as f64;
+        let share = |f: &dyn Fn(&St) -> bool| all.iter().filter(|s| f(s)).count() as f64 / n;
+        let mut lives: Vec<usize> = all
+            .iter()
+            .filter(|s| s.state == State::Done)
+            .filter_map(|s| s.at.map(|a| a.0))
+            .collect();
+        let life = if lives.is_empty() {
+            "-".to_owned()
+        } else {
+            median(&mut lives).to_string()
+        };
+        out.push(format!(
+            "  {name:5} done {:6.4}  dead {:6.4}  counted {:6.4}  mean count {:6.4}  median life {life}",
+            share(&|s| s.state == State::Done),
+            share(&|s| s.state == State::Dead),
+            share(&|s| s.counted > 0),
+            all.iter().map(|s| f64::from(s.counted)).sum::<f64>() / n,
+        ));
+    }
+    out
+}
+
+/// Short checks before every start starve no healthy step and get none
+/// counted: every one finishes, as on 0.7.1, and none is counted, with
+/// few repetitions.
+#[test]
+fn test_short_checks_before_every_start_count_no_healthy_step() {
+    for sc in checked_scenarios().into_iter().take(6) {
+        let t = counts_table(&sc, 40);
+        let code = t
+            .iter()
+            .find(|l| l.contains("code"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            code.contains("done 1.0000") && code.contains("counted 0.0000"),
+            "{}: {code}",
+            sc.title
+        );
+    }
+}
+
+/// Prints the tables of the checks before every start.
+#[test]
+#[ignore = "prints the model's tables: run with --nocapture"]
+fn print_the_checked_lives_tables() {
+    for sc in checked_scenarios() {
+        for l in counts_table(&sc, sc.reps) {
+            println!("{l}");
+        }
+    }
 }
 
 /// The numbers are Python's for the same seeds.

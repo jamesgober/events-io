@@ -13,7 +13,8 @@
 //! suspect is free. In a free life suspects run at once and nothing is
 //! counted. In a marking life suspects are held aside until this process
 //! has lived longer than the last four that ended uncleanly, plus a tenth
-//! and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean stop).
+//! and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean stop of
+//! a life at least as long as those four).
 //! Nothing else is held back. Then the suspects whose last death came
 //! early enough in their run for the window ([`super::rules::eligible`])
 //! are marked one at a time, the least recently marked first: each goes
@@ -82,9 +83,10 @@ pub(crate) const TICK_MS: u64 = 1_000;
 /// The most slots a file has: workers past it note nothing.
 pub(crate) const MAX_PLACES: usize = slots::MAX_SLOTS;
 
-/// How long the quiet wait is after the open: none after a clean stop,
-/// else the longest of the last unclean lives plus a tenth and 2 s, held
-/// to 10 s at least and 10 minutes at most.
+/// How long the quiet wait is after the open: none after a clean stop
+/// that waives it ([`rules::waives_wait`]), else the longest of the last
+/// unclean lives plus a tenth and 2 s, held to 10 s at least and 10
+/// minutes at most.
 pub(crate) fn quiet_need(lives: &[u64; LIVES], clean: bool) -> u64 {
     if clean {
         return 0;
@@ -104,7 +106,8 @@ pub(crate) struct Past {
     pub(crate) quiet_deaths: u32,
     /// The last four unclean lives, newest first.
     pub(crate) lives: [u64; LIVES],
-    /// The last process stopped cleanly.
+    /// The last process stopped cleanly, and lived at least as long as the
+    /// longest of the last unclean lives ([`rules::waives_wait`]).
     pub(crate) clean: bool,
 }
 
@@ -142,6 +145,7 @@ pub(crate) fn open_slots(
     shards: &mut [Shard],
     ledger: &Ledger,
     now: u64,
+    marks: bool,
 ) -> Opened {
     let (found, damaged) = match slots::read(dir) {
         Read::Missing => (None, false),
@@ -251,9 +255,10 @@ pub(crate) fn open_slots(
             shards[shard_of(&run)].live.contains_key(&run)
         })
     };
-    // A life marks if one is not owed free and a suspect is left.
+    // A life marks if one is not owed free and a suspect is left, and
+    // never in the inline runner, which has no window.
     let suspects = table.iter().any(|(_, _, s)| s.suspicions >= SUSPECT);
-    file.set_marking(rules::marks(judged.next, suspects));
+    file.set_marking(marks && rules::marks(judged.next, suspects));
     if file.failure().is_none() {
         let _ = file.rewrite(&table);
     }
@@ -473,6 +478,17 @@ pub(crate) enum Cut {
     Stopping,
 }
 
+/// A suspect that runs without the mark although its last death came too
+/// late for the window: health names it while it runs.
+#[derive(Debug, Clone)]
+struct Late {
+    token: u64,
+    run: RunId,
+    step: u16,
+    name: String,
+    age_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Shown {
     token: u64,
@@ -504,8 +520,8 @@ pub(crate) struct Alone {
     /// This open's number, and whether this life marks.
     open: u64,
     marking: bool,
-    /// The marks of this life are over: suspects run at once.
-    over: AtomicBool,
+    /// False for the inline runner, whose lives mark no one.
+    marks: bool,
     /// The suspect moved to the front of the queue with the mark, until a
     /// worker takes it (0: none).
     reserved: AtomicU64,
@@ -524,6 +540,11 @@ pub(crate) struct Alone {
     /// The suspects that started unmarked because no mark was possible,
     /// and why, for health.
     unmarked: Mutex<Option<String>>,
+    /// The suspects that run unmarked, their last death too late for the
+    /// window, for health. A leaf lock.
+    late: Mutex<Vec<Late>>,
+    /// Whether `late` has any, so a return looks only then.
+    any_late: AtomicBool,
     past: Past,
     /// Its group in the list of counting engines, taken on the thread
     /// that opened it.
@@ -533,7 +554,14 @@ pub(crate) struct Alone {
 impl Alone {
     /// An engine that counts nothing: `note` says why.
     pub(crate) fn off(note: &str, window_ms: u64) -> Self {
-        Self::new(None, Some(note.to_owned()), &[], Past::default(), window_ms)
+        Self::new(
+            None,
+            Some(note.to_owned()),
+            &[],
+            Past::default(),
+            window_ms,
+            true,
+        )
     }
 
     /// An engine with `file`, the table as the open wrote it, and what the
@@ -544,6 +572,7 @@ impl Alone {
         table: &[(RunId, u16, Suspect)],
         past: Past,
         window_ms: u64,
+        marks: bool,
     ) -> Self {
         let places = file.as_ref().map_or(0, |f| f.slots() as usize);
         let open = file.as_ref().map_or(0, SlotFile::open);
@@ -565,7 +594,7 @@ impl Alone {
             window_ms,
             open,
             marking,
-            over: AtomicBool::new(!any),
+            marks,
             reserved: AtomicU64::new(0),
             need_ms: quiet_need(&past.lives, past.clean),
             released: AtomicBool::new(false),
@@ -574,6 +603,8 @@ impl Alone {
             places: Mutex::new(vec![false; places]),
             shown: Mutex::new(None),
             unmarked: Mutex::new(None),
+            late: Mutex::new(Vec::new()),
+            any_late: AtomicBool::new(false),
             past,
             group: group(),
         }
@@ -624,6 +655,27 @@ impl Alone {
             }
             self.entries.store(!t.is_empty(), Ordering::Relaxed);
         }
+    }
+
+    /// How far into its run the last death of `step` of `run` came, if it
+    /// is a suspect and that was too late for the window.
+    fn too_late(&self, run: RunId, step: u16) -> Option<u64> {
+        if !self.entries.load(Ordering::Relaxed) {
+            return None;
+        }
+        let t = lock(&self.table);
+        let (s, _) = t.get(&(run, step))?;
+        (s.suspicions >= SUSPECT && !rules::in_window(s.age_ms, self.window_ms)).then_some(s.age_ms)
+    }
+
+    /// What health says of a suspect whose last death, `age_ms` into its
+    /// run, came too late for the window.
+    fn late_text(&self, age_ms: u64) -> String {
+        format!(
+            "its last death came about {} s into its run, later than a window of {} s counts (crash_window less 2 s), so its crashes are not counted; a larger crash_window would count them",
+            age_ms.saturating_add(500) / 1_000,
+            self.window_ms.div_ceil(1_000)
+        )
     }
 
     /// A suspect got the mark in open `open`: its entry says so (no flush).
@@ -794,6 +846,25 @@ impl Inner {
             self.mon.wake.poke();
         } else {
             f.set(worker.place, &r);
+            // A suspect too late for the window: health names it while it
+            // runs, in any life.
+            if let Some(age_ms) = self.alone.too_late(task.run, task.step) {
+                let step = task
+                    .spec
+                    .steps
+                    .get(usize::from(task.step))
+                    .map_or("", |s| &*s.name);
+                let mut late = lock(&self.alone.late);
+                late.retain(|l| l.token != r.token);
+                late.push(Late {
+                    token: r.token,
+                    run: task.run,
+                    step: task.step,
+                    name: format!("{}/{step}", task.spec.name),
+                    age_ms,
+                });
+                self.alone.any_late.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -811,6 +882,13 @@ impl Inner {
                 .returned(task.token.get(), || f.clear(worker.place));
         if !task.alone {
             f.clear(worker.place);
+        }
+        if self.alone.any_late.load(Ordering::Acquire) {
+            let mut late = lock(&self.alone.late);
+            late.retain(|l| l.token != task.token.get());
+            self.alone
+                .any_late
+                .store(!late.is_empty(), Ordering::Release);
         }
         self.alone.clear_suspect(task.run, task.step);
         if ended {
@@ -1033,7 +1111,6 @@ impl Inner {
                 ));
             }
         }
-        self.alone.over.store(true, Ordering::Release);
         self.alone.any.store(false, Ordering::Relaxed);
         self.queue.release_aside(|_| true);
         lock(&self.alone.waiting).clear();
@@ -1234,13 +1311,52 @@ impl Inner {
                 None => "for the suspect that holds the alone mark".to_owned(),
             };
             let mut line = format!("{first} has waited {waited} s {why}");
-            if let Some(w) = self.unmarked_why(None, shared) {
+            if let Some(age_ms) = self.alone.too_late(run, step) {
+                line.push_str("; it will start without the alone mark: ");
+                line.push_str(&self.alone.late_text(age_ms));
+            } else if let Some(w) = self.unmarked_why(None, shared) {
                 line.push_str("; it will start without the alone mark: ");
                 line.push_str(w.text());
             }
             parts.push(line);
             if waiting > 1 {
                 parts.push(format!("{} more suspects wait", waiting - 1));
+            }
+        }
+        if self.alone.any_late.load(Ordering::Acquire) {
+            // While it runs: one no longer current under its token is gone.
+            // The shards are looked at outside the leaf lock.
+            let all: Vec<Late> = lock(&self.alone.late).clone();
+            let gone: Vec<u64> = all
+                .iter()
+                .filter(|l| {
+                    !self
+                        .shard(&l.run)
+                        .live
+                        .get(&l.run)
+                        .and_then(|r| r.steps.get(usize::from(l.step)))
+                        .is_some_and(|s| {
+                            s.state
+                                == StepState::Running {
+                                    token: Token::from_u64(l.token),
+                                }
+                        })
+                })
+                .map(|l| l.token)
+                .collect();
+            if !gone.is_empty() {
+                let mut late = lock(&self.alone.late);
+                late.retain(|l| !gone.contains(&l.token));
+                self.alone
+                    .any_late
+                    .store(!late.is_empty(), Ordering::Release);
+            }
+            for l in all.iter().filter(|l| !gone.contains(&l.token)) {
+                parts.push(format!(
+                    "{} runs without the alone mark: {}",
+                    l.name,
+                    self.alone.late_text(l.age_ms)
+                ));
             }
         }
         let slow = !parts.is_empty();
@@ -1250,7 +1366,12 @@ impl Inner {
         if let Some(line) = lock(&self.alone.unmarked).clone() {
             parts.push(line);
         }
-        if !self.alone.marking && self.alone.entries.load(Ordering::Relaxed) {
+        if !self.alone.marks && self.alone.entries.load(Ordering::Relaxed) {
+            parts.push(
+                "the inline runner marks no suspect: suspects run at once, and a crash is not counted"
+                    .to_owned(),
+            );
+        } else if !self.alone.marking && self.alone.entries.load(Ordering::Relaxed) {
             parts.push("this life marks no suspect: suspects run at once".to_owned());
         }
         if shared {
@@ -1295,6 +1416,7 @@ mod tests {
         let dir = TempDir::new(tag);
         let engine = Engine::builder()
             .inline()
+            .inline_marks()
             .dir(dir.path())
             .crash_window(window)
             .build()?;
@@ -1406,6 +1528,121 @@ mod tests {
         let t = inner.queue.try_pop().ok_or("still aside")?;
         assert!(!t.alone);
         inner.pretend_returned();
+        Ok(())
+    }
+
+    /// A marked suspect whose task ends before its handler starts (its
+    /// step no longer runs under its token) gives up the mark, and the
+    /// next suspect is marked.
+    #[test]
+    fn test_a_marked_suspect_that_never_starts_gives_up_the_mark() -> R {
+        let (_dir, engine) = inline("alone-never-starts", Duration::from_secs(60), 2)?;
+        let inner = engine.inner();
+        let a = inner.queue.try_pop().ok_or("no task")?;
+        let b = inner.queue.try_pop().ok_or("no task")?;
+        aside(inner, a, 0);
+        aside(inner, b, 0);
+        tick(inner);
+        let mut first = inner.queue.try_pop().ok_or("none marked")?;
+        inner.alone_start(&mut first, &WorkerSlot::placed(0, 0));
+        assert!(first.alone);
+        assert_ne!(inner.alone.hold.held().0, 0);
+        // No handler ran.
+        inner.alone_finish(&first);
+        assert_eq!(inner.alone.hold.held().0, 0, "the mark was kept");
+        tick(inner);
+        let second = inner.queue.try_pop().ok_or("the next was not marked")?;
+        assert!(second.alone);
+        assert_ne!(second.run, first.run);
+        Ok(())
+    }
+
+    /// The window starts with the handler of the suspect that holds the
+    /// mark, by its token: another task's start leaves it unstarted and
+    /// writes its slot unmarked.
+    #[test]
+    fn test_only_the_marked_suspects_start_starts_the_window() {
+        let hold = Hold::new();
+        hold.begin(Held {
+            token: 7,
+            place: 0,
+            run: RunId::from_bytes([1; 16]),
+            step: 0,
+            start: 0,
+        });
+        let mut wrote = None;
+        hold.starting(8, 500, |alone| wrote = Some(alone));
+        assert_eq!(wrote, Some(false));
+        assert_eq!(hold.held(), (7, 0));
+        hold.starting(7, 900, |alone| wrote = Some(alone));
+        assert_eq!(wrote, Some(true));
+        assert_eq!(hold.held(), (7, 900));
+    }
+
+    /// A suspect given the mark and not yet taken by a worker still waits:
+    /// the header says so, with nobody held aside.
+    #[test]
+    fn test_a_suspect_marked_and_not_yet_started_counts_as_waiting() -> R {
+        let (dir, engine) = inline("alone-reserved", Duration::from_secs(60), 1)?;
+        let inner = engine.inner();
+        let a = inner.queue.try_pop().ok_or("no task")?;
+        aside(inner, a, 0);
+        tick(inner);
+        assert_eq!(inner.queue.aside_len(), 0);
+        assert_ne!(inner.alone.reserved.load(Ordering::Acquire), 0);
+        let Read::Found(f) = slots::read(dir.path()) else {
+            return Err("no slot file".into());
+        };
+        assert!(f.header.waiting, "{:?}", f.header);
+        Ok(())
+    }
+
+    /// Once the marks of a marking life are over, a suspect whose task is
+    /// readied later in the same life is queued at once, unmarked, and not
+    /// held aside.
+    #[test]
+    fn test_a_later_suspect_runs_at_once_after_the_marks_are_over() -> R {
+        let dir = TempDir::new("alone-later");
+        let engine = Engine::builder()
+            .inline()
+            .inline_marks()
+            .dir(dir.path())
+            .build()?;
+        engine.handler("a", |_| Ok(()))?;
+        engine.handler("b", |_| Ok(()))?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("go")
+                .step(Step::new("a"))
+                .step(Step::new("b").after(["a"])),
+        )?;
+        let inner = engine.inner();
+        inner.alone.released.store(true, Ordering::Release);
+        let r = engine.emit("go", b"")?.runs[0];
+        let first = inner.queue.try_pop().ok_or("no task")?;
+        engine.emit("go", b"")?;
+        let other = inner.queue.try_pop().ok_or("no task")?;
+        // A marking life with a suspect whose death came too late for the
+        // window: the marks are over at the first look.
+        inner.alone.any.store(true, Ordering::Relaxed);
+        aside(inner, other, 60_000);
+        tick(inner);
+        assert!(!inner.queue.try_pop().ok_or("still aside")?.alone);
+        // Step b of the first run is a suspect, readied now.
+        {
+            let mut s = Suspect::first(1);
+            s.suspicions = SUSPECT;
+            let mut table = lock(&inner.alone.table);
+            let at = table.len();
+            table.insert((r, 1), (s, at));
+        }
+        inner.run_inline(&first);
+        let later = inner
+            .queue
+            .try_pop()
+            .ok_or("the later suspect was held aside")?;
+        assert_eq!((later.run, later.step, later.alone), (r, 1, false));
+        assert_eq!(inner.queue.aside_len(), 0);
         Ok(())
     }
 
