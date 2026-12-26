@@ -1,0 +1,20 @@
+# The compat checks (compat.rs, poison.rs) built against 0.7.1 from crates.io. Its own workspace, never a
+# dependency of events-io, and not published.
+[package]
+name = "events-io-compat-v071"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "compat-v071"
+path = "../compat.rs"
+
+[[bin]]
+name = "poison-v071"
+path = "../poison.rs"
+
+[dependencies]
+events-io = "=0.7.1"
+
+[workspace]

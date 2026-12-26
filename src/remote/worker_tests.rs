@@ -990,14 +990,16 @@ fn durable(
     log: &Arc<SecurityLog>,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let owner = crate::test_net::listening(|| {
-        Engine::builder()
-            .dir(dir)
-            .workers(1)
-            .health_every(Duration::from_millis(20))
-            .listen("127.0.0.1:0")
-            .peer_key(worker_key())
-            .security_sink(log.clone())
-            .build()
+        crate::ledger::tests::reopened(|| {
+            Engine::builder()
+                .dir(dir)
+                .workers(1)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })
     })?;
     owner.pipeline(Pipeline::new("p").on("p.in").step(Step::new("h")))?;
     Ok(owner)
@@ -2574,14 +2576,16 @@ fn test_an_engine_restart_does_not_bring_the_lost_loop_back() -> R {
     let log = Arc::new(SecurityLog::new());
     let open = || -> Result<Engine, Box<dyn std::error::Error>> {
         let owner = crate::test_net::listening(|| {
-            Engine::builder()
-                .dir(dir.path())
-                .workers(1)
-                .health_every(Duration::from_millis(20))
-                .listen("127.0.0.1:0")
-                .peer_key(worker_key())
-                .security_sink(log.clone())
-                .build()
+            crate::ledger::tests::reopened(|| {
+                Engine::builder()
+                    .dir(dir.path())
+                    .workers(1)
+                    .health_every(Duration::from_millis(20))
+                    .listen("127.0.0.1:0")
+                    .peer_key(worker_key())
+                    .security_sink(log.clone())
+                    .build()
+            })
         })?;
         owner.pipeline(slow_pipeline(3))?;
         Ok(owner)
@@ -2876,14 +2880,16 @@ fn test_held_an_engine_restart_while_stopped_handlers_run_loses_no_replacement()
     let log = Arc::new(SecurityLog::new());
     let open = || -> Result<Engine, Box<dyn std::error::Error>> {
         let owner = crate::test_net::listening(|| {
-            Engine::builder()
-                .dir(dir.path())
-                .workers(1)
-                .health_every(Duration::from_millis(20))
-                .listen("127.0.0.1:0")
-                .peer_key(worker_key())
-                .security_sink(log.clone())
-                .build()
+            crate::ledger::tests::reopened(|| {
+                Engine::builder()
+                    .dir(dir.path())
+                    .workers(1)
+                    .health_every(Duration::from_millis(20))
+                    .listen("127.0.0.1:0")
+                    .peer_key(worker_key())
+                    .security_sink(log.clone())
+                    .build()
+            })
         })?;
         owner.pipeline(slow_pipeline(1))?;
         Ok(owner)
@@ -3030,14 +3036,16 @@ fn test_a_take_back_survives_a_compaction_and_a_restart() -> R {
     let log = Arc::new(SecurityLog::new());
     let open = || -> Result<Engine, Box<dyn std::error::Error>> {
         let owner = crate::test_net::listening(|| {
-            Engine::builder()
-                .dir(dir.path())
-                .workers(1)
-                .health_every(Duration::from_millis(20))
-                .listen("127.0.0.1:0")
-                .peer_key(worker_key())
-                .security_sink(log.clone())
-                .build()
+            crate::ledger::tests::reopened(|| {
+                Engine::builder()
+                    .dir(dir.path())
+                    .workers(1)
+                    .health_every(Duration::from_millis(20))
+                    .listen("127.0.0.1:0")
+                    .peer_key(worker_key())
+                    .security_sink(log.clone())
+                    .build()
+            })
         })?;
         owner.pipeline(
             Pipeline::new("p").on("p.in").step(

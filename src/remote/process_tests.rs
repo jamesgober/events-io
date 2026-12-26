@@ -390,7 +390,7 @@ fn test_process_workers_killed_mid_task_lose_no_run_and_run_no_effect_twice() ->
     engine.shutdown(Duration::from_secs(5))?;
 
     // The same record after a restart.
-    let again = Engine::builder().dir(&ledger).build()?;
+    let again = crate::ledger::tests::reopened(|| Engine::builder().dir(&ledger).build())?;
     for (run, s) in &status {
         let d = again.monitor().run(*run)?.ok_or("run gone after restart")?;
         assert_eq!(d.status, *s, "{run}");
