@@ -77,7 +77,7 @@ The open reads `slots` after replaying the ledger, and before `after_recovery`.
 
 A step with two suspicions or more runs alone. Before it is given to a local worker:
 
-1. **The quiet wait.** It waits until this process has lived longer than the longest of the last four lives that ended uncleanly, plus a tenth and 2 s, held to at least 10 s and at most 10 minutes (section 12.1). After a clean stop there is no wait (12.2). Everything else runs meanwhile, other runs and the suspect's own other steps alike. Once a process is past the bound, later suspects in it do not wait.
+1. **The quiet wait.** It waits until this process has lived longer than the longest of the last four lives that ended uncleanly, plus a tenth and 2 s, held to at least 10 s and at most 10 minutes (section 12.1). After a clean stop of a life at least as long as those four there is no wait (12.3). Everything else runs meanwhile, other runs and the suspect's own other steps alike. Once a process is past the bound, later suspects in it do not wait.
 2. The dispatcher stops starting other local handlers;
 3. It waits for the running ones to return, for at most the shorter of `alone_hold` and 10 s; past that, the others run and the wait is tried again (12.3);
 4. It starts the suspect, with `alone` set in its slot only if no abandoned handler is running. An abandoned handler may be what ends the process, so a death beside one proves nothing. With one running, the suspect starts without the flag and stays a suspect. The others start again at once: a hold that can count nothing only costs. Counting waits for the next open, where no abandoned handler can run.
@@ -194,21 +194,27 @@ Each life marks or is free, decided at the open from what the header says of the
 | marked, ended uncleanly, no suspect got the mark | two free lives |
 | marked, and it and the marking life before it each left a suspect waiting | one free life |
 | any, with no suspect left at this open | this life is free |
+| free, and it stopped cleanly before it outlived the last unclean lives | as it found them: the free lives owed and the row of waiting lives stay |
 
 - **In a free life suspects run at once, unmarked, and nothing is counted.** They are not held aside, and a death adds a suspicion only.
 - The header keeps the free lives owed and how many marking lives in a row left a suspect waiting, beside three flags of the life: it marks, a suspect got the mark, a suspect waits. A flag that changes rewrites the header at once.
 - **Why a free life after a marked one.** An application that ends its own process at about the same age every time, beside a healthy step, would otherwise mark the healthy step in every life the crasher's own suspicion does not stop. A free life after each marking life gives every healthy step a life in which it runs as on 0.7.1, at least every second life.
 - **Why two when nobody got the mark.** The marking life then ended in its quiet wait, or with every suspect too late in its run to mark: nothing ran marked, so nothing was learned, and two lives run as on 0.7.1 before the next try.
 - **Why one after two lives that left a suspect waiting.** Suspects that wait in life after life (the process dies before their turn) would otherwise never run; a free life lets them.
+- **Why a short clean free life changes nothing.** A check, a migration or an admin tool that opens the directory and shuts down before each start of the application would otherwise take the free life the application's next start is owed, and the application would mark in every life it runs. In the model, with a check before every start and random kills about every 60 s, that raised the share of healthy steps of 300 s ever counted from 27% to 39%, and the share dead-lettered from 0.2% to 2.6% (12.9). Only a free life keeps what it found: a short clean marking life still moves on, or a tool that stops cleanly at 5 s would mark in every life and never run its suspects.
+- **The inline runner marks no one.** It has no monitor to end a window, and its header does not move while a step runs, so a death there would count at any age. Its lives are free, and its suspects run at once, as on 0.7.1. Health says so.
 
 ### 12.3 The mark in a marking life
 
-1. **The quiet wait,** as before (section 6): suspects are held aside until the process has lived longer than the last four unclean lives, the longest plus a tenth plus 2 s, held to 10 s to 10 minutes. None after a clean stop. Nothing else waits.
+1. **The quiet wait,** as before (section 6): suspects are held aside until the process has lived longer than the last four unclean lives, the longest plus a tenth plus 2 s, held to 10 s to 10 minutes. None after a clean stop of a life at least as long as the longest of those four (`rules::waives_wait`); a shorter clean life keeps the wait. Nothing else waits.
 2. **Who may be marked** (`rules::eligible`): a suspect whose last death came at most `crash_window` less 2 s into its run, and that was not marked in this open. A step whose death came later is never marked, so a death past the window never counts. With a window of 2 s or less, only deaths at age 0 are marked.
 3. **One at a time, the least recently marked first** (`rules::mark_order`): by the open each was last marked in, then the open it became a suspect at. The table keeps both.
 4. The marked suspect goes to the front of the queue, and the next free worker runs it beside the other handlers. Its slot is marked `alone`.
 5. **A flat window from its handler's start,** on the monotonic clock: `crash_window`, 10 s by default, at least 1 s. The mark comes off when the suspect returns, makes progress, a verdict fences it, its window ends, another engine opens in the process, or `shutdown` begins. The next is then marked.
 6. **Once none is left to mark, the rest start together, unmarked.** Later suspects in this life run at once.
+
+- **Why only a clean life as long as the unclean ones waives the wait.** A check that opens and shuts down in a fraction of a second before each start of an application that dies 5 s in would otherwise waive the wait for every start: a healthy step of 8 s that the first death caught was marked at once, and dead-lettered at the sixth death. A clean life as long as the unclean ones shows the application can outlive its deaths, so marking at once is safe.
+- **A crasher that arrives after the marks are over is not counted.** The marks end before it arrives only when a waiting suspect is too late for the window, and only where no quiet wait holds them open: after a clean stop of a life at least as long as the last unclean ones, or more than 10 minutes in. Marking a latecomer while unmarked suspects run beside it would count a healthy step for another's crash, so it runs unmarked, as on 0.7.1.
 
 - **Why the window counts from the handler's start.** The deaths that count are the early ones: the age the table compares is measured from the step's start, so the window is too.
 - **Why the margin of 2 s.** The header's age is written once a second, so the age a death leaves is up to a second short; 2 s covers that with a second to spare.
@@ -218,7 +224,7 @@ Each life marks or is free, decided at the open from what the header says of the
 ### 12.4 Only the marked step counts
 
 - **A death counts only against the step that held the mark,** at the next open, as a `crashed` fence through the monitor's path and poison check (section 5).
-- **No mark while a handler is abandoned or another counting engine is open** in the process (12.7), on a worker with no slot, with counting off, or once `shutdown` began. Whenever no mark is possible, the suspects held aside start at once, and health names them and says why. A death beside an abandoned handler proves nothing, since that handler may be what ends the process.
+- **No mark while a handler is abandoned or another counting engine is open** in the process (12.7), on a worker with no slot, with counting off, or once `shutdown` began. Whenever no mark is possible, the suspects held aside start at once, and health names them and says why. A second engine opened even for a moment while suspects wait ends marking for that whole life. A death beside an abandoned handler proves nothing, since that handler may be what ends the process.
 - **Nothing else is held back.** The marked suspect runs beside the other handlers. The first version stopped every other local handler while a suspect ran alone, and needed a drain with a limit, a rest between drains, and deadlines that moved by the time work was held back. All of that is gone.
 
 ### 12.5 Telling app crashes from worker crashes
@@ -247,7 +253,7 @@ A suspect held aside whose run was cancelled or ended, or whose step was fenced,
 ### 12.8 What a step pays
 
 - **A crasher early in its run** is dead-lettered after twice `max_replacements` plus 3 deaths: two to make it a suspect, then a marked death and a free life in turn. 3 with 0, 5 with 1, 9 with 3. It can be replayed.
-- **A crash later than `crash_window` less 2 s into the run** is never counted, and the step crashes at every start, as on 0.7.1. Health names it. A larger window catches it.
+- **A crash later than `crash_window` less 2 s into the run** is never counted, and the step crashes at every start, as on 0.7.1. Health names it with the age of its last death, and says a larger window would count it: while it waits, and for as long as it runs, in a marking life or a free one. Health is the only pointer to a larger window.
 - **A step that causes its own memory shortage** is killed while it holds the mark, and counted. `max_replacements` is the control, and a dead letter can always be replayed.
 - **A healthy suspect** is counted only if the process dies while it holds the mark: a kill from outside in its window, or a crasher beside it whose death lands then. A free life follows each such count, in which it runs unmarked.
 
@@ -279,6 +285,21 @@ A suspect held aside whose run was cancelled or ended, or whose step was fenced,
 
 The healthy step of the crasher always at 15 s starts with its last death at its start, as in the Python. Started together with the crasher in every life, it dies at the same age, is never marked, never counted, and never finishes, as on 0.7.1; when the crasher spares lives 3 and 5, which end 30 s in, it finishes in life 3 on 0.7.1 and in life 5 under these rules. Tests of a real process cover the three cases.
 
+The rule of 12.3 that only a clean life as long as the unclean ones waives the wait, and the rule of 12.2 that a short clean free life changes nothing, changed one number of the model: the largest death count in the deploys row, 11 to 12. Its medians are unchanged, and the two models still agree in every row.
+
+`--ignored print_the_checked_lives_tables` prints a check that opens and shuts down 0.2 s after it starts before every start of the application; the checks count as lives:
+
+| Scenario | 0.7.1 | These rules |
+|---|---|---|
+| The application dies 3 s after every start (one start in five lasts 60 s), a step of 8 s | finishes, life 8 | finishes, life 6, never counted |
+| The same, dying at 5 s | finishes, life 8 | finishes, life 6, never counted |
+| The same, dying at 9, 14, 20 or 30 s | finishes, life 2 | finishes, life 4, never counted |
+| Random kills about every 60 s, a step of 30 s | finishes, life 2 | finishes, life 4; 5.3% counted once |
+| The same, a step of 120 s | finishes, life 10 | finishes, life 16; 6.7% counted |
+| The same, a step of 300 s | finishes, life 198 | 99.8% finish, life 290; 0.2% dead-lettered; 27% counted |
+
+So short checks starve no step, and a step that dies only with the application at a steady age is never counted. With random kills they count no more often than the same kills with no checks: for a step of 300 s, 27% counted and 0.2% dead-lettered, against 34.5% and 0.3%. Without the rule of 12.2, the last row was 2.6% dead-lettered and 39% counted.
+
 Where the code could differ from the model in Python, it does not here:
 - **The quiet wait** is computed in whole milliseconds by `quiet_need`, which the model calls with lives rounded to the millisecond; the Python computes it in seconds. No life in these scenarios ends within a millisecond of a wait's end.
 - **A death's age** is the modelled age less up to a second, since the header's age is written once a second. The Python compares it with 8 s; the model hands it to the code in whole milliseconds, rounded up, and the code compares it with the window less 2 s.
@@ -288,7 +309,7 @@ The worse cases are the price of the rules, and each is small: a healthy step fi
 
 ### 12.10 Every guard has a test
 
-Each rule of this section and of the file's handling was taken out in turn, in a copy of the tree, and the tests of the feature run: `engine::alone`, `engine::slots`, `engine::rules`, the model test of deaths, the process tests, the lives model, the queue and the worker crash tests; for the two rules of write order, the power cut tests of the slot file too. All 68 fail at least one test. Six first failed none (rows 21, 27, 48, 50, 64 and 68); each has a test now, and taking the rule out again fails it. The lives of a real process, which are ignored and run in CI, are not counted here.
+Each rule of this section and of the file's handling was taken out in turn, in a copy of the tree, and the tests of the feature run: `engine::alone`, `engine::slots`, `engine::rules`, the model test of deaths, the process tests, the lives model, the queue and the worker crash tests, and the tests of the ledger's shards; for the two rules of write order, the power cut tests of the slot file too. All 83 fail at least one test. Sixteen first failed none (rows 21, 27, 48, 50, 64, 68, 69 to 77, and 83); each has a test now, and taking the rule out again fails it. Rows 20, 21 and 32 were taken out again after the code they name changed. The lives of a real process, which are ignored and run in CI, are not counted here.
 
 | # | Rule taken out | Fails |
 |---|---|---|
@@ -311,8 +332,8 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 | 17 | Progress forgives the app crashes before it | replay tells app crashes from worker crashes across an epoch change; the quiet wait follows the last lives; the window ends and a death after counts nothing; and 1 more |
 | 18 | Progress forgives only app crashes | progress does not forgive a worker crash; replay tells app crashes from worker crashes across an epoch change; progress forgives only the app crashes before it |
 | 19 | A restated app crash keeps its kind | replay tells app crashes from worker crashes across an epoch change; an app crash is a crashed fence of an older epoch while fresh |
-| 20 | At replay, an epoch begins a fresh stretch | replay tells app crashes from worker crashes across an epoch change |
-| 21 | At replay, anything else ends it | a worker crash after an epoch change and other entries stays one |
+| 20 | At replay, an epoch begins a fresh stretch | replay tells app crashes from worker crashes across an epoch change; at replay a cron tick or a snapshot ends the stretch of app crashes |
+| 21 | At replay, anything else ends it | a worker crash after an epoch change and other entries stays one; at replay a cron tick or a snapshot ends the stretch of app crashes |
 | 22 | The open's counts are fresh | replay tells app crashes from worker crashes across an epoch change |
 | 23 | A return clears the suspicions | a suspect that returns while marked loses its suspicions; model deaths count only from a marked slot |
 | 24 | Progress clears the suspicions | a checkpointing step with clean starts is never dead-lettered; new progress clears the suspicions and the mark |
@@ -323,7 +344,7 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 | 29 | The slot notes the handler's start | a step that kills its process is dead-lettered per max replacements; model deaths count only from a marked slot |
 | 30 | The open the step was last marked in is noted | a marked suspect runs beside the others and a death then is counted; a verdict ends the hold |
 | 31 | The quiet wait | suspects start at once when no mark is possible; a healthy step that waits for local work is not dead-lettered; a hung step beside a marked suspect is judged in the old bound; and 8 more |
-| 32 | No quiet wait after a clean stop | the quiet wait is the longest of four lives with a margin; a short-lived inline engine runs a suspect after a clean stop; the model keeps the promises of the rules |
+| 32 | No quiet wait after a clean stop | the quiet wait is the longest of four lives with a margin; a tool that stops cleanly still catches an early crasher; the model keeps the promises of the rules |
 | 33 | The last four lives in the wait | the quiet wait follows the last lives |
 | 34 | The 10-minute maximum | the quiet wait is the longest of four lives with a margin; a step that kills its process is dead-lettered per max replacements; model deaths count only from a marked slot |
 | 35 | One mark at a time | suspects are marked one at a time and the rest start together; suspects are marked one at a time each for its window; process a step that aborts its process is dead-lettered |
@@ -360,6 +381,21 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 | 66 | The slot is cleared before an at-most-once refusal | a slot is cleared after a skip a condition panic and a refusal |
 | 67 | A file longer than the largest valid one is damaged | a file longer than the largest valid one is damaged |
 | 68 | The window is 1 s at least | the window is one second at least |
+| 69 | A later suspect in the same life runs at once after the marks are over | a later suspect runs at once after the marks are over; a check before each start keeps the quiet wait; a short-lived inline engine runs a suspect after a clean stop; and 8 more |
+| 70 | The row of waiting lives restarts when a marking life leaves nobody waiting | free lives follow a marking life |
+| 71 | An ordinary returned error restarts the count | a returned error restarts the count of app crashes; the progress place moves when the oldest fence is dropped |
+| 72 | A marked suspect whose handler never starts gives up the mark | a marked suspect that never starts gives up the mark |
+| 73 | The window start belongs to the token that holds the mark | only the marked suspect's start starts the window |
+| 74 | A suspect marked but not yet started counts as waiting | a suspect marked and not yet started counts as waiting |
+| 75 | The progress place moves when the list of 256 fences drops its oldest | the progress place moves when the oldest fence is dropped |
+| 76 | At replay, a cron tick ends the stretch of app crashes | at replay a cron tick or a snapshot ends the stretch of app crashes |
+| 77 | At replay, a snapshot ends the stretch of app crashes | at replay a cron tick or a snapshot ends the stretch of app crashes |
+| 78 | Only a clean life as long as the last unclean ones waives the wait | a check before each start keeps the quiet wait; a short-lived inline engine runs a suspect after a clean stop; short checks before every start count no healthy step; and 1 more |
+| 79 | A short clean free life uses up no free life | model deaths count only from a marked slot; free lives follow a marking life |
+| 80 | The inline runner marks no one | the inline runner marks no one and counts nothing; a short-lived inline engine runs a suspect after a clean stop; model deaths count only from a marked slot |
+| 81 | Health names a suspect too late for the window while it runs | health names a suspect too late for the window while it runs |
+| 82 | Health names a suspect too late for the window while it waits | health names a suspect too late for the window while it runs |
+| 83 | Health drops a late suspect whose step no longer runs under its token | health drops a late suspect no longer current |
 
 ### 12.11 What the docs say, in full
 
