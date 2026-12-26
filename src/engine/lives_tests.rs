@@ -43,6 +43,18 @@ struct Plan {
     emit: Vec<(u8, u64)>,
     /// Shuts down and exits with success once every run emitted ended.
     end_when_done: bool,
+    /// The inline runner instead of workers.
+    inline: bool,
+    /// When the pipeline `late` and its handler are defined, in ms after
+    /// the process starts (0: at once), and the runs emitted to it then,
+    /// each once in the whole test.
+    late_ms: u64,
+    late: Vec<u8>,
+    /// The step `b` of the pipeline `two` fails for good at its first call
+    /// in this life, and succeeds after; otherwise it asks for a retry.
+    fail_once: bool,
+    /// Replays a run from the dead letters once one is there.
+    replay: bool,
 }
 
 impl Plan {
@@ -59,14 +71,20 @@ impl Plan {
             .iter()
             .map(|(t, at)| format!("{t}@{at}"))
             .collect();
+        let late: Vec<String> = self.late.iter().map(u8::to_string).collect();
         let s = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.workers,
             self.abort_ms,
             self.stop_ms,
             u8::from(self.kill),
             emit.join(","),
-            u8::from(self.end_when_done)
+            u8::from(self.end_when_done),
+            u8::from(self.inline),
+            self.late_ms,
+            late.join(","),
+            u8::from(self.fail_once),
+            u8::from(self.replay)
         );
         std::fs::write(marks.join("plan"), s)?;
         Ok(())
@@ -81,6 +99,10 @@ impl Plan {
             let (t, at) = e.split_once('@').ok_or("a bad emit")?;
             emit.push((t.parse()?, at.parse()?));
         }
+        let mut late = Vec::new();
+        for t in field(8)?.split(',').filter(|t| !t.is_empty()) {
+            late.push(t.parse()?);
+        }
         Ok(Self {
             workers: field(0)?.parse()?,
             abort_ms: field(1)?.parse()?,
@@ -88,6 +110,11 @@ impl Plan {
             kill: field(3)? == "1",
             emit,
             end_when_done: field(5)? == "1",
+            inline: field(6)? == "1",
+            late_ms: field(7)?.parse()?,
+            late,
+            fail_once: field(9)? == "1",
+            replay: field(10)? == "1",
         })
     }
 }
@@ -111,6 +138,15 @@ const BUSY: u8 = 0xb0;
 const TWENTY: u8 = 0xa0;
 /// Small steps that return at once: twenty tags.
 const SMALL: u8 = 0xd0;
+/// A step of 40 s.
+const FORTY: u8 = b'F';
+/// A step that ends the process 12 s into every run.
+const TWELVE: u8 = b'T';
+/// A step that ends the process 1 s into every run.
+const ONE: u8 = b'O';
+/// A run of the pipeline `two`: `z`, then `h` (8 s, `max_replacements(0)`)
+/// and `b` beside it, which asks for retries.
+const TWO: u8 = b'W';
 
 #[test]
 #[ignore = "run as a child process by the lives tests"]
@@ -169,13 +205,40 @@ fn script_child() -> R {
             std::process::abort();
         });
     }
-    let engine = Engine::builder()
-        .dir(std::env::var(DIR)?)
-        .workers(plan.workers)
-        .build()?;
+    let b = Engine::builder().dir(std::env::var(DIR)?);
+    let engine = if plan.inline {
+        b.inline()
+    } else {
+        b.workers(plan.workers)
+    }
+    .build()?;
+    // What the `local alone` health part says, each time it changes but
+    // for its numbers, in ms after the process started.
+    {
+        let monitor = engine.monitor();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marks.join("health"))?;
+        let _ = std::thread::spawn(move || {
+            let mut said = String::new();
+            loop {
+                if let Ok(s) = monitor.snapshot()
+                    && let Some(p) = s.health.iter().find(|h| h.component == "local alone")
+                {
+                    let words: String = p.detail.chars().filter(|c| !c.is_ascii_digit()).collect();
+                    if words != said {
+                        let _ = writeln!(file, "{} {}", start.elapsed().as_millis(), p.detail);
+                        said = words;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
     let kill = plan.kill;
     let m2 = marks.clone();
-    engine.handler("h", move |ctx| {
+    let work = move |ctx: &mut crate::Ctx<'_>| -> Result<(), crate::StepError> {
         let tag = ctx.input().first().copied();
         if let Some(t) = tag {
             let ms = start.elapsed().as_millis();
@@ -207,6 +270,16 @@ fn script_child() -> R {
                 ctx.emit("go", &[t])?;
             }
             Some(t) if (TWENTY..TWENTY + 16).contains(&t) => beat(ctx, 20_000),
+            Some(FORTY) => beat(ctx, 40_000),
+            Some(TWELVE) => {
+                beat(ctx, 12_000);
+                std::process::abort();
+            }
+            Some(ONE) => {
+                beat(ctx, 1_000);
+                std::process::abort();
+            }
+            Some(TWO) => beat(ctx, 8_000),
             Some(PROGRESS) => {
                 // Dies 1 s into every start but two: the sixth writes a
                 // new checkpoint first, the eleventh completes.
@@ -223,8 +296,63 @@ fn script_child() -> R {
             _ => {}
         }
         Ok(())
+    };
+    let work = Arc::new(work);
+    {
+        let w = Arc::clone(&work);
+        engine.handler("h", move |ctx| w(ctx))?;
+    }
+    engine.handler("z", |_| Ok(()))?;
+    let fail = plan.fail_once;
+    let once = std::sync::atomic::AtomicBool::new(fail);
+    engine.handler("b", move |_| {
+        if !fail {
+            return Err(crate::StepError::retry("later"));
+        }
+        if plan_fails(&once) {
+            return Err(crate::StepError::permanent("broken"));
+        }
+        Ok(())
     })?;
     engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    engine.pipeline(
+        Pipeline::new("two")
+            .on("two")
+            .step(Step::new("z"))
+            .step(Step::new("h").after(["z"]).max_replacements(0))
+            .step(
+                Step::new("b").after(["z"]).retries(
+                    crate::Retry::attempts(50)
+                        .backoff(Duration::from_millis(500), Duration::from_millis(500)),
+                ),
+            ),
+    )?;
+    let mut late_done = false;
+    let define_late = |engine: &Engine| -> R {
+        let w = Arc::clone(&work);
+        engine.handler("l", move |ctx| w(ctx))?;
+        engine.pipeline(Pipeline::new("late").on("late").step(Step::new("l")))?;
+        for tag in &plan.late {
+            let file = marks.join(format!("run-{tag:02x}"));
+            if file.exists() {
+                continue;
+            }
+            let run = engine
+                .emit("late", &[*tag])?
+                .runs
+                .first()
+                .copied()
+                .ok_or("no run")?;
+            let mut f = std::fs::File::create(&file)?;
+            f.write_all(run.to_string().as_bytes())?;
+            f.sync_all()?;
+        }
+        Ok(())
+    };
+    if plan.late_ms == 0 {
+        define_late(&engine)?;
+        late_done = true;
+    }
     let mut emits = plan.emit.clone();
     emits.sort_by_key(|(_, at)| *at);
     for (tag, at) in emits {
@@ -234,8 +362,9 @@ fn script_child() -> R {
         }
         let wait = Duration::from_millis(at).saturating_sub(start.elapsed());
         std::thread::sleep(wait);
+        let topic = if tag == TWO { "two" } else { "go" };
         let run = engine
-            .emit("go", &[tag])?
+            .emit(topic, &[tag])?
             .runs
             .first()
             .copied()
@@ -244,7 +373,24 @@ fn script_child() -> R {
         f.write_all(run.to_string().as_bytes())?;
         f.sync_all()?;
     }
+    let mut replayed = false;
     loop {
+        if plan.inline {
+            engine.run_until_idle()?;
+        }
+        if !late_done && start.elapsed() >= Duration::from_millis(plan.late_ms) {
+            define_late(&engine)?;
+            late_done = true;
+        }
+        if plan.replay && !replayed {
+            for run in saved_runs(&marks)? {
+                let d = engine.monitor().run(run)?.ok_or("no such run")?;
+                if d.status == RunStatus::DeadLettered {
+                    engine.dead_letters().replay(run)?;
+                    replayed = true;
+                }
+            }
+        }
         if plan.stop_ms > 0 && start.elapsed() >= Duration::from_millis(plan.stop_ms) {
             engine.shutdown(Duration::ZERO)?;
             return Ok(());
@@ -267,6 +413,12 @@ fn script_child() -> R {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the step `b` fails for good now: at its first call in a life
+/// that says so, and never after.
+fn plan_fails(once: &std::sync::atomic::AtomicBool) -> bool {
+    once.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Every run a child emitted.
@@ -326,6 +478,7 @@ impl Lives {
         self.life += 1;
         plan.write(&self.marks)?;
         let _ = std::fs::remove_file(self.marks.join("starts"));
+        let _ = std::fs::remove_file(self.marks.join("health"));
         let child = Command::new(std::env::current_exe()?)
             .args([
                 "--ignored",
@@ -355,6 +508,26 @@ impl Lives {
         Ok(out)
     }
 
+    /// What health said in the last life, in ms after the process started.
+    fn health(&self) -> Res<Vec<(u64, String)>> {
+        let s = std::fs::read_to_string(self.marks.join("health")).unwrap_or_default();
+        let mut out = Vec::new();
+        for l in s.lines() {
+            let (ms, said) = l.split_once(' ').ok_or("a bad health line")?;
+            out.push((ms.parse()?, said.to_owned()));
+        }
+        Ok(out)
+    }
+
+    /// A check, a migration or an admin tool: opens the directory with no
+    /// handler, and shuts down at once.
+    fn check(&mut self) -> R {
+        self.life += 1;
+        let e = Engine::builder().dir(&self.ledger).workers(1).build()?;
+        e.shutdown(Duration::from_secs(1))?;
+        Ok(())
+    }
+
     /// The runs of `tags` as a copy of the directory opens them now.
     fn look(&self, tags: &[u8]) -> Res<Vec<Seen>> {
         let copy = TempDir::new(&format!("{}-look-{}", self.name, self.life));
@@ -368,7 +541,7 @@ impl Lives {
                 .ok_or("no run")?;
             out.push(Seen {
                 status: d.status,
-                verdicts: d.steps[0].verdicts.clone(),
+                verdicts: d.steps.iter().flat_map(|s| s.verdicts.clone()).collect(),
             });
         }
         drop(e);
@@ -700,5 +873,172 @@ fn test_lives_a_step_of_sub_tasks_with_clean_starts_completes() -> R {
         }
     }
     done.ok_or("the step never completed")?;
+    Ok(())
+}
+
+/// A step of 8 s in the pipeline `two` that two deaths 2 s in made a
+/// suspect, beside a step that fails for good in the third life while the
+/// suspect waits for the quiet time: the run goes to the dead letters, and
+/// is replayed from them. The suspect whose run ended went to a worker,
+/// which found it no longer current, so the monitor records no `lost`
+/// verdict: the replayed run completes in that life with no verdict, as
+/// on 0.7.1. Dropping the suspect's task instead dead-lettered the run
+/// again a second after the replay, with `max_replacements(0)`.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_run_replayed_while_its_suspect_waits_completes() -> R {
+    let mut l = Lives::new("lives-replay")?;
+    for life in 1..=2 {
+        let mut plan = Plan::new(4);
+        plan.abort_ms = 2_000;
+        plan.emit = vec![(TWO, 0)];
+        assert!(!l.live(&plan)?, "life {life} ended cleanly");
+    }
+    let mut plan = Plan::new(4);
+    plan.fail_once = true;
+    plan.replay = true;
+    plan.stop_ms = 25_000;
+    assert!(l.live(&plan)?, "life 3 did not stop cleanly");
+    let s = &l.look(&[TWO])?[0];
+    assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+    assert!(s.verdicts.is_empty(), "{s:?}");
+    Ok(())
+}
+
+/// A check, a migration or an admin tool opens the directory and shuts
+/// down before each start of an application that dies 5 s after every
+/// start, with a step of 8 s that the first death caught. A clean life
+/// shorter than the last unclean ones keeps the quiet wait, and does not
+/// use up a free life owed: the step is never counted, and finishes in
+/// the first life that lasts, the last one here, as on 0.7.1. When the
+/// check's clean stop waived the wait, the step was marked at once after
+/// each check, and was dead-lettered at the sixth death with four counts.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_check_before_each_start_counts_nothing() -> R {
+    let mut l = Lives::new("lives-check")?;
+    for turn in 1..=9 {
+        let mut plan = Plan::new(2);
+        plan.abort_ms = 5_000;
+        plan.emit = vec![(EIGHT, 0)];
+        assert!(!l.live(&plan)?, "turn {turn} ended cleanly");
+        let s = &l.look(&[EIGHT])?[0];
+        assert!(s.verdicts.is_empty(), "turn {turn}: {s:?}");
+        assert_eq!(s.status, RunStatus::Running, "turn {turn}");
+        l.check()?;
+    }
+    let mut plan = Plan::new(2);
+    plan.stop_ms = 30_000;
+    assert!(l.live(&plan)?, "the last life did not stop cleanly");
+    let s = &l.look(&[EIGHT])?[0];
+    assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+    assert!(s.verdicts.is_empty(), "{s:?}");
+    Ok(())
+}
+
+/// The inline runner, with a healthy step of 40 s: the process dies 3 s in
+/// twice, then 35 s in each time. The inline runner marks no one, so the
+/// step is never counted, and finishes in life 10, the first that lasts,
+/// as on 0.7.1. When it marked, its death age was always about 0 (the
+/// header stands still while an inline step runs) and no window ended:
+/// the step was dead-lettered at the ninth death, 17 to 25 s into its
+/// runs.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_the_inline_runner_counts_no_healthy_step() -> R {
+    let mut l = Lives::new("lives-inline")?;
+    for life in 1..=10 {
+        let mut plan = Plan::new(1);
+        plan.inline = true;
+        plan.emit = vec![(FORTY, 0)];
+        match life {
+            1 | 2 => plan.abort_ms = 3_000,
+            10 => plan.stop_ms = 60_000,
+            _ => plan.abort_ms = 35_000,
+        }
+        l.live(&plan)?;
+        let s = &l.look(&[FORTY])?[0];
+        assert!(s.verdicts.is_empty(), "life {life}: {s:?}");
+        assert_ne!(s.status, RunStatus::DeadLettered, "life {life}");
+        if life < 10 {
+            assert_eq!(s.status, RunStatus::Running, "life {life}");
+        } else {
+            assert_eq!(s.status, RunStatus::Completed, "life {life}");
+        }
+    }
+    Ok(())
+}
+
+/// A step that ends the process 12 s into every run, over six lives: its
+/// deaths come too late for a window of 10 s, so it is never counted, as
+/// on 0.7.1. In every life in which it runs as a suspect (from the third),
+/// health names it while it runs, with the age of its last death, and
+/// says a larger crash_window would count it: in the marking life after
+/// the quiet wait, and at once in the free lives. 0.7.1 names nothing.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_health_names_a_crasher_too_late_for_the_window() -> R {
+    let mut l = Lives::new("lives-late-health")?;
+    for life in 1..=6 {
+        let mut plan = Plan::new(2);
+        plan.emit = vec![(TWELVE, 0)];
+        assert!(!l.live(&plan)?, "life {life} ended cleanly");
+        let s = &l.look(&[TWELVE])?[0];
+        assert!(s.verdicts.is_empty(), "life {life}: {s:?}");
+        if life < 3 {
+            continue;
+        }
+        let started = l
+            .starts()?
+            .iter()
+            .find(|(t, _)| *t == TWELVE)
+            .map(|(_, ms)| *ms)
+            .ok_or(format!("life {life}: it never started"))?;
+        let health = l.health()?;
+        let named = health.iter().any(|(ms, said)| {
+            *ms >= started
+                && said.contains("p/h runs without the alone mark: its last death came about 1")
+                && said.contains("a larger crash_window would count them")
+        });
+        assert!(named, "life {life}, started at {started} ms: {health:?}");
+    }
+    Ok(())
+}
+
+/// A crasher that ends the process 1 s into its run, whose pipeline is
+/// defined 9 s after each start, beside a long healthy step, with a
+/// clean stop 3 s in before each such life, before the crasher arrives.
+/// A clean life of 3 s is shorter than the last unclean ones, so it keeps
+/// the quiet wait: the crasher arrives while the healthy suspect still
+/// waits, is marked once the wait is over, and is dead-lettered within
+/// twenty lives, the healthy step never counted. On 0.7.1 it is never
+/// counted; when any clean stop waived the wait, it arrived after the
+/// marks were over and was never counted either.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_late_crasher_after_short_clean_stops_is_caught() -> R {
+    let mut l = Lives::new("lives-late-clean")?;
+    let mut caught = None;
+    for life in 1..=24 {
+        let mut plan = Plan::new(4);
+        plan.emit = vec![(LONG, 0)];
+        plan.late_ms = 9_000;
+        plan.late = vec![ONE];
+        let clean = life > 2 && life % 2 == 1;
+        if clean {
+            plan.stop_ms = 3_000;
+        } else {
+            plan.abort_ms = 60_000;
+        }
+        assert_eq!(l.live(&plan)?, clean, "life {life}");
+        let s = l.look(&[LONG, ONE])?;
+        assert!(s[0].verdicts.is_empty(), "life {life}: {:?}", s[0]);
+        if s[1].status == RunStatus::DeadLettered {
+            eprintln!("{}: caught in life {life}, {:?}", l.name, s[1].verdicts);
+            caught = Some(life);
+            break;
+        }
+    }
+    caught.ok_or("the late crasher was never dead-lettered")?;
     Ok(())
 }
