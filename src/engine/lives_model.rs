@@ -1403,6 +1403,12 @@ struct RandomOutcome {
     /// Lives in which it could start but waited more than a second for a
     /// worker, every one busy, whether it then started or not.
     queued: u32,
+    /// Its counted deaths in a life that a crasher ended, or that began
+    /// with another suspect.
+    shared: u32,
+    /// The shortest quiet wait it was held aside for, in ms; 0 if it was
+    /// never held for one.
+    wait_ms: u64,
     /// What each life did, for a trace: kept in the first step's outcome.
     trace: Vec<String>,
 }
@@ -1566,6 +1572,7 @@ fn random_run(case: &RandomCase, rule: Rule) -> Vec<RandomOutcome> {
             });
         let (mut clean, mut end) = (life.clean, life.end);
         let (mut marked, mut waiting) = (false, false);
+        let mut crasher_ended = false;
         let mut saved = 0u64;
         let mut running: Vec<(usize, f64)> = Vec::new();
         let mut held: Option<(usize, f64)> = None;
@@ -1599,6 +1606,9 @@ fn random_run(case: &RandomCase, rule: Rule) -> Vec<RandomOutcome> {
                     due.remove(0);
                     if !over && suspect[s] {
                         aside.push(s);
+                        if need > 0 && (out[s].wait_ms == 0 || need < out[s].wait_ms) {
+                            out[s].wait_ms = need;
+                        }
                         came[s] = release.max(at);
                     } else {
                         queue.push(s);
@@ -1691,6 +1701,7 @@ fn random_run(case: &RandomCase, rule: Rule) -> Vec<RandomOutcome> {
                     .iter()
                     .any(|(s, from)| steps[*s].crash.is_some_and(|c| (from + c - t).abs() < 1e-9));
                 if crashed {
+                    crasher_ended = true;
                     clean = false;
                     end = t;
                 }
@@ -1739,6 +1750,9 @@ fn random_run(case: &RandomCase, rule: Rule) -> Vec<RandomOutcome> {
                 carried[*s].age_ms = rules::death_age(saved, ms(*from));
                 if rule == Rule::Code && rules::counted(held.is_some_and(|h| h.0 == *s), had) {
                     out[*s].counted += 1;
+                    if crasher_ended || suspect.iter().filter(|x| **x).count() > 1 {
+                        out[*s].shared += 1;
+                    }
                     if waived && outlived {
                         out[*s].after_waiver += 1;
                     }
@@ -1788,6 +1802,17 @@ enum RandomWorse {
     /// Dead-lettered, every count right after a clean life that waived
     /// the wait: the documented limit.
     DeadAfterLongCleanLife,
+    /// Dead-lettered, every count right after such a life, or in a life
+    /// that a crasher ended or that began with another suspect: the
+    /// documented limit mixed with several suspects. A crasher not yet a
+    /// suspect starts beside the mark and its death lands there (12.8), or
+    /// a crasher's early deaths fill the four unclean lives remembered, so
+    /// the wait falls to its floor and the application's own death lands
+    /// in the mark. Seeds 0 to 4 million, 30,000 cases each, give 109: 108
+    /// beside a crasher, one beside long healthy suspects; 0.7.1 finishes
+    /// one of them in the 120 lives (seed 2020685, in life 115) and none of
+    /// the others.
+    DeadShared,
     /// Dead-lettered where lives vary in length: the application now and
     /// then outlived the wait and died in the mark.
     DeadRandomDeaths,
@@ -1799,8 +1824,8 @@ enum RandomWorse {
     /// The same, with every worker busy when it could start.
     NeverBusy,
     /// The same, a step that barely fits: no life of the pattern lasts the
-    /// shortest quiet wait, of 10 s, and the step, so it can finish only in
-    /// a free life; and the shortest life of the pattern that runs the
+    /// shortest quiet wait it was held for and the step, so it can finish
+    /// only in a free life; and the shortest life of the pattern that runs the
     /// application ends before the step would finish, coming due as late
     /// as it can, so a free life that falls there is lost. See
     /// [`random_worse`].
@@ -1811,6 +1836,21 @@ enum RandomWorse {
     LaterSeveral,
     LaterBusy,
     LaterBarelyFits,
+    /// Of no kind above. Seeds 0 to 4 million, 30,000 cases each, leave four
+    /// healthy steps here, none from seeds 0 or 1 million. Each is close to
+    /// a step that barely fits, and was held at least once for only the
+    /// floor of 10 s, the wait the test then takes:
+    /// - seed 2017866: a step of 35.22 s in jobs of 35 s that vary by 30%,
+    ///   beside an application that dies at 2 s. Marked at 10 s it needs a
+    ///   job of 45.2 s, of at most 45.5 s, so the test misses it by 0.27 s.
+    /// - seeds 3007495 and 3026208: steps that come due 13.4 s and 11.1 s
+    ///   after the open, with an application that dies at 12 s. Most
+    ///   marking lives hold them 14 to 18 s, but a few hold them 10 s, after
+    ///   lives in which the application died idle and saved no age.
+    /// - seed 4012755: a step of 4.49 s that fits every job of 12 s varying
+    ///   by 30%. Its free lives went to application lives of 0.7 s, and the
+    ///   two jobs before life 30 were marking lives, where the wait of 10 s
+    ///   and the step outlast most jobs.
     LaterOther,
 }
 
@@ -1832,6 +1872,8 @@ fn random_worse(
     if code.dead.is_some() {
         return Some(if code.after_waiver == code.counted {
             RandomWorse::DeadAfterLongCleanLife
+        } else if code.after_waiver + code.shared >= code.counted {
+            RandomWorse::DeadShared
         } else if case.jitter > 0.0 {
             RandomWorse::DeadRandomDeaths
         } else {
@@ -1846,7 +1888,10 @@ fn random_worse(
     }
     // A step barely fits when both hold:
     // - no life of the pattern lasts the shortest quiet wait and the step:
-    //   the step's start, at the end of that wait or when it comes due if
+    //   the shortest wait it was actually held aside for, or the floor of
+    //   10 s if it never was; the application's own deaths, saved in full
+    //   while a late step runs, often make it 14 to 18 s. The step's
+    //   start, at the end of that wait or when it comes due if
     //   later, plus its work, is past the longest life that runs the
     //   application, at the most its jitter allows;
     // - a free life can be lost to it: the step, coming due as late as it
@@ -1863,7 +1908,11 @@ fn random_worse(
     let longest = lives.clone().fold(0.0, f64::max) * (1.0 + case.jitter);
     let shortest = lives.fold(INF, f64::min) * (1.0 - case.jitter);
     let step = &case.steps[s];
-    let quiet = quiet_need(&[0; LIVES], false) as f64 / 1000.0;
+    let quiet = match code.wait_ms {
+        0 => quiet_need(&[0; LIVES], false),
+        w => w,
+    } as f64
+        / 1000.0;
     let barely =
         quiet.max(step.at) + step.work > longest && step.at + step.late + step.work > shortest;
     Some(match (never, code.beside > 0, code.queued > 0, barely) {
