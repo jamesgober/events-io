@@ -2165,6 +2165,14 @@ fn test_replay_tells_app_crashes_from_worker_crashes_across_an_epoch_change() ->
         .inner()
         .ledger
         .set_token((u64::from(epoch) << 32) | 0xffff_fffe);
+    // The run kept its pipeline, so its step can start as soon as its
+    // handler is defined: the first worker crashes before that.
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
     let (tx, rx) = mpsc::channel();
     {
         let weak = Arc::downgrade(engine.inner());
@@ -2188,12 +2196,6 @@ fn test_replay_tells_app_crashes_from_worker_crashes_across_an_epoch_change() ->
             Ok(())
         })?;
     }
-    engine
-        .inner()
-        .mon
-        .faults
-        .crash
-        .store(true, Ordering::Release);
     engine.pipeline(pipeline(step()))?;
     // The first token is the counter's last, and its worker crashes; the
     // retry's token is the first of a new epoch.
