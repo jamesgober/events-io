@@ -760,12 +760,14 @@ fn test_the_inline_runner_counts_when_a_test_lets_it_mark() -> R {
 /// An inline engine that a short job opens, runs to idle and shuts down:
 /// the inline runner marks no one, so the suspect runs in the first life.
 /// With the test switch, which lets it mark as the workers do, a clean
-/// life shorter than the last unclean ones keeps the quiet wait: the
-/// first two lives each leave the suspect waiting, and the third, free
-/// after two such lives, runs it.
+/// life that does not outlast the last unclean ones by 2 s keeps the quiet
+/// wait: the first two lives each leave the suspect waiting, and the
+/// third, free after two such lives, runs it. The unclean lives here last
+/// a few ms, so a clean life of a few ms more, as on a fast machine or
+/// with the pause of 100 ms here, must keep the wait too.
 #[test]
 fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
-    for marks in [false, true] {
+    for (marks, pause) in [(false, 0), (true, 0), (true, 100)] {
         let dir = TempDir::new("alone-inline-short");
         let k = make_suspect(&dir, &|| Step::new("h"))?;
         let mut done = None;
@@ -776,13 +778,20 @@ fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
             engine.pipeline(pipeline(Step::new("h")))?;
             engine.run_until_idle()?;
             let st = detail(&engine, k)?.status;
+            if life == 0 {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
             engine.shutdown(Duration::from_secs(5))?;
             if st == RunStatus::Completed {
                 done = Some(life);
                 break;
             }
         }
-        assert_eq!(done, Some(if marks { 2 } else { 0 }), "marks {marks}");
+        assert_eq!(
+            done,
+            Some(if marks { 2 } else { 0 }),
+            "marks {marks}, pause {pause} ms"
+        );
     }
     Ok(())
 }

@@ -24,9 +24,24 @@ use crate::{id::RunId, ledger::entry::Verdict};
 /// The suspicions that make a step a suspect.
 pub(crate) const SUSPECT: u16 = 2;
 
+/// How often the header saves the age of the life while local work is in
+/// hand, in ms. The age a death leaves behind is the last one saved, so it
+/// is up to this much short of the death.
+pub(crate) const SAVE_MS: u64 = 1_000;
+
+/// How far short of the real end of an unclean life its saved age may be,
+/// with room to spare: one [`SAVE_MS`], since the age is saved that
+/// often, and as much again for a save that comes late on a busy machine.
+/// A clean stop saves its exact age. So a clean life shows it outlived
+/// the unclean ones only if it lived this much longer than their saved
+/// ages ([`waives_wait`]), and the quiet wait adds it to them.
+pub(crate) const SAVED_SHORT_MS: u64 = 2 * SAVE_MS;
+
 /// A suspect is marked only if its last death came at most this long
-/// before the end of a window: 8 s into its run for a window of 10 s.
-pub(crate) const MARGIN_MS: u64 = 2_000;
+/// before the end of a window: 8 s into its run for a window of 10 s. A
+/// death's age is a saved age less the step's start, so it may be short by
+/// as much as a life's saved age is.
+pub(crate) const MARGIN_MS: u64 = SAVED_SHORT_MS;
 
 /// The token a compaction restates an app crash's fence with: epoch 0,
 /// which no token handed out ever has, and not 0, which is any other
@@ -46,8 +61,9 @@ pub(crate) struct Ended {
     pub(crate) waiting: bool,
     /// It ended with `shutdown` or a drop.
     pub(crate) clean: bool,
-    /// It ended cleanly before it outlived the last unclean lives, so it
-    /// does not waive the next quiet wait ([`waives_wait`]).
+    /// It ended cleanly before it outlived the last unclean lives by
+    /// [`SAVED_SHORT_MS`], so it does not waive the next quiet wait
+    /// ([`waives_wait`]).
     pub(crate) short: bool,
     /// Free lives still owed when it began.
     pub(crate) owed: u8,
@@ -68,12 +84,13 @@ pub(crate) struct Next {
 /// ended uncleanly, by two if nobody got the mark in it; two marking lives
 /// in a row that each left a suspect waiting are followed by one free
 /// life, however they ended. A life that does not mark, free or with no
-/// suspect, uses up one free life owed, unless it was short and clean: a
+/// suspect, uses up one free life owed. A short clean life that marked
+/// nobody and left nobody waiting changes nothing, free or marking: a
 /// check or a migration that opens the directory and shuts down runs no
-/// suspect, and must not take the free life of the application's next
-/// start.
+/// suspect, and must neither take the free life of the application's next
+/// start nor restart the row of lives that left a suspect waiting.
 pub(crate) fn next_life(e: Ended) -> Next {
-    if !e.marking && e.short {
+    if e.short && (!e.marking || (!e.marked && !e.waiting)) {
         return Next {
             owed: e.owed,
             waited: e.waited,
@@ -102,12 +119,13 @@ pub(crate) fn next_life(e: Ended) -> Next {
 }
 
 /// Whether the life that just ended waives the next life's quiet wait: it
-/// stopped cleanly after `lived_ms`, at least as long as the longest of
-/// the last unclean `lives`. A shorter clean life, a check or a migration
-/// that opens the directory and shuts down, shows nothing about what ends
-/// the process.
+/// stopped cleanly after `lived_ms`, at least [`SAVED_SHORT_MS`] longer
+/// than the longest of the saved ages of the last unclean `lives`. A
+/// shorter clean life, a check or a migration that opens the directory
+/// and shuts down, shows nothing about what ends the process.
 pub(crate) fn waives_wait(clean: bool, lived_ms: u64, lives: &[u64]) -> bool {
-    clean && lived_ms >= lives.iter().copied().max().unwrap_or(0)
+    let longest = lives.iter().copied().max().unwrap_or(0);
+    clean && lived_ms >= longest.saturating_add(SAVED_SHORT_MS)
 }
 
 /// Whether the life that starts with `next` marks: a life with no suspect
@@ -258,7 +276,8 @@ mod tests {
         e.waited = 1;
         assert_eq!(next_life(e), Next { owed: 0, waited: 0 });
         // A free life that stopped cleanly before it outlived the last
-        // unclean ones uses up nothing; a marking one counts as any.
+        // unclean ones uses up nothing; a marking one that left a suspect
+        // waiting counts as any.
         let short = Ended {
             clean: true,
             short: true,
@@ -271,6 +290,33 @@ mod tests {
             ..short
         };
         assert_eq!(next_life(short), Next { owed: 1, waited: 0 });
+        // A short clean marking life that marked nobody and left nobody
+        // waiting, a check, changes nothing either: the row of lives that
+        // left a suspect waiting stays, and its free life comes.
+        let check = Ended {
+            marking: true,
+            clean: true,
+            short: true,
+            waited: 1,
+            ..Ended::default()
+        };
+        assert_eq!(next_life(check), Next { owed: 0, waited: 1 });
+        let job = Ended {
+            marking: true,
+            waiting: true,
+            clean: true,
+            short: true,
+            waited: 1,
+            ..Ended::default()
+        };
+        assert_eq!(next_life(job), Next { owed: 1, waited: 0 });
+        assert_eq!(
+            next_life(Ended {
+                marked: true,
+                ..check
+            }),
+            Next { owed: 0, waited: 0 }
+        );
         assert!(marks(Next::default(), true));
         assert!(!marks(Next::default(), false));
         assert!(!marks(Next { owed: 1, waited: 0 }, true));
@@ -308,16 +354,25 @@ mod tests {
         assert_eq!(next_marked(&c[1..2], w, 5), None);
     }
 
-    /// A clean life waives the next quiet wait only if it lived at least as
-    /// long as the longest of the last unclean lives.
+    /// A clean life waives the next quiet wait only if it lived 2 s longer
+    /// than the longest saved age of the last unclean lives.
     #[test]
-    fn test_only_a_clean_life_as_long_as_the_unclean_ones_waives_the_wait() {
+    fn test_only_a_clean_life_that_outlasts_the_unclean_ones_waives_the_wait() {
         let lives = [5_000, 2_000, 0, 0];
-        assert!(waives_wait(true, 5_000, &lives));
-        assert!(!waives_wait(true, 4_999, &lives));
+        assert!(waives_wait(true, 7_000, &lives));
+        assert!(!waives_wait(true, 6_999, &lives));
+        assert!(!waives_wait(true, 5_000, &lives));
         assert!(!waives_wait(false, 60_000, &lives));
-        // No unclean life yet: any clean one.
-        assert!(waives_wait(true, 0, &[0; 4]));
+        // An application that dies 0.7 s in saves an age of a few ms, from
+        // when its work started: a check of 0.3 s, or of 1.2 s, keeps the
+        // wait.
+        let early = [10, 10, 0, 0];
+        assert!(!waives_wait(true, 300, &early));
+        assert!(!waives_wait(true, 1_200, &early));
+        assert!(waives_wait(true, 2_010, &early));
+        // No unclean life yet: a clean one of 2 s.
+        assert!(waives_wait(true, 2_000, &[0; 4]));
+        assert!(!waives_wait(true, 1_999, &[0; 4]));
     }
 
     #[test]

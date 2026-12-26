@@ -861,16 +861,20 @@ impl Builder {
     /// it ended uncleanly, and by two if no suspect got the mark; two
     /// marking lives in a row that each left a suspect waiting are
     /// followed by one. In a free life suspects run at once, unmarked, and
-    /// nothing is counted. A free life that stops cleanly before it
-    /// outlived the last unclean ones, such as a check, uses up no free
-    /// life.
+    /// nothing is counted. A short clean life, such as a check, that marked
+    /// nobody and left nobody waiting changes nothing: it uses up no free
+    /// life, and does not restart the row of lives that left a suspect
+    /// waiting.
     ///
     /// In a marking life, suspects wait until this process has lived
     /// longer than the last four that ended uncleanly (the longest, plus a
     /// tenth, plus 2 seconds; 10 seconds to 10 minutes). After a clean stop
-    /// they wait for nothing, if that life lasted at least as long as the
-    /// longest of those four; a shorter clean life, such as a check or a
-    /// migration that opens the directory and shuts down, keeps the wait.
+    /// they wait for nothing, if that life lasted at least 2 seconds longer
+    /// than the longest of those four, whose ages are saved once a second;
+    /// a shorter clean life, such as a check or a migration that opens the
+    /// directory and shuts down, keeps the wait. A longer one waives it even
+    /// if the application then dies on its own in a suspect's window, and
+    /// that death counts.
     /// Nothing else waits. Then each suspect whose
     /// last death came no later in its run than this window less 2 seconds
     /// gets the mark in turn, the least recently marked first: it runs
@@ -891,8 +895,10 @@ impl Builder {
     /// A crasher that arrives in a life after its marks are over is not
     /// counted, as on 0.7.1. The marks end before it arrives only when a
     /// waiting suspect is too late for the window, and only where no quiet
-    /// wait holds them open: after a clean stop of a life at least as long
-    /// as the last unclean ones, or more than 10 minutes in.
+    /// wait holds them open: after a clean stop of a life at least 2 seconds
+    /// longer than the last unclean ones, or more than 10 minutes in. Nor
+    /// is a crasher in an application that never outlives the quiet wait,
+    /// dying on its own or stopping cleanly before it ends.
     ///
     /// Compared with 0.7.1, which counts no such death, a healthy step is
     /// very rarely worse off, and then it can be replayed from the dead

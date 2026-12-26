@@ -1000,6 +1000,16 @@ mod tests {
             |_| true,
         );
         assert_eq!(j.lives, [4_000, 3_000, 2_000, 1_000]);
+        // A clean life of 5 s after one of 4 s does not waive the wait: it
+        // must outlast the saved ages by 2 s. One of 6 s does.
+        assert!(!j.clean);
+        h.lived_ms = 6_000;
+        let j = judge(
+            parse(&file(h, &[], &[])).as_ref(),
+            [0; 16],
+            |_| true,
+            |_| true,
+        );
         assert!(j.clean);
         // Held to u32::MAX milliseconds, not wrapped.
         h.lived_ms = u64::MAX;

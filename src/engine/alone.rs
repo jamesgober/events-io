@@ -14,7 +14,7 @@
 //! counted. In a marking life suspects are held aside until this process
 //! has lived longer than the last four that ended uncleanly, plus a tenth
 //! and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean stop of
-//! a life at least as long as those four).
+//! a life at least 2 s longer than those four).
 //! Nothing else is held back. Then the suspects whose last death came
 //! early enough in their run for the window ([`super::rules::eligible`])
 //! are marked one at a time, the least recently marked first: each goes
@@ -78,7 +78,7 @@ pub(crate) const QUIET_MIN_MS: u64 = 10_000;
 /// And at most this long.
 pub(crate) const QUIET_MAX_MS: u64 = 600_000;
 /// How often the header is rewritten while local work is in flight.
-pub(crate) const TICK_MS: u64 = 1_000;
+pub(crate) const TICK_MS: u64 = rules::SAVE_MS;
 
 /// The most slots a file has: workers past it note nothing.
 pub(crate) const MAX_PLACES: usize = slots::MAX_SLOTS;
@@ -94,7 +94,7 @@ pub(crate) fn quiet_need(lives: &[u64; LIVES], clean: bool) -> u64 {
     let longest = lives.iter().copied().max().unwrap_or(0);
     longest
         .saturating_add(longest / 10)
-        .saturating_add(2 * TICK_MS)
+        .saturating_add(rules::SAVED_SHORT_MS)
         .clamp(QUIET_MIN_MS, QUIET_MAX_MS)
 }
 
@@ -106,8 +106,8 @@ pub(crate) struct Past {
     pub(crate) quiet_deaths: u32,
     /// The last four unclean lives, newest first.
     pub(crate) lives: [u64; LIVES],
-    /// The last process stopped cleanly, and lived at least as long as the
-    /// longest of the last unclean lives ([`rules::waives_wait`]).
+    /// The last process stopped cleanly, and lived at least 2 s longer than
+    /// the longest of the last unclean lives ([`rules::waives_wait`]).
     pub(crate) clean: bool,
 }
 
