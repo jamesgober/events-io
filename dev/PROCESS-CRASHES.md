@@ -267,7 +267,7 @@ A suspect held aside whose run was cancelled or ended, or whose step was fenced,
 | | healthy | finishes, life 2 | finishes, life 3 |
 | Two crashers (1 s, 3 s) and a healthy step of 20 s | crashers | run forever | dead-lettered, lives 13 and 15 |
 | | healthy | never finishes | finishes, life 16 |
-| A crasher always at 15 s, and a healthy step of 20 s | crasher | runs forever | runs forever |
+| A crasher always at 15 s, and a healthy step of 20 s whose last death came at its start | crasher | runs forever | runs forever |
 | | healthy | never finishes | finishes, life 1 |
 | A crasher at 15 s in 70% of its runs, and a healthy step of 20 s | crasher | finishes, life 2 | finishes, life 2 |
 | | healthy | finishes, life 2 | finishes, life 1 |
@@ -276,6 +276,8 @@ A suspect held aside whose run was cancelled or ended, or whose step was fenced,
 | Random kills about every 60 s, a step of 30 s | step | finishes, life 1 | finishes, life 1 |
 | The same, a step of 120 s | step | finishes, life 5 | finishes, life 7 |
 | The same, a step of 300 s | step | finishes, life 99 | 99.7% finish, life 140; 0.3% dead-lettered, life 761 |
+
+The healthy step of the crasher always at 15 s starts with its last death at its start, as in the Python. Started together with the crasher in every life, it dies at the same age, is never marked, never counted, and never finishes, as on 0.7.1; when the crasher spares lives 3 and 5, which end 30 s in, it finishes in life 3 on 0.7.1 and in life 5 under these rules. Tests of a real process cover the three cases.
 
 Where the code could differ from the model in Python, it does not here:
 - **The quiet wait** is computed in whole milliseconds by `quiet_need`, which the model calls with lives rounded to the millisecond; the Python computes it in seconds. No life in these scenarios ends within a millisecond of a wait's end.
