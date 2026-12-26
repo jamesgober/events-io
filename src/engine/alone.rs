@@ -1579,6 +1579,37 @@ mod tests {
         assert_eq!(hold.held(), (7, 900));
     }
 
+    /// Health names a suspect too late for the window only while its step
+    /// still runs under its token: one whose slot was never cleared (its
+    /// handler abandoned after a verdict, say) is dropped at the next look.
+    #[test]
+    fn test_health_drops_a_late_suspect_no_longer_current() -> R {
+        let (_dir, engine) = inline("alone-late-gone", Duration::from_secs(10), 1)?;
+        let inner = engine.inner();
+        let t = inner.queue.try_pop().ok_or("no task")?;
+        {
+            let mut s = Suspect::first(1);
+            s.suspicions = SUSPECT;
+            s.age_ms = 12_000;
+            lock(&inner.alone.table).insert((t.run, t.step), (s, 0));
+            inner.alone.entries.store(true, Ordering::Relaxed);
+        }
+        inner.slot_set(&t, &WorkerSlot::placed(0, 0));
+        let named = |h: &ComponentHealth| h.detail.matches("p/h runs without the alone mark").count();
+        assert_eq!(named(&inner.alone_health()), 1);
+        lock(&inner.alone.late).push(Late {
+            token: t.token.get() + 1,
+            run: t.run,
+            step: t.step,
+            name: "p/h".to_owned(),
+            age_ms: 12_000,
+        });
+        let h = inner.alone_health();
+        assert_eq!(named(&h), 1, "{}", h.detail);
+        assert_eq!(lock(&inner.alone.late).len(), 1);
+        Ok(())
+    }
+
     /// A suspect given the mark and not yet taken by a worker still waits:
     /// the header says so, with nobody held aside.
     #[test]
