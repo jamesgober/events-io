@@ -3287,6 +3287,7 @@ impl Inner {
             payload: a.payload,
             sealed: specs.iter().any(|(_, s)| s.sealed)
                 || source.as_ref().is_some_and(|s| s.sealed),
+            restated: false,
         });
         if let Some((name, tick)) = a.cron {
             entries.push(Entry::CronTick {

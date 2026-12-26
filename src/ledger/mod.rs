@@ -899,8 +899,10 @@ impl Snapshot<'_> {
     /// beginning. Returns the new head, which a segmented log rounds down to a
     /// segment boundary and a single-file log leaves at 0.
     pub(crate) fn finish(self) -> Result<u64, LedgerError> {
-        self.ledger
-            .commit(&[Entry::SnapshotEnd { begin: self.begin }])?;
+        self.ledger.commit(&[Entry::SnapshotEnd {
+            begin: self.begin,
+            events: None,
+        }])?;
         self.ledger
             .run_command(Command::Truncate { at: self.begin })
     }
@@ -959,7 +961,7 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
                         begins.push(lsn);
                     }
                 }
-                Entry::SnapshotEnd { begin } if begins.contains(&begin) => {
+                Entry::SnapshotEnd { begin, .. } if begins.contains(&begin) => {
                     last_complete = Some(begin);
                 }
                 _ => {}
@@ -994,9 +996,10 @@ fn replay<S: WalStore>(
             let entry = item?;
             if codec::is_sealed(&entry) {
                 // Opened into plaintext and decoded again; one that does not
-                // open stops the open, never passed on sealed.
+                // open stops the open, never passed on sealed. In format 3,
+                // which reads every entry the record could hold.
                 opened.clear();
-                opened.push(codec::FORMAT);
+                opened.push(codec::FORMAT_3);
                 codec::open_entry(&entry, sealer, &mut opened).map_err(|e| map_decode(e, lsn))?;
                 let mut d = codec::Decoder::new(&opened).map_err(|e| map_decode(e, lsn))?;
                 let Some(plain) = d.next() else {
@@ -1075,16 +1078,29 @@ const UNIT_KEPT: usize = 64 * 1024;
 /// Encodes, and seals where the engine seals, one unit of entries into
 /// `unit`, checking it fits in one record. Runs before the ledger's lock is
 /// taken.
+///
+/// A unit starts with the record format its entries need
+/// ([`codec::needs_format_3`]), so the committer can choose each record's
+/// format without decoding: format 3 only for a record that holds a unit
+/// that needs it. That byte stands for the record's own format byte when
+/// the unit's size is checked. No entries make an empty unit.
 fn encode_unit(
     shared: &Shared,
     entries: &[Entry<'_>],
     unit: &mut Vec<u8>,
 ) -> Result<(), LedgerError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let sealing = || match &shared.sealer {
         Some(s) => codec::Sealing::With(s),
         None => codec::Sealing::Off,
     };
+    unit.push(codec::FORMAT);
     for e in entries {
+        if codec::needs_format_3(e) {
+            unit[0] = codec::FORMAT_3;
+        }
         let result = codec::encode(e, unit, sealing());
         if let Err(codec::EncodeError {
             reason,
@@ -1097,9 +1113,10 @@ fn encode_unit(
                 source: std::io::Error::other(reason),
             });
         }
-        if result.is_err() || unit.len() + 1 > shared.max_record {
+        if result.is_err() || unit.len() > shared.max_record {
             return Err(LedgerError::TooLarge {
-                size: unit.len(),
+                // The entries alone, without the format byte.
+                size: unit.len().saturating_sub(1),
                 limit: shared.max_record,
             });
         }
@@ -1484,10 +1501,12 @@ fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Res
     }
 }
 
-/// Writes the entries in `buf` (split at `bounds`) as records of at most
-/// `max_record` bytes, each appended and flushed before the next. Inlined
-/// into the committer's loop, as it was before the loop became generic over
-/// its mode.
+/// Writes the units in `buf` (split at `bounds`) as records of at most
+/// `max_record` bytes, each appended and flushed before the next. Each unit
+/// starts with the format it needs (see [`encode_unit`]): a record is format
+/// 3 when one of its units is, and format 2 otherwise. Inlined into the
+/// committer's loop, as it was before the loop became generic over its
+/// mode.
 #[inline(always)]
 fn write_batch<S: WalStore>(
     wal: &Wal<S>,
@@ -1505,8 +1524,11 @@ fn write_batch<S: WalStore>(
     record.push(codec::FORMAT);
     for (i, start) in bounds.iter().enumerate() {
         let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
-        let entry = &buf[*start..end];
-        if record.len() > 1 && record.len() + entry.len() > max_record {
+        // A unit is never empty: it holds its format byte at least.
+        let Some((&format, entries)) = buf[*start..end].split_first() else {
+            continue;
+        };
+        if record.len() > 1 && record.len() + entries.len() > max_record {
             let _lsn = wal.append_and_sync(record)?;
             written.0 += 1;
             written.1 += 1;
@@ -1514,7 +1536,10 @@ fn write_batch<S: WalStore>(
             record.clear();
             record.push(codec::FORMAT);
         }
-        record.extend_from_slice(entry);
+        if format > record[0] {
+            record[0] = format;
+        }
+        record.extend_from_slice(entries);
     }
     let _lsn = wal.append_and_sync(record)?;
     written.0 += 1;

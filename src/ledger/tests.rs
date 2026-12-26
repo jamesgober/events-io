@@ -147,7 +147,7 @@ fn seen(e: &Entry<'_>) -> Seen {
         Entry::Epoch { epoch } => Seen::Epoch(*epoch),
         Entry::RunStarted { run, .. } => Seen::Run(*run),
         Entry::SnapshotBegin { .. } => Seen::Begin,
-        Entry::SnapshotEnd { begin } => Seen::End(*begin),
+        Entry::SnapshotEnd { begin, .. } => Seen::End(*begin),
         _ => Seen::Other,
     }
 }
@@ -505,7 +505,13 @@ fn test_ledger_snapshot_end_for_unknown_begin_is_ignored() -> Result<(), OpenErr
     let store = SharedMem::default();
     {
         let (ledger, _, _) = open_mem(&store)?;
-        ledger.commit(&[run_started(1), Entry::SnapshotEnd { begin: 12_345 }])?;
+        ledger.commit(&[
+            run_started(1),
+            Entry::SnapshotEnd {
+                begin: 12_345,
+                events: None,
+            },
+        ])?;
         ledger.close()?;
     }
     let (_l, rec, log) = open_mem(&store)?;
@@ -568,7 +574,7 @@ fn test_ledger_dir_of_a_newer_version_is_refused_untouched() -> Result<(), OpenE
         ledger.commit(&[run_started(2)])?;
         ledger.close()?;
     }
-    let newer = codec::FORMAT + 1;
+    let newer = codec::FORMAT_3 + 1;
     {
         let wal =
             Wal::open_segmented_with(dir.path().join("log"), cfg.segment_size, wal_config(&cfg))
@@ -980,6 +986,7 @@ fn test_ledger_pending_limit_bounds_the_total_over_all_stripes() -> Result<(), O
                         headers: Vec::new(),
                         payload: &payload,
                         sealed: false,
+                        restated: false,
                     };
                     if l.submit(&[e]).is_err() {
                         return;
@@ -1123,5 +1130,171 @@ fn test_ledger_a_committer_that_panics_fails_its_waiters() -> Result<(), Box<dyn
     );
     assert!(ledger.failure().is_some_and(|c| c.contains("panicked")));
     assert!(ledger.submit(&[run_started(3)]).is_err());
+    Ok(())
+}
+
+/// The format byte of each record in `store`, in order.
+fn record_formats(store: &SharedMem) -> Result<Vec<u8>, OpenError> {
+    let wal = Wal::with_store(store.clone()).map_err(|e| open_error(e, "test"))?;
+    let mut out = Vec::new();
+    for record in wal.iter().map_err(|e| open_error(e, "test"))? {
+        let record = record.map_err(|e| open_error(e, "test"))?;
+        out.push(record.data().first().copied().unwrap_or_default());
+    }
+    Ok(out)
+}
+
+fn kept(pattern: &'static str) -> Entry<'static> {
+    Entry::EventsKept(entry::Kept {
+        patterns: vec![pattern],
+        max_age_ms: 60_000,
+        max_bytes: 1 << 30,
+        erase_by: None,
+    })
+}
+
+#[test]
+fn test_ledger_a_record_is_format_3_only_when_it_holds_a_format_3_entry()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The committer chooses each record's format from its units: format 3
+    // for a record holding a unit with a format 3 entry, format 2 for every
+    // other record, before and after it.
+    let store = SharedMem::default();
+    let k = kept("orders.*");
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1)])?;
+        ledger.commit(&[run_started(2), k.clone()])?;
+        ledger.commit(&[run_started(3)])?;
+        // A format 2 unit and a format 3 unit in one record.
+        let hold = ledger.hold();
+        let armed = hold.armed(hold::Point::BeforeWrite);
+        let (first, second, third) = std::thread::scope(|s| {
+            let first = s.spawn(|| ledger.commit(&[run_started(4)]));
+            hold.wait_held();
+            let second = ledger.submit(&[run_started(5)]);
+            let third = ledger.submit(std::slice::from_ref(&k));
+            drop(armed);
+            (first.join(), second, third)
+        });
+        first.map_err(|_| "the first commit panicked")??;
+        ledger.wait(second?)?;
+        ledger.wait(third?)?;
+        ledger.close()?;
+    }
+    // The epoch, 1, 2 with the kept set, 3, 4, then 5 with the kept set.
+    assert_eq!(record_formats(&store)?, vec![2, 2, 3, 2, 2, 3]);
+    let mut seen_kept = 0;
+    let mut order = Vec::new();
+    let (_l, _) = Ledger::open_store(store.clone(), LedgerConfig::default(), &mut |e| {
+        if *e == k {
+            seen_kept += 1;
+        }
+        order.push(seen(e));
+        Ok(())
+    })?;
+    assert_eq!(seen_kept, 2, "format 3 records replay their entries");
+    assert_eq!(runs(&order), vec![1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_record_cut_after_a_format_3_unit_starts_again_at_format_2()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A batch too large for one record: the record after the format 3 unit
+    // holds only format 2 units, and is format 2.
+    let store = SharedMem::default();
+    // 42 bytes of entry, and a run start 37: never both in 64 bytes.
+    let k = kept("a-pattern-of-thirty-characters");
+    let cfg = LedgerConfig {
+        max_record: 64,
+        ..LedgerConfig::default()
+    };
+    {
+        let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+        let hold = ledger.hold();
+        let armed = hold.armed(hold::Point::BeforeWrite);
+        let (first, second, third) = std::thread::scope(|s| {
+            let first = s.spawn(|| ledger.commit(&[run_started(1)]));
+            hold.wait_held();
+            let second = ledger.submit(std::slice::from_ref(&k));
+            let third = ledger.submit(&[run_started(2)]);
+            drop(armed);
+            (first.join(), second, third)
+        });
+        first.map_err(|_| "the first commit panicked")??;
+        ledger.wait(second?)?;
+        ledger.wait(third?)?;
+        ledger.close()?;
+    }
+    assert_eq!(record_formats(&store)?, vec![2, 2, 3, 2]);
+    Ok(())
+}
+
+#[test]
+fn test_ledger_a_snapshot_end_without_the_event_log_is_format_2() -> Result<(), OpenError> {
+    // A ledger with no `EventsStarted` writes tag 21 and stays format 2, so
+    // 0.7.0 still opens it.
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[run_started(1)])?;
+        let snap = ledger.begin_snapshot()?;
+        ledger.commit(&[run_started(2)])?;
+        snap.finish()?;
+        ledger.close()?;
+    }
+    let formats = record_formats(&store)?;
+    assert!(formats.iter().all(|f| *f == codec::FORMAT), "{formats:?}");
+    let (_l, rec, _) = open_mem(&store)?;
+    assert!(rec.snapshot.is_some());
+    Ok(())
+}
+
+#[cfg(feature = "seal")]
+#[test]
+fn test_ledger_a_sealed_restated_event_replays_in_plaintext()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crypt_io::Zeroizing;
+    let sealer =
+        Arc::new(crate::seal::Sealer::new(&[(7, Zeroizing::new([9u8; 32]))]).ok_or("no sealer")?);
+    let event = |sealed| Entry::EventAccepted {
+        id: EventId::from_bytes([3; 16]),
+        at_ms: 1,
+        topic: "orders.new",
+        key: Some(b"k"),
+        headers: vec![entry::Header {
+            name: "h",
+            value: b"v",
+        }],
+        payload: b"secret-payload",
+        sealed,
+        restated: true,
+    };
+    let store = SharedMem::default();
+    {
+        let (ledger, _) = Ledger::open_store_sealed(
+            store.clone(),
+            LedgerConfig::default(),
+            Some(Arc::clone(&sealer)),
+            &mut |_| Ok(()),
+        )?;
+        ledger.commit(&[event(true)])?;
+        ledger.close()?;
+    }
+    assert!(!store.bytes().windows(7).any(|w| w == b"secret-"));
+    let mut got = Vec::new();
+    let (_l, _) = Ledger::open_store_sealed(
+        store.clone(),
+        LedgerConfig::default(),
+        Some(sealer),
+        &mut |e| {
+            if let Entry::EventAccepted { .. } = e {
+                got.push(*e == event(false));
+            }
+            Ok(())
+        },
+    )?;
+    assert_eq!(got, vec![true]);
     Ok(())
 }

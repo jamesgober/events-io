@@ -243,8 +243,13 @@ jobs:
       # in 0.4: pipeline files and cron expressions. The prebuilt cargo-fuzz
       # is a musl binary and defaults to its own target, which the address
       # sanitizer refuses; name the host target.
+      # Seeded with one record per format 3 entry, the pinned format 3
+      # record and a format 2 record with every older entry, so the minute
+      # starts inside each entry's decoder.
       - name: Fuzz ledger_decode for 60 seconds
-        run: cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode -- -max_total_time=60
+        run: |
+          mkdir -p fuzz/corpus/ledger_decode
+          cargo fuzz run --target x86_64-unknown-linux-gnu ledger_decode fuzz/corpus/ledger_decode fuzz/seeds/ledger_decode -- -max_total_time=60
       # Seeded with committed specs in every format, so the minute goes on
       # the step fields (the effect byte last) rather than on finding a
       # valid header.
