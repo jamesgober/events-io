@@ -1693,6 +1693,69 @@ mod tests {
         assert!(sh.run(&rid(2)).is_none());
     }
 
+    /// A `crashed` fence of step 0 of `run`: an app crash (as the open
+    /// records it) if `app`, else a worker crash.
+    fn fence(sh: &mut Shard, run: RunId, app: bool) {
+        sh.fences = FenceCtx {
+            epoch: 2,
+            fresh: app,
+        };
+        sh.apply(&Entry::TaskFenced {
+            run,
+            step: 0,
+            token: Token::from_u64((1 << 32) | 5),
+            verdict: crate::ledger::entry::Verdict::Crashed,
+        });
+        sh.fences = FenceCtx::default();
+    }
+
+    fn counted(sh: &Shard, run: RunId) -> Option<u32> {
+        sh.run(&run).map(|r| r.steps[0].counted())
+    }
+
+    /// An ordinary error the handler returned is a return: the app crashes
+    /// before it are not counted again, and a worker crash still is.
+    #[test]
+    fn test_a_returned_error_restarts_the_count_of_app_crashes() {
+        let mut sh = Shard::default();
+        sh.start(rid(3), spec(), 1, event(), 7);
+        fence(&mut sh, rid(3), true);
+        fence(&mut sh, rid(3), false);
+        fence(&mut sh, rid(3), true);
+        assert_eq!(counted(&sh, rid(3)), Some(3));
+        sh.apply(&failed(rid(3), 0, Some(100)));
+        assert_eq!(counted(&sh, rid(3)), Some(1));
+        fence(&mut sh, rid(3), true);
+        assert_eq!(counted(&sh, rid(3)), Some(2));
+    }
+
+    /// When the list of fences is full and drops its oldest, the place of
+    /// the last progress moves with it: an app crash after the progress
+    /// stays counted.
+    #[test]
+    fn test_the_progress_place_moves_when_the_oldest_fence_is_dropped() {
+        let mut sh = Shard::default();
+        sh.start(rid(4), spec(), 1, event(), 7);
+        fence(&mut sh, rid(4), true);
+        fence(&mut sh, rid(4), true);
+        sh.apply(&failed(rid(4), 0, Some(100)));
+        fence(&mut sh, rid(4), true);
+        for _ in 0..FAILURES_KEPT - 3 {
+            fence(&mut sh, rid(4), false);
+        }
+        // Full: the app crash after the progress and every worker crash.
+        let full = u32::try_from(FAILURES_KEPT - 2).unwrap_or(u32::MAX);
+        assert_eq!(counted(&sh, rid(4)), Some(full));
+        // The oldest app crash goes; one forgiven app crash is left before
+        // the progress.
+        fence(&mut sh, rid(4), false);
+        assert_eq!(counted(&sh, rid(4)), Some(full + 1));
+        assert_eq!(
+            sh.run(&rid(4)).map(|r| r.steps[0].fences.len()),
+            Some(FAILURES_KEPT)
+        );
+    }
+
     #[test]
     fn test_unknown_runs_and_bad_steps_are_ignored() {
         let mut sh = Shard::default();
