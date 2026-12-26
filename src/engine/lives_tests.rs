@@ -13,6 +13,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -99,6 +100,17 @@ const HEALTHY: u8 = b'S';
 /// And `M` and `N`, two more of the same.
 const LONG: u8 = b'L';
 const PROGRESS: u8 = b'P';
+/// A step of 8 s.
+const EIGHT: u8 = b'E';
+/// A step of 24 sub-tasks of 1 s each.
+const PARTS: u8 = b'U';
+/// Handlers of 25 s that emit another of the same when they end: four
+/// tags, as each tag is emitted once.
+const BUSY: u8 = 0xb0;
+/// Steps of 20 s: sixteen tags.
+const TWENTY: u8 = 0xa0;
+/// Small steps that return at once: twenty tags.
+const SMALL: u8 = 0xd0;
 
 #[test]
 #[ignore = "run as a child process by the lives tests"]
@@ -143,6 +155,13 @@ fn script_child() -> R {
     let marks = marks_dir()?;
     let plan = Plan::read(&marks)?;
     let start = Instant::now();
+    // When each handler started, in ms after the process started.
+    let starts = Arc::new(Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marks.join("starts"))?,
+    ));
     if plan.abort_ms > 0 {
         let at = plan.abort_ms;
         let _ = std::thread::spawn(move || {
@@ -157,7 +176,13 @@ fn script_child() -> R {
     let kill = plan.kill;
     let m2 = marks.clone();
     engine.handler("h", move |ctx| {
-        match ctx.input().first().copied() {
+        let tag = ctx.input().first().copied();
+        if let Some(t) = tag {
+            let ms = start.elapsed().as_millis();
+            let mut f = starts.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = writeln!(f, "{t} {ms}");
+        }
+        match tag {
             Some(CRASHER) => {
                 if kill {
                     beat(ctx, 15_000);
@@ -167,6 +192,21 @@ fn script_child() -> R {
             }
             Some(HEALTHY) => beat(ctx, 20_000),
             Some(b'L'..=b'N') => beat(ctx, 100_000),
+            Some(EIGHT) => beat(ctx, 8_000),
+            Some(PARTS) => {
+                for i in 0..24 {
+                    ctx.subtask(&format!("part-{i}"), |_| {
+                        std::thread::sleep(Duration::from_secs(1));
+                        Ok(Vec::new())
+                    })?;
+                    let _ = ctx.heartbeat();
+                }
+            }
+            Some(t) if (BUSY..BUSY + 4).contains(&t) => {
+                beat(ctx, 25_000);
+                ctx.emit("go", &[t])?;
+            }
+            Some(t) if (TWENTY..TWENTY + 16).contains(&t) => beat(ctx, 20_000),
             Some(PROGRESS) => {
                 // Dies 1 s into every start but two: the sixth writes a
                 // new checkpoint first, the eleventh completes.
@@ -188,7 +228,7 @@ fn script_child() -> R {
     let mut emits = plan.emit.clone();
     emits.sort_by_key(|(_, at)| *at);
     for (tag, at) in emits {
-        let file = marks.join(format!("run-{}", char::from(tag)));
+        let file = marks.join(format!("run-{tag:02x}"));
         if file.exists() {
             continue;
         }
@@ -243,7 +283,7 @@ fn saved_runs(marks: &Path) -> Res<Vec<RunId>> {
 
 /// The run of `tag`.
 fn run_of(marks: &Path, tag: u8) -> Res<RunId> {
-    let s = std::fs::read_to_string(marks.join(format!("run-{}", char::from(tag))))?;
+    let s = std::fs::read_to_string(marks.join(format!("run-{tag:02x}")))?;
     Ok(s.trim().parse()?)
 }
 
@@ -285,6 +325,7 @@ impl Lives {
     fn live(&mut self, plan: &Plan) -> Res<bool> {
         self.life += 1;
         plan.write(&self.marks)?;
+        let _ = std::fs::remove_file(self.marks.join("starts"));
         let child = Command::new(std::env::current_exe()?)
             .args([
                 "--ignored",
@@ -300,6 +341,18 @@ impl Lives {
             .stderr(Stdio::null())
             .spawn()?;
         ended(child, 700)
+    }
+
+    /// When each handler of the last life started, by its tag, in ms after
+    /// the process started.
+    fn starts(&self) -> Res<Vec<(u8, u64)>> {
+        let s = std::fs::read_to_string(self.marks.join("starts")).unwrap_or_default();
+        let mut out = Vec::new();
+        for l in s.lines() {
+            let (t, ms) = l.split_once(' ').ok_or("a bad start")?;
+            out.push((t.parse()?, ms.parse()?));
+        }
+        Ok(out)
     }
 
     /// The runs of `tags` as a copy of the directory opens them now.
@@ -499,5 +552,153 @@ fn test_lives_a_short_suspect_finishes_in_a_tool_that_stops_cleanly() -> R {
     }
     let done = done.ok_or("the short step never finished")?;
     assert!(done <= 6, "finished in life {done}");
+    Ok(())
+}
+
+/// An application that dies 2 s after its first two opens and 14 s after
+/// each open since, with a step of 8 s that both early deaths caught. On
+/// 0.7.1 it finishes in life 3. Here life 3 marks it after the quiet wait
+/// of 10 s, and the death at 14 s comes inside its window and is counted:
+/// one `crashed` verdict, worse than 0.7.1. Life 4 is free, and it
+/// finishes there, at 8 s, far from dead-lettered.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_short_step_finishes_when_the_app_dies_at_a_steady_age() -> R {
+    let mut l = Lives::new("lives-steady")?;
+    let mut done = None;
+    for life in 1..=8 {
+        let mut plan = Plan::new(2);
+        plan.abort_ms = if life <= 2 { 2_000 } else { 14_000 };
+        plan.emit = vec![(EIGHT, 0)];
+        assert!(!l.live(&plan)?, "life {life} ended cleanly");
+        let s = &l.look(&[EIGHT])?[0];
+        assert_ne!(s.status, RunStatus::DeadLettered, "life {life}");
+        assert!(s.verdicts.len() <= 1, "life {life}: {s:?}");
+        if s.status == RunStatus::Completed {
+            eprintln!("{}: finished in life {life}, {:?}", l.name, s.verdicts);
+            done = Some(life);
+            break;
+        }
+    }
+    let done = done.ok_or("the step never finished")?;
+    assert!(done <= 4, "finished in life {done}");
+    Ok(())
+}
+
+/// A step of 8 s that two early deaths made a suspect, on an engine whose
+/// four workers are busy with handlers of 25 s that keep coming: it is
+/// marked after the quiet wait, goes to the front of the queue, and starts
+/// on the first worker free, within the quiet wait and one handler, 35 s.
+/// On 0.7.1 it starts at once.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_suspect_starts_on_a_busy_engine_within_one_handler() -> R {
+    let mut l = Lives::new("lives-busy")?;
+    for life in 1..=2 {
+        let mut plan = Plan::new(4);
+        plan.abort_ms = 2_000;
+        plan.emit = vec![(EIGHT, 0)];
+        assert!(!l.live(&plan)?, "life {life} ended cleanly");
+    }
+    let mut plan = Plan::new(4);
+    plan.abort_ms = 70_000;
+    plan.emit = (0..4).map(|i| (BUSY + i, 0)).collect();
+    assert!(!l.live(&plan)?, "life 3 ended cleanly");
+    let started = l
+        .starts()?
+        .iter()
+        .find(|(t, _)| *t == EIGHT)
+        .map(|(_, ms)| *ms)
+        .ok_or("the suspect never started")?;
+    let s = &l.look(&[EIGHT])?[0];
+    eprintln!("{}: started at {started} ms", l.name);
+    assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+    assert!(s.verdicts.is_empty(), "{s:?}");
+    // The quiet wait of 10 s and one handler of 25 s, and slack for a
+    // slow start.
+    assert!(started <= 38_000, "started at {started} ms");
+    Ok(())
+}
+
+/// Sixteen steps of 20 s that two early deaths made suspects, with small
+/// steps emitted every 10 s beside them: the suspects are marked one at a
+/// time, each for its window of 10 s, and all finish within the quiet
+/// wait, sixteen windows and one run, 190 s; the small steps are never
+/// held. On 0.7.1 all finish within 20 s.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_sixteen_suspects_all_finish_and_small_steps_are_never_held() -> R {
+    let mut l = Lives::new("lives-sixteen")?;
+    let twenty: Vec<u8> = (0..16).map(|i| TWENTY + i).collect();
+    for life in 1..=2 {
+        let mut plan = Plan::new(18);
+        plan.abort_ms = 2_000;
+        plan.emit = twenty.iter().map(|t| (*t, 0)).collect();
+        assert!(!l.live(&plan)?, "life {life} ended cleanly");
+    }
+    let mut plan = Plan::new(18);
+    plan.stop_ms = 230_000;
+    plan.emit = (0..20)
+        .map(|i| (SMALL + i, 5_000 + u64::from(i) * 10_000))
+        .collect();
+    assert!(l.live(&plan)?, "life 3 did not stop cleanly");
+    let starts = l.starts()?;
+    for i in 0..20u8 {
+        let at = 5_000 + u64::from(i) * 10_000;
+        let s = starts
+            .iter()
+            .find(|(t, _)| *t == SMALL + i)
+            .map(|(_, ms)| *ms)
+            .ok_or("a small step never started")?;
+        assert!(
+            s < at + 1_500,
+            "small step {i} emitted at {at} started at {s}"
+        );
+    }
+    let seen = l.look(&twenty)?;
+    let last = starts
+        .iter()
+        .filter(|(t, _)| twenty.contains(t))
+        .map(|(_, ms)| *ms)
+        .max()
+        .ok_or("no suspect started")?;
+    eprintln!("{}: the last suspect started at {last} ms", l.name);
+    for s in &seen {
+        assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+        assert!(s.verdicts.is_empty(), "{s:?}");
+    }
+    // The last starts within the quiet wait and fifteen windows, with
+    // slack, and so finishes by 190 s.
+    assert!(last <= 173_000, "the last suspect started at {last} ms");
+    Ok(())
+}
+
+/// A step of 24 sub-tasks of 1 s each, in lives that stop cleanly at 4 s
+/// and lives that die at 7 s, in turn: a sub-task recorded for the first
+/// time is progress, so it is never a suspect, and it completes with no
+/// verdict, as on 0.7.1.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_step_of_sub_tasks_with_clean_starts_completes() -> R {
+    let mut l = Lives::new("lives-parts")?;
+    let mut done = None;
+    for life in 1..=14 {
+        let mut plan = Plan::new(1);
+        plan.emit = vec![(PARTS, 0)];
+        if life % 2 == 1 {
+            plan.stop_ms = 4_000;
+        } else {
+            plan.abort_ms = 7_000;
+        }
+        l.live(&plan)?;
+        let s = &l.look(&[PARTS])?[0];
+        assert!(s.verdicts.is_empty(), "life {life}: {s:?}");
+        if s.status == RunStatus::Completed {
+            eprintln!("{}: finished in life {life}", l.name);
+            done = Some(life);
+            break;
+        }
+    }
+    done.ok_or("the step never completed")?;
     Ok(())
 }
