@@ -427,10 +427,27 @@ impl Policy {
     /// never asked to hold it never ran its handler: judged lost or dead, it
     /// is sent again under a new token, and counts nothing.
     ///
-    /// Not counted yet: a handler that ends the engine's own process (an
-    /// abort, `std::process::exit`, a fault in native code). No verdict is
-    /// recorded before the process dies, so after each restart the step
-    /// runs again. A remote worker's process that dies this way is counted.
+    /// A handler or condition that ends a durable engine's own process (an
+    /// abort, `std::process::exit`, a fault in native code) is counted too,
+    /// with a `crashed` verdict, once it is sure enough. Each step running
+    /// when the process ends without
+    /// [`Engine::shutdown`](crate::Engine::shutdown) or a drop gains a
+    /// suspicion; a step with two is a suspect, and a return or progress
+    /// takes its suspicions away. Suspects get the alone mark one at a
+    /// time, in a life that marks, after the new process has lived longer
+    /// than the last unclean ones did (10 s to 10 minutes, or at once after
+    /// a clean stop), each for up to
+    /// [`Builder::crash_window`](crate::Builder::crash_window). Only a
+    /// death while a step holds the mark is counted, a kill from outside
+    /// then included, and a life without marks follows. So a step that ends
+    /// the process early in its run, every time, is dead-lettered after
+    /// twice this many deaths plus 3: 3 deaths for 0, 5 for 1, 9 for the
+    /// default 3. This is the control for a step that causes its own memory
+    /// shortage too, and a dead letter can always be replayed. A memory
+    /// engine and an engine in standby mode count no such death, and
+    /// neither does an engine while another durable engine is open in the
+    /// same process. A remote worker's process that dies is judged by its
+    /// connection.
     ///
     /// # Examples
     ///

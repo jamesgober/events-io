@@ -33,6 +33,9 @@ struct QueueState<T> {
     stopped: bool,
     /// Tasks taken by `pop` and not yet `done`.
     active: usize,
+    /// Suspects held aside until they get the process's mark (D-088), in
+    /// the order they became suspects.
+    aside: VecDeque<(u64, T)>,
     /// Workers waiting in `pop_unless`, for the tests.
     #[cfg(test)]
     waiting: usize,
@@ -52,6 +55,7 @@ impl<T> Queue<T> {
                 items: VecDeque::new(),
                 stopped: false,
                 active: 0,
+                aside: VecDeque::new(),
                 #[cfg(test)]
                 waiting: 0,
             }),
@@ -137,6 +141,99 @@ impl<T> Queue<T> {
         }
     }
 
+    /// Holds a suspect aside (D-088), in the place `order` gives it among
+    /// the others: no worker takes it until [`promote`](Self::promote)
+    /// moves it to the front, or the inline runner takes it. Ignored once
+    /// the queue is stopped, as [`push`](Self::push) is.
+    pub(crate) fn push_aside(&self, order: u64, item: T) {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return;
+        }
+        let at = st.aside.partition_point(|(o, _)| *o <= order);
+        st.aside.insert(at, (order, item));
+    }
+
+    /// The first suspect held aside for which `which` is true goes to the
+    /// front of the queue, for the next free worker, after `prepare`. False
+    /// if none is held aside or the queue is stopped.
+    pub(crate) fn promote(&self, which: impl Fn(&T) -> bool, prepare: impl FnOnce(&mut T)) -> bool {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return false;
+        }
+        let Some(at) = st.aside.iter().position(|(_, t)| which(t)) else {
+            return false;
+        };
+        let Some((_, mut item)) = st.aside.remove(at) else {
+            return false;
+        };
+        prepare(&mut item);
+        st.items.push_front(item);
+        drop(st);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Hands the suspects held aside for which `which` is true to the
+    /// workers, ahead of the tasks queued; a worker finds each no longer
+    /// current and records it as any queued task that was not run.
+    pub(crate) fn release_aside(&self, which: impl Fn(&T) -> bool) {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return;
+        }
+        let (go, stay): (VecDeque<_>, VecDeque<_>) =
+            st.aside.drain(..).partition(|(_, t)| which(t));
+        st.aside = stay;
+        let any = !go.is_empty();
+        for (_, t) in go.into_iter().rev() {
+            st.items.push_front(t);
+        }
+        drop(st);
+        if any {
+            self.ready.notify_all();
+        }
+    }
+
+    /// `f` of every suspect held aside, in order.
+    pub(crate) fn aside_keys<K>(&self, f: impl Fn(&T) -> K) -> Vec<K> {
+        lock(&self.state).aside.iter().map(|(_, t)| f(t)).collect()
+    }
+
+    /// Takes the first suspect held aside without waiting (the inline
+    /// runner, which runs one step at a time).
+    pub(crate) fn take_aside(&self) -> Option<T> {
+        self.take_aside_where(|_| true)
+    }
+
+    /// Takes the first suspect held aside for which `which` is true,
+    /// without waiting.
+    pub(crate) fn take_aside_where(&self, which: impl Fn(&T) -> bool) -> Option<T> {
+        let mut st = lock(&self.state);
+        if st.stopped {
+            return None;
+        }
+        let at = st.aside.iter().position(|(_, t)| which(t))?;
+        st.aside.remove(at).map(|(_, item)| item)
+    }
+
+    /// How many suspects are held aside.
+    pub(crate) fn aside_len(&self) -> usize {
+        lock(&self.state).aside.len()
+    }
+
+    /// `f` of the first suspect held aside, if any.
+    pub(crate) fn peek_aside<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        lock(&self.state).aside.front().map(|(_, item)| f(item))
+    }
+
+    /// Whether any task is queued, held aside or taken and not done.
+    pub(crate) fn busy(&self) -> bool {
+        let st = lock(&self.state);
+        st.active > 0 || !st.items.is_empty() || !st.aside.is_empty()
+    }
+
     /// Takes the next task without waiting (the inline runner).
     pub(crate) fn try_pop(&self) -> Option<T> {
         let mut st = lock(&self.state);
@@ -151,6 +248,7 @@ impl<T> Queue<T> {
         let mut st = lock(&self.state);
         st.stopped = true;
         st.items.clear();
+        st.aside.clear();
         drop(st);
         self.ready.notify_all();
     }
@@ -193,13 +291,17 @@ impl<T> Queue<T> {
         st.active
     }
 
+    /// Tasks queued, suspects held aside included.
     pub(crate) fn len(&self) -> usize {
-        lock(&self.state).items.len()
+        let st = lock(&self.state);
+        st.items.len() + st.aside.len()
     }
 
-    /// Visits every queued task (not the ones taken).
+    /// Visits every queued task, suspects held aside included (not the ones
+    /// taken).
     pub(crate) fn for_each(&self, mut f: impl FnMut(&T)) {
-        for t in &lock(&self.state).items {
+        let st = lock(&self.state);
+        for t in st.items.iter().chain(st.aside.iter().map(|(_, t)| t)) {
             f(t);
         }
     }
@@ -571,6 +673,53 @@ mod tests {
         assert_eq!(h.join().ok().flatten(), None);
         q.push(3);
         assert_eq!(q.try_pop(), None);
+    }
+
+    #[test]
+    fn test_a_suspect_waits_aside_and_goes_to_the_front_when_promoted() {
+        let q = Arc::new(Queue::new());
+        q.push(1);
+        assert_eq!(q.pop(), Some(1));
+        q.done();
+        // Suspects wait in their order, whatever order they come in.
+        q.push_aside(5, 50);
+        q.push_aside(3, 30);
+        q.push(2);
+        q.push(4);
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.aside_len(), 2);
+        assert_eq!(q.peek_aside(|t| *t), Some(30));
+        // A task taken and not done holds nothing back.
+        assert_eq!(q.pop(), Some(2));
+        // A suspect goes ahead of the tasks queued, ready for its worker.
+        let mut seen = 0;
+        assert!(q.promote(|t| *t == 30, |t| seen = *t));
+        assert_eq!(seen, 30);
+        assert_eq!(q.pop(), Some(30));
+        assert_eq!(q.pop(), Some(4));
+        q.done();
+        q.done();
+        q.done();
+        assert!(q.busy());
+        // A suspect whose run ended is handed to a worker, not dropped.
+        q.push(6);
+        q.release_aside(|t| *t == 50);
+        assert_eq!(q.aside_len(), 0);
+        assert_eq!(q.pop(), Some(50));
+        assert_eq!(q.pop(), Some(6));
+        q.done();
+        q.done();
+        assert!(!q.busy());
+        assert!(!q.promote(|_| true, |_| {}));
+        // The inline runner takes them as they come.
+        q.push_aside(1, 7);
+        q.push_aside(2, 9);
+        assert_eq!(q.take_aside_where(|t| *t == 9), Some(9));
+        assert_eq!(q.take_aside(), Some(7));
+        q.push_aside(1, 8);
+        q.stop();
+        assert_eq!(q.aside_len(), 0);
+        assert!(!q.promote(|_| true, |_| {}));
     }
 
     #[test]

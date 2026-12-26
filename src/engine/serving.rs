@@ -1508,6 +1508,7 @@ mod tests {
             check: None,
             resume: None,
             subtasks: Vec::new(),
+            alone: false,
             asks: crate::engine::lease::Asks::default(),
         }))
     }

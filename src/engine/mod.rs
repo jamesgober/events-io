@@ -9,6 +9,7 @@
 //! the order of the changes, and a snapshot that restates that state under
 //! the same lock sees each change either before it or after it.
 
+mod alone;
 mod clock;
 #[cfg(feature = "remote")]
 mod connected;
@@ -20,6 +21,8 @@ mod queue;
 mod quota;
 #[cfg(feature = "remote")]
 mod remote;
+pub(crate) mod rules;
+mod slots;
 #[cfg(feature = "remote")]
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
@@ -62,7 +65,7 @@ use quota::{Quotas, TENANT_MAX};
 use wal_db::WalStore;
 
 use crate::{
-    core::{self, Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
+    core::{self, Dedupe, Delta, Event, FenceCtx, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
         CancelError, DeadLetterError, DefineError, EmitError, LedgerError, MonitorError, OpenError,
         RunError, ShutdownError,
@@ -325,6 +328,11 @@ pub struct Builder {
     ledger: LedgerConfig,
     health_every: Duration,
     zombie_cap: usize,
+    crash_window: Duration,
+    /// The inline runner marks suspects as the workers do, for the tests
+    /// that drive the marks by hand.
+    #[cfg(test)]
+    inline_marks: bool,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -417,6 +425,9 @@ impl Default for Builder {
             policy: Policy::new(),
             health_every: Duration::from_secs(5),
             zombie_cap: 16,
+            crash_window: Duration::from_secs(10),
+            #[cfg(test)]
+            inline_marks: false,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -486,6 +497,11 @@ impl Builder {
     /// on storage where a flushed write is seen by the next open from any
     /// machine (a local disk, or NFS under its close-to-open rule). Off by
     /// default; a directory opened in standby mode is refused without it.
+    ///
+    /// An engine in standby mode keeps no slot file, so it does not count a
+    /// step that ends its own process ([`crash_window`](Self::crash_window)): a
+    /// new owner, often on another machine, cannot tell such a death from
+    /// the old owner's machine going down.
     ///
     /// # Examples
     ///
@@ -565,7 +581,8 @@ impl Builder {
 
     /// No worker threads: steps run on the caller's thread inside
     /// [`Engine::run_until_idle`], in a deterministic order. For tests and
-    /// simulations.
+    /// simulations. A durable inline engine counts no step that ends the
+    /// process: it marks no suspect (see [`crash_window`](Self::crash_window)).
     ///
     /// # Examples
     ///
@@ -752,6 +769,18 @@ impl Builder {
     /// The default replacement limit ([`Policy::max_replacements`], default
     /// 3).
     ///
+    /// A step that ends the engine's own process early in its run, every
+    /// time, is dead-lettered after twice this many deaths plus 3: 3 with
+    /// 0, 5 with 1, 9 with the default 3. Only a death while it holds the
+    /// alone mark counts ([`crash_window`](Self::crash_window)), and a
+    /// life without the mark follows each one.
+    ///
+    /// This is also the control for a step that causes its own memory
+    /// shortage: if the process is killed for it while the step holds the
+    /// mark, the death counts, and the step can be dead-lettered. Raise
+    /// this to give such a step more lives. A dead letter can always be
+    /// replayed ([`DeadLetters::replay`]).
+    ///
     /// # Examples
     ///
     /// ```
@@ -802,6 +831,95 @@ impl Builder {
         self
     }
 
+    /// How long a suspect step holds the alone mark at most, from its
+    /// handler's start (default 10 seconds; at least 1 second).
+    ///
+    /// **A crash later in a step's run than this less 2 seconds is not
+    /// counted.** With the default, a step that ends the process after
+    /// about 8 s, such as one whose memory runs out after 30 s, runs again
+    /// at every start, as on 0.7.1. The `local alone` health part names it,
+    /// with the age of its last death, while it waits beside a suspect that
+    /// can be marked and while it runs. A larger window catches it. A step that itself causes the memory
+    /// shortage can be dead-lettered, if the kill lands while it holds the
+    /// mark: [`max_replacements`](Self::max_replacements) is the control for
+    /// that.
+    ///
+    /// A durable engine notes the step each local worker runs in a small
+    /// file in its ledger directory, with how long the process had lived
+    /// when the step started. When the process ends without
+    /// [`Engine::shutdown`] or a drop, each step that was running gains a
+    /// suspicion; a step with two is a suspect. A return, or progress (a
+    /// checkpoint with new data, or a sub-task recorded for the first
+    /// time), takes all its suspicions away.
+    ///
+    /// An engine built with [`inline`](Self::inline) marks no suspect: it
+    /// has no monitor to end a window, so its suspects run at once and its
+    /// crashes are not counted, as on 0.7.1.
+    ///
+    /// Each life of the process marks suspects or is free. A life with no
+    /// suspect is free. A life that marked is followed by one free life if
+    /// it ended uncleanly, and by two if no suspect got the mark; two
+    /// marking lives in a row that each left a suspect waiting, or stopped
+    /// cleanly after a suspect got the mark, are followed by one. In a free life suspects run at once, unmarked, and
+    /// nothing is counted. A short clean life, such as a check, that marked
+    /// nobody and left nobody waiting changes nothing: it uses up no free
+    /// life, and does not restart the row of lives that left a suspect
+    /// waiting.
+    ///
+    /// In a marking life, suspects wait until this process has lived
+    /// longer than the last four that ended uncleanly (the longest, plus a
+    /// tenth, plus 2 seconds; 10 seconds to 10 minutes). After a clean stop
+    /// they wait for nothing, if that life lasted at least 2 seconds longer
+    /// than the longest of those four, whose ages are saved once a second;
+    /// a shorter clean life, such as a check or a migration that opens the
+    /// directory and shuts down, keeps the wait. A longer one waives it even
+    /// if the application then dies on its own in a suspect's window, and
+    /// that death counts. When no suspect could get the mark in a life,
+    /// there is no wait: a step whose last crash came late is started at
+    /// once and not counted. Nothing else waits. Then each suspect whose
+    /// last death came no later in its run than this window less 2 seconds
+    /// gets the mark in turn, the least recently marked first: it runs
+    /// beside the other handlers, its slot marked, for this window at most.
+    /// The next gets the mark when it returns, makes progress, a verdict
+    /// takes it away, or its window ends. The rest then start together,
+    /// unmarked.
+    ///
+    /// A death while a suspect holds the mark is counted, as a
+    /// [`Verdict::Crashed`], against [`Policy::max_replacements`]: an
+    /// abort, and also a kill from outside that lands then. No suspect gets
+    /// the mark while an abandoned handler still runs, while another
+    /// durable engine is open in the same process, on a worker that has no
+    /// slot in the file, with counting off, or once `shutdown` has begun;
+    /// suspects then run at once. A second durable engine opened even for a
+    /// moment while suspects wait ends marking for that whole life.
+    ///
+    /// A crasher that arrives in a life after its marks are over is not
+    /// counted, as on 0.7.1. The marks end before it arrives only when a
+    /// waiting suspect is too late for the window, and only where no quiet
+    /// wait holds them open: after a clean stop of a life at least 2 seconds
+    /// longer than the last unclean ones, or more than 10 minutes in. Nor
+    /// is a crasher in an application that never outlives the quiet wait,
+    /// dying on its own or stopping cleanly before it ends.
+    ///
+    /// Compared with 0.7.1, which counts no such death, a healthy step is
+    /// very rarely worse off, and then it can be replayed from the dead
+    /// letters. In a model of an application killed at random about every
+    /// 60 seconds, about 3 in 1,000 healthy steps of 300 seconds were
+    /// dead-lettered, and none of 30 or 120 seconds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let b = events_io::Engine::builder().crash_window(std::time::Duration::from_secs(60));
+    /// # let _ = b;
+    /// ```
+    #[must_use]
+    pub fn crash_window(mut self, d: Duration) -> Self {
+        self.owned.push("crash_window");
+        self.crash_window = d.max(Duration::from_secs(1));
+        self
+    }
+
     /// How long completed runs stay readable through
     /// [`Monitor::run`] (default 7 days), up to [`history`](Self::history)
     /// runs. They are kept without their outputs and payloads, and carried
@@ -833,6 +951,17 @@ impl Builder {
     pub fn history(mut self, runs: usize) -> Self {
         self.owned.push("history");
         self.history = runs;
+        self
+    }
+
+    /// The inline runner marks suspects, as the workers do, for the tests
+    /// that drive the marks by hand. Its windows never end early and the
+    /// header's age stands still while a step runs, so outside the tests
+    /// an inline engine marks no one.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn inline_marks(mut self) -> Self {
+        self.owned.push("inline_marks");
+        self.inline_marks = true;
         self
     }
 
@@ -1598,6 +1727,8 @@ pub(crate) struct Inner {
     /// nothing.
     any_sealed: AtomicBool,
     mon: Monitoring,
+    /// The slot file, the suspects and the alone mark (D-088).
+    alone: alone::Alone,
     /// The link listener, while the engine listens (D-069).
     #[cfg(feature = "remote")]
     listening: Mutex<Option<crate::remote::listen::Listening>>,
@@ -2099,6 +2230,10 @@ impl Engine {
     /// nothing is ready and no timer is due. Only for an engine built with
     /// [`Builder::inline`]. Returns the number of steps run.
     ///
+    /// The inline runner has no monitor, so no window can end while a step
+    /// runs: it marks no suspect, and a step that ends the process is not
+    /// counted, as on 0.7.1. Its suspects run at once.
+    ///
     /// # Errors
     ///
     /// [`RunError::NotInline`] for an engine with workers, or
@@ -2130,6 +2265,12 @@ impl Engine {
     /// In a connected process (feature `remote`), stops taking tasks, waits
     /// up to `deadline` for the running ones and closes the link; the
     /// engine sends a task that did not finish again.
+    ///
+    /// Shut the engine down (or drop it) before the process exits. A
+    /// durable engine notes then that it stopped cleanly, and counts
+    /// nothing against the steps still running. After an exit without it,
+    /// every step that was running gains a suspicion, and a step with two
+    /// may get the alone mark ([`Builder::crash_window`]).
     ///
     /// # Errors
     ///
@@ -2630,13 +2771,15 @@ impl Inner {
         }
         let mut last: Option<Arc<Event>> = None;
         let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
+        let mut fences = ReplayFences::default();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
+            let ctx = fences.see(e);
             if let Entry::CronTick { pipeline, tick_ms } = e {
                 let c = cursors.entry((*pipeline).into()).or_insert(0);
                 *c = (*c).max(*tick_ms);
                 return Ok(());
             }
-            replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
+            replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last, ctx)
         };
         let mut names: Vec<&str> = b.tenant_quotas.iter().map(|(n, _)| n.as_str()).collect();
         if let Some(long) = names.iter().find(|n| n.len() > TENANT_MAX) {
@@ -2674,6 +2817,17 @@ impl Inner {
                 reason: "standby mode needs a ledger directory (Builder::dir)".to_owned(),
             });
         }
+        // A durable engine counts a step that kills its process (D-088);
+        // a memory engine, a custom store or a standby has no slot file.
+        let slots_dir = match &b.backend {
+            Backend::Dir(dir) if !b.standby => Some(dir.clone()),
+            _ => None,
+        };
+        let not_counted = match &b.backend {
+            Backend::Dir(_) => "not counted: an engine in standby mode keeps no slot file",
+            Backend::Memory => "not counted: a memory engine keeps nothing across a restart",
+            Backend::Store(_) => "not counted: a custom store has no ledger directory",
+        };
         let (ledger, recovered) = match b.backend {
             Backend::Dir(dir) if b.standby => {
                 Ledger::open_dir_standby(&dir, cfg, sealer.clone(), hook, &mut apply)?
@@ -2698,6 +2852,42 @@ impl Inner {
             });
         }
         let opened = now_ms();
+        let workers = b.workers.unwrap_or_else(default_workers);
+        let hold_ms = u64::try_from(b.crash_window.as_millis()).unwrap_or(u64::MAX);
+        // After the replay and before `after_recovery`, which readies the
+        // steps a dead process was running.
+        let (alone, counted) = match &slots_dir {
+            Some(dir) => {
+                let places = if b.inline {
+                    1
+                } else {
+                    workers
+                        .saturating_add(b.zombie_cap)
+                        .saturating_add(2)
+                        .min(alone::MAX_PLACES)
+                };
+                // The inline runner has no monitor: no window would end,
+                // and the header's age stands still while a step runs, so
+                // a death would count at any age. Its lives mark no one.
+                #[cfg(test)]
+                let marks = !b.inline || b.inline_marks;
+                #[cfg(not(test))]
+                let marks = !b.inline;
+                let o = alone::open_slots(
+                    dir,
+                    u32::try_from(places).unwrap_or(1),
+                    &mut shards,
+                    &ledger,
+                    opened,
+                    marks,
+                );
+                (
+                    alone::Alone::new(o.file, o.note, &o.table, o.past, hold_ms, marks),
+                    o.stuck,
+                )
+            }
+            None => (alone::Alone::off(not_counted, hold_ms), Vec::new()),
+        };
         let crons = cursors
             .into_iter()
             .map(|(name, cursor)| {
@@ -2789,9 +2979,15 @@ impl Inner {
                 u64::try_from(b.health_every.as_millis()).unwrap_or(u64::MAX),
                 SHARDS,
             ),
+            alone,
             #[cfg(feature = "remote")]
             listening: Mutex::new(None),
         });
+        for s in counted {
+            inner.note_stuck(s);
+        }
+        // One engine counts at a time in a process (D-088).
+        inner.join_counting();
         {
             // The committer pokes the timer thread when the log outgrows the
             // compaction size, whatever wrote to it: emits that start no run
@@ -2802,7 +2998,6 @@ impl Inner {
                 .on_growth(inner.compact_at(), Box::new(move || timers.poke()));
         }
         if !b.inline {
-            let workers = b.workers.unwrap_or_else(default_workers);
             Self::start_threads(&inner, workers)?;
             if recovered.fenced_logs > 0 {
                 inner.timers.poke();
@@ -3785,6 +3980,7 @@ impl Inner {
                     check,
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
+                    alone: false,
                     #[cfg(feature = "remote")]
                     asks: lease::Asks::default(),
                 };
@@ -3797,6 +3993,16 @@ impl Inner {
             #[cfg(feature = "remote")]
             if Arc::ptr_eq(&t.handler, &self.served) {
                 self.send_remote(t);
+                continue;
+            }
+            // In a marking life a suspect waits aside until it is marked,
+            // or until the marks are over (D-088).
+            if self.alone.any()
+                && let Some(order) = self.alone.suspect(t.run, t.step)
+            {
+                self.alone.held_aside(t.run, t.step, self.raw());
+                self.queue.push_aside(order, t);
+                self.mon.wake.poke();
                 continue;
             }
             self.queue.deliver(t);
@@ -4525,6 +4731,8 @@ impl Inner {
         };
         self.ledger.wait(ticket).map_err(CancelError::Ledger)?;
         if finished {
+            // Its suspects held aside run nothing now (D-088).
+            self.alone_run_ended(run);
             // A run that compensates lets its running steps finish; one
             // that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
@@ -4945,7 +5153,7 @@ impl Inner {
 
     fn run_until_idle(&self) -> Result<usize, RunError> {
         let mut ran = 0usize;
-        let slot = WorkerSlot::new(0);
+        let slot = WorkerSlot::placed(0, 0);
         loop {
             if self.ledger.failure().is_some() {
                 return Err(RunError::Ledger(LedgerError::Failed));
@@ -4968,6 +5176,17 @@ impl Inner {
             }
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;
+            }
+            // A suspect held aside runs once the quiet wait is over, given
+            // the mark if it may be (D-088).
+            if let Some(mut task) = self.alone_inline() {
+                if task.alone {
+                    self.alone_start(&mut task, &slot);
+                }
+                self.run_on(&task, &slot);
+                self.alone_finish(&task);
+                ran += 1;
+                continue;
             }
             match self.queue.try_pop() {
                 Some(task) => {
@@ -5018,6 +5237,9 @@ impl Inner {
                 abandoned_workers: 0,
             });
         }
+        // A suspect that holds the mark loses it before anything waits: a
+        // kill while the handlers finish is no fault of its own (D-088).
+        self.alone_quit();
         // No link brings anything new: the listener stops first, and the
         // requests it holds see the engine stopping.
         #[cfg(feature = "remote")]
@@ -5034,6 +5256,8 @@ impl Inner {
         self.stop_monitor();
         let until = std::time::Instant::now() + deadline;
         let still = self.queue.wait_idle(deadline);
+        // Nothing still running is counted at the next open (D-088).
+        self.alone_stop();
         // Nothing more is dispatched; the acts of what completed are carried
         // out (follow-ups sent) within the deadline, and any left are redone
         // at the next open.
@@ -5069,6 +5293,63 @@ impl Inner {
     }
 }
 
+/// What replay knows to tell an app crash's fence from another (D-088):
+/// the newest epoch, whether only app crashes were recorded since it began,
+/// and the run of the last one, whose dead letter may follow it.
+#[derive(Debug, Default)]
+struct ReplayFences {
+    ctx: FenceCtx,
+    app_run: Option<RunId>,
+}
+
+impl ReplayFences {
+    /// Notes the replayed entry `e`, and returns what a fence in it is
+    /// judged in. An open records its counts right after its epoch, before
+    /// anything else, each with the dead letter its poison check may add:
+    /// an epoch begins that stretch, and a snapshot, a cron tick or any
+    /// other entry ends it.
+    fn see(&mut self, e: &Entry<'_>) -> FenceCtx {
+        let ctx = self.ctx;
+        let fresh = match e {
+            Entry::Epoch { epoch } => {
+                self.ctx.epoch = self.ctx.epoch.max(*epoch);
+                self.ctx.fresh = true;
+                self.app_run = None;
+                return self.ctx;
+            }
+            Entry::SnapshotBegin { epoch } => {
+                self.ctx.epoch = self.ctx.epoch.max(*epoch);
+                self.ctx.fresh = false;
+                return self.ctx;
+            }
+            Entry::CronTick { .. } => false,
+            Entry::TaskFenced {
+                run,
+                token,
+                verdict,
+                ..
+            } => {
+                let app = rules::app_crash(*verdict, token.get(), self.ctx.epoch, self.ctx.fresh);
+                if app {
+                    self.app_run = Some(*run);
+                }
+                app
+            }
+            Entry::StepFailed {
+                run,
+                retry_at_ms: None,
+                ..
+            }
+            | Entry::RunFinished { run, .. } => self.app_run == Some(*run),
+            _ => false,
+        };
+        if !fresh {
+            self.ctx.fresh = false;
+        }
+        ctx
+    }
+}
+
 /// Applies one replayed entry to the state being recovered.
 fn replay_entry(
     e: &Entry<'_>,
@@ -5076,11 +5357,19 @@ fn replay_entry(
     registry: &mut Registry,
     dedupe: &mut Dedupe,
     last: &mut Option<Arc<Event>>,
+    fences: FenceCtx,
 ) -> Result<(), OpenError> {
     let corrupt = |reason: &str| OpenError::Corrupt {
         offset: 0,
         reason: reason.to_owned(),
     };
+    if matches!(e, Entry::Epoch { .. } | Entry::SnapshotBegin { .. }) {
+        return Ok(());
+    }
+    // What tells an app crash's fence from another (D-088).
+    if let Some(run) = run_of(e) {
+        shards[shard_of(&run)].fences = fences;
+    }
     match e {
         Entry::PipelineDefined {
             name,
@@ -5167,14 +5456,22 @@ fn replay_entry(
     Ok(())
 }
 
+#[cfg(all(test, not(events_io_loom)))]
+mod alone_tests;
 #[cfg(test)]
 mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod lives_model;
+#[cfg(all(test, not(events_io_loom)))]
+mod lives_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
 mod monitor_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod process_tests;
 #[cfg(test)]
 mod standby_tests;
 #[cfg(test)]

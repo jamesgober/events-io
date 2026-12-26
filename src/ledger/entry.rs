@@ -223,7 +223,10 @@ pub enum Verdict {
     /// Heartbeats arrive, but the progress the task reports has not moved
     /// within the step's stall timeout.
     Stalled,
-    /// The worker's thread ended outside its handler, holding the task.
+    /// The worker's thread ended outside its handler, holding the task. Or
+    /// the engine's process ended while the step held the alone mark, as a
+    /// suspect, recorded at the next open of a durable engine
+    /// ([`Builder::crash_window`](crate::Builder::crash_window)).
     Crashed,
     /// A remote worker answered no probe in time, or its connection is
     /// gone (feature `remote`).

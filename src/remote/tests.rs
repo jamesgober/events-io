@@ -168,13 +168,15 @@ fn test_remote_define_is_recorded_with_its_key_reported_and_replayed() -> R {
     let log = Arc::new(SecurityLog::new());
     let open = |log: &Arc<SecurityLog>| {
         crate::test_net::listening(|| {
-            Engine::builder()
-                .inline()
-                .dir(dir.path())
-                .listen("127.0.0.1:0")
-                .peer_key(web(Rights::EMIT | Rights::DEFINE))
-                .security_sink(log.clone())
-                .build()
+            crate::ledger::tests::reopened(|| {
+                Engine::builder()
+                    .inline()
+                    .dir(dir.path())
+                    .listen("127.0.0.1:0")
+                    .peer_key(web(Rights::EMIT | Rights::DEFINE))
+                    .security_sink(log.clone())
+                    .build()
+            })
         })
     };
     let engine = open(&log)?;
