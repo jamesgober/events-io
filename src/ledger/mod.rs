@@ -744,7 +744,7 @@ impl Ledger {
 
     /// Sets the token counter, for the tests that reach the end of an
     /// epoch's counter.
-    #[cfg(test)]
+    #[cfg(all(test, not(events_io_loom)))]
     pub(crate) fn set_token(&self, token: u64) {
         self.token.store(token, Ordering::Release);
     }
