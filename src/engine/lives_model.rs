@@ -1799,9 +1799,11 @@ enum RandomWorse {
     /// The same, with every worker busy when it could start.
     NeverBusy,
     /// The same, a step that barely fits: no life of the pattern lasts the
-    /// shortest quiet wait, of 10 s, and the step. It can finish only in a
-    /// free life, and a free life can fall on a shorter life, or on one in
-    /// which the step comes due too late.
+    /// shortest quiet wait, of 10 s, and the step, so it can finish only in
+    /// a free life; and the shortest life of the pattern that runs the
+    /// application ends before the step would finish, coming due as late
+    /// as it can, so a free life that falls there is lost. See
+    /// [`random_worse`].
     NeverBarelyFits,
     NeverOther,
     /// Both finish in the pattern, here more than [`RANDOM_LATER`] lives
@@ -1842,20 +1844,28 @@ fn random_worse(
     if !never && !later {
         return None;
     }
-    // The longest life of the pattern that runs the application.
-    let longest = case
-        .order
-        .iter()
-        .map(|k| match k {
-            Kind::Check => 0.0,
-            Kind::App => case.app,
-            Kind::Job => case.job.unwrap_or(0.0),
-        })
-        .fold(0.0, f64::max)
-        * (1.0 + case.jitter);
+    // A step barely fits when both hold:
+    // - no life of the pattern lasts the shortest quiet wait and the step:
+    //   the step's start, at the end of that wait or when it comes due if
+    //   later, plus its work, is past the longest life that runs the
+    //   application, at the most its jitter allows;
+    // - a free life can be lost to it: the step, coming due as late as it
+    //   can, plus its work, is past the shortest life that runs the
+    //   application, at the least its jitter allows.
+    // A step that fits every life that runs the application, once it may
+    // start at once, is not one: a free life finishes it, as for 12 s jobs
+    // and a step of 5 s whose marked run a clean stop cut off.
+    let lives = case.order.iter().filter_map(|k| match k {
+        Kind::Check => None,
+        Kind::App => Some(case.app),
+        Kind::Job => case.job,
+    });
+    let longest = lives.clone().fold(0.0, f64::max) * (1.0 + case.jitter);
+    let shortest = lives.fold(INF, f64::min) * (1.0 - case.jitter);
     let step = &case.steps[s];
     let quiet = quiet_need(&[0; LIVES], false) as f64 / 1000.0;
-    let barely = quiet.max(step.at) + step.work > longest;
+    let barely =
+        quiet.max(step.at) + step.work > longest && step.at + step.late + step.work > shortest;
     Some(match (never, code.beside > 0, code.queued > 0, barely) {
         (true, true, _, _) => RandomWorse::NeverSeveral,
         (true, _, true, _) => RandomWorse::NeverBusy,
@@ -1896,10 +1906,10 @@ impl RandomCase {
 
 /// The random sweep: how many healthy steps it ran, and every one that
 /// did worse than on 0.7.1, with its kind.
-fn random_sweep(cases: u64) -> (usize, Vec<(RandomWorse, String)>) {
+fn random_sweep(first: u64, cases: u64) -> (usize, Vec<(RandomWorse, String)>) {
     let mut steps = 0;
     let mut worse = Vec::new();
-    for seed in 0..cases {
+    for seed in first..first + cases {
         let Some(case) = random_case(seed) else {
             continue;
         };
@@ -1927,8 +1937,9 @@ fn random_sweep(cases: u64) -> (usize, Vec<(RandomWorse, String)>) {
 }
 
 /// Prints the random sweep's healthy steps that did worse than on 0.7.1,
-/// by kind. `RANDOM_CASES` sets how many cases (30,000 by default);
-/// `RANDOM_SEED` prints the lives of one case instead.
+/// by kind. `RANDOM_CASES` sets how many cases (30,000 by default), and
+/// `RANDOM_FIRST` the seed of the first (0 by default, the run the docs
+/// quote); `RANDOM_SEED` prints the lives of one case instead.
 #[test]
 #[ignore = "prints the random sweep: run with --nocapture"]
 fn print_the_random_sweep() {
@@ -1953,9 +1964,13 @@ fn print_the_random_sweep() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(RANDOM_CASES);
-    let (steps, worse) = random_sweep(cases);
+    let first = std::env::var("RANDOM_FIRST")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let (steps, worse) = random_sweep(first, cases);
     println!(
-        "{cases} cases, {steps} healthy steps, {} worse than 0.7.1",
+        "{cases} cases from seed {first}, {steps} healthy steps, {} worse than 0.7.1",
         worse.len()
     );
     let mut kinds: Vec<(RandomWorse, usize)> = Vec::new();
