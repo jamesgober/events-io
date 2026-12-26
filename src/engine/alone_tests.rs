@@ -2354,3 +2354,76 @@ fn test_an_eligible_suspect_that_comes_due_in_the_quiet_wait_is_marked() -> R {
     kill(engine, &[&hang])?;
     Ok(())
 }
+
+/// A power cut can leave the header half written: part of it from the
+/// last write, part from the one before. Its check then fails, and
+/// the open treats the whole file as damaged: health says so, the file is
+/// written new, and nothing is counted from it. What it held is lost: the
+/// step's suspicions and the age of its last death, the lives behind the
+/// quiet wait, the free lives owed, and the slots of the steps that ran
+/// when the process died. A death already counted is a verdict in the
+/// ledger, and stays.
+#[test]
+fn test_a_torn_header_loses_the_slot_file_but_no_counted_death() -> R {
+    let dir = TempDir::new("alone-torn");
+    let path = dir.path().join(slots::FILE);
+    let mut run = None;
+    let mut earlier = Vec::new();
+    // Two deaths make a suspect; the third, marked, counts; the fourth
+    // comes in the free life after it.
+    for life in 0..4 {
+        if life == 3 {
+            earlier = std::fs::read(&path)?;
+        }
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        run = Some(k);
+        if life == 2 {
+            past_quiet(&engine);
+        }
+        assert_eq!(started(&rx)?, (1, k));
+        if life == 2 {
+            assert_eq!(marks(&dir, k)?, vec![true]);
+        }
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    let last = std::fs::read(&path)?;
+    let f = slot_file(&dir)?;
+    assert_eq!(f.header.open, 4);
+    assert!(f.table.iter().any(|(r, _, e)| *r == k && e.suspicions >= 1));
+    // Half of the last header write over the header before it.
+    let mut torn = last.clone();
+    torn[..32].copy_from_slice(&earlier[..32]);
+    assert_ne!(torn[..64], last[..64]);
+    std::fs::write(&path, &torn)?;
+    assert!(matches!(slots::read(dir.path()), slots::Read::Damaged));
+
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let part = alone_part(&engine)?;
+    assert!(part.detail.contains("damaged"), "{}", part.detail);
+    assert_eq!(engine.inner().suspicions(k, 0), 0);
+    assert_eq!(fence_kinds(&engine, k), (vec![true], 1));
+    let f = slot_file(&dir)?;
+    assert_eq!(f.header.open, 1);
+    assert_eq!(f.header.lives, [0; slots::LIVES]);
+    assert!(f.table.is_empty(), "{:?}", f.table);
+    // Nothing waits: the step starts at once, unmarked.
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![false]);
+    hang.release();
+    wait_for("the run", || {
+        Ok(detail(&engine, k)?.status == RunStatus::Completed)
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
