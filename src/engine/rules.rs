@@ -67,7 +67,8 @@ pub(crate) struct Ended {
     pub(crate) short: bool,
     /// Free lives still owed when it began.
     pub(crate) owed: u8,
-    /// Marking lives in a row before it that each left a suspect waiting.
+    /// Marking lives in a row before it that each left a suspect waiting,
+    /// or stopped cleanly after marking one.
     pub(crate) waited: u8,
 }
 
@@ -83,7 +84,10 @@ pub(crate) struct Next {
 /// The lives after `e`. A marking life is followed by one free life if it
 /// ended uncleanly, by two if nobody got the mark in it; two marking lives
 /// in a row that each left a suspect waiting are followed by one free
-/// life, however they ended. A life that does not mark, free or with no
+/// life, however they ended. A clean stop that came while a suspect held
+/// the mark, or after it had, counts as leaving it waiting: a job that
+/// always stops before the suspect returns would otherwise mark it in
+/// every life and never let it finish. A life that does not mark, free or with no
 /// suspect, uses up one free life owed. A short clean life that marked
 /// nobody and left nobody waiting changes nothing, free or marking: a
 /// check or a migration that opens the directory and shuts down runs no
@@ -102,7 +106,9 @@ pub(crate) fn next_life(e: Ended) -> Next {
             waited: e.waited,
         };
     }
-    let waited = if e.waiting {
+    // A clean stop that cut off a marked suspect left it waiting as surely
+    // as one that came before its turn.
+    let waited = if e.waiting || (e.clean && e.marked) {
         e.waited.saturating_add(1)
     } else {
         0
@@ -271,8 +277,18 @@ mod tests {
         };
         assert_eq!(next_life(free), Next { owed: 1, waited: 1 });
         assert_eq!(next_life(Ended::default()), Next { owed: 0, waited: 0 });
-        // A marking life that left nobody waiting restarts the row.
+        // A clean marking life that marked a suspect counts in the row as
+        // one that left a suspect waiting: its clean stop cut the suspect
+        // off, and a job that always stops before the suspect returns
+        // would otherwise never let it run.
         let mut e = ended(true, true, false, true);
+        e.waited = 1;
+        assert_eq!(next_life(e), Next { owed: 1, waited: 0 });
+        e.waited = 0;
+        assert_eq!(next_life(e), Next { owed: 0, waited: 1 });
+        // A marking life that marked nobody and left nobody waiting
+        // restarts the row.
+        let mut e = ended(true, false, false, true);
         e.waited = 1;
         assert_eq!(next_life(e), Next { owed: 0, waited: 0 });
         // A free life that stopped cleanly before it outlived the last
@@ -310,12 +326,13 @@ mod tests {
             ..Ended::default()
         };
         assert_eq!(next_life(job), Next { owed: 1, waited: 0 });
+        // A short clean life that marked a suspect cut it off: it counts.
         assert_eq!(
             next_life(Ended {
                 marked: true,
                 ..check
             }),
-            Next { owed: 0, waited: 0 }
+            Next { owed: 1, waited: 0 }
         );
         assert!(marks(Next::default(), true));
         assert!(!marks(Next::default(), false));

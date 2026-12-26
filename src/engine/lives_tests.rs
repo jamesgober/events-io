@@ -129,6 +129,10 @@ const LONG: u8 = b'L';
 const PROGRESS: u8 = b'P';
 /// A step of 8 s.
 const EIGHT: u8 = b'E';
+/// A step of 5 s.
+const FIVE: u8 = b'V';
+/// A step of 30 s.
+const THIRTY: u8 = b'X';
 /// A step of 24 sub-tasks of 1 s each.
 const PARTS: u8 = b'U';
 /// Handlers of 25 s that emit another of the same when they end: four
@@ -256,6 +260,8 @@ fn script_child() -> R {
             Some(HEALTHY) => beat(ctx, 20_000),
             Some(b'L'..=b'N') => beat(ctx, 100_000),
             Some(EIGHT) => beat(ctx, 8_000),
+            Some(FIVE) => beat(ctx, 5_000),
+            Some(THIRTY) => beat(ctx, 30_000),
             Some(PARTS) => {
                 for i in 0..24 {
                     ctx.subtask(&format!("part-{i}"), |_| {
@@ -1112,6 +1118,56 @@ fn test_lives_a_check_between_short_jobs_lets_the_waiting_step_run() -> R {
             break;
         }
     }
+    assert_eq!(done, Some(3), "the step never finished in a job");
+    Ok(())
+}
+
+/// Two deaths `death` ms in make a step of `step` a suspect; then, in
+/// turn, a check of 0.3 s and a job of `job` that stops cleanly. Returns
+/// the job the step finished in, if any of 12.
+fn cut_off_by_clean_stops(name: &str, step: u8, death: u64, job: u64) -> Res<Option<usize>> {
+    let mut l = Lives::new(name)?;
+    for _ in 0..2 {
+        let mut plan = Plan::new(2);
+        plan.abort_ms = death;
+        plan.emit = vec![(step, 0)];
+        assert!(!l.live(&plan)?, "a death at {death} ms ended cleanly");
+    }
+    for n in 1..=12 {
+        l.check_for(300)?;
+        let mut plan = Plan::new(2);
+        plan.stop_ms = job;
+        assert!(l.live(&plan)?, "job {n} did not stop cleanly");
+        let s = &l.look(&[step])?[0];
+        assert!(s.verdicts.is_empty(), "job {n}: {s:?}");
+        if s.status == RunStatus::Completed {
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
+}
+
+/// A step of 5 s that died 2 s in, in jobs of 12 s, a check before each:
+/// each job marks it when its quiet wait ends, after about 10 s, and its
+/// clean stop cuts the marked step off. Two such jobs in a row earn a free
+/// life, as two that left it waiting do, so it finishes in the third job,
+/// never counted. 0.7.1 finishes it in the first job. When a clean stop that cut
+/// off the marked step restarted the row, it was cut off in all 12 jobs.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_step_cut_off_by_short_jobs_gets_its_free_life() -> R {
+    let done = cut_off_by_clean_stops("lives-cut", FIVE, 2_000, 12_000)?;
+    assert_eq!(done, Some(3), "the step never finished in a job");
+    Ok(())
+}
+
+/// The same with a step of 30 s in jobs of 35 s: it finishes in the third
+/// job, never counted; 0.7.1 finishes it in the first. It was cut off in
+/// all 12 jobs before.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_long_step_cut_off_by_long_jobs_gets_its_free_life() -> R {
+    let done = cut_off_by_clean_stops("lives-cut-long", THIRTY, 2_000, 35_000)?;
     assert_eq!(done, Some(3), "the step never finished in a job");
     Ok(())
 }
