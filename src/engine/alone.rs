@@ -1470,6 +1470,40 @@ mod tests {
         assert!(!got.alone);
         Ok(())
     }
+
+    /// The window is a second at least, whatever the builder was given.
+    #[test]
+    fn test_the_window_is_one_second_at_least() -> R {
+        let (_dir, engine) = inline("alone-window-floor", Duration::ZERO, 0)?;
+        assert_eq!(engine.inner().alone.window_ms, 1_000);
+        Ok(())
+    }
+
+    /// A suspect held aside whose step stopped running under its token by
+    /// another way than a cancel (another step ended its run, say) goes to
+    /// a worker at the monitor's next look, unmarked, and the other is
+    /// marked.
+    #[test]
+    fn test_a_stale_suspect_goes_to_a_worker_at_the_next_look() -> R {
+        let (_dir, engine) = inline("alone-pruned", Duration::from_secs(60), 2)?;
+        let inner = engine.inner();
+        let t = inner.queue.try_pop().ok_or("no task")?;
+        let u = inner.queue.try_pop().ok_or("no task")?;
+        let (run, other) = (t.run, u.run);
+        aside(inner, t, 0);
+        aside(inner, u, 0);
+        inner.shard(&run).live.remove(&run);
+        tick(inner);
+        let mut got: Vec<(RunId, bool)> = Vec::new();
+        while let Some(x) = inner.queue.try_pop() {
+            got.push((x.run, x.alone));
+        }
+        got.sort();
+        let mut want = vec![(run, false), (other, true)];
+        want.sort();
+        assert_eq!(got, want);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, events_io_loom))]

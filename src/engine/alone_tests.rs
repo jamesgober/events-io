@@ -1427,6 +1427,57 @@ fn test_the_same_checkpoint_again_is_no_progress() -> R {
     Ok(())
 }
 
+/// A suspect that records a sub-task for the first time made progress:
+/// it loses all its suspicions and the mark, so the death after is not
+/// counted. A sub-task found recorded is no progress.
+#[test]
+fn test_a_first_sub_task_is_progress() -> R {
+    let dir = TempDir::new("alone-sub-task");
+    let mut run = None;
+    let mut seen = Vec::new();
+    for life in 0..3 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let h = hang.clone();
+        // Recorded in the first life and found in the second; the third
+        // records a new one.
+        let name = if life < 2 { "early" } else { "late" };
+        engine.handler("h", move |ctx| {
+            ctx.subtask(name, |_| Ok(b"x".to_vec()))?;
+            let _ = tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(ctx.run_id());
+            h.wait();
+            Ok(())
+        })?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        };
+        run = Some(k);
+        if life == 2 {
+            past_quiet(&engine);
+        }
+        assert_eq!(rx.recv_timeout(LONG)?, k);
+        seen.push((engine.inner().suspicions(k, 0), marks(&dir, k)? == [true]));
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    let engine = open(&dir, |b| b)?;
+    // The second life found the sub-task and kept its suspicion; the
+    // third, marked, recorded a new one and lost both.
+    assert_eq!(seen[1], (1, false), "{seen:?}");
+    assert_eq!(seen[2], (0, false), "{seen:?}");
+    assert!(verdicts(&engine, k)?.is_empty());
+    assert_eq!(engine.inner().suspicions(k, 0), 1);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
 /// An application that dies at a fixed age and is sometimes stopped
 /// cleanly, with a healthy step that writes a new checkpoint each time it
 /// starts: each is progress, in any life, so it is never a suspect and
@@ -1587,28 +1638,39 @@ fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
                 .when(crate::Condition::named("cancel")),
         ),
     )?;
-    let s = engine.emit("s", b"")?.runs[0];
-    let b = engine.emit("b", b"")?.runs[0];
-    let c = engine.emit("c", b"")?.runs[0];
-    for run in [m, s, b, c] {
+    // One case at a time, so no later task on the same worker writes over
+    // a slot left set: each slot is empty once its run ended. The cancel
+    // ends the run inside the condition, before the worker reaches the
+    // refusal, so the slot is cleared a moment after.
+    let mut runs = vec![m];
+    let mut st = Vec::new();
+    for topic in ["", "s", "b", "c"] {
+        let run = if topic.is_empty() {
+            m
+        } else {
+            engine.emit(topic, b"")?.runs[0]
+        };
+        if !topic.is_empty() {
+            runs.push(run);
+        }
         wait_for("the run to end", || {
             Ok(detail(&engine, run)?.status != RunStatus::Running)
         })?;
+        let cleared = wait_for("the slots to be empty", || {
+            Ok(slot_file(&dir)?.slots.iter().all(Option::is_none))
+        });
+        let status = detail(&engine, run)?.status;
+        if let Err(e) = cleared {
+            let f = slot_file(&dir)?;
+            engine.shutdown(Duration::from_secs(5))?;
+            return Err(format!("{e}: {topic:?} {status:?}: {:?}", f.slots).into());
+        }
+        st.push(status);
     }
-    // The cancel ends the run inside the condition, before the worker
-    // reaches the refusal: the slot is cleared a moment after.
-    let cleared = wait_for("the slots to be empty", || {
-        Ok(slot_file(&dir)?.slots.iter().all(Option::is_none))
-    });
-    let f = slot_file(&dir)?;
-    let st: Vec<RunStatus> = [m, s, b, c]
-        .iter()
-        .map(|r| detail(&engine, *r).map(|d| d.status))
-        .collect::<Res<_>>()?;
     engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(runs.len(), 4);
     assert_eq!(st[1], RunStatus::Completed, "{st:?}");
     assert_eq!(st[3], RunStatus::Cancelled, "{st:?}");
-    cleared.map_err(|e| format!("{e}: {st:?}: {:?}", f.slots))?;
     Ok(())
 }
 
@@ -1648,6 +1710,11 @@ fn test_the_quiet_wait_follows_the_last_lives() -> R {
     assert_eq!(engine.inner().suspicions(k, 0), 2);
     shows(&engine, "for the quiet time: ")?;
     let said = alone_part(&engine)?.detail;
+    // The header says a suspect waits in a life that marks, after the
+    // monitor's next look too.
+    let _ = engine.inner().alone_tick(engine.inner().mono());
+    let h = slot_file(&dir)?.header;
+    assert!(h.marking && h.waiting && !h.marked, "{h:?}");
     kill(engine, &[&hang])?;
     assert_eq!(slot_file(&dir)?.header.lives[0] / 1_000, 14);
     let left: u64 = said
@@ -1798,5 +1865,52 @@ fn test_replay_tells_app_crashes_from_worker_crashes_across_an_epoch_change() ->
     assert_eq!(live, (vec![true, false, false], 2));
     assert_eq!(replayed, live);
     assert_eq!(compacted, live);
+    Ok(())
+}
+
+/// Only the stretch right after an epoch holds app crashes at replay: a
+/// worker crash of the older epoch's token, recorded after other entries
+/// followed an epoch change in the middle of a life, stays a worker crash.
+#[test]
+fn test_a_worker_crash_after_an_epoch_change_and_other_entries_stays_one() -> R {
+    let dir = TempDir::new("alone-epoch-later");
+    let engine = open(&dir, |b| b)?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h").max_replacements(9)))?;
+    // Both workers busy.
+    engine.emit("go", &[1])?;
+    engine.emit("go", &[3])?;
+    started(&rx)?;
+    started(&rx)?;
+    // The first run queued behind them takes the counter's last token,
+    // the second the first of a new epoch.
+    let epoch = engine.inner().ledger.epoch();
+    engine
+        .inner()
+        .ledger
+        .set_token((u64::from(epoch) << 32) | 0xffff_fffe);
+    let a = engine.emit("go", &[2])?.runs[0];
+    engine.emit("go", &[2])?;
+    assert_eq!(engine.inner().ledger.epoch(), epoch + 1);
+    // A worker that returns records its result, then crashes as it takes
+    // the first.
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
+    long.release();
+    wait_for("the worker crash", || {
+        Ok(!fence_kinds(&engine, a).0.is_empty())
+    })?;
+    let live = fence_kinds(&engine, a);
+    kill(engine, &[&hang])?;
+    let engine = open(&dir, |b| b)?;
+    let replayed = fence_kinds(&engine, a);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(live, (vec![false], 1));
+    assert_eq!(replayed, live);
     Ok(())
 }
