@@ -522,8 +522,14 @@ impl Lives {
     /// A check, a migration or an admin tool: opens the directory with no
     /// handler, and shuts down at once.
     fn check(&mut self) -> R {
+        self.check_for(0)
+    }
+
+    /// A check that lives `ms` before it shuts down.
+    fn check_for(&mut self, ms: u64) -> R {
         self.life += 1;
         let e = Engine::builder().dir(&self.ledger).workers(1).build()?;
+        std::thread::sleep(Duration::from_millis(ms));
         e.shutdown(Duration::from_secs(1))?;
         Ok(())
     }
@@ -1040,5 +1046,72 @@ fn test_lives_a_late_crasher_after_short_clean_stops_is_caught() -> R {
         }
     }
     caught.ok_or("the late crasher was never dead-lettered")?;
+    Ok(())
+}
+
+/// An application that dies 0.7 s after every start, with a step of 8 s,
+/// and a check of 0.3 s before each start. The header saves the life's age
+/// once a second, so each death leaves an age of a few ms, from when the
+/// step started; a clean life must outlast that by 2 s to waive the wait,
+/// so the check keeps it. The step is never counted, and finishes in the
+/// first life that lasts, the last one here, as on 0.7.1. When any clean
+/// life as long as the saved ages waived the wait, the check's clean stop
+/// of 0.3 s did: the step was marked at once after each check, and was
+/// dead-lettered at the sixth death.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_check_before_an_app_that_dies_in_its_first_second_counts_nothing() -> R {
+    let mut l = Lives::new("lives-first-second")?;
+    for turn in 1..=8 {
+        let mut plan = Plan::new(2);
+        plan.abort_ms = 700;
+        plan.emit = vec![(EIGHT, 0)];
+        assert!(!l.live(&plan)?, "turn {turn} ended cleanly");
+        let s = &l.look(&[EIGHT])?[0];
+        assert!(s.verdicts.is_empty(), "turn {turn}: {s:?}");
+        assert_eq!(s.status, RunStatus::Running, "turn {turn}");
+        l.check_for(300)?;
+    }
+    let mut plan = Plan::new(2);
+    plan.stop_ms = 30_000;
+    assert!(l.live(&plan)?, "the last life did not stop cleanly");
+    let s = &l.look(&[EIGHT])?[0];
+    assert_eq!(s.status, RunStatus::Completed, "{s:?}");
+    assert!(s.verdicts.is_empty(), "{s:?}");
+    Ok(())
+}
+
+/// Two deaths, 2 s and 7 s in, make a step of 8 s a suspect. Then, over
+/// and over, a check and a job of 9 s that stops cleanly. Each job is a
+/// marking life whose quiet wait (10 s) outlasts it, so the step waits;
+/// two such lives in a row earn a free life. A check marks nobody and
+/// leaves nobody waiting, so it changes nothing: the free life comes, and
+/// the step finishes in the third job, never counted. 0.7.1 finishes it in
+/// the first job. When the check restarted the row of lives that left a
+/// suspect waiting, the free life never came, and the step never started.
+#[test]
+#[ignore = "lives of a real process: run on Linux by CI"]
+fn test_lives_a_check_between_short_jobs_lets_the_waiting_step_run() -> R {
+    let mut l = Lives::new("lives-check-jobs")?;
+    for abort_ms in [2_000, 7_000] {
+        let mut plan = Plan::new(2);
+        plan.abort_ms = abort_ms;
+        plan.emit = vec![(EIGHT, 0)];
+        assert!(!l.live(&plan)?, "a death at {abort_ms} ms ended cleanly");
+    }
+    let mut done = None;
+    for job in 1..=6 {
+        l.check()?;
+        let mut plan = Plan::new(2);
+        plan.stop_ms = 9_000;
+        assert!(l.live(&plan)?, "job {job} did not stop cleanly");
+        let s = &l.look(&[EIGHT])?[0];
+        assert!(s.verdicts.is_empty(), "job {job}: {s:?}");
+        if s.status == RunStatus::Completed {
+            done = Some(job);
+            break;
+        }
+    }
+    assert_eq!(done, Some(3), "the step never finished in a job");
     Ok(())
 }

@@ -69,9 +69,11 @@ jobs:
       # a tool that stops cleanly, an application that dies at a steady
       # age, a suspect on a busy engine, sixteen suspects beside small
       # steps, a step of sub-tasks with clean starts, a run replayed while
-      # its suspect waits, a check before each start, the inline runner, a
-      # crasher too late for the window, and a late crasher after short
-      # clean stops. About fifteen minutes, so once, on Linux.
+      # its suspect waits, a check before each start, a check before an
+      # application that dies in its first second, a check between short
+      # jobs, the inline runner, a crasher too late for the window, and a
+      # late crasher after short clean stops. About sixteen minutes, so
+      # once, on Linux.
       - name: Lives of a real process
         if: runner.os == 'Linux' && matrix.rust == 'stable'
         run: cargo test --lib -- --ignored --test-threads=8 lives_tests::test_lives
