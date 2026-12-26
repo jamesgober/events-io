@@ -951,7 +951,7 @@ impl Builder {
     /// that drive the marks by hand. Its windows never end early and the
     /// header's age stands still while a step runs, so outside the tests
     /// an inline engine marks no one.
-    #[cfg(test)]
+    #[cfg(all(test, not(events_io_loom)))]
     pub(crate) fn inline_marks(mut self) -> Self {
         self.owned.push("inline_marks");
         self.inline_marks = true;
