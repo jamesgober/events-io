@@ -838,11 +838,11 @@ impl Builder {
     /// counted.** With the default, a step that ends the process after
     /// about 8 s, such as one whose memory runs out after 30 s, runs again
     /// at every start, as on 0.7.1. The `local alone` health part names it,
-    /// with the age of its last death, while it waits beside a suspect that
-    /// can be marked and while it runs. A larger window catches it. A step that itself causes the memory
-    /// shortage can be dead-lettered, if the kill lands while it holds the
-    /// mark: [`max_replacements`](Self::max_replacements) is the control for
-    /// that.
+    /// with the age of its last death, while it runs. It does so too while
+    /// the step waits beside a suspect that can be marked. A larger window
+    /// catches it. A step that itself causes the memory shortage can be
+    /// dead-lettered, if the kill lands while it holds the mark:
+    /// [`max_replacements`](Self::max_replacements) is the control for that.
     ///
     /// A durable engine notes the step each local worker runs in a small
     /// file in its ledger directory, with how long the process had lived
