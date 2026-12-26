@@ -2760,14 +2760,18 @@ mod deaths {
         }
 
         fn ended_life(&mut self, clean: bool, short: bool) {
-            if !self.marking && short {
+            // As rules::next_life: a short life changes nothing if it did
+            // not mark, or if it marked nobody and left nobody waiting; and
+            // a clean stop after the mark counts as leaving a suspect
+            // waiting.
+            if short && (!self.marking || (!self.marked && self.aside.is_empty())) {
                 return;
             }
             if !self.marking {
                 self.owed = self.owed.saturating_sub(1);
                 return;
             }
-            let left_waiting = !self.aside.is_empty();
+            let left_waiting = !self.aside.is_empty() || (clean && self.marked);
             let twice = left_waiting && self.waited >= 1;
             self.owed = match (clean, self.marked) {
                 (false, true) => 1,
@@ -2991,6 +2995,83 @@ mod deaths {
         }
         run(&ops, true)?;
         run(&ops, false)
+    }
+
+    /// The two inputs CI shrank to when the reference still had the old
+    /// rule of free lives: clean stops after a mark, and short clean lives
+    /// in a marking row, with lives that mark.
+    #[test]
+    fn test_model_deaths_follow_the_free_lives_after_clean_stops() -> Result<(), TestCaseError> {
+        use At::{Abandoned, Alone, Idle, Queued, RanOut};
+        use Op::{Die, Emit, Finish, Return, Stop};
+        let short = [
+            Return,
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Die(Idle),
+            Die(Queued),
+            Return,
+            Return,
+            Stop,
+            Die(Queued),
+            Finish,
+            Finish,
+            Emit,
+            Die(Queued),
+            Die(Idle),
+            Emit,
+            Die(Alone),
+            Emit,
+            Die(Abandoned),
+            Die(Alone),
+            Die(RanOut),
+            Die(Abandoned),
+            Die(Queued),
+            Stop,
+            Die(Alone),
+            Finish,
+            Die(Alone),
+        ];
+        let long = [
+            Die(Queued),
+            Die(Queued),
+            Die(Queued),
+            Die(Alone),
+            Die(Queued),
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Emit,
+            Die(Queued),
+            Emit,
+            Finish,
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Return,
+            Emit,
+            Emit,
+            Stop,
+            Die(Alone),
+            Die(Queued),
+            Stop,
+            Die(RanOut),
+            Die(Abandoned),
+            Return,
+            Die(Alone),
+            Die(Queued),
+            Die(Queued),
+            Die(Queued),
+            Die(Abandoned),
+            Stop,
+            Die(RanOut),
+            Die(Alone),
+            Stop,
+            Die(Alone),
+        ];
+        run(&short, true)?;
+        run(&long, true)
     }
 
     proptest! {
