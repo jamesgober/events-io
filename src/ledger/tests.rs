@@ -132,16 +132,16 @@ impl Drop for TempDir {
     }
 }
 
-/// An engine from `build`, built again while its directory is locked, for
-/// up to 5 s: for the tests that drop an engine and open its directory
-/// again at once. A child process that another test spawns in the meantime
-/// starts with a copy of this process's open files, the lock file among
-/// them, until it runs its program and closes them; on Linux and macOS the
-/// lock is held that long, though this process closed the file.
-#[cfg(not(events_io_loom))]
-pub(crate) fn reopened(
-    build: impl Fn() -> Result<crate::Engine, crate::OpenError>,
-) -> Result<crate::Engine, crate::OpenError> {
+/// An engine or a ledger from `build`, built again while its directory is
+/// locked, for up to 5 s: for the tests that drop an engine or a ledger and
+/// open its directory again at once. A child process that another test
+/// spawns in the meantime starts with a copy of this process's open files,
+/// the lock file among them, until it runs its program and closes them; on
+/// Linux and macOS the lock is held that long, though this process closed
+/// the file.
+pub(crate) fn reopened<T>(
+    mut build: impl FnMut() -> Result<T, crate::OpenError>,
+) -> Result<T, crate::OpenError> {
     let mut tries = 0;
     loop {
         match build() {
@@ -946,10 +946,15 @@ fn test_ledger_dir_many_committers_each_entry_once_in_their_order() -> Result<()
         }
         ledger.close()?;
     }
+    // Every committer has returned and the ledger is dropped, its lock
+    // file closed; another test's child process may still hold a copy.
     let mut log = Vec::new();
-    let _open = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
-        log.push(seen(e));
-        Ok(())
+    let _open = reopened(|| {
+        log.clear();
+        Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+            log.push(seen(e));
+            Ok(())
+        })
     })?;
     let mut next = [0u8; 8];
     for n in runs(&log) {
