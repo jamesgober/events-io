@@ -2809,11 +2809,11 @@ mod remote_workers {
 }
 
 /// The slot file through power cuts (D-088): a step that kills its process
-/// is noted in its slot, suspected, run alone and counted; it then dies
-/// started beside an abandoned handler, and after its hold ran out (a
-/// suspicion only each time); then runs alone again and returns, losing its
-/// suspicions; a healthy run completes beside it, and the engine is shut
-/// down. On every crash state an open never
+/// is noted in its slot, suspected, marked and counted; it then dies in a
+/// free life, started beside an abandoned handler, in two free lives, and
+/// after its window ended (a suspicion only each time); then runs in a
+/// free life and returns, losing its suspicions; a healthy run completes
+/// beside it, and the engine is shut down. On every crash state an open never
 /// fails, a count is never invented (slot writes are not flushed, so a cut
 /// may lose a count, never make one), a count acknowledged is kept, and a
 /// healthy step is never counted.
@@ -2833,7 +2833,7 @@ mod alone {
     enum Ack {
         /// An emit started this run: 1 kills its process, 2 is healthy.
         Run(RunId, u8),
-        /// The open counted the killer's death while it ran alone.
+        /// The open counted the killer's death while it was marked.
         Counted(RunId),
         /// The run completed, durably.
         Done(RunId),
@@ -2858,11 +2858,11 @@ mod alone {
     enum How {
         /// From the queue, with the others.
         Queued,
-        /// Alone, its slot marked.
+        /// Marked, in its slot.
         Alone,
         /// As a suspect while an abandoned handler runs: no mark.
         Abandoned,
-        /// Alone, until its hold ran out and the mark was cleared.
+        /// Marked, until its window ended and the mark was cleared.
         RanOut,
     }
 
@@ -2884,8 +2884,10 @@ mod alone {
             if how == How::Abandoned {
                 inner.pretend_abandoned();
             }
-            let mut t = inner.alone_inline().ok_or("no suspect to run alone")?;
-            inner.alone_start(&mut t, &slot);
+            let mut t = inner.alone_inline().ok_or("no suspect held aside")?;
+            if t.alone {
+                inner.alone_start(&mut t, &slot);
+            }
             t
         };
         if task.run != run {
@@ -2921,7 +2923,7 @@ mod alone {
         let engine = open(dir)?;
         let k = engine.emit("go", &[1]).map_err(|e| e.to_string())?.runs[0];
         acks.push(Ack::Run(k, 1));
-        // Two deaths make it a suspect; the third, alone, is counted.
+        // Two deaths make it a suspect; the third, marked, is counted.
         die_in(engine, k, How::Queued)?;
         die_in(open(dir)?, k, How::Queued)?;
         die_in(open(dir)?, k, How::Alone)?;
@@ -2929,14 +2931,20 @@ mod alone {
         if crashed(&engine, k)? == 1 {
             acks.push(Ack::Counted(k));
         }
-        // Beside an abandoned handler, and after its hold: not counted.
-        die_in(engine, k, How::Abandoned)?;
+        // In the free life after, it runs with the others; in the marking
+        // life after that, beside an abandoned handler, no one is marked,
+        // so two free lives follow; then marked until its window ended.
+        // None of these deaths is counted.
+        die_in(engine, k, How::Queued)?;
+        die_in(open(dir)?, k, How::Abandoned)?;
+        die_in(open(dir)?, k, How::Queued)?;
+        die_in(open(dir)?, k, How::Queued)?;
         die_in(open(dir)?, k, How::RanOut)?;
         let engine = open(dir)?;
         if crashed(&engine, k)? != 1 {
             return Err("a death with no alone mark was counted".into());
         }
-        // Alone again, and it returns: no longer a suspect.
+        // A free life: it runs and returns, no longer a suspect.
         engine.inner().jump(700_000);
         let h = engine.emit("go", &[2]).map_err(|e| e.to_string())?.runs[0];
         acks.push(Ack::Run(h, 2));
@@ -2952,7 +2960,7 @@ mod alone {
             }
         }
         if engine.inner().suspicions(k, 0) != 0 {
-            return Err("the suspect returned alone and kept its suspicions".into());
+            return Err("the suspect returned and kept its suspicions".into());
         }
         engine
             .shutdown(Duration::from_secs(1))
@@ -2966,12 +2974,12 @@ mod alone {
         Ok(())
     }
 
-    /// The check runs nothing alone (the quiet wait never passes in it), so
-    /// a cut during a recovery adds no count. The killer may hold two: its
-    /// death while alone, and a cut while it ran alone again. A healthy run
-    /// in flight at two cuts (one may cut a recovery) is a suspect, and
-    /// waits for the quiet time instead of completing; it is never counted,
-    /// since it never runs alone.
+    /// The check marks nothing (the quiet wait never passes in it), so a cut
+    /// during a recovery adds no count. The killer may hold two: its death
+    /// while marked, and a cut while it was marked again. A healthy run in
+    /// flight at two cuts (one may cut a recovery) is a suspect, and in a
+    /// marking life waits for the quiet time instead of completing; it is
+    /// never counted, since it is never marked.
     fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
         let engine = open(dir)?;
         while engine.run_until_idle().map_err(|e| e.to_string())? > 0 {}
@@ -3024,7 +3032,7 @@ mod alone {
         Ok(())
     }
 
-    /// A death while alone that is on the disk, then the open that counts
+    /// A death while marked that is on the disk, then the open that counts
     /// it: a cut between the counts and the slot file's rewrite, or any
     /// other, leaves the death counted exactly once.
     fn once_workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {

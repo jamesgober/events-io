@@ -187,6 +187,13 @@ pub(crate) struct StepRun {
     pub(crate) fences: Vec<Verdict>,
     /// Fences before this index belong to earlier attempt series.
     pub(crate) fence_series: usize,
+    /// Which fences are app crashes, counted from the slot file at an open
+    /// (D-088), beside `fences`.
+    pub(crate) fence_app: Vec<bool>,
+    /// The fences when the step last made progress (a checkpoint with new
+    /// data, a sub-task recorded for the first time) or returned: the app
+    /// crashes before this index are not counted again.
+    pub(crate) progress_at: usize,
     /// The workers that failed attempts of the current series, for the
     /// monitor's misbehaving check. In memory only: not restated.
     pub(crate) failed_on: Vec<u32>,
@@ -217,14 +224,30 @@ impl StepRun {
             subtasks: Vec::new(),
             fences: Vec::new(),
             fence_series: 0,
+            fence_app: Vec::new(),
+            progress_at: 0,
             failed_on: Vec::new(),
             effect_started: false,
         }
     }
 
-    /// Worker replacements in the current attempt series.
+    /// Worker replacements in the current attempt series, for the tests.
+    #[cfg(test)]
     pub(crate) fn replacements(&self) -> u32 {
         u32::try_from(self.fences.len() - self.fence_series).unwrap_or(u32::MAX)
+    }
+
+    /// The replacements the poison check counts: those of the current
+    /// series, less the app crashes before the step's last progress
+    /// (D-088).
+    pub(crate) fn counted(&self) -> u32 {
+        crate::engine::rules::counted_fences(&self.fence_app, self.fence_series, self.progress_at)
+    }
+
+    /// The step made progress or returned: the app crashes so far are not
+    /// counted again.
+    fn progressed(&mut self) {
+        self.progress_at = self.fences.len();
     }
 
     /// The recorded output of sub-task `name`.
@@ -576,13 +599,19 @@ impl Run {
                 });
             }
         }
-        // Fences carry no token: a restated step is never running.
-        fn fenced<'a>(out: &mut Vec<Entry<'a>>, run: RunId, i: usize, f: &[Verdict]) {
-            for v in f {
+        // Fences carry no token, a restated step being never running, but
+        // for an app crash's (D-088), restated with a token of epoch 0.
+        fn fenced<'a>(out: &mut Vec<Entry<'a>>, run: RunId, i: usize, f: &[Verdict], app: &[bool]) {
+            for (k, v) in f.iter().enumerate() {
+                let app = app.get(k).copied().unwrap_or(false);
                 out.push(Entry::TaskFenced {
                     run,
                     step: u16::try_from(i).unwrap_or(u16::MAX),
-                    token: Token::from_u64(0),
+                    token: Token::from_u64(if app {
+                        crate::engine::rules::RESTATED_APP_CRASH
+                    } else {
+                        0
+                    }),
                     verdict: *v,
                 });
             }
@@ -597,7 +626,13 @@ impl Run {
             for (i, s) in self.steps.iter().enumerate() {
                 let old = &s.failures[..s.series];
                 failed(&mut out, self.id, i, old, old);
-                fenced(&mut out, self.id, i, &s.fences[..s.fence_series]);
+                fenced(
+                    &mut out,
+                    self.id,
+                    i,
+                    &s.fences[..s.fence_series],
+                    &s.fence_app[..s.fence_series.min(s.fence_app.len())],
+                );
             }
             out.push(Entry::RunFinished {
                 run: self.id,
@@ -612,10 +647,15 @@ impl Run {
         }
         let step_of = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
         for (i, s) in self.steps.iter().enumerate() {
+            // The fences before the step's last progress, then its
+            // failures, checkpoint and sub-tasks, which are progress again
+            // when replayed, then the fences after it (D-088).
+            let from = if replayed { s.fence_series } else { 0 };
+            let at = s.progress_at.clamp(from, s.fences.len());
+            let app = |r: std::ops::Range<usize>| s.fence_app.get(r).unwrap_or(&[]);
+            fenced(&mut out, self.id, i, &s.fences[from..at], app(from..at));
             let from = if replayed { s.series } else { 0 };
             failed(&mut out, self.id, i, &s.failures, &s.failures[from..]);
-            let from = if replayed { s.fence_series } else { 0 };
-            fenced(&mut out, self.id, i, &s.fences[from..]);
             let step = step_of(i);
             // After the failures, which clear it.
             if s.effect_started {
@@ -645,6 +685,15 @@ impl Run {
                     sealed,
                 });
             }
+            let from = if replayed { s.fence_series } else { 0 };
+            let at = s.progress_at.clamp(from, s.fences.len());
+            fenced(
+                &mut out,
+                self.id,
+                i,
+                &s.fences[at..],
+                s.fence_app.get(at..).unwrap_or(&[]),
+            );
             if s.state == StepState::Skipped {
                 out.push(Entry::StepSkipped { run: self.id, step });
             }
@@ -745,6 +794,18 @@ pub(crate) struct Shard {
     /// The ids in `history`.
     kept: HashSet<RunId>,
     pub(crate) keep: Keep,
+    /// What tells an app crash's fence from another (D-088).
+    pub(crate) fences: FenceCtx,
+}
+
+/// The newest epoch seen and whether only app crashes were recorded since
+/// it began, for [`crate::engine::rules::app_crash`]. The open sets it
+/// while it records the counts from the slot file; replay sets it from the
+/// entries; at any other time a fence is no app crash.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FenceCtx {
+    pub(crate) epoch: u32,
+    pub(crate) fresh: bool,
 }
 
 /// What applying one entry did to the counts the engine keeps.
@@ -773,6 +834,11 @@ impl Shard {
             keep,
             ..Self::default()
         }
+    }
+
+    /// Whether a fence is an app crash, in this shard's [`FenceCtx`].
+    pub(crate) fn app_crash(&self, verdict: Verdict, token: Token) -> bool {
+        crate::engine::rules::app_crash(verdict, token.get(), self.fences.epoch, self.fences.fresh)
     }
 
     /// Finds a run, live, dead-lettered or kept in the history.
@@ -939,6 +1005,8 @@ impl Shard {
                     });
                     // A failure is a result: the next attempt marks again.
                     s.effect_started = false;
+                    // And a return (D-088).
+                    s.progressed();
                     s.state = match retry_at_ms {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
@@ -968,6 +1036,13 @@ impl Shard {
                     && !s.state.settled()
                     && s.checkpoint.as_ref().is_none_or(|(last, _)| *seq > *last)
                 {
+                    // New data is progress (D-088).
+                    if s.checkpoint
+                        .as_ref()
+                        .is_none_or(|(_, old)| **old != **state)
+                    {
+                        s.progressed();
+                    }
                     s.checkpoint = Some((*seq, (*state).into()));
                 }
             }
@@ -983,6 +1058,7 @@ impl Shard {
                     && s.subtask(name).is_none()
                 {
                     s.subtasks.push(((*name).into(), (*output).into()));
+                    s.progressed();
                 }
             }
             Entry::TaskFenced {
@@ -991,15 +1067,23 @@ impl Shard {
                 token,
                 verdict,
             } => {
+                let app = self.app_crash(*verdict, *token);
                 if let Some(r) = self.run_mut(run)
                     && let Some(s) = r.step_mut(*step)
                     && !s.state.settled()
                 {
                     if s.fences.len() >= FAILURES_KEPT {
                         s.fences.remove(0);
+                        if !s.fence_app.is_empty() {
+                            s.fence_app.remove(0);
+                        }
                         s.fence_series = s.fence_series.saturating_sub(1);
+                        s.progress_at = s.progress_at.saturating_sub(1);
                     }
                     s.fences.push(*verdict);
+                    // Kept beside the fences, an older ledger's included.
+                    s.fence_app.resize(s.fences.len() - 1, false);
+                    s.fence_app.push(app);
                     if s.state == (StepState::Running { token: *token }) {
                         s.state = StepState::Ready;
                     }

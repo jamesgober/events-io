@@ -333,9 +333,11 @@ fn dirs(name: &str) -> Res<Dirs> {
 }
 
 /// A step that aborts its process every time it runs, with
-/// `max_replacements(1)`, is dead-lettered after four deaths, with two
-/// `crashed` verdicts. A healthy run that was running beside it at each of
-/// the first deaths, and one queued behind both, complete with no verdict.
+/// `max_replacements(1)`, is dead-lettered after five deaths, with two
+/// `crashed` verdicts: two make it a suspect, the third comes while it is
+/// marked, the fourth in the free life after, the fifth marked again. A
+/// healthy run that was running beside it at each of the first deaths,
+/// and one queued behind both, complete with no verdict.
 #[test]
 fn test_process_a_step_that_aborts_its_process_is_dead_lettered() -> R {
     let d = dirs("process-abort")?;
@@ -354,8 +356,8 @@ fn test_process_a_step_that_aborts_its_process_is_dead_lettered() -> R {
         "the step that aborts its process was never dead-lettered: {deaths} deaths, \
          {kills} starts"
     );
-    assert_eq!(deaths, 4);
-    assert_eq!(kills, 4);
+    assert_eq!(deaths, 5);
+    assert_eq!(kills, 5);
     let runs = load_runs(&d.marks.join("runs"))?;
     let engine = Engine::builder().dir(&d.ledger).workers(1).build()?;
     let detail = |run: RunId| -> Res<_> { Ok(engine.monitor().run(run)?.ok_or("no such run")?) };
@@ -399,7 +401,11 @@ fn test_process_an_exit_after_shutdown_leaves_no_suspect() -> R {
 /// An application that aborts itself 2 s after every open, while two long
 /// healthy steps run, restarted 30 times: no slot is ever marked `alone`,
 /// nothing is dead-lettered or given a verdict, and health says the
-/// process ended that many times in a row with nothing counted.
+/// process ended that many times in a row with nothing counted. Each
+/// marking life ends in its quiet wait with nobody marked, so two free
+/// lives follow, in which the steps run and die once more each: after the
+/// two deaths that made them suspects, nine rounds of three lives add two
+/// suspicions each.
 #[test]
 fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
     let d = dirs("process-restarts")?;
@@ -432,7 +438,7 @@ fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
                 .verdicts
                 .is_empty()
         );
-        assert_eq!(engine.inner().suspicions(*run, 0), 2);
+        assert_eq!(engine.inner().suspicions(*run, 0), 20);
     }
     assert!(engine.dead_letters().list()?.is_empty());
     let part = engine

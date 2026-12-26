@@ -1,35 +1,42 @@
 //! Counting a step that kills the engine's own process (D-088).
 //!
 //! A local worker notes the step it runs in its slot of the slot file
-//! ([`super::slots`]) before the step's condition or handler starts, and
+//! ([`super::slots`]), with the time its handler or condition starts, and
 //! clears it as soon as they return. The open after an unclean stop gives
-//! each step still current in a slot a suspicion. A step with two
-//! suspicions or more is a suspect: it is held aside until this process has
-//! lived longer than the last four processes that ended uncleanly, plus a
-//! tenth and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean
-//! stop); then the workers stop taking other tasks, the ones running return
-//! (the drain, given up after the shorter of `crash_window` and 10 s, and
-//! tried again later), and the suspect runs alone, its slot marked `alone`
-//! if no abandoned handler still runs and no other engine in this process
-//! counts. Only a death while that mark is set is counted, at the next
-//! open, as a `crashed` verdict through the fence path, so the poison limit
-//! (`max_replacements`) applies as for any verdict. A suspect that writes
-//! a checkpoint with new data while it runs alone made progress: its
-//! suspicions go down to one, so a death after that counts nothing.
+//! each step still current in a slot a suspicion, and notes how far into
+//! its run the death came. A step with two suspicions is a suspect. A
+//! return, or progress (a checkpoint with new data, or a sub-task recorded
+//! for the first time), takes all its suspicions away, in any life.
 //!
-//! Other local handlers start again when the suspect's handler returns or
-//! panics, when a verdict fences it, when the hold passes (the shorter of
-//! `crash_window` and half the step's timeout), or when `shutdown` begins:
-//! then the mark is cleared, under the slot lock the suspect's worker also
-//! takes for its clear, so a slot the worker cleared is never set again.
-//! While the gate holds local work back, local leases do not run their
-//! clocks (the closed time, [`Closed`]).
+//! Each life is a marking life or a free one, decided at the open from
+//! what the last life left ([`super::rules::next_life`]); a life with no
+//! suspect is free. In a free life suspects run at once and nothing is
+//! counted. In a marking life suspects are held aside until this process
+//! has lived longer than the last four that ended uncleanly, plus a tenth
+//! and 2 s (the quiet wait, 10 s to 10 minutes, none after a clean stop).
+//! Nothing else is held back. Then the suspects whose last death came
+//! early enough in their run for the window ([`super::rules::eligible`])
+//! are marked one at a time, the least recently marked first: each goes
+//! to the front of the queue, and the next free worker runs it beside the
+//! others, its slot marked `alone`. The rest then start together,
+//! unmarked. Whenever no mark is possible (an abandoned handler, another
+//! counting engine in the process, a file that cannot be written), the
+//! suspects run at once instead.
+//!
+//! Only a death while the mark is set is counted, at the next open, as a
+//! `crashed` verdict through the fence path, so the poison limit
+//! (`max_replacements`) applies as for any verdict; the app crashes before
+//! a step's last progress are not counted again. The mark comes off when
+//! the suspect's handler returns or panics, makes progress, is fenced by a
+//! verdict, when its window (`crash_window`, counted from its handler's
+//! start) ends, or when `shutdown` begins: it is cleared under the slot
+//! lock the suspect's worker also takes for its clear, so a slot the
+//! worker cleared is never set again. The next suspect is then marked,
+//! and the first runs on unmarked.
 //!
 //! The slot lock and the header lock are leaf locks, each held for one
-//! positioned write. The process-wide list of counting engines is taken
-//! before a slot lock, never after. Under `--cfg events_io_loom` the hold,
-//! the closed time and the list's rules run on loom's primitives, for the
-//! models at the end of this file.
+//! positioned write. Under `--cfg events_io_loom` the hold runs on loom's
+//! primitives, for the models at the end of this file.
 
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
@@ -51,11 +58,12 @@ use super::{
     Inner,
     ctx::Task,
     monitor::{self, ComponentHealth, Health, Stuck, Verdict, WorkerSlot},
+    rules::{self, Cand},
     shard_of,
     slots::{self, LIVES, NO_PLACE, Read, Record, SUSPECT, SlotFile, Suspect},
 };
 use crate::{
-    core::{Shard, StepState},
+    core::{FenceCtx, Shard, StepState},
     id::{RunId, Token},
     ledger::Ledger,
 };
@@ -68,18 +76,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) const QUIET_MIN_MS: u64 = 10_000;
 /// And at most this long.
 pub(crate) const QUIET_MAX_MS: u64 = 600_000;
-/// How often the header is rewritten while local work is in flight, and how
-/// long other handlers run between two suspects.
+/// How often the header is rewritten while local work is in flight.
 pub(crate) const TICK_MS: u64 = 1_000;
-/// A drain stops the others for at most this long, if `crash_window` is not
-/// shorter.
-pub(crate) const DRAIN_MS: u64 = 10_000;
-/// After a drain that gave up, the others run for four times as long as it
-/// lasted, and at least this long.
-pub(crate) const REST_MIN_MS: u64 = 4_000;
-/// A local lease's deadlines move later by at most half its timeout plus
-/// this, whatever the closed time says.
-pub(crate) const MOVE_EXTRA_MS: u64 = 10_000;
 
 /// The most slots a file has: workers past it note nothing.
 pub(crate) const MAX_PLACES: usize = slots::MAX_SLOTS;
@@ -98,17 +96,11 @@ pub(crate) fn quiet_need(lives: &[u64; LIVES], clean: bool) -> u64 {
         .clamp(QUIET_MIN_MS, QUIET_MAX_MS)
 }
 
-/// How much later a local lease's deadlines are: the closed time since it
-/// was taken, at most half its timeout plus [`MOVE_EXTRA_MS`].
-pub(crate) fn moved(closed_since: u64, timeout_ms: u64) -> u64 {
-    closed_since.min((timeout_ms / 2).saturating_add(MOVE_EXTRA_MS))
-}
-
 /// What the last processes left, as the open read it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Past {
-    /// Processes in a row that died while a suspect waited and none ran
-    /// alone.
+    /// Processes in a row that died while a suspect waited and none was
+    /// marked.
     pub(crate) quiet_deaths: u32,
     /// The last four unclean lives, newest first.
     pub(crate) lives: [u64; LIVES],
@@ -139,11 +131,11 @@ impl Opened {
 }
 
 /// Reads the slot file in `dir` after the ledger's replay into `shards`,
-/// before `after_recovery`; counts each step that was running alone when
-/// the last process died, through the fence path, so the poison check is
-/// the monitor's; then rewrites the file with `places` slots, its one flush,
-/// once those counts are durable. Never an open error: a file that cannot
-/// be read or written turns counting off.
+/// before `after_recovery`; counts each step that held the mark when the
+/// last process died, through the fence path, so the poison check is the
+/// monitor's; decides whether this life marks; then rewrites the file with
+/// `places` slots, its one flush, once those counts are durable. Never an
+/// open error: a file that cannot be read or written turns counting off.
 pub(crate) fn open_slots(
     dir: &Path,
     places: u32,
@@ -178,7 +170,7 @@ pub(crate) fn open_slots(
         let live = |run: RunId| shards[shard_of(&run)].live.contains_key(&run);
         slots::judge(found.as_ref(), slots::boot(), current, live)
     };
-    let file = match SlotFile::create(dir, places, &judged) {
+    let file = match SlotFile::create(dir, places, &judged, false) {
         Ok(f) => f,
         Err(e) => {
             return Opened::off(format!(
@@ -188,6 +180,14 @@ pub(crate) fn open_slots(
     };
     let mut stuck = Vec::new();
     let mut last = None;
+    // These fences are app crashes: the epoch is this open's, and nothing
+    // else was recorded since it began.
+    for sh in shards.iter_mut() {
+        sh.fences = FenceCtx {
+            epoch: ledger.epoch(),
+            fresh: true,
+        };
+    }
     for r in &judged.counted {
         let sh = &mut shards[shard_of(&r.run)];
         let token = Token::from_u64(r.token);
@@ -236,6 +236,9 @@ pub(crate) fn open_slots(
             dead_lettered: why.is_some(),
         });
     }
+    for sh in shards.iter_mut() {
+        sh.fences = FenceCtx::default();
+    }
     // The counts are durable before the slots that made them are zeroed.
     if let Some(t) = last
         && let Err(e) = ledger.wait(t)
@@ -248,6 +251,9 @@ pub(crate) fn open_slots(
             shards[shard_of(&run)].live.contains_key(&run)
         })
     };
+    // A life marks if one is not owed free and a suspect is left.
+    let suspects = table.iter().any(|(_, _, s)| s.suspicions >= SUSPECT);
+    file.set_marking(rules::marks(judged.next, suspects));
     if file.failure().is_none() {
         let _ = file.rewrite(&table);
     }
@@ -266,23 +272,25 @@ pub(crate) fn open_slots(
     }
 }
 
-/// The suspect that runs alone, its slot marked so.
+/// The suspect that holds the mark, its slot marked `alone`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) token: u64,
     pub(crate) place: u32,
     pub(crate) run: RunId,
     pub(crate) step: u16,
+    /// When its handler started (0: not yet), for its slot.
+    pub(crate) start: u64,
 }
 
-/// The hold of a suspect that runs alone, and the slot lock: the suspect's
-/// worker and the monitor write its slot under it, so its end and the
-/// suspect's return are ordered and only one of them ends the hold.
+/// The hold of the suspect that holds the mark, and the slot lock: the
+/// suspect's worker and the monitor write its slot under it, so its end and
+/// the suspect's return are ordered and only one of them ends the hold.
 pub(crate) struct Hold {
-    /// The slot lock, and the suspect while it holds the others.
+    /// The slot lock, and the suspect while it holds the mark.
     held: Mutex<Option<Held>>,
-    /// The token held (0: none) and since when, for the monitor to look at
-    /// without the lock.
+    /// The token held (0: none) and when its handler started (0: not
+    /// yet), for the monitor to look at without the lock.
     token: AtomicU64,
     since: AtomicU64,
 }
@@ -296,28 +304,41 @@ impl Hold {
         }
     }
 
-    /// A suspect starts alone at `now`.
-    pub(crate) fn begin(&self, h: Held, now: u64) {
+    /// A worker took the marked suspect: its window starts with its
+    /// handler ([`starting`](Self::starting)).
+    pub(crate) fn begin(&self, h: Held) {
         *lock(&self.held) = Some(h);
-        self.since.store(now, Ordering::Release);
+        self.since.store(0, Ordering::Release);
         self.token.store(h.token, Ordering::Release);
     }
 
-    /// The token held (0: none), and since when.
+    /// The token held (0: none), and when its handler started (0: not
+    /// yet).
     pub(crate) fn held(&self) -> (u64, u64) {
         let token = self.token.load(Ordering::Acquire);
         (token, self.since.load(Ordering::Acquire))
     }
 
-    /// Before the condition or handler: `write(alone)` writes the slot
-    /// under the lock, marked `alone` only while the hold lasts.
-    pub(crate) fn starting(&self, token: u64, write: impl FnOnce(bool)) {
-        let h = lock(&self.held);
-        write(h.is_some_and(|h| h.token == token));
+    /// Before the condition or handler, at `now`: `write(alone)` writes the
+    /// slot under the lock, marked `alone` only while the hold lasts, whose
+    /// window starts now.
+    pub(crate) fn starting(&self, token: u64, now: u64, write: impl FnOnce(bool)) {
+        let mut h = lock(&self.held);
+        let marked = match h.as_mut() {
+            Some(x) if x.token == token => {
+                x.start = now;
+                true
+            }
+            _ => false,
+        };
+        if marked {
+            self.since.store(now.max(1), Ordering::Release);
+        }
+        write(marked);
     }
 
     /// The handler returned: `clear` zeroes the slot under the lock. True
-    /// if this ended the hold, so the suspect returned while it ran alone.
+    /// if this ended the hold, so the suspect returned while marked.
     pub(crate) fn returned(&self, token: u64, clear: impl FnOnce()) -> bool {
         let mut h = lock(&self.held);
         let first = h.is_some_and(|h| h.token == token);
@@ -329,10 +350,10 @@ impl Hold {
         first
     }
 
-    /// The hold ran out, a verdict fenced the suspect, `shutdown` began,
-    /// another engine opened, or it ended without running its handler:
-    /// `rewrite` writes its slot without the mark, under the lock, if it
-    /// still holds the others. True if this ended the hold.
+    /// The window ended, the suspect made progress, a verdict fenced it,
+    /// another engine opened, `shutdown` began, or it ended without running
+    /// its handler: `rewrite` writes its slot without the mark, under the
+    /// lock, if it still holds it. True if this ended the hold.
     pub(crate) fn cut(&self, token: u64, rewrite: impl FnOnce(&Held)) -> bool {
         let mut h = lock(&self.held);
         match *h {
@@ -347,67 +368,9 @@ impl Hold {
     }
 }
 
-/// The time the gate held local work back (draining, or a suspect alone),
-/// on the judging clock. A local lease keeps the total when it is taken,
-/// and its deadlines move later by what was added since (D-088).
-///
-/// Changed under a leaf lock; read with one atomic load. The packed value
-/// is the total while the gate is open, and `CLOSED` plus when it closed
-/// less the total before while it is closed.
-pub(crate) struct Closed {
-    state: Mutex<(u64, Option<u64>)>,
-    packed: AtomicU64,
-}
-
-const CLOSED: u64 = 1 << 63;
-
-impl Closed {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new((0, None)),
-            packed: AtomicU64::new(0),
-        }
-    }
-
-    /// The gate closed at `now`.
-    pub(crate) fn close(&self, now: u64) {
-        let mut st = lock(&self.state);
-        if st.1.is_none() {
-            let since = now.max(st.0);
-            st.1 = Some(since);
-            self.packed
-                .store(CLOSED | (since - st.0), Ordering::Release);
-        }
-    }
-
-    /// The gate opened at `now`.
-    pub(crate) fn open(&self, now: u64) {
-        let mut st = lock(&self.state);
-        if let Some(since) = st.1.take() {
-            st.0 = st.0.saturating_add(now.saturating_sub(since));
-            self.packed.store(st.0 & !CLOSED, Ordering::Release);
-        }
-    }
-
-    /// Whether the gate is closed, as last told.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.packed.load(Ordering::Acquire) & CLOSED != 0
-    }
-
-    /// The closed time in all at `now`.
-    pub(crate) fn at(&self, now: u64) -> u64 {
-        let p = self.packed.load(Ordering::Acquire);
-        if p & CLOSED == 0 {
-            p
-        } else {
-            now.saturating_sub(p & !CLOSED)
-        }
-    }
-}
-
-/// An engine in the process-wide list of the engines that count (12.6 of
-/// the design): `key` is its core's address, `group` the process's (one
-/// group per test in the tests, which run side by side in one process).
+/// An engine in the process-wide list of the engines that count: `key` is
+/// its core's address, `group` the process's (one group per test in the
+/// tests, which run side by side in one process).
 pub(crate) struct Member<W> {
     pub(crate) group: u64,
     pub(crate) key: usize,
@@ -453,7 +416,7 @@ fn group() -> u64 {
     }
 }
 
-/// Why a suspect starts without the `alone` mark.
+/// Why a suspect starts without the `alone` mark, or loses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Why {
     /// Abandoned handlers still run: one may be what ends the process.
@@ -466,6 +429,8 @@ pub(crate) enum Why {
     NoSlot,
     /// `shutdown` began.
     Stopping,
+    /// It made progress, and is a suspect no more.
+    Progress,
 }
 
 impl Why {
@@ -476,6 +441,7 @@ impl Why {
             Self::Off => "counting is off",
             Self::NoSlot => "its worker has no slot in the slot file",
             Self::Stopping => "the engine is shutting down",
+            Self::Progress => "it made progress",
         }
     }
 }
@@ -483,22 +449,24 @@ impl Why {
 /// What the suspect a worker took is doing, for health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    Alone,
-    /// The hold ran out; it runs on with the others.
+    Marked,
+    /// Its window ended; it runs on unmarked.
     RanOut,
     /// Started without the mark.
     Unmarked(Why),
-    /// Lost the mark while it ran alone.
+    /// Lost the mark before its window ended.
     Lost(Why),
 }
 
 /// Why a hold ends before its suspect returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
-    /// The hold ran out.
+    /// The window ended.
     RanOut,
     /// A verdict fenced the suspect.
     Fenced,
+    /// The suspect made progress.
+    Progress,
     /// Another engine opened in this process.
     Shared,
     /// `shutdown` began.
@@ -513,48 +481,49 @@ struct Shown {
     phase: Phase,
 }
 
-/// An engine's alone state: the slot file of a durable engine, the suspect
-/// table, the hold, the quiet wait and the drains.
+/// An engine's part in counting: the slot file of a durable engine, the
+/// suspect table, the hold and the quiet wait.
 pub(crate) struct Alone {
     /// None for a memory engine, an engine in standby mode, a custom store,
     /// or a file that could not be read.
     pub(crate) file: Option<SlotFile>,
     /// What health says when nothing is counted, or what the open found.
     note: Option<String>,
-    /// Whether the table holds a suspect: one load per local task while it
-    /// does not.
+    /// Whether suspects are held aside: a marking life, before its marks
+    /// are over, with a suspect in the table. One load per local task.
     any: AtomicBool,
+    /// Whether the table has any entry, so that a return or progress looks
+    /// it up: one load per local task while it has none.
+    entries: AtomicBool,
     /// The suspect table: each step's suspicions and its entry's index in
     /// the file. A leaf lock.
     table: Mutex<HashMap<(RunId, u16), (Suspect, usize)>>,
     pub(crate) hold: Hold,
-    /// The gate's closed time, on the judging clock.
-    pub(crate) closed: Closed,
-    /// How long a suspect holds the others at most (`Builder::crash_window`).
-    hold_ms: u64,
-    /// How long the hold under way lasts: `hold_ms`, or half the step's
-    /// timeout if shorter.
-    hold_for: AtomicU64,
-    /// What the time lived must pass before a suspect starts alone.
+    /// How long a marked suspect's window lasts (`Builder::crash_window`).
+    window_ms: u64,
+    /// This open's number, and whether this life marks.
+    open: u64,
+    marking: bool,
+    /// The marks of this life are over: suspects run at once.
+    over: AtomicBool,
+    /// The suspect moved to the front of the queue with the mark, until a
+    /// worker takes it (0: none).
+    reserved: AtomicU64,
+    /// What the time lived must pass before a suspect is marked.
     need_ms: u64,
     /// The time lived passed `need_ms`: later suspects do not wait.
     released: AtomicBool,
     /// When the header is next rewritten; 0 while no local work is in
     /// flight.
     tick_at: AtomicU64,
-    /// When the last hold ended or the last drain gave up (0: never).
-    reopened_at: AtomicU64,
-    /// How long the others run after that before the next drain.
-    rest_ms: AtomicU64,
-    /// When the drain under way began (0: none).
-    drain_at: AtomicU64,
-    /// How many drains gave up.
-    gave_up: AtomicU64,
     /// When each suspect was first held aside in this process. A leaf lock.
     waiting: Mutex<HashMap<(RunId, u16), u64>>,
     /// Which slots of the file workers hold. A leaf lock.
     places: Mutex<Vec<bool>>,
     shown: Mutex<Option<Shown>>,
+    /// The suspects that started unmarked because no mark was possible,
+    /// and why, for health.
+    unmarked: Mutex<Option<String>>,
     past: Past,
     /// Its group in the list of counting engines, taken on the thread
     /// that opened it.
@@ -563,8 +532,8 @@ pub(crate) struct Alone {
 
 impl Alone {
     /// An engine that counts nothing: `note` says why.
-    pub(crate) fn off(note: &str, hold_ms: u64) -> Self {
-        Self::new(None, Some(note.to_owned()), &[], Past::default(), hold_ms)
+    pub(crate) fn off(note: &str, window_ms: u64) -> Self {
+        Self::new(None, Some(note.to_owned()), &[], Past::default(), window_ms)
     }
 
     /// An engine with `file`, the table as the open wrote it, and what the
@@ -574,46 +543,50 @@ impl Alone {
         note: Option<String>,
         table: &[(RunId, u16, Suspect)],
         past: Past,
-        hold_ms: u64,
+        window_ms: u64,
     ) -> Self {
         let places = file.as_ref().map_or(0, |f| f.slots() as usize);
+        let open = file.as_ref().map_or(0, SlotFile::open);
+        let marking = file.as_ref().is_some_and(SlotFile::marking);
         let table: HashMap<(RunId, u16), (Suspect, usize)> = table
             .iter()
             .enumerate()
             .map(|(i, (run, step, s))| ((*run, *step), (*s, i)))
             .collect();
-        let any = file.is_some() && table.values().any(|(s, _)| s.suspicions >= SUSPECT);
+        let any = marking && table.values().any(|(s, _)| s.suspicions >= SUSPECT);
+        let entries = file.is_some() && !table.is_empty();
         Self {
             file,
             note,
             any: AtomicBool::new(any),
+            entries: AtomicBool::new(entries),
             table: Mutex::new(table),
             hold: Hold::new(),
-            closed: Closed::new(),
-            hold_ms,
-            hold_for: AtomicU64::new(hold_ms),
+            window_ms,
+            open,
+            marking,
+            over: AtomicBool::new(!any),
+            reserved: AtomicU64::new(0),
             need_ms: quiet_need(&past.lives, past.clean),
             released: AtomicBool::new(false),
             tick_at: AtomicU64::new(0),
-            reopened_at: AtomicU64::new(0),
-            rest_ms: AtomicU64::new(TICK_MS),
-            drain_at: AtomicU64::new(0),
-            gave_up: AtomicU64::new(0),
             waiting: Mutex::new(HashMap::new()),
             places: Mutex::new(vec![false; places]),
             shown: Mutex::new(None),
+            unmarked: Mutex::new(None),
             past,
             group: group(),
         }
     }
 
-    /// Whether any step is a suspect.
+    /// Whether suspects are held aside now.
     pub(crate) fn any(&self) -> bool {
         self.any.load(Ordering::Relaxed)
     }
 
     /// Where `step` of `run` goes among the suspects held aside, if it is
-    /// one: they run alone in the order they became suspects.
+    /// one: in the order they became suspects (the mark's own order is
+    /// decided when one is marked).
     pub(crate) fn suspect(&self, run: RunId, step: u16) -> Option<u64> {
         let t = lock(&self.table);
         let (s, index) = t.get(&(run, step))?;
@@ -625,6 +598,9 @@ impl Alone {
     /// process is kept, for health.
     pub(crate) fn held_aside(&self, run: RunId, step: u16, now: u64) {
         lock(&self.waiting).entry((run, step)).or_insert(now);
+        if let Some(f) = &self.file {
+            f.set_waiting(true);
+        }
     }
 
     /// The suspicions of `step` of `run`, for the tests.
@@ -635,34 +611,53 @@ impl Alone {
             .map_or(0, |(s, _)| s.suspicions)
     }
 
-    /// A suspect returned while it ran alone: it is not the cause, and
-    /// loses its suspicions.
+    /// A step returned or made progress: it is not the cause, and loses
+    /// all its suspicions (no flush).
     fn clear_suspect(&self, run: RunId, step: u16) {
+        if !self.entries.load(Ordering::Relaxed) {
+            return;
+        }
         let mut t = lock(&self.table);
         if let Some((_, index)) = t.remove(&(run, step)) {
             if let Some(f) = &self.file {
                 f.drop_entry(index);
             }
-            let any = t.values().any(|(s, _)| s.suspicions >= SUSPECT);
-            self.any.store(any, Ordering::Relaxed);
+            self.entries.store(!t.is_empty(), Ordering::Relaxed);
         }
     }
 
-    /// A suspect running alone made progress: its suspicions go down to
-    /// one, in the table and in its entry of the file (no flush), so a
-    /// death after this is not counted.
-    fn lower_suspect(&self, run: RunId, step: u16) {
+    /// A suspect got the mark in open `open`: its entry says so (no flush).
+    fn note_marked(&self, run: RunId, step: u16) {
         let mut t = lock(&self.table);
-        if let Some((s, index)) = t.get_mut(&(run, step))
-            && s.suspicions >= SUSPECT
-        {
-            s.suspicions = 1;
+        if let Some((s, index)) = t.get_mut(&(run, step)) {
+            s.marked = self.open;
             if let Some(f) = &self.file {
                 f.put_entry(*index, run, step, *s);
             }
-            let any = t.values().any(|(s, _)| s.suspicions >= SUSPECT);
-            self.any.store(any, Ordering::Relaxed);
         }
+    }
+
+    /// The suspects held aside as the mark's order sees them, with their
+    /// tokens.
+    fn cands(&self, aside: &[(RunId, u16, u64)]) -> Vec<(Cand, u64)> {
+        let t = lock(&self.table);
+        aside
+            .iter()
+            .filter_map(|(run, step, token)| {
+                let (s, _) = t.get(&(*run, *step))?;
+                Some((
+                    Cand {
+                        run: *run,
+                        step: *step,
+                        suspicions: s.suspicions,
+                        since: s.since,
+                        age_ms: s.age_ms,
+                        marked: s.marked,
+                    },
+                    *token,
+                ))
+            })
+            .collect()
     }
 
     /// A free slot of the file for a new worker, or [`NO_PLACE`]: such a
@@ -740,6 +735,7 @@ impl Inner {
                     if held != 0 {
                         o.alone_cut(held, Cut::Shared);
                     }
+                    o.mon.wake.poke();
                     others.push(o);
                 }
             }
@@ -753,68 +749,83 @@ impl Inner {
     }
 
     /// `shutdown` began: the engine leaves the list of counting engines,
-    /// and a suspect running alone loses its mark before anything waits,
-    /// so a kill while the handlers finish is not counted.
+    /// the header notes whether a suspect still waits, and a marked
+    /// suspect loses its mark before anything waits, so a kill while the
+    /// handlers finish is not counted.
     pub(crate) fn alone_quit(&self) {
         let key = self.key();
         let mut list = counting();
         list.retain(|m| m.key != key);
+        if let Some(f) = &self.alone.file {
+            f.set_waiting(self.suspect_waits());
+        }
+        self.alone.reserved.store(0, Ordering::Release);
         let (held, _) = self.alone.hold.held();
         if held != 0 {
             self.alone_cut(held, Cut::Stopping);
         }
     }
 
+    /// Whether a suspect waits: held aside, or given the mark and not yet
+    /// started.
+    fn suspect_waits(&self) -> bool {
+        self.queue.aside_len() > 0 || self.alone.reserved.load(Ordering::Acquire) != 0
+    }
+
     /// Writes the worker's slot before `task`'s condition or handler
-    /// starts.
+    /// starts, with the time it starts.
     pub(crate) fn slot_set(&self, task: &Task, worker: &WorkerSlot) {
         let Some(f) = &self.alone.file else {
             return;
         };
+        let start = self.raw();
         let r = Record {
             run: task.run,
             step: task.step,
             token: task.token.get(),
             alone: false,
+            start,
         };
         if task.alone {
-            self.alone
-                .hold
-                .starting(r.token, |alone| f.set(worker.place, &Record { alone, ..r }));
+            self.alone.hold.starting(r.token, start, |alone| {
+                f.set(worker.place, &Record { alone, ..r });
+            });
+            // The monitor plans the window's end.
+            self.mon.wake.poke();
         } else {
             f.set(worker.place, &r);
         }
     }
 
     /// Clears the worker's slot as soon as `task`'s condition or handler
-    /// returns. A suspect that returns while it ran alone ends the hold and
-    /// loses its suspicions.
+    /// returns: the step loses its suspicions. A suspect that returns
+    /// while marked ends the hold, and the next is marked.
     pub(crate) fn slot_clear(&self, task: &Task, worker: &WorkerSlot) {
         let Some(f) = &self.alone.file else {
             return;
         };
-        if task.alone {
-            let token = task.token.get();
-            if self.alone.hold.returned(token, || f.clear(worker.place)) {
-                self.alone.clear_suspect(task.run, task.step);
-                self.alone_ended();
-            }
-        } else {
+        let ended = task.alone
+            && self
+                .alone
+                .hold
+                .returned(task.token.get(), || f.clear(worker.place));
+        if !task.alone {
             f.clear(worker.place);
+        }
+        self.alone.clear_suspect(task.run, task.step);
+        if ended {
+            self.mon.wake.poke();
         }
     }
 
-    /// A checkpoint of `task` is durable: a suspect running alone that
-    /// wrote new data (not what the step had before this attempt) made
-    /// progress, and its suspicions go down to one.
-    pub(crate) fn alone_progress(&self, task: &Task, state: &[u8]) {
-        if !task.alone || self.alone.hold.held().0 != task.token.get() {
-            return;
+    /// `task` made progress: a checkpoint with new data, or a sub-task
+    /// recorded for the first time. The step loses its suspicions, and a
+    /// marked suspect its mark, so the next is marked.
+    pub(crate) fn alone_progress(&self, task: &Task) {
+        self.alone.clear_suspect(task.run, task.step);
+        if task.alone {
+            self.alone_cut(task.token.get(), Cut::Progress);
         }
-        if task.resume.as_ref().is_some_and(|(_, old)| **old == *state) {
-            return;
-        }
-        self.alone.lower_suspect(task.run, task.step);
     }
 
     /// Why a suspect taken by a worker in slot `place` cannot be marked
@@ -837,16 +848,22 @@ impl Inner {
         }
     }
 
-    /// A worker took `task`, a suspect, from the gate: it runs alone, its
-    /// slot marked so, unless it cannot be marked ([`Why`]). Then it starts
-    /// unmarked and stays a suspect, and the others start again at once.
-    /// The decision and the start of the hold are made under the list of
-    /// counting engines' lock, which an engine opening beside this one
-    /// takes to end its hold.
+    /// Why no suspect can be marked now, by any worker, if none can.
+    fn mark_blocked(&self) -> Option<Why> {
+        if !self.running() {
+            return Some(Why::Stopping);
+        }
+        let shared = shared(&counting(), self.alone.group, self.key());
+        self.unmarked_why(None, shared)
+    }
+
+    /// A worker took `task`, the suspect given the mark: it runs marked,
+    /// its window starting with its handler, unless it cannot be ([`Why`]).
+    /// Then it runs unmarked and stays a suspect. The decision and the
+    /// start of the hold are made under the list of counting engines'
+    /// lock, which an engine opening beside this one takes to end it.
     pub(crate) fn alone_start(&self, task: &mut Task, worker: &WorkerSlot) {
-        let raw = self.raw();
-        self.alone.drain_at.store(0, Ordering::Release);
-        self.alone.rest_ms.store(TICK_MS, Ordering::Release);
+        let token = task.token.get();
         lock(&self.alone.waiting).remove(&(task.run, task.step));
         let why = {
             let list = counting();
@@ -857,77 +874,78 @@ impl Inner {
                 Some(Why::Stopping)
             };
             if why.is_none() {
-                task.alone = true;
-                let timeout = task
-                    .spec
-                    .steps
-                    .get(usize::from(task.step))
-                    .map_or(u64::MAX, |s| s.watch.timeout_ms);
-                self.alone
-                    .hold_for
-                    .store(self.alone.hold_ms.min(timeout / 2), Ordering::Release);
-                self.alone.hold.begin(
-                    Held {
-                        token: task.token.get(),
-                        place: worker.place,
-                        run: task.run,
-                        step: task.step,
-                    },
-                    raw,
-                );
+                self.alone.hold.begin(Held {
+                    token,
+                    place: worker.place,
+                    run: task.run,
+                    step: task.step,
+                    start: 0,
+                });
             }
             why
         };
+        task.alone = why.is_none();
+        let _ = self
+            .alone
+            .reserved
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+        if why.is_none() {
+            self.alone.note_marked(task.run, task.step);
+            if let Some(f) = &self.alone.file {
+                f.set_marked();
+            }
+        }
         let step = task
             .spec
             .steps
             .get(usize::from(task.step))
             .map_or_else(Box::default, |s| Box::from(&*s.name));
         *lock(&self.alone.shown) = Some(Shown {
-            token: task.token.get(),
+            token,
             pipeline: Arc::clone(&task.spec.name),
             step,
-            phase: why.map_or(Phase::Alone, Phase::Unmarked),
+            phase: why.map_or(Phase::Marked, Phase::Unmarked),
         });
-        if why.is_none() {
-            // The monitor plans the hold's end.
-            self.mon.wake.poke();
-        } else {
-            self.alone.reopened_at.store(raw, Ordering::Release);
-            if self.queue.reopen() {
-                self.alone.closed.open(self.mono());
-            }
-        }
+        // The monitor plans the window, or marks the next.
+        self.mon.wake.poke();
     }
 
     /// A suspect's task is over, whether its handler ran or not.
     pub(crate) fn alone_finish(&self, task: &Task) {
         let token = task.token.get();
         if task.alone && self.alone.hold.cut(token, |_| {}) {
-            self.alone_ended();
+            self.mon.wake.poke();
         }
+        let _ = self
+            .alone
+            .reserved
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
         let mut shown = lock(&self.alone.shown);
         if shown.as_ref().is_some_and(|s| s.token == token) {
             *shown = None;
         }
     }
 
-    /// Ends the hold of the suspect running under `token`, if it still holds
-    /// the others: its slot loses the `alone` mark.
+    /// Ends the hold of the suspect under `token`, if it still holds the
+    /// mark: its slot loses the `alone` mark, and the next may be marked.
     pub(crate) fn alone_cut(&self, token: u64, why: Cut) {
         let Some(f) = &self.alone.file else {
             return;
         };
+        // A slot is written only once the handler started.
         let cut = self.alone.hold.cut(token, |h| {
-            f.set(
-                h.place,
-                &Record {
-                    run: h.run,
-                    step: h.step,
-                    token: h.token,
-                    alone: false,
-                },
-            );
+            if h.start != 0 {
+                f.set(
+                    h.place,
+                    &Record {
+                        run: h.run,
+                        step: h.step,
+                        token: h.token,
+                        alone: false,
+                        start: h.start,
+                    },
+                );
+            }
         });
         if !cut {
             return;
@@ -937,47 +955,33 @@ impl Inner {
             if let Some(s) = shown.as_mut().filter(|s| s.token == token) {
                 match why {
                     Cut::RanOut => s.phase = Phase::RanOut,
+                    Cut::Progress => s.phase = Phase::Lost(Why::Progress),
                     Cut::Shared => s.phase = Phase::Lost(Why::Shared),
                     Cut::Stopping => s.phase = Phase::Lost(Why::Stopping),
                     Cut::Fenced => *shown = None,
                 }
             }
         }
-        // At shutdown the gate stays closed: the queue stops a moment
-        // later, and no task held back starts in between.
-        if why != Cut::Stopping {
-            self.alone_ended();
-        }
+        self.mon.wake.poke();
     }
 
-    /// The hold ended: the other local handlers run again.
-    fn alone_ended(&self) {
-        self.alone.reopened_at.store(self.raw(), Ordering::Release);
-        if self.queue.reopen() {
-            self.alone.closed.open(self.mono());
-        }
-    }
-
-    /// The run `run` ended: its suspects held aside leave the gate's queue.
+    /// The run `run` ended: its suspects held aside go to the workers,
+    /// which find them over and record them as any queued task that was
+    /// not run.
     pub(crate) fn alone_run_ended(&self, run: RunId) {
         if self.alone.file.is_none() || self.queue.aside_len() == 0 {
             return;
         }
-        self.queue.remove_aside(|t| t.run == run);
+        self.queue.release_aside(|t| t.run == run);
         lock(&self.alone.waiting).retain(|(r, _), _| *r != run);
-        self.gate_settled(self.mono());
-    }
-
-    /// The closed time follows the gate: open once the queue's gate is
-    /// open, whatever opened it.
-    fn gate_settled(&self, now: u64) {
-        if self.alone.closed.is_closed() && !self.queue.closed() {
-            self.alone.closed.open(now);
+        if let Some(f) = &self.alone.file {
+            f.set_waiting(self.suspect_waits());
         }
+        self.mon.wake.poke();
     }
 
-    /// Drops the suspects held aside whose step no longer runs under their
-    /// token (their run ended, or a verdict fenced them).
+    /// Hands the suspects held aside whose step no longer runs under their
+    /// token (their run ended, or a verdict fenced them) to the workers.
     fn prune_aside(&self) {
         let keys = self.queue.aside_keys(|t| (t.run, t.step, t.token.get()));
         let stale: Vec<u64> = keys
@@ -1000,40 +1004,72 @@ impl Inner {
         if stale.is_empty() {
             return;
         }
-        self.queue.remove_aside(|t| stale.contains(&t.token.get()));
-        let left: Vec<(RunId, u16)> = self
-            .queue
-            .aside_keys(|t| (t.run, t.step))
-            .into_iter()
-            .collect();
+        self.queue.release_aside(|t| stale.contains(&t.token.get()));
+        let left: Vec<(RunId, u16)> = self.queue.aside_keys(|t| (t.run, t.step));
         lock(&self.alone.waiting).retain(|k, _| left.contains(k));
     }
 
-    /// The longest a drain lasts.
-    fn drain_ms(&self) -> u64 {
-        self.alone.hold_ms.min(DRAIN_MS)
+    /// The marks of this life are over: the suspects held aside start
+    /// together, unmarked, and later ones run at once. `why` says why no
+    /// mark is possible, if that is why.
+    fn marks_over(&self, why: Option<Why>) {
+        if let Some(why) = why {
+            let names = self.queue.aside_keys(|t| {
+                let step = t
+                    .spec
+                    .steps
+                    .get(usize::from(t.step))
+                    .map_or("", |s| &*s.name);
+                format!("{}/{step}", t.spec.name)
+            });
+            if let Some(first) = names.first() {
+                let more = match names.len() - 1 {
+                    0 => String::new(),
+                    n => format!(" and {n} more suspects"),
+                };
+                *lock(&self.alone.unmarked) = Some(format!(
+                    "{first}{more} started without the alone mark: {}",
+                    why.text()
+                ));
+            }
+        }
+        self.alone.over.store(true, Ordering::Release);
+        self.alone.any.store(false, Ordering::Relaxed);
+        self.queue.release_aside(|_| true);
+        lock(&self.alone.waiting).clear();
     }
 
-    /// The monitor's part, at each wake-up: ends a hold that ran out,
+    /// The suspect held aside that is marked next, by its token, if one is
+    /// eligible.
+    fn next_marked(&self) -> Option<u64> {
+        let aside = self.queue.aside_keys(|t| (t.run, t.step, t.token.get()));
+        let cands = self.alone.cands(&aside);
+        let c: Vec<Cand> = cands.iter().map(|(c, _)| *c).collect();
+        rules::next_marked(&c, self.alone.window_ms, self.alone.open).map(|i| cands[i].1)
+    }
+
+    /// The monitor's part, at each wake-up: ends a window that ran out,
     /// rewrites the header about once a second while local work is in
-    /// flight (at once when it starts after an idle time), and once the
-    /// quiet wait is over drains the gate for the next suspect, a second
-    /// after the last hold ended, giving a drain up after
-    /// [`drain_ms`](Self::drain_ms) and trying again after a rest of four
-    /// times its length. Returns when to look again, on the judging clock
-    /// `now`.
+    /// flight (at once when it starts after an idle time), and in a marking
+    /// life, once the quiet wait is over, gives the mark to the next
+    /// eligible suspect whenever none holds it, or starts the rest once
+    /// none is left. Suspects run at once whenever no mark is possible.
+    /// Returns when to look again, on the judging clock `now`.
     pub(crate) fn alone_tick(&self, now: u64) -> Option<u64> {
         let f = self.alone.file.as_ref()?;
         let raw = self.raw();
         let mut due = u64::MAX;
         let (held, since) = self.alone.hold.held();
-        if held != 0 {
-            let until = since.saturating_add(self.alone.hold_for.load(Ordering::Acquire));
+        if held != 0 && since != 0 {
+            let until = since.saturating_add(self.alone.window_ms);
             if raw >= until {
                 self.alone_cut(held, Cut::RanOut);
             } else {
                 due = until;
             }
+        }
+        if !self.running() {
+            return (due != u64::MAX).then(|| now.saturating_add(due.saturating_sub(raw)));
         }
         if self.queue.busy() {
             let at = self.alone.tick_at.load(Ordering::Acquire);
@@ -1046,60 +1082,36 @@ impl Inner {
                 at
             };
             due = due.min(at);
-            if self.queue.aside_len() > 0 {
-                self.prune_aside();
-            }
-            if self.queue.aside_len() > 0 {
-                if let Some(left) = self.quiet_left(raw) {
-                    due = due.min(raw.saturating_add(left));
-                } else if self.alone.hold.held().0 == 0 {
-                    due = due.min(self.drain_tick(raw, now));
-                }
-            }
         } else {
             self.alone.tick_at.store(0, Ordering::Release);
         }
-        self.gate_settled(now);
+        if self.queue.aside_len() > 0 {
+            self.prune_aside();
+        }
+        if self.queue.aside_len() > 0 {
+            if let Some(why) = self.mark_blocked() {
+                self.marks_over(Some(why));
+            } else if let Some(left) = self.quiet_left(raw) {
+                due = due.min(raw.saturating_add(left));
+            } else if self.alone.hold.held().0 == 0
+                && self.alone.reserved.load(Ordering::Acquire) == 0
+            {
+                match self.next_marked() {
+                    Some(token) => {
+                        self.alone.reserved.store(token, Ordering::Release);
+                        let moved = self
+                            .queue
+                            .promote(|t| t.token.get() == token, |t| t.alone = true);
+                        if !moved {
+                            self.alone.reserved.store(0, Ordering::Release);
+                        }
+                    }
+                    None => self.marks_over(None),
+                }
+            }
+        }
+        f.set_waiting(self.suspect_waits());
         (due != u64::MAX).then(|| now.saturating_add(due.saturating_sub(raw)))
-    }
-
-    /// The drain's part of a tick at `raw` (`now` on the judging clock):
-    /// begins one after the rest, or gives one up that ran too long.
-    /// Returns when to look again on the raw clock.
-    fn drain_tick(&self, raw: u64, now: u64) -> u64 {
-        let began = self.alone.drain_at.load(Ordering::Acquire);
-        if began != 0 {
-            if !self.queue.draining() {
-                // A worker took the suspect, or the gate opened.
-                self.alone.drain_at.store(0, Ordering::Release);
-                return u64::MAX;
-            }
-            let until = began.saturating_add(self.drain_ms());
-            if raw < until {
-                return until;
-            }
-            self.alone.drain_at.store(0, Ordering::Release);
-            if self.queue.give_up() {
-                self.alone.gave_up.fetch_add(1, Ordering::AcqRel);
-                self.alone.closed.open(now);
-                let rest = raw.saturating_sub(began).saturating_mul(4).max(REST_MIN_MS);
-                self.alone.rest_ms.store(rest, Ordering::Release);
-                self.alone.reopened_at.store(raw, Ordering::Release);
-                return raw.saturating_add(rest);
-            }
-            return u64::MAX;
-        }
-        let reopened = self.alone.reopened_at.load(Ordering::Acquire);
-        let after = reopened.saturating_add(self.alone.rest_ms.load(Ordering::Acquire));
-        if reopened != 0 && raw < after {
-            return after;
-        }
-        if self.queue.drain() {
-            self.alone.closed.close(now);
-            self.alone.drain_at.store(raw.max(1), Ordering::Release);
-            return raw.saturating_add(self.drain_ms());
-        }
-        u64::MAX
     }
 
     /// How long the quiet wait has left at `raw`, or `None` once it is over
@@ -1117,8 +1129,9 @@ impl Inner {
     }
 
     /// The inline runner's part, between steps (it has no monitor): the
-    /// header about once a second, and the first suspect held aside once
-    /// the quiet wait is over.
+    /// header about once a second, and once the quiet wait is over the next
+    /// suspect held aside, given the mark if one is eligible and a mark is
+    /// possible, else unmarked. It ends no window early.
     pub(crate) fn alone_inline(&self) -> Option<Task> {
         let f = self.alone.file.as_ref()?;
         let raw = self.raw();
@@ -1129,10 +1142,24 @@ impl Inner {
                 .tick_at
                 .store(raw.saturating_add(TICK_MS), Ordering::Release);
         }
-        if self.queue.aside_len() == 0 || self.quiet_left(raw).is_some() {
+        if self.queue.aside_len() == 0 {
             return None;
         }
-        self.queue.take_aside()
+        let mark = self.mark_blocked().is_none();
+        if mark && self.quiet_left(raw).is_some() {
+            return None;
+        }
+        let next = if mark { self.next_marked() } else { None };
+        let mut t = match next {
+            Some(token) => self.queue.take_aside_where(|t| t.token.get() == token)?,
+            None => self.queue.take_aside()?,
+        };
+        t.alone = next.is_some();
+        if t.alone {
+            self.alone.reserved.store(t.token.get(), Ordering::Release);
+        }
+        f.set_waiting(self.suspect_waits());
+        Some(t)
     }
 
     /// Writes `stopped` at shutdown: nothing still running is counted.
@@ -1142,8 +1169,9 @@ impl Inner {
         }
     }
 
-    /// The `local alone` health part: `Ok` while no suspect waits or runs,
-    /// `Slow` otherwise, naming the step, how long it has waited and why.
+    /// The `local alone` health part: `Ok` while no suspect waits or holds
+    /// the mark, `Slow` otherwise, naming the step, how long it has waited
+    /// and why.
     pub(crate) fn alone_health(&self) -> ComponentHealth {
         const PART: &str = "local alone";
         let Some(f) = &self.alone.file else {
@@ -1161,18 +1189,22 @@ impl Inner {
         if let Some(s) = &shown {
             let name = format!("{}/{}", s.pipeline, s.step);
             parts.push(match s.phase {
-                Phase::Alone => {
+                Phase::Marked => {
                     let (_, since) = self.alone.hold.held();
-                    let left = since
-                        .saturating_add(self.alone.hold_for.load(Ordering::Acquire))
-                        .saturating_sub(raw);
+                    let left = if since == 0 {
+                        self.alone.window_ms
+                    } else {
+                        since
+                            .saturating_add(self.alone.window_ms)
+                            .saturating_sub(raw)
+                    };
                     format!(
-                        "{name} runs alone: {} s left of its hold",
+                        "{name} holds the alone mark: {} s left of its window",
                         left.div_ceil(1_000)
                     )
                 }
                 Phase::RanOut => {
-                    format!("{name} runs on with the others: its hold ran out")
+                    format!("{name} runs on without the alone mark: its window ended")
                 }
                 Phase::Unmarked(why) => {
                     format!("{name} started without the alone mark: {}", why.text())
@@ -1199,14 +1231,7 @@ impl Inner {
             let waited = raw.saturating_sub(since) / 1_000;
             let why = match self.quiet_left(raw) {
                 Some(left) => format!("for the quiet time: {} s left", left.div_ceil(1_000)),
-                None if shown.is_some() && self.alone.hold.held().0 != 0 => {
-                    "for the suspect running alone to return".to_owned()
-                }
-                None => format!(
-                    "for the other local handlers: {} running, {} drains gave up",
-                    self.queue.active(),
-                    self.alone.gave_up.load(Ordering::Acquire)
-                ),
+                None => "for the suspect that holds the alone mark".to_owned(),
             };
             let mut line = format!("{first} has waited {waited} s {why}");
             if let Some(w) = self.unmarked_why(None, shared) {
@@ -1220,20 +1245,20 @@ impl Inner {
         }
         let slow = !parts.is_empty();
         if !slow {
-            parts.push("no suspect waits or runs".to_owned());
+            parts.push("no suspect waits or holds the alone mark".to_owned());
+        }
+        if let Some(line) = lock(&self.alone.unmarked).clone() {
+            parts.push(line);
+        }
+        if !self.alone.marking && self.alone.entries.load(Ordering::Relaxed) {
+            parts.push("this life marks no suspect: suspects run at once".to_owned());
         }
         if shared {
             parts.push(Why::Shared.text().to_owned());
         }
-        let gave_up = self.alone.gave_up.load(Ordering::Acquire);
-        if gave_up > 0 && waiting == 0 {
-            parts.push(format!(
-                "{gave_up} drains gave up waiting for the other local handlers"
-            ));
-        }
         if self.alone.past.quiet_deaths > 0 {
             parts.push(format!(
-                "the process ended {} times in a row, after about {} s, with no suspect running alone, and nothing was counted",
+                "the process ended {} times in a row, after about {} s, with no suspect marked, and nothing was counted",
                 self.alone.past.quiet_deaths,
                 self.alone.past.lives[0].div_ceil(1_000)
             ));
@@ -1260,18 +1285,18 @@ mod tests {
 
     type R = Result<(), Box<dyn std::error::Error>>;
 
-    /// An inline engine on a directory with `n` runs emitted, their tasks
-    /// queued, and the quiet wait over.
+    /// An inline engine on a directory with `n` runs emitted and their
+    /// tasks queued, in a marking life with the quiet wait over.
     fn inline(
         tag: &str,
-        hold: Duration,
+        window: Duration,
         n: usize,
     ) -> Result<(TempDir, Engine), Box<dyn std::error::Error>> {
         let dir = TempDir::new(tag);
         let engine = Engine::builder()
             .inline()
             .dir(dir.path())
-            .crash_window(hold)
+            .crash_window(window)
             .build()?;
         engine.handler("h", |_| Ok(()))?;
         engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
@@ -1280,6 +1305,21 @@ mod tests {
         }
         engine.inner().alone.released.store(true, Ordering::Release);
         Ok((dir, engine))
+    }
+
+    /// Makes `t` a suspect whose last death came `age_ms` into its run, and
+    /// holds it aside.
+    fn aside(inner: &Inner, t: Task, age_ms: u64) {
+        let mut s = Suspect::first(1);
+        s.suspicions = SUSPECT;
+        s.age_ms = age_ms;
+        {
+            let mut table = lock(&inner.alone.table);
+            let at = table.len();
+            table.insert((t.run, t.step), (s, at));
+        }
+        inner.alone.entries.store(true, Ordering::Relaxed);
+        inner.queue.push_aside(0, t);
     }
 
     fn tick(inner: &Inner) {
@@ -1297,88 +1337,75 @@ mod tests {
         assert_eq!(quiet_need(&[60_000, 0, 0, 0], true), 0);
     }
 
+    /// The eligible suspects are marked one at a time: each goes to the
+    /// front of the queue with the mark, the next only when the hold of
+    /// the one before ends, at the end of its window here; one whose death
+    /// came too late for the window is not marked, and starts with the
+    /// rest once the marks are over.
     #[test]
-    fn test_a_lease_moves_by_the_closed_time_up_to_half_its_timeout_and_10_s() {
-        assert_eq!(moved(5_000, 60_000), 5_000);
-        assert_eq!(moved(100_000, 4_000), 12_000);
-        assert_eq!(moved(0, 4_000), 0);
-    }
-
-    /// After a hold ends the others run for a second before the next drain.
-    #[test]
-    fn test_the_others_run_a_second_between_two_suspects() -> R {
-        let (_dir, engine) = inline("alone-rest", Duration::from_secs(60), 1)?;
+    fn test_suspects_are_marked_one_at_a_time_and_the_rest_start_together() -> R {
+        let (_dir, engine) = inline("alone-order", Duration::from_secs(10), 3)?;
         let inner = engine.inner();
-        let t = inner.queue.try_pop().ok_or("no task")?;
-        inner.queue.push_aside(0, t);
-        inner.alone_ended();
+        let (a, b, c) = (
+            inner.queue.try_pop().ok_or("no task")?,
+            inner.queue.try_pop().ok_or("no task")?,
+            inner.queue.try_pop().ok_or("no task")?,
+        );
+        let (ra, rb, rc) = (a.run, b.run, c.run);
+        aside(inner, a, 0);
+        // Too late for a window of 10 s: 8 s at most.
+        aside(inner, b, 8_001);
+        aside(inner, c, 8_000);
         tick(inner);
-        assert!(!inner.queue.closed(), "drained within the second");
-        inner.jump(1_001);
+        let mut first = inner.queue.try_pop().ok_or("none marked")?;
+        assert!(first.alone);
+        assert!(inner.queue.try_pop().is_none(), "two at once");
+        inner.alone_start(&mut first, &WorkerSlot::placed(0, 0));
+        inner.slot_set(&first, &WorkerSlot::placed(0, 0));
         tick(inner);
-        assert!(inner.queue.draining());
-        assert!(inner.alone.closed.is_closed());
+        assert!(inner.queue.try_pop().is_none(), "marked during a hold");
+        inner.jump(10_001);
+        tick(inner);
+        assert_eq!(inner.alone.hold.held().0, 0, "the window did not end");
+        tick(inner);
+        let mut second = inner.queue.try_pop().ok_or("no second")?;
+        assert!(second.alone);
+        let mut both = [first.run, second.run];
+        both.sort();
+        let mut want = [ra, rc];
+        want.sort();
+        assert_eq!(both, want);
+        inner.alone_start(&mut second, &WorkerSlot::placed(0, 0));
+        inner.slot_set(&second, &WorkerSlot::placed(0, 0));
+        // It returns: the hold ends, and the last one starts unmarked.
+        inner.slot_clear(&second, &WorkerSlot::placed(0, 0));
+        tick(inner);
+        let rest = inner.queue.try_pop().ok_or("the rest did not start")?;
+        assert_eq!(rest.run, rb);
+        assert!(!rest.alone);
+        assert!(!inner.alone.any());
         Ok(())
     }
 
-    /// A drain gives up after the shorter of `crash_window` and 10 s, the
-    /// others then run for four times as long (4 s at least), and the
-    /// drain is tried again.
+    /// When no mark is possible, suspects held aside start at once, before
+    /// the quiet wait is over.
     #[test]
-    fn test_a_drain_gives_up_and_rests_four_times_as_long() -> R {
-        for (hold, d) in [(2_000, 2_000), (60_000, DRAIN_MS)] {
-            let (_dir, engine) = inline("alone-drain", Duration::from_millis(hold), 2)?;
-            let inner = engine.inner();
-            let a = inner.queue.try_pop().ok_or("no task")?;
-            let b = inner.queue.try_pop().ok_or("no task")?;
-            inner.queue.push_aside(0, a);
-            inner.queue.push(b);
-            // A task taken and not done: the drain cannot finish.
-            let _taken = inner.queue.pop();
-            tick(inner);
-            assert!(inner.queue.draining());
-            inner.jump(d - 300);
-            tick(inner);
-            assert!(inner.queue.draining(), "gave up early");
-            inner.jump(301);
-            tick(inner);
-            assert!(!inner.queue.closed(), "never gave up");
-            assert!(!inner.alone.closed.is_closed());
-            assert_eq!(inner.alone.gave_up.load(Ordering::Acquire), 1);
-            let rest = inner.alone.rest_ms.load(Ordering::Acquire);
-            assert!((4 * d..4 * d + 1_200).contains(&rest), "{rest}");
-            inner.jump(rest - 300);
-            tick(inner);
-            assert!(!inner.queue.closed(), "drained during the rest");
-            inner.jump(301);
-            tick(inner);
-            assert!(inner.queue.draining(), "not tried again");
-            assert!(
-                inner.alone_health().detail.contains("1 drains gave up"),
-                "{}",
-                inner.alone_health().detail
-            );
-        }
-        Ok(())
-    }
-
-    /// A drain that gave up after 1 s rests 4 s, not 4 times 1 s.
-    #[test]
-    fn test_the_rest_after_a_drain_is_at_least_4_s() -> R {
-        let (_dir, engine) = inline("alone-rest-min", Duration::from_secs(1), 2)?;
+    fn test_suspects_start_at_once_when_no_mark_is_possible() -> R {
+        let (_dir, engine) = inline("alone-no-mark", Duration::from_secs(10), 1)?;
         let inner = engine.inner();
+        inner.alone.released.store(false, Ordering::Release);
         let a = inner.queue.try_pop().ok_or("no task")?;
-        let b = inner.queue.try_pop().ok_or("no task")?;
-        inner.queue.push_aside(0, a);
-        inner.queue.push(b);
-        let _taken = inner.queue.pop();
+        aside(inner, a, 0);
         tick(inner);
-        inner.jump(1_001);
+        assert!(
+            inner.queue.try_pop().is_none(),
+            "the quiet wait was skipped"
+        );
+        inner.pretend_abandoned();
         tick(inner);
-        assert!(!inner.queue.closed());
-        inner.jump(REST_MIN_MS - 100);
-        tick(inner);
-        assert!(!inner.queue.closed(), "rested less than 4 s");
+        let t = inner.queue.try_pop().ok_or("still aside")?;
+        assert!(!t.alone);
+        inner.pretend_returned();
         Ok(())
     }
 
@@ -1399,17 +1426,18 @@ mod tests {
         Ok(())
     }
 
-    /// shutdown takes the mark off and leaves the gate closed, so no task
-    /// held back starts before the queue stops.
+    /// shutdown takes the mark off, and the header says a suspect waits.
     #[test]
-    fn test_shutdown_takes_the_mark_off_and_starts_nothing_held_back() -> R {
+    fn test_shutdown_takes_the_mark_off_and_notes_a_waiting_suspect() -> R {
         let (dir, engine) = inline("alone-quit", Duration::from_secs(60), 2)?;
         let inner = engine.inner();
         let a = inner.queue.try_pop().ok_or("no task")?;
-        inner.queue.push_aside(0, a);
+        let b = inner.queue.try_pop().ok_or("no task")?;
+        aside(inner, a, 0);
+        aside(inner, b, 0);
         tick(inner);
-        let (mut t, alone) = inner.queue.take_unless(|| false).ok_or("no suspect")?;
-        assert!(alone);
+        let mut t = inner.queue.try_pop().ok_or("no suspect")?;
+        assert!(t.alone);
         inner.alone_start(&mut t, &WorkerSlot::placed(0, 0));
         inner.slot_set(&t, &WorkerSlot::placed(0, 0));
         assert_ne!(inner.alone.hold.held().0, 0, "not marked");
@@ -1419,23 +1447,27 @@ mod tests {
             return Err("no slot file".into());
         };
         assert!(f.slots.iter().flatten().all(|(r, _)| !r.alone));
-        assert!(inner.queue.closed(), "the gate opened at shutdown");
+        assert!(f.header.marked);
+        assert!(f.header.waiting);
         Ok(())
     }
 
-    /// A suspect whose run ended is dropped before a drain: the gate does
-    /// not close for nothing.
+    /// A suspect whose run ended goes to a worker, which finds it over and
+    /// records it as not run: it is not dropped, and not marked.
     #[test]
-    fn test_a_drain_skips_a_suspect_whose_run_ended() -> R {
-        let (_dir, engine) = inline("alone-stale", Duration::from_secs(60), 1)?;
+    fn test_a_suspect_whose_run_ended_goes_to_a_worker() -> R {
+        let (_dir, engine) = inline("alone-stale", Duration::from_secs(60), 2)?;
         let inner = engine.inner();
         let t = inner.queue.try_pop().ok_or("no task")?;
+        let u = inner.queue.try_pop().ok_or("no task")?;
         let run = t.run;
+        aside(inner, t, 0);
+        aside(inner, u, 0);
         engine.cancel(run)?;
-        inner.queue.push_aside(0, t);
-        tick(inner);
-        assert_eq!(inner.queue.aside_len(), 0);
-        assert!(!inner.queue.closed(), "drained for a run that ended");
+        assert_eq!(inner.queue.aside_len(), 1);
+        let got = inner.queue.try_pop().ok_or("dropped")?;
+        assert_eq!(got.run, run);
+        assert!(!got.alone);
         Ok(())
     }
 }
@@ -1464,10 +1496,11 @@ mod loom_tests {
             place: 0,
             run: RunId::from_bytes([1; 16]),
             step: 0,
+            start: 0,
         }
     }
 
-    /// The suspect's handler returns while the hold runs out and a verdict
+    /// The suspect's handler returns while its window ends and a verdict
     /// fences it: exactly one of them ends the hold, and the slot the
     /// worker cleared is never written again, so a slot is never left
     /// marked `alone` after its handler returned.
@@ -1476,11 +1509,12 @@ mod loom_tests {
         loom::model(|| {
             let hold = Arc::new(Hold::new());
             let slot = Arc::new(AtomicU8::new(EMPTY));
-            hold.begin(held(7), 1);
-            hold.starting(7, |alone| {
+            hold.begin(held(7));
+            hold.starting(7, 5, |alone| {
                 slot.store(if alone { MARKED } else { UNMARKED }, Ordering::Release);
             });
             assert_eq!(slot.load(Ordering::Acquire), MARKED);
+            assert_eq!(hold.held(), (7, 5));
             let cutters: Vec<_> = (0..2)
                 .map(|_| {
                     let (hold, slot) = (Arc::clone(&hold), Arc::clone(&slot));
@@ -1500,6 +1534,28 @@ mod loom_tests {
         });
     }
 
+    /// A worker writes the slot of the marked suspect as its handler starts
+    /// while the monitor cuts the hold: the slot ends unmarked either way,
+    /// marked only if the start came first and the cut then rewrote it.
+    #[test]
+    fn loom_a_cut_while_the_handler_starts_leaves_the_slot_unmarked() {
+        loom::model(|| {
+            let hold = Arc::new(Hold::new());
+            let slot = Arc::new(AtomicU8::new(EMPTY));
+            hold.begin(held(7));
+            let (h2, s2) = (Arc::clone(&hold), Arc::clone(&slot));
+            let monitor =
+                thread::spawn(move || h2.cut(7, |_| s2.store(UNMARKED, Ordering::Release)));
+            hold.starting(7, 5, |alone| {
+                slot.store(if alone { MARKED } else { UNMARKED }, Ordering::Release);
+            });
+            let cut = monitor.join().unwrap_or(false);
+            assert!(cut);
+            assert_eq!(slot.load(Ordering::Acquire), UNMARKED);
+            assert_eq!(hold.held().0, 0);
+        });
+    }
+
     /// The monitor reads the hold without its lock, then cuts the token it
     /// read: a suspect that returned and a next one that began meanwhile
     /// keep their hold, as a cut of an old token does nothing.
@@ -1507,11 +1563,11 @@ mod loom_tests {
     fn loom_an_old_hold_running_out_never_ends_the_next() {
         loom::model(|| {
             let hold = Arc::new(Hold::new());
-            hold.begin(held(1), 1);
+            hold.begin(held(1));
             let h2 = Arc::clone(&hold);
             let worker = thread::spawn(move || {
                 let _ = h2.returned(1, || {});
-                h2.begin(held(2), 2);
+                h2.begin(held(2));
             });
             let (token, _) = hold.held();
             let cut = token != 0 && hold.cut(token, |_| {});
@@ -1526,58 +1582,27 @@ mod loom_tests {
         });
     }
 
-    /// The monitor gives up a drain while the last task taken is done: the
-    /// worker then takes either the suspect, alone, and the give-up does
-    /// nothing, or the next task with the gate open, and the suspect stays
-    /// aside. A suspect never starts beside a task taken.
+    /// The monitor moves a suspect to the front while a worker takes tasks
+    /// and the queue stops: the suspect is taken once or stays aside to be
+    /// dropped with the queue, never lost while it runs.
     #[test]
-    fn loom_a_drain_that_gives_up_never_starts_the_suspect_beside_a_task() {
+    fn loom_a_suspect_moved_to_the_front_is_taken_once() {
         use super::super::queue::Queue;
         loom::model(|| {
             let q = Arc::new(Queue::new());
-            q.push(1u8);
-            assert_eq!(q.take_unless(|| false), Some((1, false)));
             q.push_aside(0, 9u8);
-            q.push(2u8);
-            assert!(q.drain());
+            q.push(1u8);
             let q2 = Arc::clone(&q);
-            let monitor = thread::spawn(move || q2.give_up());
-            q.done();
-            let got = q.take_unless(|| false);
-            let gave_up = monitor.join().unwrap_or(false);
-            match got {
-                Some((9, true)) => {
-                    assert!(!gave_up);
-                    assert_eq!(q.aside_len(), 0);
-                }
-                other => {
-                    assert_eq!(other, Some((2, false)));
-                    assert!(gave_up);
-                    assert_eq!(q.aside_len(), 1);
-                }
-            }
-        });
-    }
-
-    /// The gate closes on the monitor and opens on a worker at the same
-    /// time: the closed time read meanwhile is one the two left in some
-    /// order, and an open before the close does nothing.
-    #[test]
-    fn loom_the_closed_time_follows_the_gate_in_either_order() {
-        loom::model(|| {
-            let c = Arc::new(Closed::new());
-            let c2 = Arc::clone(&c);
-            let monitor = thread::spawn(move || c2.close(10));
-            let c3 = Arc::clone(&c);
-            let worker = thread::spawn(move || c3.open(20));
-            let seen = c.at(30);
-            assert!([0, 20, 10].contains(&seen), "{seen}");
-            let _ = monitor.join();
-            let _ = worker.join();
-            // Opened after it closed: 10 in all. Opened first: still closed
-            // since 10.
-            let end = c.at(30);
-            assert_eq!(end, if c.is_closed() { 20 } else { 10 });
+            let monitor = thread::spawn(move || q2.promote(|t| *t == 9, |_| {}));
+            let a = q.try_pop();
+            let b = q.try_pop();
+            let moved = monitor.join().unwrap_or(false);
+            let c = q.try_pop();
+            let got: Vec<u8> = [a, b, c].into_iter().flatten().collect();
+            assert!(moved);
+            assert_eq!(got.iter().filter(|t| **t == 9).count(), 1);
+            assert_eq!(got.iter().filter(|t| **t == 1).count(), 1);
+            assert_eq!(q.aside_len(), 0);
         });
     }
 
@@ -1600,7 +1625,7 @@ mod loom_tests {
             let worker = thread::spawn(move || {
                 let list = lock(&l2);
                 if !shared(&list, 0, A) {
-                    h2.begin(held(7), 1);
+                    h2.begin(held(7));
                 }
             });
             {

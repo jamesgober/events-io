@@ -21,6 +21,7 @@ mod queue;
 mod quota;
 #[cfg(feature = "remote")]
 mod remote;
+pub(crate) mod rules;
 mod slots;
 #[cfg(feature = "remote")]
 pub(crate) use remote::TaskAnswer;
@@ -64,7 +65,7 @@ use quota::{Quotas, TENANT_MAX};
 use wal_db::WalStore;
 
 use crate::{
-    core::{self, Dedupe, Delta, Event, Keep, Kept, Registry, Shard, StepState, run_of},
+    core::{self, Dedupe, Delta, Event, FenceCtx, Keep, Kept, Registry, Shard, StepState, run_of},
     error::{
         CancelError, DeadLetterError, DefineError, EmitError, LedgerError, MonitorError, OpenError,
         RunError, ShutdownError,
@@ -759,9 +760,19 @@ impl Builder {
     }
 
     /// The default replacement limit ([`Policy::max_replacements`], default
-    /// 3). A step that ends the engine's own process every time it runs is
-    /// dead-lettered after this many deaths plus 3, counted only while it
-    /// runs alone ([`crash_window`](Self::crash_window)).
+    /// 3).
+    ///
+    /// A step that ends the engine's own process early in its run, every
+    /// time, is dead-lettered after twice this many deaths plus 3: 3 with
+    /// 0, 5 with 1, 9 with the default 3. Only a death while it holds the
+    /// alone mark counts ([`crash_window`](Self::crash_window)), and a
+    /// life without the mark follows each one.
+    ///
+    /// This is also the control for a step that causes its own memory
+    /// shortage: if the process is killed for it while the step holds the
+    /// mark, the death counts, and the step can be dead-lettered. Raise
+    /// this to give such a step more lives. A dead letter can always be
+    /// replayed ([`DeadLetters::replay`]).
     ///
     /// # Examples
     ///
@@ -813,29 +824,54 @@ impl Builder {
         self
     }
 
-    /// How long a suspect step holds the other local handlers at most
-    /// (default 10 seconds; at least 1 second).
+    /// How long a suspect step holds the alone mark at most, from its
+    /// handler's start (default 10 seconds; at least 1 second).
+    ///
+    /// **A crash later in a step's run than this less 2 seconds is not
+    /// counted.** With the default, a step that ends the process after
+    /// about 8 s, such as one whose memory runs out after 30 s, runs again
+    /// at every start, as on 0.7.1. The `local alone` health part names it.
+    /// A larger window catches it.
     ///
     /// A durable engine notes the step each local worker runs in a small
-    /// file in its ledger directory. When the process ends without
+    /// file in its ledger directory, with how long the process had lived
+    /// when the step started. When the process ends without
     /// [`Engine::shutdown`] or a drop, each step that was running gains a
-    /// suspicion; a step with two is a suspect. After an unclean end the
-    /// open first waits until it has lived longer than the last four
-    /// unclean lives (the longest, plus a tenth, plus 2 seconds; 10 seconds
-    /// to 10 minutes); after a clean stop it waits for nothing. No other
-    /// local handler then starts, and the engine waits for the running ones
-    /// to return, for at most the shorter of this time and 10 seconds; if
-    /// they have not, the others run for four times as long and the wait is
-    /// tried again. That wait is not part of this time.
+    /// suspicion; a step with two is a suspect. A return, or progress (a
+    /// checkpoint with new data, or a sub-task recorded for the first
+    /// time), takes all its suspicions away.
     ///
-    /// The suspect then runs alone until it returns, a verdict takes it
-    /// away, or this time passes, or half its step's timeout if that is
-    /// shorter. A death while it runs alone is counted, as a
-    /// [`Verdict::Crashed`], against [`Policy::max_replacements`]: an abort,
-    /// and also a kill from outside that lands then. After the hold the
-    /// other handlers run again beside it, and a death from then on counts
-    /// nothing. While local work is held back, local tasks' deadlines move
-    /// later by that time, by at most half their timeout plus 10 seconds.
+    /// Each life of the process marks suspects or is free. A life with no
+    /// suspect is free. A life that marked is followed by one free life if
+    /// it ended uncleanly, and by two if no suspect got the mark; two
+    /// marking lives in a row that each left a suspect waiting are
+    /// followed by one. In a free life suspects run at once, unmarked, and
+    /// nothing is counted.
+    ///
+    /// In a marking life, suspects wait until this process has lived
+    /// longer than the last four that ended uncleanly (the longest, plus a
+    /// tenth, plus 2 seconds; 10 seconds to 10 minutes). After a clean stop
+    /// they wait for nothing. Nothing else waits. Then each suspect whose
+    /// last death came no later in its run than this window less 2 seconds
+    /// gets the mark in turn, the least recently marked first: it runs
+    /// beside the other handlers, its slot marked, for this window at most.
+    /// The next gets the mark when it returns, makes progress, a verdict
+    /// takes it away, or its window ends. The rest then start together,
+    /// unmarked.
+    ///
+    /// A death while a suspect holds the mark is counted, as a
+    /// [`Verdict::Crashed`], against [`Policy::max_replacements`]: an
+    /// abort, and also a kill from outside that lands then. No suspect gets
+    /// the mark while an abandoned handler still runs, while another
+    /// durable engine is open in the same process, on a worker that has no
+    /// slot in the file, with counting off, or once `shutdown` has begun;
+    /// suspects then run at once.
+    ///
+    /// Compared with 0.7.1, which counts no such death, a healthy step is
+    /// very rarely worse off, and then it can be replayed from the dead
+    /// letters. In a model of an application killed at random about every
+    /// 60 seconds, 3 in 1,000 healthy steps of 300 seconds were
+    /// dead-lettered, and none of 30 or 120 seconds.
     ///
     /// # Examples
     ///
@@ -1646,7 +1682,7 @@ pub(crate) struct Inner {
     /// nothing.
     any_sealed: AtomicBool,
     mon: Monitoring,
-    /// The slot file and the suspects that run alone (D-088).
+    /// The slot file, the suspects and the alone mark (D-088).
     alone: alone::Alone,
     /// The link listener, while the engine listens (D-069).
     #[cfg(feature = "remote")]
@@ -2185,7 +2221,7 @@ impl Engine {
     /// durable engine notes then that it stopped cleanly, and counts
     /// nothing against the steps still running. After an exit without it,
     /// every step that was running gains a suspicion, and a step with two
-    /// runs alone once ([`Builder::crash_window`]).
+    /// may get the alone mark ([`Builder::crash_window`]).
     ///
     /// # Errors
     ///
@@ -2686,13 +2722,22 @@ impl Inner {
         }
         let mut last: Option<Arc<Event>> = None;
         let mut cursors: BTreeMap<Arc<str>, u64> = BTreeMap::new();
+        let mut fences = ReplayFences::default();
         let mut apply = |e: &Entry<'_>| -> Result<(), OpenError> {
             if let Entry::CronTick { pipeline, tick_ms } = e {
                 let c = cursors.entry((*pipeline).into()).or_insert(0);
                 *c = (*c).max(*tick_ms);
+                fences.ctx.fresh = false;
                 return Ok(());
             }
-            replay_entry(e, &mut shards, &mut registry, &mut dedupe, &mut last)
+            replay_entry(
+                e,
+                &mut shards,
+                &mut registry,
+                &mut dedupe,
+                &mut last,
+                &mut fences,
+            )
         };
         let mut names: Vec<&str> = b.tenant_quotas.iter().map(|(n, _)| n.as_str()).collect();
         if let Some(long) = names.iter().find(|n| n.len() > TENANT_MAX) {
@@ -3900,7 +3945,8 @@ impl Inner {
                 self.send_remote(t);
                 continue;
             }
-            // A suspect waits aside until it may run alone (D-088).
+            // In a marking life a suspect waits aside until it is marked,
+            // or until the marks are over (D-088).
             if self.alone.any()
                 && let Some(order) = self.alone.suspect(t.run, t.step)
             {
@@ -5081,10 +5127,12 @@ impl Inner {
             if self.compact_wanted.load(Ordering::Acquire) {
                 self.compact().map_err(RunError::Ledger)?;
             }
-            // A suspect runs alone once the quiet wait is over (D-088):
-            // inline, every step does.
+            // A suspect held aside runs once the quiet wait is over, given
+            // the mark if it may be (D-088).
             if let Some(mut task) = self.alone_inline() {
-                self.alone_start(&mut task, &slot);
+                if task.alone {
+                    self.alone_start(&mut task, &slot);
+                }
                 self.run_on(&task, &slot);
                 self.alone_finish(&task);
                 ran += 1;
@@ -5139,7 +5187,7 @@ impl Inner {
                 abandoned_workers: 0,
             });
         }
-        // A suspect running alone loses its mark before anything waits: a
+        // A suspect that holds the mark loses it before anything waits: a
         // kill while the handlers finish is no fault of its own (D-088).
         self.alone_quit();
         // No link brings anything new: the listener stops first, and the
@@ -5196,17 +5244,67 @@ impl Inner {
 }
 
 /// Applies one replayed entry to the state being recovered.
+/// What replay knows to tell an app crash's fence from another (D-088):
+/// the newest epoch, whether only app crashes were recorded since it began,
+/// and the run of the last one, whose dead letter may follow it.
+#[derive(Debug, Default)]
+struct ReplayFences {
+    ctx: FenceCtx,
+    app_run: Option<RunId>,
+}
+
 fn replay_entry(
     e: &Entry<'_>,
     shards: &mut [Shard],
     registry: &mut Registry,
     dedupe: &mut Dedupe,
     last: &mut Option<Arc<Event>>,
+    fences: &mut ReplayFences,
 ) -> Result<(), OpenError> {
     let corrupt = |reason: &str| OpenError::Corrupt {
         offset: 0,
         reason: reason.to_owned(),
     };
+    // An open records its counts right after its epoch, before anything
+    // else, each with the dead letter its poison check may add.
+    let fresh = match e {
+        Entry::Epoch { epoch } => {
+            fences.ctx.epoch = fences.ctx.epoch.max(*epoch);
+            fences.ctx.fresh = true;
+            fences.app_run = None;
+            return Ok(());
+        }
+        Entry::SnapshotBegin { epoch } => {
+            fences.ctx.epoch = fences.ctx.epoch.max(*epoch);
+            fences.ctx.fresh = false;
+            return Ok(());
+        }
+        Entry::TaskFenced {
+            run,
+            token,
+            verdict,
+            ..
+        } => {
+            let app = rules::app_crash(*verdict, token.get(), fences.ctx.epoch, fences.ctx.fresh);
+            if app {
+                fences.app_run = Some(*run);
+            }
+            app
+        }
+        Entry::StepFailed {
+            run,
+            retry_at_ms: None,
+            ..
+        }
+        | Entry::RunFinished { run, .. } => fences.app_run == Some(*run),
+        _ => false,
+    };
+    if let Some(run) = run_of(e) {
+        shards[shard_of(&run)].fences = fences.ctx;
+    }
+    if !fresh {
+        fences.ctx.fresh = false;
+    }
     match e {
         Entry::PipelineDefined {
             name,
@@ -5299,6 +5397,8 @@ mod alone_tests;
 mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_tests;
 #[cfg(test)]

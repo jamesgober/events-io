@@ -2643,7 +2643,7 @@ mod deaths {
         ledger::tests::{TempDir, reopened},
     };
 
-    /// Deaths alone it takes to dead-letter a step: one more than this.
+    /// Counted deaths it takes to dead-letter a step: one more than this.
     const MAX: u32 = 1;
     const RUNS: usize = 3;
 
@@ -2652,7 +2652,7 @@ mod deaths {
         Emit,
         /// Runs the first queued step to completion.
         Finish,
-        /// A suspect runs alone and returns.
+        /// A suspect is marked and returns.
         Return,
         /// A clean shutdown, then the next open.
         Stop,
@@ -2664,13 +2664,13 @@ mod deaths {
     enum At {
         /// Nothing in the slot.
         Idle,
-        /// In a step started with the others.
+        /// In a step taken from the queue.
         Queued,
-        /// In a suspect started alone.
+        /// In a marked suspect.
         Alone,
         /// In a suspect started while an abandoned handler runs.
         Abandoned,
-        /// In a suspect after its hold ran out.
+        /// In a suspect after its window ended.
         RanOut,
     }
 
@@ -2688,18 +2688,37 @@ mod deaths {
         ]
     }
 
-    /// What the reference expects.
+    /// What the reference expects. The lives follow the rules as stated:
+    /// a marking life that ended uncleanly is followed by one free life if
+    /// a suspect got the mark in it, by two if none did; two marking lives
+    /// in a row that each left a suspect waiting are followed by one; a
+    /// life marks only if none is owed and a suspect is left.
     #[derive(Default)]
     struct Reference {
         suspicions: HashMap<RunId, u16>,
         crashed: HashMap<RunId, u32>,
         ended: HashMap<RunId, RunStatus>,
         quiet_deaths: u32,
+        /// This life marks suspects.
+        marking: bool,
+        /// A suspect got the mark in it.
+        marked: bool,
+        /// The suspects held aside in it, not yet taken.
+        aside: Vec<RunId>,
+        /// Free lives owed when it began.
+        owed: u8,
+        /// Marking lives in a row before it that left a suspect waiting.
+        waited: u8,
     }
 
     impl Reference {
         fn live(&self, run: RunId) -> bool {
             !self.ended.contains_key(&run)
+        }
+
+        /// A suspect was taken from those held aside.
+        fn took(&mut self, run: RunId) {
+            self.aside.retain(|r| *r != run);
         }
 
         /// The next open, after a death with `slot` in the slot, marked or
@@ -2725,17 +2744,48 @@ mod deaths {
             } else if waited {
                 self.quiet_deaths += 1;
             }
+            self.ended_life(false);
             self.opened();
         }
 
         fn stopped(&mut self) {
             self.quiet_deaths = 0;
+            self.ended_life(true);
             self.opened();
+        }
+
+        fn ended_life(&mut self, clean: bool) {
+            if !self.marking {
+                self.owed = self.owed.saturating_sub(1);
+                return;
+            }
+            let left_waiting = !self.aside.is_empty();
+            let twice = left_waiting && self.waited >= 1;
+            self.owed = match (clean, self.marked) {
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, _) if twice => 1,
+                (true, _) => 0,
+            };
+            self.waited = if self.owed == 0 && left_waiting {
+                self.waited + 1
+            } else {
+                0
+            };
         }
 
         fn opened(&mut self) {
             let ended = self.ended.clone();
             self.suspicions.retain(|run, _| !ended.contains_key(run));
+            let suspects: Vec<RunId> = self
+                .suspicions
+                .iter()
+                .filter(|(_, s)| **s >= 2)
+                .map(|(run, _)| *run)
+                .collect();
+            self.marking = self.owed == 0 && !suspects.is_empty();
+            self.marked = false;
+            self.aside = if self.marking { suspects } else { Vec::new() };
         }
     }
 
@@ -2817,20 +2867,30 @@ mod deaths {
                 Op::Finish => {
                     if let Some(task) = engine.inner().queue.try_pop() {
                         let had = r.suspicions.get(&task.run).copied().unwrap_or(0);
-                        prop_assert!(had < 2, "a suspect was queued with the others");
+                        prop_assert!(
+                            had < 2 || !r.marking,
+                            "a suspect was queued in a marking life"
+                        );
                         engine.inner().run_on(&task, &slot);
+                        // It returned: not the cause.
+                        r.suspicions.remove(&task.run);
                         r.ended.insert(task.run, RunStatus::Completed);
                     }
                 }
                 Op::Return => {
                     engine.inner().jump(700_000);
-                    if let Some(mut task) = engine.inner().alone_inline() {
-                        prop_assert!(r.suspicions.get(&task.run).copied().unwrap_or(0) >= 2);
+                    let task = engine.inner().alone_inline();
+                    prop_assert_eq!(task.is_some(), !r.aside.is_empty());
+                    if let Some(mut task) = task {
+                        prop_assert!(r.aside.contains(&task.run));
+                        prop_assert!(task.alone);
                         engine.inner().alone_start(&mut task, &slot);
                         prop_assert!(task.alone);
+                        r.took(task.run);
+                        r.marked = true;
                         engine.inner().run_on(&task, &slot);
                         engine.inner().alone_finish(&task);
-                        // It returned alone: not the cause.
+                        // It returned marked: not the cause.
                         r.suspicions.remove(&task.run);
                         r.ended.insert(task.run, RunStatus::Completed);
                         prop_assert_eq!(engine.inner().suspicions(task.run, 0), 0);
@@ -2855,9 +2915,16 @@ mod deaths {
                                 inner.pretend_abandoned();
                             }
                             let mut t = inner.alone_inline();
+                            prop_assert_eq!(t.is_some(), !r.aside.is_empty());
                             if let Some(t) = &mut t {
-                                inner.alone_start(t, &slot);
+                                prop_assert!(r.aside.contains(&t.run));
                                 prop_assert_eq!(t.alone, at != At::Abandoned);
+                                if t.alone {
+                                    inner.alone_start(t, &slot);
+                                }
+                                prop_assert_eq!(t.alone, at != At::Abandoned);
+                                r.took(t.run);
+                                r.marked |= t.alone;
                             }
                             t
                         }
@@ -2865,7 +2932,11 @@ mod deaths {
                     let mut slotted = None;
                     if let Some(t) = &task {
                         let had = r.suspicions.get(&t.run).copied().unwrap_or(0);
-                        prop_assert_eq!(had >= 2, at != At::Queued, "{:?} took {}", at, t.run);
+                        if at != At::Queued {
+                            prop_assert!(had >= 2, "{:?} took {}", at, t.run);
+                        } else if r.marking {
+                            prop_assert!(had < 2, "{:?} took {}", at, t.run);
+                        }
                         inner.slot_set(t, &slot);
                         if at == At::RanOut {
                             inner.alone_cut(t.token.get(), crate::engine::alone::Cut::RanOut);
@@ -2889,8 +2960,8 @@ mod deaths {
     }
 
     /// An application that ends its own process at the same age every
-    /// time, before any suspect starts alone, with steps in flight:
-    /// nothing is dead-lettered, and the quiet deaths add up.
+    /// time, before any suspect is marked, with steps in flight: nothing is
+    /// dead-lettered, and the quiet deaths add up.
     #[test]
     fn test_model_deaths_at_the_same_age_dead_letter_nothing() -> Result<(), TestCaseError> {
         let mut ops = vec![Op::Emit, Op::Emit];
@@ -2906,7 +2977,7 @@ mod deaths {
         #![proptest_config(ProptestConfig { cases: (cases() / 4).max(4), ..ProptestConfig::default() })]
 
         #[test]
-        fn prop_model_deaths_count_only_from_an_alone_slot(
+        fn prop_model_deaths_count_only_from_a_marked_slot(
             ops in proptest::collection::vec(op(), 1..40),
         ) {
             run(&ops)?;

@@ -215,6 +215,8 @@ fn deaths_to_poison(max: u32) -> Res<Poisoned> {
     for deaths in 0..12 {
         let hang = Hang::default();
         let engine = open(&dir, |b| b)?;
+        // Before the step starts, so its death comes at its start.
+        past_quiet(&engine);
         let rx = handlers(&engine, &hang, &hang)?;
         engine.pipeline(pipeline(Step::new("h").max_replacements(max)))?;
         let k = match run {
@@ -233,19 +235,20 @@ fn deaths_to_poison(max: u32) -> Res<Poisoned> {
                 stuck,
             });
         }
-        past_quiet(&engine);
         assert_eq!(started(&rx)?, (1, k));
         kill(engine, &[&hang])?;
     }
     Err("the step was never dead-lettered".into())
 }
 
-/// Section 7 of the design: with `max_replacements` 0, 1 and 3, a step that
-/// kills its process every time it runs is dead-lettered after 3, 4 and 6
-/// deaths, with that many `crashed` verdicts plus one.
+/// With `max_replacements` 0, 1 and 3, a step that kills its process every
+/// time it runs is dead-lettered after 3, 5 and 9 deaths, with that many
+/// `crashed` verdicts plus one: two deaths make it a suspect, a death in a
+/// marking life is counted, and each marking life that marked someone and
+/// ended uncleanly is followed by a free one, where nothing is counted.
 #[test]
 fn test_a_step_that_kills_its_process_is_dead_lettered_per_max_replacements() -> R {
-    for (max, want) in [(0, 3), (1, 4), (3, 6)] {
+    for (max, want) in [(0, 3), (1, 5), (3, 9)] {
         let Poisoned {
             deaths,
             verdicts,
@@ -271,24 +274,34 @@ fn test_a_step_that_kills_its_process_is_dead_lettered_per_max_replacements() ->
     Ok(())
 }
 
-/// A suspect waits for the quiet time while other handlers run, then for
-/// the handlers running to return, then runs alone, marked so in its slot:
-/// no other local handler starts, while emits and timer steps go on, and
-/// health names it. A death then is counted at the next open.
+/// Opens a free life after a marking one: the suspect `k` starts at once,
+/// without the quiet wait and without the mark, and the life is killed
+/// inside its handler.
+fn free_life(dir: &TempDir, k: RunId, step: &impl Fn() -> Step) -> R {
+    let hang = Hang::default();
+    let engine = open(dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(step()))?;
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(dir, k)?, vec![false]);
+    assert!(!slot_file(dir)?.header.marking);
+    kill(engine, &[&hang])
+}
+
+/// A suspect waits for the quiet time while other handlers run, then goes
+/// to the front of the queue with the mark and runs beside them, marked
+/// so in its slot; health names it. Other handlers keep starting. A death
+/// then is counted at the next open, which is a free life.
 #[test]
-fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
-    let dir = TempDir::new("alone-runs-alone");
+fn test_a_marked_suspect_runs_beside_the_others_and_a_death_then_is_counted() -> R {
+    let dir = TempDir::new("alone-marked");
     let k = make_suspect(&dir, &|| Step::new("h"))?;
     let (hang, long) = (Hang::default(), Hang::default());
-    let engine = open(&dir, |b| b)?;
+    let engine = open(&dir, |b| b.workers(3))?;
     let rx = handlers(&engine, &hang, &long)?;
     engine.pipeline(pipeline(Step::new("h")))?;
-    engine.pipeline(
-        Pipeline::new("t")
-            .on("tick")
-            .step(Step::delay("d", 10 * MS)),
-    )?;
     assert_eq!(engine.inner().suspicions(k, 0), 2);
+    assert!(slot_file(&dir)?.header.marking);
     shows(&engine, "p/h has waited ")?;
     shows(&engine, " s for the quiet time: ")?;
     assert_eq!(alone_part(&engine)?.health, Health::Slow);
@@ -298,23 +311,21 @@ fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
     assert_eq!(started(&rx)?, (3, l));
 
     past_quiet(&engine);
-    shows(
-        &engine,
-        "for the other local handlers: 1 running, 0 drains gave up",
-    )?;
-    let q2 = engine.emit("go", &[2])?.runs[0];
-    assert!(rx.recv_timeout(300 * MS).is_err(), "a handler started");
-    long.release();
     assert_eq!(started(&rx)?, (1, k));
-    shows(&engine, "p/h runs alone")?;
+    shows(&engine, "p/h holds the alone mark: ")?;
     assert_eq!(marks(&dir, k)?, vec![true]);
-    assert!(rx.recv_timeout(300 * MS).is_err(), "a handler started");
-    assert!(engine.monitor().snapshot()?.queued >= 1);
-    // Emits and timer steps go on.
-    let t = engine.emit("tick", b"")?.runs[0];
-    wait_for("the timer run", || {
-        Ok(detail(&engine, t)?.status == RunStatus::Completed)
-    })?;
+    let f = slot_file(&dir)?;
+    assert!(f.header.marked);
+    assert_eq!(
+        f.table
+            .iter()
+            .find(|(r, _, _)| *r == k)
+            .map(|(_, _, s)| s.marked),
+        Some(f.header.open)
+    );
+    // Others start beside it.
+    let q2 = engine.emit("go", &[2])?.runs[0];
+    assert_eq!(started(&rx)?, (2, q2));
     kill(engine, &[&hang, &long])?;
 
     let (hang, long) = (Hang::default(), Hang::default());
@@ -322,27 +333,27 @@ fn test_a_suspect_runs_alone_and_a_death_then_is_counted() -> R {
     let rx = handlers(&engine, &hang, &long)?;
     assert_eq!(verdicts(&engine, k)?, vec![Verdict::Crashed]);
     assert_eq!(engine.inner().suspicions(k, 0), 3);
-    // The run that waited behind the suspect runs now.
-    let mut seen = Vec::new();
-    while !seen.contains(&q2) {
-        seen.push(started(&rx)?.1);
-    }
-    assert_eq!(detail(&engine, q)?.status, RunStatus::Completed);
     assert!(verdicts(&engine, q)?.is_empty());
+    assert!(verdicts(&engine, l)?.is_empty());
+    // A free life: the suspect starts at once, unmarked.
+    engine.pipeline(pipeline(Step::new("h")))?;
+    while started(&rx)?.1 != k {}
+    assert_eq!(marks(&dir, k)?, vec![false]);
     kill(engine, &[&hang, &long])
 }
 
-/// A suspect started while an abandoned handler still runs gets no alone
-/// mark: the others start again at once, and a death counts nothing. The
-/// next open, with no abandoned handler, runs it alone and counts it.
+/// A suspect taken while an abandoned handler still runs cannot be marked:
+/// it starts at once, without the quiet wait, and a death counts nothing.
+/// Nobody got the mark, so two free lives follow; the life after them
+/// marks it and counts its death.
 #[test]
-fn test_a_suspect_beside_an_abandoned_handler_is_not_counted() -> R {
+fn test_a_suspect_beside_an_abandoned_handler_starts_at_once_and_is_not_counted() -> R {
     let dir = TempDir::new("alone-abandoned");
-    let k = make_suspect(&dir, &|| Step::new("h"))?;
+    let step = || Step::new("h");
+    let k = make_suspect(&dir, &step)?;
     let (hang, long) = (Hang::default(), Hang::default());
     let engine = open(&dir, |b| b)?;
     let rx = handlers(&engine, &hang, &long)?;
-    engine.pipeline(pipeline(Step::new("h")))?;
     let calls = Arc::new(AtomicU32::new(0));
     {
         let (calls, hang) = (Arc::clone(&calls), hang.clone());
@@ -362,23 +373,30 @@ fn test_a_suspect_beside_an_abandoned_handler_is_not_counted() -> R {
     wait_for("an abandoned handler", || {
         Ok(engine.inner().zombies() == 1 && detail(&engine, z)?.status == RunStatus::Completed)
     })?;
-    past_quiet(&engine);
+    engine.pipeline(pipeline(step()))?;
+    // No quiet wait passed: the suspect does not wait for a mark it
+    // cannot get.
     assert_eq!(started(&rx)?, (1, k));
-    shows(&engine, "started without the alone mark")?;
+    shows(
+        &engine,
+        "p/h started without the alone mark: abandoned handlers still run",
+    )?;
     assert_eq!(marks(&dir, k)?, vec![false]);
-    let q = engine.emit("go", &[2])?.runs[0];
-    assert_eq!(started(&rx)?, (2, q));
     kill(engine, &[&hang, &long])?;
 
-    let (hang, long) = (Hang::default(), Hang::default());
+    for _ in 0..2 {
+        free_life(&dir, k, &step)?;
+    }
     let engine = open(&dir, |b| b)?;
-    let rx = handlers(&engine, &hang, &long)?;
     assert!(verdicts(&engine, k)?.is_empty());
-    assert_eq!(engine.inner().suspicions(k, 0), 3);
+    assert_eq!(engine.inner().suspicions(k, 0), 5);
+    let hang = Hang::default();
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(step()))?;
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![true]);
-    kill(engine, &[&hang, &long])?;
+    kill(engine, &[&hang])?;
 
     let engine = open(&dir, |b| b)?;
     assert_eq!(verdicts(&engine, k)?, vec![Verdict::Crashed]);
@@ -386,28 +404,32 @@ fn test_a_suspect_beside_an_abandoned_handler_is_not_counted() -> R {
     Ok(())
 }
 
-/// With `crash_window` 1 s and a suspect that runs longer, the others start
-/// again after 1 s, its slot loses the mark, and a death then counts
-/// nothing.
+/// A suspect that runs longer than its window loses the mark when the
+/// window ends, 10 s after its handler started (the clock is moved), not
+/// before; health says its window ended, and a death then counts nothing.
 #[test]
-fn test_the_hold_runs_out_and_a_death_after_counts_nothing() -> R {
-    let dir = TempDir::new("alone-hold");
+fn test_the_window_ends_and_a_death_after_counts_nothing() -> R {
+    let dir = TempDir::new("alone-window");
     let k = make_suspect(&dir, &|| Step::new("h"))?;
-    let (hang, long) = (Hang::default(), Hang::default());
-    let engine = open(&dir, |b| b.crash_window(Duration::from_secs(1)))?;
-    let rx = handlers(&engine, &hang, &long)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
-    let since = Instant::now();
     assert_eq!(marks(&dir, k)?, vec![true]);
-    let q = engine.emit("go", &[2])?.runs[0];
-    assert!(rx.recv_timeout(500 * MS).is_err(), "a handler started");
-    assert_eq!(started(&rx)?, (2, q));
-    assert!(since.elapsed() >= 900 * MS, "{:?}", since.elapsed());
-    assert_eq!(marks(&dir, k)?, vec![false]);
-    shows(&engine, "its hold ran out")?;
-    kill(engine, &[&hang, &long])?;
+    engine.inner().jump(9_000);
+    engine.inner().mon.wake.poke();
+    std::thread::sleep(200 * MS);
+    assert_eq!(marks(&dir, k)?, vec![true], "the window ended early");
+    engine.inner().jump(1_100);
+    engine.inner().mon.wake.poke();
+    wait_for("the mark to come off", || Ok(marks(&dir, k)? == [false]))?;
+    shows(
+        &engine,
+        "p/h runs on without the alone mark: its window ended",
+    )?;
+    kill(engine, &[&hang])?;
 
     let engine = open(&dir, |b| b)?;
     assert!(verdicts(&engine, k)?.is_empty());
@@ -416,19 +438,18 @@ fn test_the_hold_runs_out_and_a_death_after_counts_nothing() -> R {
     Ok(())
 }
 
-/// A suspect whose handler returns while it runs alone is not the cause:
-/// it loses its suspicions, its table entry goes, and its retry runs beside
-/// the others.
+/// A suspect whose handler returns while marked is not the cause: it loses
+/// all its suspicions, its table entry goes, and its retry runs at once.
 #[test]
-fn test_a_suspect_that_returns_alone_loses_its_suspicions() -> R {
+fn test_a_suspect_that_returns_while_marked_loses_its_suspicions() -> R {
     let dir = TempDir::new("alone-returns");
     let step = || Step::new("h").retries(Retry::attempts(5).backoff(10 * MS, 10 * MS));
     let k = make_suspect(&dir, &step)?;
-    let (hang, long, first) = (Hang::default(), Hang::default(), Hang::default());
+    let (hang, first) = (Hang::default(), Hang::default());
     let engine = open(&dir, |b| b)?;
     let (tx, rx) = mpsc::channel();
     {
-        let (hang, long, first) = (hang.clone(), long.clone(), first.clone());
+        let (hang, first) = (hang.clone(), first.clone());
         let tx = Mutex::new(tx);
         let calls = AtomicU32::new(0);
         engine.handler("h", move |ctx| {
@@ -437,36 +458,29 @@ fn test_a_suspect_that_returns_alone_loses_its_suspicions() -> R {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .send((tag, ctx.run_id()));
-            match tag {
-                1 if calls.fetch_add(1, Ordering::AcqRel) == 0 => {
-                    first.wait();
-                    return Err(StepError::retry("not this time"));
-                }
-                1 => hang.wait(),
-                3 => long.wait(),
-                _ => {}
+            if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                first.wait();
+                return Err(StepError::retry("not this time"));
             }
+            hang.wait();
             Ok(())
         })?;
     }
     engine.pipeline(pipeline(step()))?;
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
-    // Alone: another run waits until it returns.
-    let l = engine.emit("go", &[3])?.runs[0];
-    assert!(rx.recv_timeout(300 * MS).is_err(), "a handler started");
+    assert_eq!(marks(&dir, k)?, vec![true]);
     first.release();
     wait_for("the suspicions to go", || {
         Ok(engine.inner().suspicions(k, 0) == 0)
     })?;
     assert!(slot_file(&dir)?.table.iter().all(|(r, _, _)| *r != k));
-    // The other run and the retry both start, and run side by side: each
-    // blocks until the life ends.
-    let mut both = [started(&rx)?, started(&rx)?];
-    both.sort();
-    assert_eq!(both, [(1, k), (3, l)]);
+    // The retry starts, unmarked: it is no suspect.
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![false]);
+    shows(&engine, "no suspect waits or holds the alone mark")?;
     assert_eq!(alone_part(&engine)?.health, Health::Ok);
-    kill(engine, &[&hang, &long])?;
+    kill(engine, &[&hang])?;
 
     let engine = open(&dir, |b| b)?;
     assert_eq!(engine.inner().suspicions(k, 0), 1);
@@ -711,40 +725,145 @@ fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
     Err("the suspect never ran in five clean lives".into())
 }
 
-/// Two suspects longer than the hold, and an ordinary run beside them: the
-/// drain for the second gives up, and local work goes on.
-#[test]
-fn test_a_second_suspect_does_not_stop_local_work_past_the_drain_limit() -> R {
-    let dir = TempDir::new("alone-two-long");
+/// Kills two lives with `n` runs of `h` (tag 1) in their handlers: each is
+/// then a suspect, its last death at age 0.
+fn make_suspects(dir: &TempDir, n: usize, workers: usize) -> Res<Vec<RunId>> {
     let mut ks: Vec<RunId> = Vec::new();
     for _ in 0..2 {
+        let hang = Hang::default();
+        let engine = open(dir, |b| b.workers(workers))?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        if ks.is_empty() {
+            for _ in 0..n {
+                ks.push(engine.emit("go", &[1])?.runs[0]);
+            }
+        }
+        for _ in 0..n {
+            started(&rx)?;
+        }
+        kill(engine, &[&hang])?;
+    }
+    Ok(ks)
+}
+
+/// Two suspects longer than the window are marked one after the other,
+/// each for its window (ended by moving the clock), while an ordinary run
+/// starts at once; after the last window none holds the mark.
+#[test]
+fn test_suspects_are_marked_one_at_a_time_each_for_its_window() -> R {
+    let dir = TempDir::new("alone-two-long");
+    let ks = make_suspects(&dir, 2, 2)?;
+    let (hang, long) = (Hang::default(), Hang::default());
+    let engine = open(&dir, |b| b.workers(4))?;
+    let rx = handlers(&engine, &hang, &long)?;
+    engine.pipeline(pipeline(Step::new("h")))?;
+    past_quiet(&engine);
+    let (_, first) = started(&rx)?;
+    assert!(ks.contains(&first));
+    let second = if first == ks[0] { ks[1] } else { ks[0] };
+    assert_eq!(marks(&dir, first)?, vec![true]);
+    // The second waits for the first's window.
+    assert!(marks(&dir, second)?.is_empty());
+    let q = engine.emit("go", &[2])?.runs[0];
+    assert_eq!(started(&rx)?, (2, q));
+    engine.inner().jump(10_001);
+    engine.inner().mon.wake.poke();
+    assert_eq!(started(&rx)?, (1, second));
+    assert_eq!(marks(&dir, first)?, vec![false]);
+    assert_eq!(marks(&dir, second)?, vec![true]);
+    engine.inner().jump(10_001);
+    engine.inner().mon.wake.poke();
+    wait_for("the second window to end", || {
+        Ok(marks(&dir, second)? == [false])
+    })?;
+    shows(&engine, "runs on without the alone mark: its window ended")?;
+    assert_eq!(engine.inner().alone.hold.held().0, 0);
+    assert_eq!(engine.inner().queue.aside_len(), 0);
+    kill(engine, &[&hang, &long])?;
+    let engine = open(&dir, |b| b)?;
+    for k in &ks {
+        assert!(verdicts(&engine, *k)?.is_empty());
+    }
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// A healthy step and a crasher are suspects; the healthy step's last death
+/// came at its start and the crasher's 15 s into its run. The state is set
+/// by hand, the healthy step's start written into its slot after the last
+/// death: it is the state in which an order by suspicions alone marked the
+/// healthy step during the crasher's death, and counted it. Here the
+/// healthy step is marked first, as the only one whose death came inside
+/// the window, and finishes in the first marking life with no verdict; the
+/// crasher then starts unmarked.
+#[test]
+fn test_a_healthy_step_that_died_at_its_start_finishes_in_the_first_marking_life() -> R {
+    let dir = TempDir::new("alone-by-age");
+    let (mut crasher, mut healthy) = (None, None);
+    for life in 0..2 {
         let hang = Hang::default();
         let engine = open(&dir, |b| b)?;
         let rx = handlers(&engine, &hang, &hang)?;
         engine.pipeline(pipeline(Step::new("h")))?;
-        if ks.is_empty() {
-            ks.push(engine.emit("go", &[1])?.runs[0]);
-            ks.push(engine.emit("go", &[1])?.runs[0]);
+        if life == 0 {
+            crasher = Some(engine.emit("go", &[1])?.runs[0]);
+            healthy = Some(engine.emit("go", &[1])?.runs[0]);
         }
         started(&rx)?;
         started(&rx)?;
+        // Both die 15 s into their runs.
+        engine.inner().jump(15_000);
+        engine.inner().mon.wake.poke();
+        wait_for("the header to say 15 s", || {
+            Ok(slot_file(&dir)?.header.lived_ms >= 15_000)
+        })?;
         kill(engine, &[&hang])?;
     }
-    let (hang, long) = (Hang::default(), Hang::default());
-    let engine = open(&dir, |b| b.workers(4).crash_window(Duration::from_secs(1)))?;
-    let rx = handlers(&engine, &hang, &long)?;
+    let (c, s) = (crasher.ok_or("no run")?, healthy.ok_or("no run")?);
+    // By hand: the healthy step started when the process died.
+    slots::set_start(dir.path(), s, slot_file(&dir)?.header.lived_ms)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let f = slot_file(&dir)?;
+    let age = |run: RunId| {
+        f.table
+            .iter()
+            .find(|(r, _, _)| *r == run)
+            .map(|(_, _, e)| e.age_ms)
+    };
+    let (ca, sa) = (age(c).ok_or("no entry")?, age(s).ok_or("no entry")?);
+    assert!(ca >= 15_000, "{ca}");
+    assert_eq!(sa, 0);
+    let (tx, rx) = mpsc::channel();
+    {
+        let (hang, tx) = (hang.clone(), Mutex::new(tx));
+        engine.handler("h", move |ctx| {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(ctx.run_id());
+            if ctx.run_id() == c {
+                hang.wait();
+            }
+            Ok(())
+        })?;
+    }
     engine.pipeline(pipeline(Step::new("h")))?;
     past_quiet(&engine);
-    assert_eq!(started(&rx)?.0, 1);
-    shows(&engine, "its hold ran out")?;
-    // The next suspect is due a second later; its drain waits for the
-    // first, and gives up after 1 s.
-    std::thread::sleep(Duration::from_millis(1_800));
-    engine.emit("go", &[2])?;
-    let got = rx.recv_timeout(Duration::from_secs(8));
-    let said = alone_part(&engine)?.detail;
-    kill(engine, &[&hang, &long])?;
-    assert!(got.is_ok(), "no local handler started in 8 s: {said}");
+    assert_eq!(rx.recv_timeout(LONG)?, s);
+    wait_for("the healthy step", || {
+        Ok(detail(&engine, s)?.status == RunStatus::Completed)
+    })?;
+    // Then the crasher, unmarked: no other suspect is eligible.
+    assert_eq!(rx.recv_timeout(LONG)?, c);
+    assert_eq!(marks(&dir, c)?, vec![false]);
+    assert!(verdicts(&engine, s)?.is_empty());
+    kill(engine, &[&hang])?;
+    let engine = open(&dir, |b| b)?;
+    assert!(verdicts(&engine, s)?.is_empty());
+    assert!(verdicts(&engine, c)?.is_empty());
+    engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }
 
@@ -783,8 +902,8 @@ fn child_run(engine: &Engine) -> R {
 }
 
 /// A healthy step that waits for another local run, killed twice from
-/// outside: alone, what it waits for cannot run until its hold, half its
-/// timeout, ends; its clock stood still meanwhile, so it completes.
+/// outside: marked, what it waits for still runs beside it, so it
+/// completes with no verdict.
 #[test]
 fn test_a_healthy_step_that_waits_for_local_work_is_not_dead_lettered() -> R {
     let dir = TempDir::new("alone-nested");
@@ -814,42 +933,9 @@ fn test_a_healthy_step_that_waits_for_local_work_is_not_dead_lettered() -> R {
     Ok(())
 }
 
-/// The same, for a step that was never suspected: it runs while the gate
-/// drains for a suspect, and its clock stands still while the gate is
-/// closed.
-#[test]
-fn test_a_step_running_while_the_gate_drains_gets_no_verdict() -> R {
-    let dir = TempDir::new("alone-drain-nested");
-    make_suspect(&dir, &|| Step::new("h"))?;
-    let hang = Hang::default();
-    let engine = Arc::new(open(&dir, |b| b)?);
-    let _rx = handlers(&engine, &hang, &hang)?;
-    engine.pipeline(pipeline(Step::new("h")))?;
-    child_run(&engine)?;
-    engine.handler("n", nested(&engine, Duration::from_millis(500)))?;
-    engine.pipeline(
-        Pipeline::new("n").on("n").step(
-            Step::new("n")
-                .timeout(Duration::from_secs(3))
-                .max_replacements(0),
-        ),
-    )?;
-    let n = engine.emit("n", b"")?.runs[0];
-    wait_for("the parent's slot", || Ok(!marks(&dir, n)?.is_empty()))?;
-    past_quiet(&engine);
-    wait_for("the parent to end", || {
-        Ok(detail(&engine, n)?.status != RunStatus::Running)
-    })?;
-    let d = detail(&engine, n)?;
-    hang.release();
-    drop(engine);
-    assert_eq!(d.status, RunStatus::Completed, "{:?}", d.steps[0].verdicts);
-    Ok(())
-}
-
-/// What the file says while `shutdown` waits for a suspect that runs alone:
-/// the mark is off, so a supervisor that kills the process now is an
-/// outside kill, not a count.
+/// What the file says while `shutdown` waits for a marked suspect: the mark
+/// is off, so a supervisor that kills the process now is an outside kill,
+/// not a count.
 #[test]
 fn test_a_kill_during_shutdown_finds_no_mark() -> R {
     let dir = TempDir::new("alone-shutdown");
@@ -873,10 +959,11 @@ fn test_a_kill_during_shutdown_finds_no_mark() -> R {
     Ok(())
 }
 
-/// A cancelled suspect leaves the gate's queue at once: the other handlers
-/// are not drained for it.
+/// A cancelled suspect leaves the suspects held aside at once: it goes to
+/// a worker, which finds its run over and records it as not run, and the
+/// run is cancelled.
 #[test]
-fn test_a_cancelled_suspect_leaves_the_gate_at_once() -> R {
+fn test_a_cancelled_suspect_leaves_the_suspects_held_aside_at_once() -> R {
     let dir = TempDir::new("alone-cancel");
     let k = make_suspect(&dir, &|| Step::new("h"))?;
     let (hang, long) = (Hang::default(), Hang::default());
@@ -886,14 +973,14 @@ fn test_a_cancelled_suspect_leaves_the_gate_at_once() -> R {
     assert_eq!(engine.inner().queue.aside_len(), 1);
     engine.cancel(k)?;
     assert_eq!(engine.inner().queue.aside_len(), 0);
+    assert_eq!(detail(&engine, k)?.status, RunStatus::Cancelled);
     engine.emit("go", &[3])?;
     assert_eq!(started(&rx)?.0, 3);
     past_quiet(&engine);
-    std::thread::sleep(Duration::from_millis(500));
     engine.emit("go", &[2])?;
     let got = rx.recv_timeout(Duration::from_secs(4));
     kill(engine, &[&hang, &long])?;
-    assert!(got.is_ok(), "the others wait for a cancelled suspect");
+    assert_eq!(got?.0, 2, "the cancelled suspect's handler ran");
     Ok(())
 }
 
@@ -966,7 +1053,8 @@ fn test_a_step_whose_condition_runs_is_in_its_slot() -> R {
     Ok(())
 }
 
-/// A suspect that its condition skips lets the others go on at once.
+/// A suspect that its condition skips leaves the mark at once: an ordinary
+/// run completes.
 #[test]
 fn test_a_suspect_that_its_condition_skips_ends_the_hold() -> R {
     let dir = TempDir::new("alone-skip");
@@ -1003,16 +1091,18 @@ fn test_a_suspect_that_its_condition_skips_ends_the_hold() -> R {
             Ok(detail(&engine, f)?.status == RunStatus::Completed)
         });
         let said = alone_part(&engine)?.detail;
+        let hold = engine.inner().alone.hold.held().0;
         hang.release();
         engine.shutdown(Duration::from_secs(5))?;
         held.map_err(|e| format!("{e}: {said}"))?;
+        assert_eq!(hold, 0, "{said}");
     }
     Ok(())
 }
 
-/// A verdict that fences the suspect running alone ends its hold: its
-/// worker crashed outside the handler, and the others start at once, not
-/// when the hold would run out.
+/// A verdict that fences the marked suspect ends its hold: its worker
+/// crashed outside the handler, the mark comes off at once, and the
+/// suspect, marked once in this life, is not marked again.
 #[test]
 fn test_a_verdict_ends_the_hold() -> R {
     let dir = TempDir::new("alone-verdict");
@@ -1031,9 +1121,15 @@ fn test_a_verdict_ends_the_hold() -> R {
     wait_for("the crash verdict", || {
         Ok(verdicts(&engine, k)?.contains(&Verdict::Crashed))
     })?;
+    // The retry starts unmarked, after the marks are over.
+    assert_eq!(started(&rx)?, (1, k));
+    let m = marks(&dir, k)?;
+    let held = engine.inner().alone.hold.held().0;
     let q = engine.emit("go", &[2])?.runs[0];
     let got = rx.recv_timeout(Duration::from_secs(5));
     kill(engine, &[&hang, &long])?;
+    assert_eq!(m, vec![false]);
+    assert_eq!(held, 0);
     assert_eq!(got?, (2, q));
     Ok(())
 }
@@ -1124,42 +1220,44 @@ fn judged_after(engine: &Engine, run: RunId, since: Instant) -> Res<(Verdict, Du
     }
 }
 
-/// A hung step beside a suspect whose drain never finishes, with drains
-/// given up and tried again: the gate's closed time moves its deadline by
-/// at most a fifth of its time plus one drain, so with a timeout T and a
-/// drain of D it is judged by T 5/4 + D, never later.
+/// A hung step with a heartbeat timeout of 0.5 s, beside a marked suspect
+/// that hangs too: it is judged as on 0.7.1, half a second after its last
+/// sign of life, with time for the monitor to run; the mark moves no
+/// deadline.
 #[test]
-fn test_a_hung_step_beside_a_suspect_that_never_drains_is_judged_in_bound() -> R {
+fn test_a_hung_step_beside_a_marked_suspect_is_judged_in_the_old_bound() -> R {
     let dir = TempDir::new("alone-bound");
-    make_suspect(&dir, &|| Step::new("h"))?;
+    let k = make_suspect(&dir, &|| Step::new("h"))?;
     let hang = Hang::default();
-    let engine = open(&dir, |b| b.crash_window(Duration::from_secs(1)))?;
-    let _rx = handlers(&engine, &hang, &hang)?;
+    let engine = open(&dir, |b| b.workers(3))?;
+    let rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
     let xs = timed(&engine, &hang)?;
     engine.pipeline(
         Pipeline::new("x")
             .on("x")
-            .step(Step::new("x").timeout(Duration::from_secs(3))),
+            .step(Step::new("x").heartbeat_timeout(500 * MS)),
     )?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![true]);
     let x = engine.emit("x", &[1])?.runs[0];
     let (_, since) = xs.recv_timeout(LONG)?;
-    past_quiet(&engine);
-    shows(&engine, "1 drains gave up")?;
     let (v, after) = judged_after(&engine, x, since)?;
+    let still = marks(&dir, k)?;
     kill(engine, &[&hang])?;
-    assert_eq!(v, Verdict::TimedOut);
-    assert!(after >= Duration::from_secs(3), "{after:?}");
-    // T 5/4 + D = 4.75 s, and time for the monitor to run.
-    assert!(after <= Duration::from_millis(4_750 + 1_500), "{after:?}");
+    assert_eq!(v, Verdict::Frozen);
+    assert!(after >= 450 * MS, "{after:?}");
+    assert!(after <= Duration::from_millis(500 + 1_500), "{after:?}");
+    assert_eq!(still, vec![true]);
     Ok(())
 }
 
-/// A hung suspect holds the others for half its timeout at most, and its
-/// clock stands still only that long: with T of 4 s and the default hold
-/// of a minute, it holds 2 s and is judged by 1.5 T, 6 s.
+/// A hung suspect is judged at its timeout, as on 0.7.1: with T of 4 s and
+/// the default window of 10 s, it is judged by 4 s and time for the
+/// monitor to run, and health says how much of its window is left.
 #[test]
-fn test_a_hung_suspect_is_judged_by_one_and_a_half_timeouts() -> R {
+fn test_a_hung_suspect_is_judged_at_its_timeout() -> R {
     let dir = TempDir::new("alone-hung-suspect");
     let step = || Step::new("h").timeout(Duration::from_secs(4));
     let k = make_suspect(&dir, &step)?;
@@ -1170,36 +1268,27 @@ fn test_a_hung_suspect_is_judged_by_one_and_a_half_timeouts() -> R {
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     let since = Instant::now();
-    shows(&engine, "runs alone: ")?;
+    shows(&engine, "p/h holds the alone mark: ")?;
     let said = alone_part(&engine)?.detail;
     let (v, after) = judged_after(&engine, k, since)?;
     kill(engine, &[&hang])?;
-    assert!(said.contains("runs alone: 2 s left of its hold"), "{said}");
+    assert!(said.contains(" s left of its window"), "{said}");
     assert_eq!(v, Verdict::TimedOut);
     assert!(after >= Duration::from_millis(3_900), "{after:?}");
-    assert!(after <= Duration::from_millis(6_000 + 1_200), "{after:?}");
+    assert!(after <= Duration::from_millis(4_000 + 1_200), "{after:?}");
     Ok(())
 }
 
-/// A cancel takes effect at once while the gate drains and while a
-/// suspect runs alone.
+/// A cancel takes effect at once while a suspect holds the mark.
 #[test]
-fn test_a_cancel_during_a_drain_and_a_hold_takes_effect_at_once() -> R {
-    let dir = TempDir::new("alone-cancel-closed");
+fn test_a_cancel_while_a_suspect_holds_the_mark_takes_effect_at_once() -> R {
+    let dir = TempDir::new("alone-cancel-marked");
     let k = make_suspect(&dir, &|| Step::new("h"))?;
-    let (hang, long) = (Hang::default(), Hang::default());
+    let hang = Hang::default();
     let engine = open(&dir, |b| b)?;
-    let rx = handlers(&engine, &hang, &long)?;
+    let rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
-    let l = engine.emit("go", &[3])?.runs[0];
-    assert_eq!(started(&rx)?, (3, l));
     past_quiet(&engine);
-    wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
-    let at = Instant::now();
-    engine.cancel(l)?;
-    assert_eq!(detail(&engine, l)?.status, RunStatus::Cancelled);
-    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
-    long.release();
     assert_eq!(started(&rx)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![true]);
     let at = Instant::now();
@@ -1210,25 +1299,24 @@ fn test_a_cancel_during_a_drain_and_a_hold_takes_effect_at_once() -> R {
     Ok(())
 }
 
-/// `shutdown` keeps its deadline while the gate drains and while a suspect
-/// runs alone.
+/// `shutdown` keeps its deadline while a suspect waits aside and while one
+/// holds the mark.
 #[test]
-fn test_shutdown_keeps_its_deadline_during_a_drain_and_a_hold() -> R {
-    for alone in [false, true] {
+fn test_shutdown_keeps_its_deadline_while_a_suspect_waits_or_holds_the_mark() -> R {
+    for marked in [false, true] {
         let dir = TempDir::new("alone-shutdown-deadline");
         let k = make_suspect(&dir, &|| Step::new("h"))?;
         let (hang, long) = (Hang::default(), Hang::default());
         let engine = open(&dir, |b| b)?;
         let rx = handlers(&engine, &hang, &long)?;
         engine.pipeline(pipeline(Step::new("h")))?;
-        if alone {
+        engine.emit("go", &[3])?;
+        started(&rx)?;
+        if marked {
             past_quiet(&engine);
             assert_eq!(started(&rx)?, (1, k));
         } else {
-            engine.emit("go", &[3])?;
-            started(&rx)?;
-            past_quiet(&engine);
-            wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
+            assert_eq!(engine.inner().queue.aside_len(), 1);
         }
         // The handlers never return on their own, so a shutdown that
         // returns kept its deadline; the slack is for the last flush on a
@@ -1238,25 +1326,28 @@ fn test_shutdown_keeps_its_deadline_during_a_drain_and_a_hold() -> R {
         let took = at.elapsed();
         hang.release();
         long.release();
-        assert!(took >= Duration::from_secs(1), "{alone}: {took:?}");
-        assert!(took < Duration::from_secs(8), "{alone}: {took:?}");
+        assert!(took >= Duration::from_secs(1), "{marked}: {took:?}");
+        assert!(took < Duration::from_secs(8), "{marked}: {took:?}");
+        // A suspect still waited: the header says so.
+        let f = slot_file(&dir)?;
+        assert_eq!(f.header.waiting, !marked, "{marked}");
     }
     Ok(())
 }
 
-/// A step's handler by payload that checkpoints, then hangs: `same` writes
-/// the checkpoint it resumed from again (or 7 the first time), else one
-/// more than it.
-fn checkpointing(engine: &Engine, hang: &Hang, same: bool) -> Res<mpsc::Receiver<RunId>> {
+/// A step's handler that checkpoints, then hangs: it writes the checkpoint
+/// it resumed from again (or 7 the first time), or one more than it while
+/// `new` is set.
+fn checkpointing(engine: &Engine, hang: &Hang, new: &Arc<AtomicU32>) -> Res<mpsc::Receiver<RunId>> {
     let (tx, rx) = mpsc::channel();
-    let hang = hang.clone();
+    let (hang, new) = (hang.clone(), Arc::clone(new));
     let tx = Mutex::new(tx);
     engine.handler("h", move |ctx| {
         let was = ctx.resume().and_then(|r| r.first().copied());
-        let next = match (was, same) {
-            (Some(n), true) => n,
-            (Some(n), false) => n.wrapping_add(1),
-            (None, _) => 7,
+        let next = match was {
+            Some(n) if new.load(Ordering::Acquire) == 1 => n.wrapping_add(1),
+            Some(n) => n,
+            None => 7,
         };
         ctx.checkpoint(&[next])?;
         let _ = tx
@@ -1269,17 +1360,19 @@ fn checkpointing(engine: &Engine, hang: &Hang, same: bool) -> Res<mpsc::Receiver
     Ok(rx)
 }
 
-/// The lives of a suspect that checkpoints: two to make it a suspect, then
-/// one alone, each ended by a kill. Returns the run and its suspicions
-/// and verdicts at the next open.
-fn checkpoint_lives(tag: &str, same: bool) -> Res<(u16, u16, Vec<Verdict>)> {
+/// The lives of a suspect that checkpoints the same data: two to make it a
+/// suspect, then one marked, in which it writes new data if `progress`,
+/// each ended by a kill. Returns its suspicions after the checkpoint, and
+/// its suspicions and verdicts at the next open.
+fn checkpoint_lives(tag: &str, progress: bool) -> Res<(u16, bool, u16, Vec<Verdict>)> {
     let dir = TempDir::new(tag);
+    let new = Arc::new(AtomicU32::new(0));
     let mut run = None;
-    let mut lowered = 0;
+    let (mut lowered, mut marked) = (0, false);
     for life in 0..3 {
         let hang = Hang::default();
         let engine = open(&dir, |b| b)?;
-        let rx = checkpointing(&engine, &hang, same)?;
+        let rx = checkpointing(&engine, &hang, &new)?;
         engine.pipeline(pipeline(Step::new("h")))?;
         let k = match run {
             Some(k) => k,
@@ -1287,12 +1380,12 @@ fn checkpoint_lives(tag: &str, same: bool) -> Res<(u16, u16, Vec<Verdict>)> {
         };
         run = Some(k);
         if life == 2 {
+            new.store(u32::from(progress), Ordering::Release);
             past_quiet(&engine);
         }
         assert_eq!(rx.recv_timeout(LONG)?, k);
         if life == 2 {
-            assert_eq!(marks(&dir, k)?, vec![true]);
-            std::thread::sleep(Duration::from_millis(100));
+            marked = marks(&dir, k)? == [true];
             lowered = engine.inner().suspicions(k, 0);
         }
         kill(engine, &[&hang])?;
@@ -1301,6 +1394,7 @@ fn checkpoint_lives(tag: &str, same: bool) -> Res<(u16, u16, Vec<Verdict>)> {
     let engine = open(&dir, |b| b)?;
     let r = (
         lowered,
+        marked,
         engine.inner().suspicions(k, 0),
         verdicts(&engine, k)?,
     );
@@ -1308,14 +1402,15 @@ fn checkpoint_lives(tag: &str, same: bool) -> Res<(u16, u16, Vec<Verdict>)> {
     Ok(r)
 }
 
-/// A suspect running alone that writes a new checkpoint made progress: its
-/// suspicions go down to one, so a death then is not counted, and it is a
-/// suspect again with two.
+/// A marked suspect that writes a new checkpoint made progress: it loses
+/// all its suspicions and the mark, so a death then is not counted, and it
+/// has one suspicion after.
 #[test]
-fn test_new_progress_alone_lowers_the_suspicions_and_a_death_is_not_counted() -> R {
-    let (lowered, after, verdicts) = checkpoint_lives("alone-progress", false)?;
-    assert_eq!(lowered, 1);
-    assert_eq!(after, 2);
+fn test_new_progress_clears_the_suspicions_and_the_mark() -> R {
+    let (lowered, marked, after, verdicts) = checkpoint_lives("alone-progress", true)?;
+    assert_eq!(lowered, 0);
+    assert!(!marked);
+    assert_eq!(after, 1);
     assert!(verdicts.is_empty(), "{verdicts:?}");
     Ok(())
 }
@@ -1324,29 +1419,29 @@ fn test_new_progress_alone_lowers_the_suspicions_and_a_death_is_not_counted() ->
 /// counted.
 #[test]
 fn test_the_same_checkpoint_again_is_no_progress() -> R {
-    let (lowered, after, verdicts) = checkpoint_lives("alone-no-progress", true)?;
+    let (lowered, marked, after, verdicts) = checkpoint_lives("alone-no-progress", false)?;
     assert_eq!(lowered, 2);
+    assert!(marked);
     assert_eq!(after, 3);
     assert_eq!(verdicts, vec![Verdict::Crashed]);
     Ok(())
 }
 
 /// An application that dies at a fixed age and is sometimes stopped
-/// cleanly, with a healthy step that checkpoints: after each clean start
-/// the suspect runs alone at once and makes progress before the death, so
-/// over seven lives it is never counted, even with `max_replacements(0)`.
+/// cleanly, with a healthy step that writes a new checkpoint each time it
+/// starts: each is progress, in any life, so it is never a suspect and
+/// never counted, even with `max_replacements(0)`.
 #[test]
 fn test_a_checkpointing_step_with_clean_starts_is_never_dead_lettered() -> R {
     let dir = TempDir::new("alone-clean-starts");
     let step = || Step::new("h").max_replacements(0);
+    let new = Arc::new(AtomicU32::new(1));
     let mut run = None;
-    // Killed, killed, stopped cleanly before the quiet wait, then alone at
-    // once and killed, and so on.
-    let lives = ["kill", "kill", "stop", "alone", "stop", "alone", "stop"];
+    let lives = ["kill", "kill", "stop", "kill", "stop", "kill", "stop"];
     for how in lives {
         let hang = Hang::default();
         let engine = open(&dir, |b| b)?;
-        let rx = checkpointing(&engine, &hang, false)?;
+        let rx = checkpointing(&engine, &hang, &new)?;
         engine.pipeline(pipeline(step()))?;
         let k = match run {
             Some(k) => k,
@@ -1365,19 +1460,19 @@ fn test_a_checkpointing_step_with_clean_starts_is_never_dead_lettered() -> R {
             "{how}: {:?}",
             d.steps[0].verdicts
         );
+        assert!(engine.inner().suspicions(k, 0) < 2, "{how}");
+        assert_eq!(rx.recv_timeout(LONG)?, k);
+        assert_eq!(engine.inner().suspicions(k, 0), 0, "{how}");
         match how {
             "stop" => {
-                hang.release();
+                // Stopped before the handler returns, so the step runs
+                // again in the next life.
+                let weak = Arc::downgrade(engine.inner());
                 engine.shutdown(Duration::ZERO)?;
+                hang.release();
+                wait_for("the engine to let go", || Ok(weak.upgrade().is_none()))?;
             }
-            _ => {
-                assert_eq!(rx.recv_timeout(LONG)?, k);
-                if how == "alone" {
-                    assert_eq!(marks(&dir, k)?, vec![true]);
-                    wait_for("the progress", || Ok(engine.inner().suspicions(k, 0) == 1))?;
-                }
-                kill(engine, &[&hang])?;
-            }
+            _ => kill(engine, &[&hang])?,
         }
     }
     let k = run.ok_or("no run")?;
@@ -1388,107 +1483,54 @@ fn test_a_checkpointing_step_with_clean_starts_is_never_dead_lettered() -> R {
     Ok(())
 }
 
-/// Health names the first waiting suspect, how long it has waited and why:
-/// the quiet time, abandoned handlers, another counting engine, counting
-/// off.
+/// Health names the waiting suspect, how long it has waited and why: the
+/// quiet time. When no mark is possible (abandoned handlers, another
+/// counting engine, counting off) it starts at once, and health says why
+/// it has no mark.
 #[test]
-fn test_health_says_why_a_suspect_waits() -> R {
-    let dir = TempDir::new("alone-why");
-    let other = TempDir::new("alone-why-other");
-    let k = make_suspect(&dir, &|| Step::new("h"))?;
-    let hang = Hang::default();
-    let engine = open(&dir, |b| b)?;
-    let _rx = handlers(&engine, &hang, &hang)?;
-    engine.pipeline(pipeline(Step::new("h")))?;
-    assert_eq!(engine.inner().suspicions(k, 0), 2);
-    engine.inner().jump(4_000);
-    shows(&engine, "p/h has waited 4 s for the quiet time: ")?;
-    engine.inner().pretend_abandoned();
-    shows(
-        &engine,
-        "it will start without the alone mark: abandoned handlers still run",
-    )?;
-    engine.inner().pretend_returned();
-    let second = open(&other, |b| b)?;
-    shows(
-        &engine,
-        "it will start without the alone mark: counting is held back while another engine in this process counts",
-    )?;
-    second.shutdown(Duration::from_secs(5))?;
-    if let Some(f) = &engine.inner().alone.file {
-        f.fail("a test".to_owned());
-    }
-    shows(
-        &engine,
-        "it will start without the alone mark: counting is off",
-    )?;
-    kill(engine, &[&hang])?;
-    Ok(())
-}
-
-/// A remote worker's lease is judged on its own clock: while the gate
-/// drains for a suspect, local leases move by the closed time, and a
-/// remote step past its timeout is judged at that timeout all the same.
-#[cfg(feature = "remote")]
-#[test]
-fn test_a_remote_lease_does_not_move_while_the_gate_is_closed() -> R {
-    const SECRET: [u8; 32] = [9; 32];
-    let dir = TempDir::new("alone-remote");
-    make_suspect(&dir, &|| Step::new("h"))?;
-    let (hang, long) = (Hang::default(), Hang::default());
-    let engine = reopened(|| {
-        crate::test_net::listening(|| {
-            Engine::builder()
-                .dir(dir.path())
-                .workers(2)
-                .health_every(Duration::from_millis(20))
-                .listen("127.0.0.1:0")
-                .peer_key(crate::PeerKey::new("w", 1, &SECRET).rights(crate::Rights::ALL))
-                .security_sink(Arc::new(crate::SecurityLog::new()))
-                .build()
-        })
-    })?;
-    let rx = handlers(&engine, &hang, &long)?;
-    engine.pipeline(pipeline(Step::new("h")))?;
-    engine.pipeline(
-        Pipeline::new("x")
-            .on("x")
-            .step(Step::new("r").timeout(Duration::from_secs(2))),
-    )?;
-    let addr = engine.listening()[0].to_string();
-    let worker = Engine::builder()
-        .connect(&[&addr], crate::RemoteKey::new(1, &SECRET))
-        .workers(1)
-        .remote_timeout(Duration::from_secs(10))
-        .build()?;
-    let (tx, began) = mpsc::channel();
-    let tx = Mutex::new(tx);
-    worker.handler("r", move |ctx| {
-        let _ = tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(Instant::now());
-        for _ in 0..60 {
-            std::thread::sleep(100 * MS);
-            if ctx.heartbeat().is_err() {
-                break;
+fn test_health_says_why_a_suspect_waits_or_has_no_mark() -> R {
+    for why in ["abandoned", "shared", "off"] {
+        let dir = TempDir::new("alone-why");
+        let other = TempDir::new("alone-why-other");
+        let k = make_suspect(&dir, &|| Step::new("h"))?;
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        assert_eq!(engine.inner().suspicions(k, 0), 2);
+        engine.inner().jump(4_000);
+        shows(&engine, "p/h has waited 4 s for the quiet time: ")?;
+        let mut second = None;
+        let text = match why {
+            "abandoned" => {
+                engine.inner().pretend_abandoned();
+                "abandoned handlers still run"
             }
+            "shared" => {
+                second = Some(open(&other, |b| b)?);
+                "counting is held back while another engine in this process counts"
+            }
+            _ => {
+                if let Some(f) = &engine.inner().alone.file {
+                    f.fail("a test".to_owned());
+                }
+                "counting is off"
+            }
+        };
+        engine.inner().mon.wake.poke();
+        assert_eq!(started(&rx)?, (1, k));
+        shows(
+            &engine,
+            &format!("p/h started without the alone mark: {text}"),
+        )?;
+        if why == "abandoned" {
+            engine.inner().pretend_returned();
         }
-        Ok(())
-    })?;
-    engine.emit("go", &[3])?;
-    assert_eq!(started(&rx)?.0, 3);
-    past_quiet(&engine);
-    wait_for("the drain", || Ok(engine.inner().queue.draining()))?;
-    let x = engine.emit("x", b"")?.runs[0];
-    let since = began.recv_timeout(LONG)?;
-    let (v, after) = judged_after(&engine, x, since)?;
-    let closed = engine.inner().queue.draining();
-    let _ = worker.shutdown(Duration::from_secs(1));
-    kill(engine, &[&hang, &long])?;
-    assert_eq!(v, Verdict::TimedOut);
-    assert!(closed, "the gate opened before the verdict");
-    assert!(after <= Duration::from_millis(2_000 + 1_500), "{after:?}");
+        if let Some(s) = second {
+            s.shutdown(Duration::from_secs(5))?;
+        }
+        kill(engine, &[&hang])?;
+    }
     Ok(())
 }
 
@@ -1570,30 +1612,40 @@ fn test_a_slot_is_cleared_after_a_skip_a_condition_panic_and_a_refusal() -> R {
     Ok(())
 }
 
-/// The quiet wait comes from the lives in the file: a life of 14 s, ended
-/// uncleanly, makes the next open wait 14 s plus a tenth plus 2 s, not the
-/// 10 s minimum.
+/// The quiet wait comes from the lives in the file: the second death that
+/// makes a suspect comes in a life of 14 s, so the marking life after it
+/// waits 14 s plus a tenth plus 2 s, not the 10 s minimum.
 #[test]
 fn test_the_quiet_wait_follows_the_last_lives() -> R {
     let dir = TempDir::new("alone-lives");
-    let k = make_suspect(&dir, &|| Step::new("h"))?;
-    let hang = Hang::default();
-    let engine = open(&dir, |b| b)?;
-    let rx = handlers(&engine, &hang, &hang)?;
-    engine.pipeline(pipeline(Step::new("h")))?;
-    let other = engine.emit("go", &[1])?.runs[0];
-    assert_eq!(started(&rx)?, (1, other));
-    // The life is 14 s old when it dies, as the header says.
-    engine.inner().jump(14_000);
-    engine.inner().mon.wake.poke();
-    wait_for("the header to say 14 s", || {
-        Ok(slot_file(&dir)?.header.lived_ms >= 14_000)
-    })?;
-    kill(engine, &[&hang])?;
+    let mut run = None;
+    for life in 0..2 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        run = Some(k);
+        assert_eq!(started(&rx)?, (1, k));
+        if life == 1 {
+            // The life is 14 s old when it dies, as the header says.
+            engine.inner().jump(14_000);
+            engine.inner().mon.wake.poke();
+            wait_for("the header to say 14 s", || {
+                Ok(slot_file(&dir)?.header.lived_ms >= 14_000)
+            })?;
+        }
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
     let hang = Hang::default();
     let engine = open(&dir, |b| b)?;
     let _rx = handlers(&engine, &hang, &hang)?;
     engine.pipeline(pipeline(Step::new("h")))?;
+    assert_eq!(engine.inner().suspicions(k, 0), 2);
     shows(&engine, "for the quiet time: ")?;
     let said = alone_part(&engine)?.detail;
     kill(engine, &[&hang])?;
@@ -1605,5 +1657,146 @@ fn test_the_quiet_wait_follows_the_last_lives() -> R {
         .and_then(|n| n.parse().ok())
         .ok_or_else(|| format!("no quiet time in {said:?}"))?;
     assert!((16..=18).contains(&left), "{k}: {said}");
+    Ok(())
+}
+
+/// A worker that crashes outside the handler is a `crashed` verdict that
+/// progress does not forgive, as on 0.7.1: with `max_replacements(1)`, a
+/// worker crash, a new checkpoint, then a hang judged frozen dead-letter
+/// the step.
+#[test]
+fn test_progress_does_not_forgive_a_worker_crash() -> R {
+    let dir = TempDir::new("alone-worker-crash");
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let new = Arc::new(AtomicU32::new(1));
+    let rx = checkpointing(&engine, &hang, &new)?;
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
+    engine.pipeline(pipeline(
+        Step::new("h")
+            .heartbeat_timeout(300 * MS)
+            .max_replacements(1),
+    ))?;
+    let k = engine.emit("go", b"")?.runs[0];
+    // The worker crashed before the handler; the retry checkpoints.
+    assert_eq!(rx.recv_timeout(LONG)?, k);
+    wait_for("the dead letter", || {
+        Ok(detail(&engine, k)?.status == RunStatus::DeadLettered)
+    })?;
+    let d = detail(&engine, k)?;
+    hang.release();
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(d.steps[0].verdicts, vec![Verdict::Crashed, Verdict::Frozen]);
+    Ok(())
+}
+
+/// The fences of `run`'s step: which are app crashes, and what the poison
+/// check counts.
+fn fence_kinds(engine: &Engine, run: RunId) -> (Vec<bool>, u32) {
+    let sh = engine.inner().shard(&run);
+    sh.find(&run)
+        .and_then(|r| r.steps.first())
+        .map_or((Vec::new(), 0), |s| (s.fence_app.clone(), s.counted()))
+}
+
+/// Replay tells an app crash, counted from the slot file at an open, from
+/// a worker crash, by the epoch of the fenced token, with no new field in
+/// the ledger: an app crash, then a worker crash before and one after an
+/// epoch change in the middle of a life (the token counter set near its
+/// end), with new checkpoints between. The app crash came before progress
+/// and is not counted; the worker crashes are, live, after a replay, and
+/// after a compaction.
+#[test]
+fn test_replay_tells_app_crashes_from_worker_crashes_across_an_epoch_change() -> R {
+    let dir = TempDir::new("alone-epochs");
+    let step = || {
+        Step::new("h")
+            .max_replacements(9)
+            .retries(Retry::attempts(5).backoff(10 * MS, 10 * MS))
+    };
+    let same = Arc::new(AtomicU32::new(0));
+    let mut run = None;
+    for life in 0..3 {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = checkpointing(&engine, &hang, &same)?;
+        engine.pipeline(pipeline(step()))?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        };
+        run = Some(k);
+        if life == 2 {
+            past_quiet(&engine);
+        }
+        assert_eq!(rx.recv_timeout(LONG)?, k);
+        if life == 2 {
+            assert_eq!(marks(&dir, k)?, vec![true]);
+        }
+        kill(engine, &[&hang])?;
+    }
+    let k = run.ok_or("no run")?;
+    // A free life, its token counter near its end before the step starts.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    assert_eq!(fence_kinds(&engine, k), (vec![true], 1));
+    let epoch = engine.inner().ledger.epoch();
+    engine
+        .inner()
+        .ledger
+        .set_token((u64::from(epoch) << 32) | 0xffff_fffe);
+    let (tx, rx) = mpsc::channel();
+    {
+        let weak = Arc::downgrade(engine.inner());
+        let (hang, tx) = (hang.clone(), Mutex::new(tx));
+        let calls = AtomicU32::new(0);
+        engine.handler("h", move |ctx| {
+            let n = ctx.resume().and_then(|r| r.first().copied()).unwrap_or(7);
+            ctx.checkpoint(&[n.wrapping_add(1)])?;
+            let _ = tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(ctx.run_id());
+            if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                // The retry's worker crashes too.
+                if let Some(inner) = weak.upgrade() {
+                    inner.mon.faults.crash.store(true, Ordering::Release);
+                }
+                return Err(StepError::retry("again"));
+            }
+            hang.wait();
+            Ok(())
+        })?;
+    }
+    engine
+        .inner()
+        .mon
+        .faults
+        .crash
+        .store(true, Ordering::Release);
+    engine.pipeline(pipeline(step()))?;
+    // The first token is the counter's last, and its worker crashes; the
+    // retry's token is the first of a new epoch.
+    assert_eq!(rx.recv_timeout(LONG)?, k);
+    assert_eq!(engine.inner().ledger.epoch(), epoch + 1);
+    assert_eq!(rx.recv_timeout(LONG)?, k);
+    let live = fence_kinds(&engine, k);
+    kill(engine, &[&hang])?;
+
+    let engine = open(&dir, |b| b)?;
+    let replayed = fence_kinds(&engine, k);
+    engine.inner().compact()?;
+    engine.shutdown(Duration::from_secs(5))?;
+    let engine = open(&dir, |b| b)?;
+    let compacted = fence_kinds(&engine, k);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(live, (vec![true, false, false], 2));
+    assert_eq!(replayed, live);
+    assert_eq!(compacted, live);
     Ok(())
 }

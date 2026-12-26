@@ -5,17 +5,22 @@
 //!
 //! `slots` in a durable engine's ledger directory, beside `log/`:
 //! - a header of 64 bytes at offset 0: magic, version, state (running or
-//!   stopped), the open number, the slot count, how many processes in a row
-//!   died while a suspect waited and none ran alone, how long this process
-//!   has lived, how long each of the last four processes that ended
-//!   uncleanly lived (newest first), the boot (Linux and Android), and a
-//!   check. Times are in milliseconds, held to `u32::MAX`;
+//!   stopped), whether this life marks suspects, whether one got the mark
+//!   and whether one waits, the open number, the slot count, how many
+//!   processes in a row died while a suspect waited and none was marked,
+//!   the free lives owed when this life began, how many marking lives in a
+//!   row before it left a suspect waiting, how long this process has
+//!   lived, how long each of the last four processes that ended uncleanly
+//!   lived (newest first), the boot (Linux and Android), and a check. Times
+//!   are in milliseconds, held to `u32::MAX`;
 //! - one slot of 64 bytes per local worker thread, from offset 64: the run,
 //!   the step, the token, the `alone` flag, the open number it was written
-//!   under, and a check. An empty slot is all zeros;
-//! - the suspect table after the slots: 1,024 entries of 32 bytes, each a
-//!   run, a step, its suspicions, the open it first became a suspect at, and
-//!   a check.
+//!   under, how long the process had lived when the step's handler or
+//!   condition started, and a check. An empty slot is all zeros;
+//! - the suspect table after the slots: 1,024 entries of 64 bytes, each a
+//!   run, a step, its suspicions, the open it first became a suspect at,
+//!   how far into its run its last death came, the open it was last marked
+//!   in, and a check.
 //!
 //! Every record is 64-byte aligned or inside one, so no write crosses a
 //! sector. Slots, table entries and the header are written in place without
@@ -38,10 +43,11 @@ use std::{
     path::Path,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
+use super::rules::{self, Ended, Next};
 use crate::{id::RunId, ledger::owner::check};
 
 /// The file's name in the ledger directory.
@@ -51,17 +57,23 @@ const MAGIC: u32 = 0x534c_5431; // "SLT1"
 const VERSION: u16 = 1;
 const HEADER: usize = 64;
 const SLOT: usize = 64;
-const ENTRY: usize = 32;
+const ENTRY: usize = 64;
 /// The most suspects the table keeps.
 pub(crate) const TABLE: usize = 1024;
 
 const RUNNING: u8 = 1;
 const STOPPED: u8 = 2;
-/// A slot's flag: its step runs alone.
+/// A slot's flag: its step holds the mark.
 const ALONE: u8 = 1;
 
-/// The suspicions that make a step a suspect, which runs alone.
-pub(crate) const SUSPECT: u16 = 2;
+/// The header's flags: this life marks suspects, one got the mark in it,
+/// one waits.
+const MARKING: u8 = 1;
+const MARKED: u8 = 2;
+const WAITING: u8 = 4;
+
+/// The suspicions that make a step a suspect.
+pub(crate) const SUSPECT: u16 = rules::SUSPECT;
 
 /// No slot: a worker that has none writes nothing.
 pub(crate) const NO_PLACE: u32 = u32::MAX;
@@ -101,9 +113,20 @@ fn run_at(b: &[u8], at: usize) -> RunId {
 pub(crate) struct Header {
     /// `running` (true) or `stopped`.
     pub(crate) running: bool,
+    /// This life marks suspects.
+    pub(crate) marking: bool,
+    /// A suspect got the mark in this life.
+    pub(crate) marked: bool,
+    /// A suspect waits: held aside, or given the mark and not started.
+    pub(crate) waiting: bool,
     pub(crate) open: u64,
     pub(crate) slots: u32,
+    /// Held to `u16::MAX`.
     pub(crate) quiet_deaths: u32,
+    /// Free lives owed when this life began.
+    pub(crate) owed: u8,
+    /// Marking lives in a row before this one that left a suspect waiting.
+    pub(crate) waited: u8,
     /// How long the process that writes the file has lived.
     pub(crate) lived_ms: u64,
     /// How long each of the last four processes that ended uncleanly
@@ -124,9 +147,18 @@ impl Header {
         b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         b[4..6].copy_from_slice(&VERSION.to_le_bytes());
         b[6] = if self.running { RUNNING } else { STOPPED };
+        let flag = |on: bool, f: u8| if on { f } else { 0 };
+        b[7] =
+            flag(self.marking, MARKING) | flag(self.marked, MARKED) | flag(self.waiting, WAITING);
         b[8..16].copy_from_slice(&self.open.to_le_bytes());
         b[16..20].copy_from_slice(&self.slots.to_le_bytes());
-        b[20..24].copy_from_slice(&self.quiet_deaths.to_le_bytes());
+        b[20..22].copy_from_slice(
+            &u16::try_from(self.quiet_deaths)
+                .unwrap_or(u16::MAX)
+                .to_le_bytes(),
+        );
+        b[22] = self.owed;
+        b[23] = self.waited;
         b[24..28].copy_from_slice(&ms32(self.lived_ms));
         for (i, l) in self.lives.iter().enumerate() {
             b[28 + 4 * i..32 + 4 * i].copy_from_slice(&ms32(*l));
@@ -147,6 +179,9 @@ impl Header {
             STOPPED => false,
             _ => return None,
         };
+        if b[7] & !(MARKING | MARKED | WAITING) != 0 {
+            return None;
+        }
         let mut boot = [0u8; 16];
         boot.copy_from_slice(&b[44..60]);
         let mut lives = [0u64; LIVES];
@@ -155,9 +190,14 @@ impl Header {
         }
         Some(Self {
             running,
+            marking: b[7] & MARKING != 0,
+            marked: b[7] & MARKED != 0,
+            waiting: b[7] & WAITING != 0,
             open: u64_at(b, 8),
             slots: u32_at(b, 16),
-            quiet_deaths: u32_at(b, 20),
+            quiet_deaths: u32::from(u16_at(b, 20)),
+            owed: b[22],
+            waited: b[23],
             lived_ms: u64::from(u32_at(b, 24)),
             lives,
             boot,
@@ -172,6 +212,9 @@ pub(crate) struct Record {
     pub(crate) step: u16,
     pub(crate) token: u64,
     pub(crate) alone: bool,
+    /// How long the process had lived when the handler or condition
+    /// started, on the clock the header's time lived is on.
+    pub(crate) start: u64,
 }
 
 fn encode_slot(r: &Record, open: u64) -> [u8; SLOT] {
@@ -181,8 +224,9 @@ fn encode_slot(r: &Record, open: u64) -> [u8; SLOT] {
     b[18] = if r.alone { ALONE } else { 0 };
     b[20..28].copy_from_slice(&r.token.to_le_bytes());
     b[28..36].copy_from_slice(&open.to_le_bytes());
-    let c = check(&b[..36]);
-    b[36..40].copy_from_slice(&c.to_le_bytes());
+    b[36..40].copy_from_slice(&ms32(r.start));
+    let c = check(&b[..60]);
+    b[60..64].copy_from_slice(&c.to_le_bytes());
     b
 }
 
@@ -190,7 +234,7 @@ fn encode_slot(r: &Record, open: u64) -> [u8; SLOT] {
 /// empty slot or one whose check fails.
 fn decode_slot(b: &[u8]) -> Option<(Record, u64)> {
     let b = b.get(..SLOT)?;
-    if u32_at(b, 36) != check(&b[..36]) || b[18] & !ALONE != 0 {
+    if u32_at(b, 60) != check(&b[..60]) || b[18] & !ALONE != 0 {
         return None;
     }
     Some((
@@ -199,6 +243,7 @@ fn decode_slot(b: &[u8]) -> Option<(Record, u64)> {
             step: u16_at(b, 16),
             token: u64_at(b, 20),
             alone: b[18] & ALONE != 0,
+            start: u64::from(u32_at(b, 36)),
         },
         u64_at(b, 28),
     ))
@@ -208,9 +253,24 @@ fn decode_slot(b: &[u8]) -> Option<(Record, u64)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Suspect {
     pub(crate) suspicions: u16,
-    /// The open it first became a suspect at: suspects run alone in this
-    /// order.
+    /// The open it first became a suspect at.
     pub(crate) since: u64,
+    /// How far into its run its last unclean death came, in ms.
+    pub(crate) age_ms: u64,
+    /// The open it was last marked in; 0 if never.
+    pub(crate) marked: u64,
+}
+
+impl Suspect {
+    /// A step's first suspicion, at open `open`.
+    pub(crate) fn first(open: u64) -> Self {
+        Self {
+            suspicions: 0,
+            since: open,
+            age_ms: 0,
+            marked: 0,
+        }
+    }
 }
 
 fn encode_entry(run: RunId, step: u16, s: Suspect) -> [u8; ENTRY] {
@@ -219,19 +279,23 @@ fn encode_entry(run: RunId, step: u16, s: Suspect) -> [u8; ENTRY] {
     b[16..18].copy_from_slice(&step.to_le_bytes());
     b[18..20].copy_from_slice(&s.suspicions.to_le_bytes());
     b[20..28].copy_from_slice(&s.since.to_le_bytes());
-    let c = check(&b[..28]);
-    b[28..32].copy_from_slice(&c.to_le_bytes());
+    b[28..32].copy_from_slice(&ms32(s.age_ms));
+    b[32..40].copy_from_slice(&s.marked.to_le_bytes());
+    let c = check(&b[..60]);
+    b[60..64].copy_from_slice(&c.to_le_bytes());
     b
 }
 
 fn decode_entry(b: &[u8]) -> Option<(RunId, u16, Suspect)> {
     let b = b.get(..ENTRY)?;
-    if u32_at(b, 28) != check(&b[..28]) {
+    if u32_at(b, 60) != check(&b[..60]) {
         return None;
     }
     let s = Suspect {
         suspicions: u16_at(b, 18),
         since: u64_at(b, 20),
+        age_ms: u64::from(u32_at(b, 28)),
+        marked: u64_at(b, 32),
     };
     (s.suspicions > 0).then(|| (run_at(b, 0), u16_at(b, 16), s))
 }
@@ -289,6 +353,24 @@ pub(crate) enum Read {
     Failed(io::Error),
 }
 
+/// Writes by hand the start of `run`'s slot in the file in `dir`, for the
+/// tests that need a death at a given age.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn set_start(dir: &Path, run: RunId, start: u64) -> io::Result<()> {
+    let path = dir.join(FILE);
+    let mut b = std::fs::read(&path)?;
+    let slots = b.get(16..20).map_or(0, |h| u32_at(h, 0)) as usize;
+    for i in 0..slots {
+        let off = HEADER + i * SLOT;
+        if let Some((r, open)) = b.get(off..).and_then(decode_slot)
+            && r.run == run
+        {
+            b[off..off + SLOT].copy_from_slice(&encode_slot(&Record { start, ..r }, open));
+        }
+    }
+    std::fs::write(&path, b)
+}
+
 /// Reads `slots` in `dir`. Its length is looked at first: a file longer
 /// than the largest valid one is damaged, and none of it is read.
 pub(crate) fn read(dir: &Path) -> Read {
@@ -322,6 +404,8 @@ pub(crate) struct Judged {
     /// The last process stopped cleanly (`stopped`): no quiet wait.
     pub(crate) clean: bool,
     pub(crate) quiet_deaths: u32,
+    /// What this life starts with: whether it may mark ([`rules::marks`]).
+    pub(crate) next: Next,
 }
 
 /// Decides what the last process left: `current` says whether the replayed
@@ -346,6 +430,7 @@ pub(crate) fn judge(
             lives: [0; LIVES],
             clean: false,
             quiet_deaths: 0,
+            next: Next::default(),
         };
     };
     let open = f.header.open.saturating_add(1);
@@ -356,6 +441,15 @@ pub(crate) fn judge(
             *e = *s;
         }
     }
+    let h = &f.header;
+    let next = rules::next_life(Ended {
+        marking: h.marking,
+        marked: h.marked,
+        waiting: h.waiting,
+        clean: !h.running,
+        owed: h.owed,
+        waited: h.waited,
+    });
     let mut j = Judged {
         open,
         table,
@@ -363,6 +457,7 @@ pub(crate) fn judge(
         lives: f.header.lives,
         clean: !f.header.running,
         quiet_deaths: 0,
+        next,
     };
     if !f.header.running {
         return j;
@@ -385,16 +480,17 @@ pub(crate) fn judge(
             continue;
         }
         let had = before.get(&(r.run, r.step)).map_or(0, |s| s.suspicions);
-        let e = j.table.entry((r.run, r.step)).or_insert(Suspect {
-            suspicions: 0,
-            since: open,
-        });
+        let e = j
+            .table
+            .entry((r.run, r.step))
+            .or_insert(Suspect::first(open));
         e.suspicions = e.suspicions.saturating_add(1);
+        e.age_ms = rules::death_age(f.header.lived_ms, r.start);
         if r.alone {
             any_alone = true;
-            if had >= SUSPECT {
-                j.counted.push(*r);
-            }
+        }
+        if rules::counted(r.alone, had) {
+            j.counted.push(*r);
         }
     }
     if any_alone {
@@ -497,6 +593,14 @@ pub(crate) struct SlotFile {
     boot: [u8; 16],
     quiet_deaths: u32,
     lives: [u64; LIVES],
+    /// This life marks suspects, and what it began with.
+    marking: AtomicBool,
+    next: Next,
+    /// A suspect got the mark in this life; one waits.
+    marked: AtomicBool,
+    waiting: AtomicBool,
+    /// The time lived the header last said.
+    lived: AtomicU64,
     /// Set when a write failed: nothing more is written.
     off: AtomicBool,
     why: Mutex<Option<String>>,
@@ -508,7 +612,12 @@ pub(crate) struct SlotFile {
 impl SlotFile {
     /// Opens (or creates) the file in `dir` for this open, with `slots`
     /// slots. Writes nothing: [`rewrite`](Self::rewrite) does.
-    pub(crate) fn create(dir: &Path, slots: u32, judged: &Judged) -> io::Result<Self> {
+    pub(crate) fn create(
+        dir: &Path,
+        slots: u32,
+        judged: &Judged,
+        marking: bool,
+    ) -> io::Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -522,6 +631,11 @@ impl SlotFile {
             boot: boot(),
             quiet_deaths: judged.quiet_deaths,
             lives: judged.lives,
+            marking: AtomicBool::new(marking),
+            next: judged.next,
+            marked: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            lived: AtomicU64::new(0),
             off: AtomicBool::new(false),
             why: Mutex::new(None),
             header: Mutex::new(false),
@@ -531,9 +645,14 @@ impl SlotFile {
     fn header(&self, running: bool, lived_ms: u64) -> Header {
         Header {
             running,
+            marking: self.marking.load(Ordering::Acquire),
+            marked: self.marked.load(Ordering::Acquire),
+            waiting: self.waiting.load(Ordering::Acquire),
             open: self.open,
             slots: self.slots,
             quiet_deaths: self.quiet_deaths,
+            owed: self.next.owed,
+            waited: self.next.waited,
             lived_ms,
             lives: self.lives,
             boot: self.boot,
@@ -608,8 +727,40 @@ impl SlotFile {
     /// written.
     pub(crate) fn tick(&self, lived_ms: u64) {
         let stopped = self.header.lock().unwrap_or_else(PoisonError::into_inner);
+        self.lived.fetch_max(lived_ms, Ordering::AcqRel);
         if !*stopped {
             self.put(0, &self.header(true, lived_ms).encode());
+        }
+    }
+
+    /// Whether this life marks suspects.
+    pub(crate) fn marking(&self) -> bool {
+        self.marking.load(Ordering::Acquire)
+    }
+
+    /// Whether this life marks suspects, as the open decides it before the
+    /// rewrite.
+    pub(crate) fn set_marking(&self, marking: bool) {
+        self.marking.store(marking, Ordering::Release);
+    }
+
+    /// This open's number.
+    pub(crate) fn open(&self) -> u64 {
+        self.open
+    }
+
+    /// A suspect got the mark: the header says so at once (no flush).
+    pub(crate) fn set_marked(&self) {
+        if !self.marked.swap(true, Ordering::AcqRel) {
+            self.tick(self.lived.load(Ordering::Acquire));
+        }
+    }
+
+    /// Whether a suspect waits: the header says so at once when it changes
+    /// (no flush).
+    pub(crate) fn set_waiting(&self, waiting: bool) {
+        if self.waiting.swap(waiting, Ordering::AcqRel) != waiting {
+            self.tick(self.lived.load(Ordering::Acquire));
         }
     }
 
@@ -671,9 +822,14 @@ mod tests {
     fn header(open: u64, running: bool, slots: u32) -> Header {
         Header {
             running,
+            marking: false,
+            marked: false,
+            waiting: false,
             open,
             slots,
             quiet_deaths: 0,
+            owed: 0,
+            waited: 0,
             lived_ms: 5_000,
             lives: [3_000, 2_000, 0, 0],
             boot: [0; 16],
@@ -702,6 +858,7 @@ mod tests {
             step: 0,
             token: u64::from(n),
             alone,
+            start: 1_000,
         }
     }
 
@@ -715,6 +872,8 @@ mod tests {
         let s = Suspect {
             suspicions: 2,
             since: 5,
+            age_ms: 0,
+            marked: 0,
         };
         assert_eq!(
             decode_entry(&encode_entry(rid(1), 3, s)),
@@ -750,6 +909,8 @@ mod tests {
         let two = Suspect {
             suspicions: 2,
             since: 1,
+            age_ms: 0,
+            marked: 0,
         };
         let h = header(3, true, 3);
         let bytes = file(
@@ -762,7 +923,7 @@ mod tests {
         assert_eq!(j.open, 4);
         assert_eq!(j.lives, [5_000, 3_000, 2_000, 0]);
         assert!(!j.clean);
-        // Run 1 was a suspect running alone: counted. Run 3 had no
+        // Run 1 was a suspect that held the mark: counted. Run 3 had no
         // suspicions before: only a suspicion.
         assert_eq!(j.counted, vec![rec(1, true)]);
         assert_eq!(j.table[&(rid(1), 0)].suspicions, 3);
@@ -784,7 +945,7 @@ mod tests {
         let j = judge(parse(&bytes).as_ref(), [0; 16], |_| false, |_| true);
         assert!(j.counted.is_empty());
         assert_eq!(j.table[&(rid(1), 0)].suspicions, 2);
-        // A suspect waited and none ran alone: a quiet death.
+        // A suspect waited and none held the mark: a quiet death.
         let bytes = file(h, &[Some(rec(2, false))], &[(rid(1), 0, two)]);
         let j = judge(parse(&bytes).as_ref(), [0; 16], |_| true, |_| true);
         assert_eq!(j.quiet_deaths, 1);
@@ -804,6 +965,8 @@ mod tests {
         let two = Suspect {
             suspicions: 2,
             since: 1,
+            age_ms: 0,
+            marked: 0,
         };
         let h = header(3, true, 1);
         let mut bytes = file(h, &[], &[(rid(1), 0, two)]);
@@ -865,7 +1028,7 @@ mod tests {
         let dir = crate::ledger::tests::TempDir::new("slots-stopped");
         std::fs::create_dir_all(dir.path())?;
         let j = judge(None, [0; 16], |_| true, |_| true);
-        let f = SlotFile::create(dir.path(), 1, &j)?;
+        let f = SlotFile::create(dir.path(), 1, &j, false)?;
         f.rewrite(&[])?;
         f.tick(1_000);
         f.stop(2_000);
@@ -893,6 +1056,8 @@ mod tests {
             let s = Suspect {
                 suspicions: if i < 10 { 1 } else { 3 },
                 since: 1,
+                age_ms: 0,
+                marked: 0,
             };
             t.insert((RunId::from_bytes(b), 0), s);
         }
@@ -901,6 +1066,8 @@ mod tests {
             Suspect {
                 suspicions: 9,
                 since: 1,
+                age_ms: 0,
+                marked: 0,
             },
         );
         let kept = kept(&t, |r| r != rid(255));
