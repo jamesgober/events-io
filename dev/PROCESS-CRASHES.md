@@ -437,4 +437,5 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 - **The cost** is two positioned writes per local step (one before the handler or condition, one after) and a header write about once a second while local work runs, none of them flushed. A return or progress of a step in the table adds one more. There is one flush per open, and one per clean stop.
 - **A clean life longer than the application's unclean lives** (a check, a migration, or the application stopping cleanly, 2 s longer) waives the next wait, and a death of the application on its own within a healthy suspect's window then counts (12.3).
 - **A crasher in an application that never outlives the quiet wait** is not counted, as on 0.7.1 (12.3).
+- **A suspect whose step never comes due** (a run whose pipeline is no longer defined) keeps the quiet wait in every life that marks, so in jobs shorter than the wait a suspect too late for the window beside it starts only in a free life; cancelling that run lets it start at once from the next open (12.3, item 7).
 - **The known gap of 12.5,** which only forgives.

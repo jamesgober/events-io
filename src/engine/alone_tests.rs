@@ -2359,6 +2359,55 @@ fn test_an_eligible_suspect_that_comes_due_in_the_quiet_wait_is_marked() -> R {
     Ok(())
 }
 
+/// A suspect whose step never comes due, here a run whose pipeline is no
+/// longer defined, keeps the quiet wait in a life that marks, and a late
+/// suspect waits in it beside it, in the next marking life too. Cancelling
+/// that run leaves the wait already begun, but from the next open the late
+/// suspect starts at once, without the mark.
+#[test]
+fn test_cancelling_a_suspect_that_never_comes_due_starts_a_late_one_at_the_next_open() -> R {
+    for cancel in [false, true] {
+        let dir = TempDir::new("alone-late-cancel");
+        let (late, early) = late_and_early(&dir)?;
+        // Pipeline q is gone: only the late one is due, and it waits.
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        shows(&engine, "for the quiet time: ")?;
+        if cancel {
+            engine.cancel(early)?;
+        }
+        assert!(
+            rx.recv_timeout(2_000 * MS).is_err(),
+            "the late one ran in the wait"
+        );
+        shows(&engine, "for the quiet time: ")?;
+        hang.release();
+        engine.shutdown(Duration::from_secs(5))?;
+
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        let rx = handlers(&engine, &hang, &hang)?;
+        engine.pipeline(pipeline(Step::new("h")))?;
+        assert!(slot_file(&dir)?.header.marking);
+        if cancel {
+            // At once: the quiet wait would last at least 10 s.
+            assert_eq!(rx.recv_timeout(5_000 * MS)?, (1, late));
+            assert_eq!(marks(&dir, late)?, vec![false]);
+            shows(&engine, "runs without the alone mark")?;
+        } else {
+            shows(&engine, "for the quiet time: ")?;
+            assert!(
+                rx.recv_timeout(2_000 * MS).is_err(),
+                "the late one ran in the wait"
+            );
+        }
+        kill(engine, &[&hang])?;
+    }
+    Ok(())
+}
+
 /// A power cut can leave the header half written: part of it from the
 /// last write, part from the one before. Its check then fails, and
 /// the open treats the whole file as damaged: health says so, the file is
