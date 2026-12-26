@@ -26,7 +26,7 @@ use super::{
 use crate::{
     DeadLetterKind, Engine, Pipeline, RemoteKey, RunId, RunStatus, SecurityLog, Step, StepError,
     Verdict,
-    ledger::tests::TempDir,
+    ledger::tests::{ChildLogs, TempDir},
     pipeline::{Effect, Retry},
 };
 
@@ -188,8 +188,8 @@ fn key() -> PeerKey {
     PeerKey::new("worker", 1, &SECRET).rights(Rights::ALL)
 }
 
-/// This test binary as a child with `role`.
-fn child_command(role: &str) -> Res<Command> {
+/// This test binary as a child with `role`, its stderr in `logs`.
+fn child_command(role: &str, logs: &ChildLogs) -> Res<Command> {
     let mut c = Command::new(std::env::current_exe()?);
     c.args([
         "--ignored",
@@ -199,8 +199,8 @@ fn child_command(role: &str) -> Res<Command> {
         "-q",
     ])
     .env(ROLE, role)
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stdout(Stdio::null());
+    logs.attach(&mut c)?;
     Ok(c)
 }
 
@@ -439,6 +439,7 @@ fn check_killed(engine: &Engine, marks_dir: &Path, status: &BTreeMap<RunId, RunS
 #[test]
 fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> R {
     let dir = TempDir::new("process-frozen");
+    let logs = ChildLogs::new(dir.path().join("stderr"));
     let marks_dir = dir.path().to_path_buf();
     std::fs::create_dir_all(&marks_dir)?;
     let engine = owner(None)?;
@@ -449,7 +450,7 @@ fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> 
     )?;
     let addr = engine.listening()[0].to_string();
     let child = Proc(
-        child_command("worker")?
+        child_command("worker", &logs)?
             .env(ADDR, &addr)
             .env(MARKS, marks_dir.as_os_str())
             // Marks slower than the step's heartbeat timeout, as a flush can
@@ -597,6 +598,7 @@ impl Relay {
 #[test]
 fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R {
     let dir = TempDir::new("process-split");
+    let logs = ChildLogs::new(dir.path().join("stderr"));
     let marks_dir = dir.path().to_path_buf();
     std::fs::create_dir_all(&marks_dir)?;
     let engine = owner(None)?;
@@ -608,7 +610,7 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
     let to = engine.listening()[0];
     let relay = Relay::start(to)?;
     let _child = Proc(
-        child_command("worker")?
+        child_command("worker", &logs)?
             .env(ADDR, relay.addr.to_string())
             .env(MARKS, marks_dir.as_os_str())
             // Marks slower than the step's heartbeat timeout, as a flush can
@@ -678,10 +680,11 @@ fn free_port() -> Res<u16> {
 #[test]
 fn test_process_a_standby_takes_over_from_a_killed_owner_and_keeps_every_acked_emit() -> R {
     let dir = TempDir::new("process-standby");
+    let logs = ChildLogs::new(dir.path().join("stderr"));
     let ledger = dir.path().join("ledger");
     let (pa, pb) = (free_port()?, free_port()?);
     let mut owner_a = Some(Proc(
-        child_command("owner")?
+        child_command("owner", &logs)?
             .env(DIR, &ledger)
             .env(PORT, pa.to_string())
             .spawn()?,

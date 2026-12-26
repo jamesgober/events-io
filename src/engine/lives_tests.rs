@@ -17,7 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Engine, Pipeline, RunId, RunStatus, Step, Verdict, ledger::tests::TempDir};
+use crate::{
+    Engine, Pipeline, RunId, RunStatus, Step, Verdict,
+    ledger::tests::{ChildLogs, TempDir},
+};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -447,7 +450,10 @@ fn run_of(marks: &Path, tag: u8) -> Res<RunId> {
 
 // ------------------------------------------------------------ the tests
 
+/// A test's lives. The logs come first, so they are shown before the
+/// directory is removed.
 struct Lives {
+    logs: ChildLogs,
     _tmp: TempDir,
     ledger: PathBuf,
     marks: PathBuf,
@@ -470,6 +476,7 @@ impl Lives {
         std::fs::create_dir_all(&ledger)?;
         std::fs::create_dir_all(&marks)?;
         Ok(Self {
+            logs: ChildLogs::new(tmp.path().join("stderr")),
             _tmp: tmp,
             ledger,
             marks,
@@ -485,7 +492,8 @@ impl Lives {
         plan.write(&self.marks)?;
         let _ = std::fs::remove_file(self.marks.join("starts"));
         let _ = std::fs::remove_file(self.marks.join("health"));
-        let child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -496,10 +504,9 @@ impl Lives {
             .env(ROLE, "1")
             .env(DIR, &self.ledger)
             .env(MARKS, &self.marks)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        ended(child, 700)
+            .stdout(Stdio::null());
+        self.logs.attach(&mut command)?;
+        ended(command.spawn()?, 700)
     }
 
     /// When each handler of the last life started, by its tag, in ms after
