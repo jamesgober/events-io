@@ -828,6 +828,13 @@ fn print_the_lives_model_tables() {
 // work runs, so a death 0.7 s in is a life of about 0 ms; a step's death
 // age is that saved age less its slot's start; a clean stop saves its
 // exact age. Everything is fixed, so one run of a case is enough.
+//
+// The lives of a case repeat for all its 120 lives, and no life at the
+// end lasts: a step that 0.7.1 finishes only once the application lives
+// long enough reads as one 0.7.1 never finishes. A healthy step counts as
+// worse when 0.7.1 finishes it and it is dead-lettered, never finishes,
+// or finishes more than SWEEP_LATER (3) lives of the application later.
+// The random sweep below ends its cases with lives that last.
 
 /// When the first local work of a life starts, in s: the header saves the
 /// age then, and every [`rules::SAVE_MS`] after while work is in hand.
@@ -1305,4 +1312,665 @@ fn test_the_sweep_finds_no_case_worse_than_0_7_1_but_the_known_limits() {
         true,
     );
     assert_eq!(unknown.len(), 1, "{}", unknown.join("\n"));
+}
+
+// ------------------------------------------------------------ random sweep
+//
+// The sweep above varies one thing at a time over fixed lengths. The
+// random sweep draws its cases: lengths that vary from life to life, one
+// to three healthy steps, sometimes a crasher beside them, one to four
+// workers, steps that come due up to 15 s after the open, and lives in
+// turn or in a random order. After the lives of the pattern come lives
+// that last, so a step that 0.7.1 finishes only once the application is
+// repaired is seen to finish. It runs the same rules functions, and the
+// header saves its age as the code does.
+
+/// The cases of the random sweep, each drawn from its own seed.
+const RANDOM_CASES: u64 = 30_000;
+/// The lives of each case's pattern; after them come lives that last.
+const RANDOM_PATTERN: usize = 120;
+/// The lives that last, after the pattern.
+const RANDOM_LASTING: usize = 60;
+/// How much later than 0.7.1, in lives, a healthy step may finish inside
+/// the pattern before the random sweep calls it later.
+const RANDOM_LATER: usize = 20;
+/// A life that lasts, in s.
+const RANDOM_FOREVER: f64 = 1e7;
+/// How long the application lives in a case, in s.
+const RANDOM_APP: [f64; 6] = [0.2, 0.7, 2.0, 5.0, 12.0, 60.0];
+/// How long a job lives, in s.
+const RANDOM_JOBS: [Option<f64>; 7] = [
+    None,
+    Some(3.0),
+    Some(9.0),
+    Some(12.0),
+    Some(15.0),
+    Some(35.0),
+    Some(60.0),
+];
+/// How much each life's length varies, as a share of it.
+const RANDOM_JITTER: [f64; 3] = [0.0, 0.05, 0.3];
+
+#[derive(Debug, Clone)]
+struct RandomStep {
+    work: f64,
+    /// How far into its run it ends the process, for the crasher.
+    crash: Option<f64>,
+    /// When it comes due after the open, in s.
+    at: f64,
+    /// How much later than `at` it may come due, drawn in each life.
+    late: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RandomLife {
+    end: f64,
+    clean: bool,
+    check: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RandomCase {
+    seed: u64,
+    jitter: f64,
+    app: f64,
+    check: Option<f64>,
+    job: Option<f64>,
+    order: Vec<Kind>,
+    in_turn: bool,
+    workers: usize,
+    /// The healthy steps first, then the crasher if there is one.
+    steps: Vec<RandomStep>,
+    healthy: usize,
+    lives: Vec<RandomLife>,
+    /// For each life and step, where in `late` it comes due.
+    due: Vec<Vec<f64>>,
+}
+
+/// How a step went in a case.
+#[derive(Debug, Clone, Default)]
+struct RandomOutcome {
+    /// The life it finished in, counted from 1, checks included.
+    done: Option<usize>,
+    dead: Option<usize>,
+    counted: u32,
+    /// Its counted deaths that came right after a clean life that waived
+    /// the wait and outlived the unclean lives.
+    after_waiver: u32,
+    /// Lives in which it waited or was cut off while another suspect was
+    /// held aside or marked in the same life.
+    beside: u32,
+    /// Lives in which it could start but waited more than a second for a
+    /// worker, every one busy, whether it then started or not.
+    queued: u32,
+    /// What each life did, for a trace: kept in the first step's outcome.
+    trace: Vec<String>,
+}
+
+/// What a step carries from life to life.
+#[derive(Debug, Clone, Default)]
+struct Carried {
+    over: bool,
+    suspicions: u16,
+    age_ms: u64,
+    marked: u64,
+    counted: u32,
+}
+
+/// A case drawn from `seed`, or none when its lives would all be checks.
+fn random_case(seed: u64) -> Option<RandomCase> {
+    let mut r = Mt::seeded(seed);
+    let pick = |r: &mut Mt, n: usize| ((r.random() * n as f64) as usize).min(n - 1);
+    let jitter = RANDOM_JITTER[pick(&mut r, RANDOM_JITTER.len())];
+    let app = RANDOM_APP[pick(&mut r, RANDOM_APP.len())];
+    let check = SWEEP_CHECKS[pick(&mut r, SWEEP_CHECKS.len())];
+    let job = RANDOM_JOBS[pick(&mut r, RANDOM_JOBS.len())];
+    let orders: [&[Kind]; 3] = [
+        &[Kind::Check, Kind::App],
+        &[Kind::Check, Kind::Job],
+        &[Kind::Check, Kind::App, Kind::Check, Kind::Job],
+    ];
+    let order: Vec<Kind> = orders[pick(&mut r, orders.len())]
+        .iter()
+        .copied()
+        .filter(|k| match k {
+            Kind::Check => check.is_some(),
+            Kind::Job => job.is_some(),
+            Kind::App => true,
+        })
+        .collect();
+    if order.iter().all(|k| *k == Kind::Check) {
+        return None;
+    }
+    let in_turn = r.random() >= 0.3;
+    let healthy = 1 + pick(&mut r, 3);
+    let mut steps: Vec<RandomStep> = Vec::new();
+    for _ in 0..healthy {
+        let work = SWEEP_STEPS[pick(&mut r, SWEEP_STEPS.len())] * (0.8 + 0.4 * r.random());
+        let at = if r.random() < 0.7 {
+            SWEEP_START
+        } else {
+            15.0 * r.random()
+        };
+        let late = if jitter > 0.0 { 2.0 * r.random() } else { 0.0 };
+        steps.push(RandomStep {
+            work,
+            crash: None,
+            at,
+            late,
+        });
+    }
+    if r.random() < 0.25 {
+        let crash = SWEEP_CRASHERS[pick(&mut r, SWEEP_CRASHERS.len())];
+        let at = if r.random() < 0.7 {
+            SWEEP_START
+        } else {
+            15.0 * r.random()
+        };
+        steps.push(RandomStep {
+            work: INF,
+            crash: Some(crash),
+            at,
+            late: 0.0,
+        });
+    }
+    let workers = 1 + pick(&mut r, 4);
+    let mut lives: Vec<RandomLife> = Vec::new();
+    for i in 0..RANDOM_PATTERN {
+        let kind = match i.checked_sub(SWEEP_FIRST) {
+            None => Kind::App,
+            Some(_) if !in_turn => order[pick(&mut r, order.len())],
+            Some(k) => order[k % order.len()],
+        };
+        let (base, clean) = match kind {
+            Kind::Check => (check.unwrap_or(0.0), true),
+            Kind::App => (app, false),
+            Kind::Job => (job.unwrap_or(0.0), true),
+        };
+        lives.push(RandomLife {
+            end: base * (1.0 + jitter * (2.0 * r.random() - 1.0)),
+            clean,
+            check: kind == Kind::Check,
+        });
+    }
+    lives.extend((0..RANDOM_LASTING).map(|_| RandomLife {
+        end: RANDOM_FOREVER,
+        clean: true,
+        check: false,
+    }));
+    let due = (0..lives.len())
+        .map(|_| (0..steps.len()).map(|_| r.random()).collect())
+        .collect();
+    Some(RandomCase {
+        seed,
+        jitter,
+        app,
+        check,
+        job,
+        order,
+        in_turn,
+        workers,
+        steps,
+        healthy,
+        lives,
+        due,
+    })
+}
+
+/// The age the header saved for local work from `from` to `to` s: at
+/// once when it began, then every [`rules::SAVE_MS`].
+fn busy_saved(from: f64, to: f64) -> u64 {
+    let every = rules::SAVE_MS as f64 / 1000.0;
+    ms(from + ((to - from) / every).floor() * every)
+}
+
+/// Runs `case` under `rule`: how each of its steps went.
+#[allow(clippy::too_many_lines)]
+fn random_run(case: &RandomCase, rule: Rule) -> Vec<RandomOutcome> {
+    let steps = &case.steps;
+    let n = steps.len();
+    let window = WINDOW_MS as f64 / 1000.0;
+    let mut out = vec![RandomOutcome::default(); n];
+    let mut carried = vec![Carried::default(); n];
+    let mut lives = [0u64; LIVES];
+    let mut real = [0f64; LIVES];
+    let mut next = Next::default();
+    let (mut waived, mut outlived) = (false, false);
+    for (i, life) in case.lives.iter().enumerate() {
+        if carried.iter().all(|c| c.over) {
+            break;
+        }
+        let open = i as u64 + 1;
+        let suspect: Vec<bool> = carried
+            .iter()
+            .map(|c| !c.over && c.suspicions >= rules::SUSPECT)
+            .collect();
+        let mark = rule == Rule::Code && rules::marks(next, suspect.contains(&true));
+        // Whether any suspect could be marked in this life: if none, no
+        // quiet wait, and the marks are over at once.
+        let hold = mark
+            && (0..n).any(|s| {
+                suspect[s]
+                    && rules::eligible(
+                        &Cand {
+                            run: run_id(s),
+                            step: 0,
+                            suspicions: carried[s].suspicions,
+                            since: 0,
+                            age_ms: carried[s].age_ms,
+                            marked: carried[s].marked,
+                        },
+                        WINDOW_MS,
+                        open,
+                    )
+            });
+        let (mut clean, mut end) = (life.clean, life.end);
+        let (mut marked, mut waiting) = (false, false);
+        let mut saved = 0u64;
+        let mut running: Vec<(usize, f64)> = Vec::new();
+        let mut held: Option<(usize, f64)> = None;
+        if !life.check {
+            let need = quiet_need(&lives, waived);
+            let release = if need == 0 {
+                0.0
+            } else {
+                (need + 1) as f64 / 1000.0
+            };
+            let mut due: Vec<(f64, usize)> = (0..n)
+                .filter(|s| !carried[*s].over)
+                .map(|s| {
+                    let at = steps[s].at + steps[s].late * case.due[i][s];
+                    (at.max(SWEEP_START), s)
+                })
+                .collect();
+            due.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut came = vec![0.0f64; n];
+            let mut queue: Vec<usize> = Vec::new();
+            let mut aside: Vec<usize> = Vec::new();
+            let mut reserved: Option<usize> = None;
+            let mut over = !hold;
+            let mut busy_from: Option<f64> = None;
+            let mut t = 0.0f64;
+            loop {
+                while let Some(&(at, s)) = due.first() {
+                    if at > t {
+                        break;
+                    }
+                    due.remove(0);
+                    if !over && suspect[s] {
+                        aside.push(s);
+                        came[s] = release.max(at);
+                    } else {
+                        queue.push(s);
+                        came[s] = at;
+                    }
+                }
+                loop {
+                    let mut changed = false;
+                    while running.len() < case.workers && !queue.is_empty() {
+                        let s = queue.remove(0);
+                        if t - came[s] > 1.0 {
+                            out[s].queued += 1;
+                        }
+                        running.push((s, t));
+                        out[0]
+                            .trace
+                            .push(format!("    step {s} starts at {t:.2} s"));
+                        changed = true;
+                        if reserved == Some(s) {
+                            reserved = None;
+                            held = Some((s, t));
+                            marked = true;
+                            carried[s].marked = open;
+                        }
+                    }
+                    if !over
+                        && !aside.is_empty()
+                        && t >= release
+                        && held.is_none()
+                        && reserved.is_none()
+                    {
+                        let cands: Vec<Cand> = aside
+                            .iter()
+                            .map(|s| Cand {
+                                run: run_id(*s),
+                                step: 0,
+                                suspicions: carried[*s].suspicions,
+                                since: 0,
+                                age_ms: carried[*s].age_ms,
+                                marked: carried[*s].marked,
+                            })
+                            .collect();
+                        match rules::next_marked(&cands, WINDOW_MS, open) {
+                            Some(k) => {
+                                let s = aside.remove(k);
+                                queue.insert(0, s);
+                                reserved = Some(s);
+                            }
+                            None => {
+                                over = true;
+                                queue.append(&mut aside);
+                            }
+                        }
+                        changed = true;
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                let busy = !(queue.is_empty() && aside.is_empty() && running.is_empty());
+                match (busy, busy_from) {
+                    (true, None) => busy_from = Some(t),
+                    (false, Some(from)) => {
+                        saved = saved.max(busy_saved(from, t));
+                        busy_from = None;
+                    }
+                    _ => {}
+                }
+                if due.is_empty() && !busy && life.end >= RANDOM_FOREVER {
+                    break;
+                }
+                let mut at = end;
+                if let Some(&(d, _)) = due.first() {
+                    at = at.min(d);
+                }
+                if !over && !aside.is_empty() && release > t {
+                    at = at.min(release);
+                }
+                if let Some((_, from)) = held {
+                    at = at.min(from + window);
+                }
+                for (s, from) in &running {
+                    at = at.min(from + steps[*s].work);
+                    if let Some(c) = steps[*s].crash {
+                        at = at.min(from + c);
+                    }
+                }
+                t = at;
+                let crashed = running
+                    .iter()
+                    .any(|(s, from)| steps[*s].crash.is_some_and(|c| (from + c - t).abs() < 1e-9));
+                if crashed {
+                    clean = false;
+                    end = t;
+                }
+                let mut k = 0;
+                while k < running.len() {
+                    let (s, from) = running[k];
+                    if !crashed && from + steps[s].work <= t + 1e-9 {
+                        running.remove(k);
+                        carried[s].over = true;
+                        out[s].done = Some(i + 1);
+                        if held.is_some_and(|h| h.0 == s) {
+                            held = None;
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                if t >= end - 1e-9 {
+                    if let Some(from) = busy_from {
+                        saved = saved.max(busy_saved(from, t));
+                    }
+                    for s in &queue {
+                        if t - came[*s] > 1.0 {
+                            out[*s].queued += 1;
+                        }
+                    }
+                    break;
+                }
+                if held.is_some_and(|h| t >= h.1 + window - 1e-9) {
+                    held = None;
+                }
+            }
+            waiting = !aside.is_empty() || reserved.is_some();
+            let others = suspect.iter().filter(|x| **x).count() > 1;
+            for (s, o) in out.iter_mut().enumerate().take(case.healthy) {
+                let cut = clean && held.is_some_and(|h| h.0 == s);
+                if others && (aside.contains(&s) || reserved == Some(s) || cut) {
+                    o.beside += 1;
+                }
+            }
+        }
+        if !clean {
+            for (s, from) in &running {
+                let had = carried[*s].suspicions;
+                carried[*s].suspicions += 1;
+                carried[*s].age_ms = rules::death_age(saved, ms(*from));
+                if rule == Rule::Code && rules::counted(held.is_some_and(|h| h.0 == *s), had) {
+                    out[*s].counted += 1;
+                    if waived && outlived {
+                        out[*s].after_waiver += 1;
+                    }
+                    let poisoned = rules::poisoned(carried[*s].counted, MAX);
+                    carried[*s].counted += 1;
+                    if poisoned {
+                        carried[*s].over = true;
+                        out[*s].dead = Some(i + 1);
+                    }
+                }
+            }
+        }
+        out[0].trace.push(format!(
+            "  life {} {}: ends {end:.2} s, {}, marks {mark}, waits {hold}, marked {marked}, left waiting {waiting}, saved {saved} ms, after {next:?}",
+            i + 1,
+            if life.check { "check" } else { "runs" },
+            if clean { "clean" } else { "unclean" },
+        ));
+        let lived = if clean { ms(end) } else { saved };
+        if !clean {
+            lives.rotate_right(1);
+            lives[0] = lived;
+            real.rotate_right(1);
+            real[0] = end;
+        }
+        let waives = rules::waives_wait(clean, lived, &lives);
+        if rule == Rule::Code {
+            next = rules::next_life(Ended {
+                marking: mark,
+                marked,
+                waiting,
+                clean,
+                short: clean && !waives,
+                owed: next.owed,
+                waited: next.waited,
+            });
+        }
+        waived = waives;
+        outlived = clean && real.iter().all(|r| end > *r);
+    }
+    out
+}
+
+/// How a healthy step of the random sweep did worse than on 0.7.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RandomWorse {
+    /// Dead-lettered, every count right after a clean life that waived
+    /// the wait: the documented limit.
+    DeadAfterLongCleanLife,
+    /// Dead-lettered where lives vary in length: the application now and
+    /// then outlived the wait and died in the mark.
+    DeadRandomDeaths,
+    /// Dead-lettered some other way.
+    DeadOther,
+    /// 0.7.1 finishes it in the pattern; here it finishes only in a life
+    /// that lasts, or never, beside another suspect.
+    NeverSeveral,
+    /// The same, with every worker busy when it could start.
+    NeverBusy,
+    /// The same, a step that barely fits: no life of the pattern lasts the
+    /// shortest quiet wait, of 10 s, and the step. It can finish only in a
+    /// free life, and a free life can fall on a shorter life, or on one in
+    /// which the step comes due too late.
+    NeverBarelyFits,
+    NeverOther,
+    /// Both finish in the pattern, here more than [`RANDOM_LATER`] lives
+    /// later, beside another suspect.
+    LaterSeveral,
+    LaterBusy,
+    LaterBarelyFits,
+    LaterOther,
+}
+
+impl RandomWorse {
+    /// Whether it is a kind left for this release: a documented limit, or
+    /// several suspects, a busy worker, or a step that barely fits.
+    fn known(self) -> bool {
+        !matches!(self, Self::DeadOther | Self::NeverOther | Self::LaterOther)
+    }
+}
+
+/// How healthy step `s` of `case` did worse than on 0.7.1, if it did.
+fn random_worse(
+    case: &RandomCase,
+    s: usize,
+    old: &RandomOutcome,
+    code: &RandomOutcome,
+) -> Option<RandomWorse> {
+    if code.dead.is_some() {
+        return Some(if code.after_waiver == code.counted {
+            RandomWorse::DeadAfterLongCleanLife
+        } else if case.jitter > 0.0 {
+            RandomWorse::DeadRandomDeaths
+        } else {
+            RandomWorse::DeadOther
+        });
+    }
+    let old_done = old.done.filter(|l| *l <= RANDOM_PATTERN)?;
+    let never = code.done.is_none_or(|l| l > RANDOM_PATTERN);
+    let later = code.done.is_some_and(|l| l > old_done + RANDOM_LATER);
+    if !never && !later {
+        return None;
+    }
+    // The longest life of the pattern that runs the application.
+    let longest = case
+        .order
+        .iter()
+        .map(|k| match k {
+            Kind::Check => 0.0,
+            Kind::App => case.app,
+            Kind::Job => case.job.unwrap_or(0.0),
+        })
+        .fold(0.0, f64::max)
+        * (1.0 + case.jitter);
+    let step = &case.steps[s];
+    let quiet = quiet_need(&[0; LIVES], false) as f64 / 1000.0;
+    let barely = quiet.max(step.at) + step.work > longest;
+    Some(match (never, code.beside > 0, code.queued > 0, barely) {
+        (true, true, _, _) => RandomWorse::NeverSeveral,
+        (true, _, true, _) => RandomWorse::NeverBusy,
+        (true, _, _, true) => RandomWorse::NeverBarelyFits,
+        (true, ..) => RandomWorse::NeverOther,
+        (false, true, _, _) => RandomWorse::LaterSeveral,
+        (false, _, true, _) => RandomWorse::LaterBusy,
+        (false, _, _, true) => RandomWorse::LaterBarelyFits,
+        (false, ..) => RandomWorse::LaterOther,
+    })
+}
+
+impl RandomCase {
+    fn title(&self) -> String {
+        let opt = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v} s"));
+        let steps: Vec<String> = self
+            .steps
+            .iter()
+            .map(|s| match s.crash {
+                Some(c) => format!("a crasher at {c} s from {:.2} s", s.at),
+                None => format!("{:.2} s from {:.2} s (+{:.2})", s.work, s.at, s.late),
+            })
+            .collect();
+        format!(
+            "seed {}: jitter {}, the application dies at {} s, check {}, job {}, {:?} {}, {} workers, steps {}",
+            self.seed,
+            self.jitter,
+            self.app,
+            opt(self.check),
+            opt(self.job),
+            self.order,
+            if self.in_turn { "in turn" } else { "at random" },
+            self.workers,
+            steps.join(", ")
+        )
+    }
+}
+
+/// The random sweep: how many healthy steps it ran, and every one that
+/// did worse than on 0.7.1, with its kind.
+fn random_sweep(cases: u64) -> (usize, Vec<(RandomWorse, String)>) {
+    let mut steps = 0;
+    let mut worse = Vec::new();
+    for seed in 0..cases {
+        let Some(case) = random_case(seed) else {
+            continue;
+        };
+        let old = random_run(&case, Rule::Old);
+        let code = random_run(&case, Rule::Code);
+        for s in 0..case.healthy {
+            steps += 1;
+            if let Some(w) = random_worse(&case, s, &old[s], &code[s]) {
+                worse.push((
+                    w,
+                    format!(
+                        "{}; step {s}: 0.7.1 {:?}, now {:?}, dead {:?}, counted {}",
+                        case.title(),
+                        old[s].done,
+                        code[s].done,
+                        code[s].dead,
+                        code[s].counted
+                    ),
+                ));
+            }
+        }
+    }
+    worse.sort_by_key(|w| w.0);
+    (steps, worse)
+}
+
+/// Prints the random sweep's healthy steps that did worse than on 0.7.1,
+/// by kind. `RANDOM_CASES` sets how many cases (30,000 by default);
+/// `RANDOM_SEED` prints the lives of one case instead.
+#[test]
+#[ignore = "prints the random sweep: run with --nocapture"]
+fn print_the_random_sweep() {
+    if let Some(seed) = std::env::var("RANDOM_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        let Some(case) = random_case(seed) else {
+            return;
+        };
+        println!("{}", case.title());
+        for rule in [Rule::Old, Rule::Code] {
+            let out = random_run(&case, rule);
+            println!("{rule:?}:");
+            for l in &out[0].trace {
+                println!("{l}");
+            }
+        }
+        return;
+    }
+    let cases = std::env::var("RANDOM_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(RANDOM_CASES);
+    let (steps, worse) = random_sweep(cases);
+    println!(
+        "{cases} cases, {steps} healthy steps, {} worse than 0.7.1",
+        worse.len()
+    );
+    let mut kinds: Vec<(RandomWorse, usize)> = Vec::new();
+    for (w, _) in &worse {
+        match kinds.last_mut() {
+            Some((k, n)) if k == w => *n += 1,
+            _ => kinds.push((*w, 1)),
+        }
+    }
+    for (k, n) in &kinds {
+        println!("{n:8} {k:?}{}", if k.known() { "" } else { ", NOT KNOWN" });
+    }
+    for (w, line) in &worse {
+        if *w != RandomWorse::DeadAfterLongCleanLife {
+            println!("{w:?}: {line}");
+        }
+    }
 }
