@@ -4,7 +4,7 @@ name: Durable A/B, 0.7.2
 # benches/ab/ab.sh: both builds in one job on one machine, run alternately,
 # 9 rounds per set and three sets (ab.sh's repeats).
 #
-#   old  04b01c2 (main before 0.7.2)
+#   old  8d31b05 (v0.7.1, the published release)
 #   new  76ca3f8 (the 0.7.2 pull request's head)
 #   benches/engine.rs is the same blob in both (d791c55).
 #
@@ -30,7 +30,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: never
-  OLD_SHA: 04b01c2b001f0f437d27ecb1007af59e976e76fe
+  OLD_SHA: 8d31b05fd5c748941c9589f1b7da20d6f034c3e4
   NEW_SHA: 76ca3f8ddcf94fbf145e695e77d836e20c043ee9
   BENCH_BLOB: d791c55677e5925118a59e0e39402a3d7a2abe2b
 
