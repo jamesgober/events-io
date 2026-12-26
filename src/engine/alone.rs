@@ -1378,10 +1378,19 @@ impl Inner {
             parts.push(Why::Shared.text().to_owned());
         }
         if self.alone.past.quiet_deaths > 0 {
+            // The inline runner's header stands still while a step runs, so
+            // the age it saved says nothing of how long the process lived.
+            let after = if self.alone.marks {
+                format!(
+                    ", after about {} s",
+                    self.alone.past.lives[0].div_ceil(1_000)
+                )
+            } else {
+                String::new()
+            };
             parts.push(format!(
-                "the process ended {} times in a row, after about {} s, with no suspect marked, and nothing was counted",
-                self.alone.past.quiet_deaths,
-                self.alone.past.lives[0].div_ceil(1_000)
+                "the process ended {} times in a row{after}, with no suspect marked, and nothing was counted",
+                self.alone.past.quiet_deaths
             ));
         }
         if let Some(why) = f.failure() {
@@ -1608,6 +1617,11 @@ mod tests {
         let h = inner.alone_health();
         assert_eq!(named(&h), 1, "{}", h.detail);
         assert_eq!(lock(&inner.alone.late).len(), 1);
+        // Its handler returns: the list lets it go at once, so a process
+        // whose health nobody reads keeps no entry for a step that ended.
+        inner.slot_clear(&t, &WorkerSlot::placed(0, 0));
+        assert!(lock(&inner.alone.late).is_empty());
+        assert!(!inner.alone.any_late.load(Ordering::Acquire));
         Ok(())
     }
 

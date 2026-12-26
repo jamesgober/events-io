@@ -673,6 +673,15 @@ fn test_the_inline_runner_marks_no_one_and_counts_nothing() -> R {
             assert!(verdicts(&engine, k)?.is_empty());
             assert_eq!(engine.inner().suspicions(k, 0), 3);
             assert!(!slot_file(&dir)?.header.marking);
+            // Its header stands still while a step runs, so health gives
+            // no age for the deaths.
+            let part = alone_part(&engine)?;
+            assert!(
+                part.detail
+                    .contains("times in a row, with no suspect marked"),
+                "{}",
+                part.detail
+            );
             break;
         }
         engine.inner().jump(700_000);
@@ -988,6 +997,19 @@ fn test_at_replay_a_cron_tick_or_a_snapshot_ends_the_stretch_of_app_crashes() {
     f.see(&epoch);
     f.see(&Entry::SnapshotBegin { epoch: 2 });
     assert!(!app(&mut f, &fenced(1)));
+    // The run of an app crash belongs to its epoch's stretch: its end
+    // right after the next epoch ends the stretch, as any entry would.
+    let mut f = super::ReplayFences::default();
+    f.see(&epoch);
+    assert!(app(&mut f, &fenced(1)));
+    f.see(&Entry::Epoch { epoch: 3 });
+    f.see(&Entry::RunFinished {
+        run: run(1),
+        at_ms: 1,
+        end: RunEnd::Completed,
+        reason: "",
+    });
+    assert!(!app(&mut f, &fenced(2)));
     let mut f = super::ReplayFences::default();
     f.see(&epoch);
     assert!(app(&mut f, &fenced(1)));
