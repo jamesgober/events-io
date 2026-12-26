@@ -74,7 +74,11 @@ jobs:
           cp new/Cargo.lock old/Cargo.lock
           NEW=$(build new)
           OLD=$(build old)
-          cmp new/Cargo.lock old/Cargo.lock
+          # Building old sets its own version in the lock (0.7.1 against
+          # 0.7.2); every dependency must still be the same on both sides.
+          own() { awk '/^\[\[package\]\]/{p=0} /^name = "events-io"$/{p=1} !(p && /^version = /)' "$1"; }
+          diff new/Cargo.lock old/Cargo.lock || true
+          cmp <(own new/Cargo.lock) <(own old/Cargo.lock)
           test -x "$OLD" && test -x "$NEW"
           cp "$OLD" engine-old && cp "$NEW" engine-new
           sha256sum engine-old engine-new
