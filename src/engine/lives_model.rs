@@ -288,7 +288,7 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
         let mut start: Vec<(usize, f64)> = live
             .iter()
             .copied()
-            .filter(|s| !check && !(mark && steps[*s].suspicions >= rules::SUSPECT))
+            .filter(|s| !check && (!mark || steps[*s].suspicions < rules::SUSPECT))
             .map(|s| (s, 0.0))
             .collect();
         let mut cr: Vec<Option<f64>> = vec![None; steps.len()];
