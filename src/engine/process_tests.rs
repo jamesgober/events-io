@@ -101,6 +101,11 @@ fn killer_child() -> R {
     engine.handler("h", |ctx| {
         match ctx.input().first() {
             Some(1) => {
+                // Not before the first life saved its runs: an abort before
+                // that would leave the next life to emit a second set.
+                while !runs_file().is_ok_and(|f| f.exists()) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 let _ = mark("kill");
                 std::thread::sleep(Duration::from_millis(300));
                 std::process::abort();
