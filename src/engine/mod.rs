@@ -838,8 +838,8 @@ impl Builder {
     /// counted.** With the default, a step that ends the process after
     /// about 8 s, such as one whose memory runs out after 30 s, runs again
     /// at every start, as on 0.7.1. The `local alone` health part names it,
-    /// with the age of its last death, while it waits and while it runs.
-    /// A larger window catches it. A step that itself causes the memory
+    /// with the age of its last death, while it waits beside a suspect that
+    /// can be marked and while it runs. A larger window catches it. A step that itself causes the memory
     /// shortage can be dead-lettered, if the kill lands while it holds the
     /// mark: [`max_replacements`](Self::max_replacements) is the control for
     /// that.
@@ -859,8 +859,8 @@ impl Builder {
     /// Each life of the process marks suspects or is free. A life with no
     /// suspect is free. A life that marked is followed by one free life if
     /// it ended uncleanly, and by two if no suspect got the mark; two
-    /// marking lives in a row that each left a suspect waiting are
-    /// followed by one. In a free life suspects run at once, unmarked, and
+    /// marking lives in a row that each left a suspect waiting, or stopped
+    /// cleanly after a suspect got the mark, are followed by one. In a free life suspects run at once, unmarked, and
     /// nothing is counted. A short clean life, such as a check, that marked
     /// nobody and left nobody waiting changes nothing: it uses up no free
     /// life, and does not restart the row of lives that left a suspect
@@ -874,8 +874,9 @@ impl Builder {
     /// a shorter clean life, such as a check or a migration that opens the
     /// directory and shuts down, keeps the wait. A longer one waives it even
     /// if the application then dies on its own in a suspect's window, and
-    /// that death counts.
-    /// Nothing else waits. Then each suspect whose
+    /// that death counts. When no suspect could get the mark in a life,
+    /// there is no wait: a step whose last crash came late is started at
+    /// once and not counted. Nothing else waits. Then each suspect whose
     /// last death came no later in its run than this window less 2 seconds
     /// gets the mark in turn, the least recently marked first: it runs
     /// beside the other handlers, its slot marked, for this window at most.
@@ -903,7 +904,7 @@ impl Builder {
     /// Compared with 0.7.1, which counts no such death, a healthy step is
     /// very rarely worse off, and then it can be replayed from the dead
     /// letters. In a model of an application killed at random about every
-    /// 60 seconds, 3 in 1,000 healthy steps of 300 seconds were
+    /// 60 seconds, about 3 in 1,000 healthy steps of 300 seconds were
     /// dead-lettered, and none of 30 or 120 seconds.
     ///
     /// # Examples
