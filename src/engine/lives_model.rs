@@ -1196,7 +1196,7 @@ fn sweep() -> Vec<(Worse, Case, Outcome, Outcome)> {
             out.push((w, case, old, code));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by_key(|w| w.0);
     out
 }
 
