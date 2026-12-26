@@ -31,7 +31,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: optimisation and benchmarks (<code>0.7.1</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: optimisation and benchmarks (<code>0.7.2</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -121,7 +121,21 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 <br>
 
-## What ships in 0.7.0
+## What ships in 0.7.2
+
+- **A step that ends the engine's own process is counted:** an abort, `std::process::exit` or a fault in native code in a local handler or condition. A durable engine notes each local step in a `slots` file beside its log: two 64-byte writes per task and a header write about once a second while work runs, none flushed. A step running at two unclean ends is a suspect. In a life that marks, suspects get the alone mark one at a time, each for `crash_window` from its start, and run beside the others; a death while a step holds the mark, a kill from outside included, is recorded as a `Crashed` verdict, and a life without marks follows. A step that ends the process early in its run, every time, reaches the dead letters after twice `max_replacements` plus 3 deaths, instead of running again after every restart.
+- **Healthy steps are very rarely worse off than on 0.7.1, and then they can be replayed:** a return or progress clears a suspect, nothing is counted while another durable engine is open in the process or an abandoned handler runs, and a step whose last death came later in its run than the window is never marked.
+- **`Builder::crash_window`** (10 s by default) is how long a suspect holds the mark: a crash later in a step's run than about 8 s is not counted, and a larger window catches it. The **`local alone`** health part names a waiting suspect, how long it has waited, and why, and names a suspect too late for the window while it runs. The inline runner counts no such crash.
+- **Shut the engine down, or drop it, before the process exits:** an exit without it gives every step still running a suspicion. See the [0.7.2 release notes](./docs/release/v0.7.2.md), which list the known limits.
+
+## What shipped in 0.7.1
+
+- **Remote workers:** a task taken away keeps its room until the worker no longer runs it, a new serving connection is asked first what its worker still runs, and only attempts that may have run count against the poison limit.
+- **Time the engine spends on a step's request does not count against the step:** marking an at-most-once effect, recording a checkpoint or a sub-task, or recording the result.
+- **Clocks:** delays and retries wait on the monotonic clock plus any suspend the system shows, and heartbeat, stall and timeout judgments leave out any stretch in which the whole engine stood still.
+- **The first version on crates.io.** See the [0.7.1 release notes](./docs/release/v0.7.1.md).
+
+## What shipped in 0.7.0
 
 - **A commit path for many threads:** durable waits wake only their own waiters, submitted entries go to stripes with a lock each, and after a long write the committer waits for the threads it released. Eight emitters no longer run slower than one.
 - **Fixes:** a memory engine frees what compaction cuts, a reopened directory compacts again, emits that start no run lead to compaction, and an event already synced is reported durable when the ledger fails right after it.

@@ -600,8 +600,12 @@ fn test_model_a_link_emit_is_over_on_every_connection_when_it_returns() -> Resul
         vec![Fault::Slow(Duration::from_millis(1500))],
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(
-        carried, 2,
+    // At least once more. The client gives up on a connection silent for
+    // three heartbeats (30 ms here), so a busy machine that holds the
+    // second connection's thread that long has it resent on a third, as
+    // the answer is in `far`.
+    assert!(
+        carried >= 2,
         "the request was not resent on a second connection"
     );
     assert_eq!(em.runs.len(), 1, "{em:?}");
@@ -2611,5 +2615,476 @@ mod far {
             }
         }
         Err(fail("far steps still running after 64 rounds"))
+    }
+}
+
+/// Process deaths during handlers (D-088), against a reference that counts
+/// them. Each case runs lives of an inline engine on a directory: steps run
+/// and complete, a suspect runs alone and returns, the engine shuts down
+/// cleanly, or the process dies, with nothing in a slot, in a step started
+/// with the others, or in a suspect started alone, beside an abandoned
+/// handler, or alone until its hold ran out. A death during the quiet wait
+/// is any death before a suspect starts. At every open the engine's
+/// suspicions, `crashed` verdicts, dead letters and quiet deaths must equal
+/// the reference's: a death counts only from a slot marked `alone`, so no
+/// run is dead-lettered for deaths it was not alone in, whatever the
+/// interleaving. A schedule of deaths at the same age, before any suspect
+/// starts, dead-letters nothing.
+#[cfg(not(events_io_loom))]
+mod deaths {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
+    use super::{Engine, Pipeline, RunStatus, Step, Verdict, cases};
+    use crate::{
+        engine::monitor::WorkerSlot,
+        id::RunId,
+        ledger::tests::{TempDir, reopened},
+    };
+
+    /// Counted deaths it takes to dead-letter a step: one more than this.
+    const MAX: u32 = 1;
+    const RUNS: usize = 3;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Op {
+        Emit,
+        /// Runs the first queued step to completion.
+        Finish,
+        /// A suspect is marked and returns.
+        Return,
+        /// A clean shutdown, then the next open.
+        Stop,
+        /// The process dies, then the next open.
+        Die(At),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum At {
+        /// Nothing in the slot.
+        Idle,
+        /// In a step taken from the queue.
+        Queued,
+        /// In a marked suspect.
+        Alone,
+        /// In a suspect started while an abandoned handler runs.
+        Abandoned,
+        /// In a suspect after its window ended.
+        RanOut,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            2 => Just(Op::Emit),
+            2 => Just(Op::Finish),
+            1 => Just(Op::Return),
+            1 => Just(Op::Stop),
+            1 => Just(Op::Die(At::Idle)),
+            3 => Just(Op::Die(At::Queued)),
+            3 => Just(Op::Die(At::Alone)),
+            1 => Just(Op::Die(At::Abandoned)),
+            1 => Just(Op::Die(At::RanOut)),
+        ]
+    }
+
+    /// What the reference expects. The lives follow the rules as stated:
+    /// a marking life that ended uncleanly is followed by one free life if
+    /// a suspect got the mark in it, by two if none did; two marking lives
+    /// in a row that each left a suspect waiting are followed by one; a
+    /// life marks only if none is owed and a suspect is left, and never in
+    /// the inline runner unless the test switch lets it.
+    #[derive(Default)]
+    struct Reference {
+        /// The engine's lives may mark (the inline runner's test switch).
+        marks: bool,
+        suspicions: HashMap<RunId, u16>,
+        crashed: HashMap<RunId, u32>,
+        ended: HashMap<RunId, RunStatus>,
+        quiet_deaths: u32,
+        /// This life marks suspects.
+        marking: bool,
+        /// A suspect got the mark in it.
+        marked: bool,
+        /// The suspects held aside in it, not yet taken.
+        aside: Vec<RunId>,
+        /// Free lives owed when it began.
+        owed: u8,
+        /// Marking lives in a row before it that left a suspect waiting.
+        waited: u8,
+    }
+
+    impl Reference {
+        fn live(&self, run: RunId) -> bool {
+            !self.ended.contains_key(&run)
+        }
+
+        /// A suspect was taken from those held aside.
+        fn took(&mut self, run: RunId) {
+            self.aside.retain(|r| *r != run);
+        }
+
+        /// The next open, after a death with `slot` in the slot, marked or
+        /// not.
+        fn died(&mut self, slot: Option<(RunId, bool)>) {
+            let waited = self
+                .suspicions
+                .iter()
+                .any(|(run, s)| *s >= 2 && self.live(*run));
+            if let Some((run, alone)) = slot {
+                let had = self.suspicions.get(&run).copied().unwrap_or(0);
+                self.suspicions.insert(run, had + 1);
+                if alone && had >= 2 {
+                    let c = self.crashed.entry(run).or_default();
+                    *c += 1;
+                    if *c > MAX {
+                        self.ended.insert(run, RunStatus::DeadLettered);
+                    }
+                }
+            }
+            if slot.is_some_and(|(_, alone)| alone) {
+                self.quiet_deaths = 0;
+            } else if waited {
+                self.quiet_deaths += 1;
+            }
+            self.ended_life(false, false);
+            self.opened();
+        }
+
+        /// A clean stop; `short` if the life did not outlive the last
+        /// unclean ones, as the header measured them.
+        fn stopped(&mut self, short: bool) {
+            self.quiet_deaths = 0;
+            self.ended_life(true, short);
+            self.opened();
+        }
+
+        fn ended_life(&mut self, clean: bool, short: bool) {
+            // As rules::next_life: a short life changes nothing if it did
+            // not mark, or if it marked nobody and left nobody waiting; and
+            // a clean stop after the mark counts as leaving a suspect
+            // waiting.
+            if short && (!self.marking || (!self.marked && self.aside.is_empty())) {
+                return;
+            }
+            if !self.marking {
+                self.owed = self.owed.saturating_sub(1);
+                return;
+            }
+            let left_waiting = !self.aside.is_empty() || (clean && self.marked);
+            let twice = left_waiting && self.waited >= 1;
+            self.owed = match (clean, self.marked) {
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, _) if twice => 1,
+                (true, _) => 0,
+            };
+            self.waited = if self.owed == 0 && left_waiting {
+                self.waited + 1
+            } else {
+                0
+            };
+        }
+
+        fn opened(&mut self) {
+            let ended = self.ended.clone();
+            self.suspicions.retain(|run, _| !ended.contains_key(run));
+            let suspects: Vec<RunId> = self
+                .suspicions
+                .iter()
+                .filter(|(_, s)| **s >= 2)
+                .map(|(run, _)| *run)
+                .collect();
+            self.marking = self.marks && self.owed == 0 && !suspects.is_empty();
+            self.marked = false;
+            self.aside = if self.marking { suspects } else { Vec::new() };
+        }
+    }
+
+    /// An inline engine on `dir`, whose lives mark suspects only if
+    /// `marks` (the test switch).
+    fn open(dir: &TempDir, marks: bool) -> Result<Engine, TestCaseError> {
+        let fail = |e: String| TestCaseError::fail(e);
+        let engine = reopened(|| {
+            let b = Engine::builder().inline().dir(dir.path());
+            if marks { b.inline_marks() } else { b }.build()
+        })
+        .map_err(|e| fail(e.to_string()))?;
+        engine
+            .handler("h", |_| Ok(()))
+            .map_err(|e| fail(e.to_string()))?;
+        engine
+            .pipeline(
+                Pipeline::new("p")
+                    .on("go")
+                    .step(Step::new("h").max_replacements(MAX)),
+            )
+            .map_err(|e| fail(e.to_string()))?;
+        Ok(engine)
+    }
+
+    fn check(engine: &Engine, runs: &[RunId], r: &Reference) -> Result<(), TestCaseError> {
+        let fail = |e: String| TestCaseError::fail(e);
+        for run in runs {
+            let d = engine
+                .monitor()
+                .run(*run)
+                .map_err(|e| fail(e.to_string()))?
+                .ok_or_else(|| fail(format!("run {run} is gone")))?;
+            let crashed = d.steps[0]
+                .verdicts
+                .iter()
+                .filter(|v| **v == Verdict::Crashed)
+                .count();
+            let want = r.crashed.get(run).copied().unwrap_or(0) as usize;
+            prop_assert_eq!(crashed, want, "crashed verdicts of {}", run);
+            prop_assert_eq!(d.steps[0].verdicts.len(), crashed, "only crashed verdicts");
+            prop_assert_eq!(
+                engine.inner().suspicions(*run, 0),
+                r.suspicions.get(run).copied().unwrap_or(0),
+                "suspicions of {}",
+                run
+            );
+            let status = r.ended.get(run).copied().unwrap_or(RunStatus::Running);
+            prop_assert_eq!(d.status, status, "status of {}", run);
+        }
+        let part = engine
+            .monitor()
+            .snapshot()
+            .map_err(|e| fail(e.to_string()))?
+            .health
+            .into_iter()
+            .find(|h| h.component == "local alone")
+            .ok_or_else(|| fail("no local alone part".into()))?;
+        let said = format!("ended {} times in a row", r.quiet_deaths);
+        prop_assert_eq!(
+            part.detail.contains(&said),
+            r.quiet_deaths > 0,
+            "{}",
+            part.detail
+        );
+        Ok(())
+    }
+
+    fn run(ops: &[Op], marks: bool) -> Result<(), TestCaseError> {
+        let fail = |e: String| TestCaseError::fail(e);
+        let dir = TempDir::new("model-deaths");
+        let mut r = Reference {
+            marks,
+            ..Reference::default()
+        };
+        let mut runs: Vec<RunId> = Vec::new();
+        let mut engine = open(&dir, marks)?;
+        let slot = WorkerSlot::placed(0, 0);
+        for op in ops {
+            match *op {
+                Op::Emit => {
+                    if runs.len() < RUNS {
+                        let em = engine.emit("go", b"").map_err(|e| fail(e.to_string()))?;
+                        runs.extend(em.runs);
+                    }
+                }
+                Op::Finish => {
+                    if let Some(task) = engine.inner().queue.try_pop() {
+                        let had = r.suspicions.get(&task.run).copied().unwrap_or(0);
+                        prop_assert!(
+                            had < 2 || !r.marking,
+                            "a suspect was queued in a marking life"
+                        );
+                        engine.inner().run_on(&task, &slot);
+                        // It returned: not the cause.
+                        r.suspicions.remove(&task.run);
+                        r.ended.insert(task.run, RunStatus::Completed);
+                    }
+                }
+                Op::Return => {
+                    engine.inner().jump(700_000);
+                    let task = engine.inner().alone_inline();
+                    prop_assert_eq!(task.is_some(), !r.aside.is_empty());
+                    if let Some(mut task) = task {
+                        prop_assert!(r.aside.contains(&task.run));
+                        prop_assert!(task.alone);
+                        engine.inner().alone_start(&mut task, &slot);
+                        prop_assert!(task.alone);
+                        r.took(task.run);
+                        r.marked = true;
+                        engine.inner().run_on(&task, &slot);
+                        engine.inner().alone_finish(&task);
+                        // It returned marked: not the cause.
+                        r.suspicions.remove(&task.run);
+                        r.ended.insert(task.run, RunStatus::Completed);
+                        prop_assert_eq!(engine.inner().suspicions(task.run, 0), 0);
+                    }
+                }
+                Op::Stop => {
+                    engine
+                        .shutdown(std::time::Duration::from_secs(1))
+                        .map_err(|e| fail(e.to_string()))?;
+                    let h = match crate::engine::slots::read(dir.path()) {
+                        crate::engine::slots::Read::Found(f) => f.header,
+                        _ => return Err(fail("no slot file after a stop".into())),
+                    };
+                    let waives = crate::engine::rules::waives_wait(true, h.lived_ms, &h.lives);
+                    r.stopped(!waives);
+                    engine = open(&dir, marks)?;
+                    check(&engine, &runs, &r)?;
+                }
+                Op::Die(at) => {
+                    let inner = std::sync::Arc::clone(engine.inner());
+                    let task = match at {
+                        At::Idle => None,
+                        At::Queued => inner.queue.try_pop(),
+                        At::Alone | At::Abandoned | At::RanOut => {
+                            inner.jump(700_000);
+                            if at == At::Abandoned {
+                                inner.pretend_abandoned();
+                            }
+                            let mut t = inner.alone_inline();
+                            prop_assert_eq!(t.is_some(), !r.aside.is_empty());
+                            if let Some(t) = &mut t {
+                                prop_assert!(r.aside.contains(&t.run));
+                                prop_assert_eq!(t.alone, at != At::Abandoned);
+                                if t.alone {
+                                    inner.alone_start(t, &slot);
+                                }
+                                prop_assert_eq!(t.alone, at != At::Abandoned);
+                                r.took(t.run);
+                                r.marked |= t.alone;
+                            }
+                            t
+                        }
+                    };
+                    let mut slotted = None;
+                    if let Some(t) = &task {
+                        let had = r.suspicions.get(&t.run).copied().unwrap_or(0);
+                        if at != At::Queued {
+                            prop_assert!(had >= 2, "{:?} took {}", at, t.run);
+                        } else if r.marking {
+                            prop_assert!(had < 2, "{:?} took {}", at, t.run);
+                        }
+                        inner.slot_set(t, &slot);
+                        if at == At::RanOut {
+                            inner.alone_cut(t.token.get(), crate::engine::alone::Cut::RanOut);
+                        }
+                        slotted = Some((t.run, at == At::Alone));
+                    }
+                    inner.die();
+                    drop(task);
+                    drop(inner);
+                    drop(engine);
+                    r.died(slotted);
+                    engine = open(&dir, marks)?;
+                    check(&engine, &runs, &r)?;
+                }
+            }
+        }
+        engine
+            .shutdown(std::time::Duration::from_secs(1))
+            .map_err(|e| fail(e.to_string()))?;
+        Ok(())
+    }
+
+    /// An application that ends its own process at the same age every
+    /// time, before any suspect is marked, with steps in flight: nothing is
+    /// dead-lettered, and the quiet deaths add up.
+    #[test]
+    fn test_model_deaths_at_the_same_age_dead_letter_nothing() -> Result<(), TestCaseError> {
+        let mut ops = vec![Op::Emit, Op::Emit];
+        for _ in 0..12 {
+            ops.push(Op::Die(At::Queued));
+        }
+        run(&ops, true)?;
+        run(&ops, false)
+    }
+
+    /// The two inputs CI shrank to when the reference still had the old
+    /// rule of free lives: clean stops after a mark, and short clean lives
+    /// in a marking row, with lives that mark.
+    #[test]
+    fn test_model_deaths_follow_the_free_lives_after_clean_stops() -> Result<(), TestCaseError> {
+        use At::{Abandoned, Alone, Idle, Queued, RanOut};
+        use Op::{Die, Emit, Finish, Return, Stop};
+        let short = [
+            Return,
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Die(Idle),
+            Die(Queued),
+            Return,
+            Return,
+            Stop,
+            Die(Queued),
+            Finish,
+            Finish,
+            Emit,
+            Die(Queued),
+            Die(Idle),
+            Emit,
+            Die(Alone),
+            Emit,
+            Die(Abandoned),
+            Die(Alone),
+            Die(RanOut),
+            Die(Abandoned),
+            Die(Queued),
+            Stop,
+            Die(Alone),
+            Finish,
+            Die(Alone),
+        ];
+        let long = [
+            Die(Queued),
+            Die(Queued),
+            Die(Queued),
+            Die(Alone),
+            Die(Queued),
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Emit,
+            Die(Queued),
+            Emit,
+            Finish,
+            Emit,
+            Die(Alone),
+            Die(Queued),
+            Return,
+            Emit,
+            Emit,
+            Stop,
+            Die(Alone),
+            Die(Queued),
+            Stop,
+            Die(RanOut),
+            Die(Abandoned),
+            Return,
+            Die(Alone),
+            Die(Queued),
+            Die(Queued),
+            Die(Queued),
+            Die(Abandoned),
+            Stop,
+            Die(RanOut),
+            Die(Alone),
+            Stop,
+            Die(Alone),
+        ];
+        run(&short, true)?;
+        run(&long, true)
+    }
+
+    proptest! {
+        // On real directories, with a reopen and its flushes after every
+        // death: a quarter of the cases.
+        #![proptest_config(ProptestConfig { cases: (cases() / 4).max(4), ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_model_deaths_count_only_from_a_marked_slot(
+            ops in proptest::collection::vec(op(), 1..40),
+            marks in proptest::bool::weighted(0.75),
+        ) {
+            run(&ops, marks)?;
+        }
     }
 }

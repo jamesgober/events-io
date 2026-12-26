@@ -44,8 +44,9 @@ const BOUND_MAGIC: u32 = 0x424e_4431; // "BND1"
 const BOUND_LEN: usize = 24;
 
 /// FNV-1a, folded to 32 bits. It finds a torn or damaged record; nothing
-/// here defends against a writer that means harm.
-fn check(bytes: &[u8]) -> u32 {
+/// here defends against a writer that means harm. The slot file's records
+/// use it too.
+pub(crate) fn check(bytes: &[u8]) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h ^= u64::from(*b);

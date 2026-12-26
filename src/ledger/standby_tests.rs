@@ -127,7 +127,7 @@ fn test_standby_the_first_complete_snapshot_drops_the_fenced_logs() -> R {
 fn test_standby_a_default_open_refuses_a_standby_directory() -> R {
     let dir = TempDir::new("standby-refuse");
     drop(standby(dir.path())?);
-    let r = Ledger::open_dir(dir.path(), cfg(), &mut |_| Ok(()));
+    let r = crate::ledger::tests::reopened(|| Ledger::open_dir(dir.path(), cfg(), &mut |_| Ok(())));
     assert!(
         matches!(r, Err(OpenError::InvalidConfig { what: "dir", .. })),
         "{:?}",

@@ -11,6 +11,33 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-25
+
+### Added
+
+- `Builder::crash_window`: how long a suspect step holds the alone mark, from its handler's start, 10 s by default and at least 1 s (D-088). A crash later in a step's run than this less 2 s is not counted: with the default, a step that ends the process after about 8 s, such as one whose memory runs out after 30 s, runs again at every start as on 0.7.1. Health names it while it waits or runs, and a larger window catches it. The inline runner has no window and counts no such crash.
+- The `local alone` health part. It is `Slow` while a suspect step waits or runs. It names the first waiting suspect, how long it has waited and why: the quiet time with the time left, or the suspect that holds the mark. It counts the other suspects waiting. For a suspect that runs it says whether it holds the mark and how long its window has left, runs on after its window ended, or started without the mark, and why. A suspect whose last death came too late for the window is named with that age while it waits beside one that can be marked and while it runs, in any life, with a note that a larger `crash_window` would count it. In a free life it says the life marks no suspect. While processes keep dying with no suspect marked, it says how many times in a row, and that nothing was counted.
+
+### Fixed
+
+- A step whose handler or `when` condition ends the engine's own process (an abort, `std::process::exit`, a fault in native code) is now counted against `max_replacements` and reaches the dead-letter queue (D-088). Before, no verdict was recorded before the process died, so the step ran again at every restart and could take the engine down at every start.
+  - A durable engine notes each local step in a `slots` file in its ledger directory, before its condition or handler, with how long the process had lived: two 64-byte positioned writes per task, and a header write about once a second while local work runs, none of them flushed.
+  - Durable runs of very short local steps at full load are about 4 to 5% slower, from those two writes. B-8 (3-step runs, durable, 8 workers, 16 emitters, steps that do nothing) measured 3.7 to 5.44% slower than 0.7.1 in two A/Bs on Linux, with the device flush unchanged. By calculation, not measurement, that is about 4 to 7 us of worker time per step, so a step that does 1 ms of work pays under 1%. The first task after an open takes about 27 us longer, once per open, and a single emitter's durable acknowledgement is unchanged. 0.8.0 is to win it back.
+  - A step running when the process ends without `shutdown` or a drop gains a suspicion; a step with two is a suspect. A return, or progress (a checkpoint with new data, or a sub-task recorded for the first time), takes all its suspicions away in any life, and restarts its count of process deaths. The count of worker thread crashes is kept as before.
+  - Each life marks or is free. A life with no suspect is free. A life that marked is followed by one free life if it ended uncleanly, by two if no suspect got the mark; two marking lives in a row that each left a suspect waiting, or stopped cleanly after a suspect got the mark, are followed by one. In a free life suspects run at once and nothing is counted. A short clean life, one that does not waive the wait, such as a check, changes nothing if it marked nobody and left nobody waiting: it uses up no free life, and does not restart the row of lives that left a suspect waiting.
+  - In a marking life, after an unclean end, suspects wait until the new process has lived longer than the last four unclean lives (the longest plus a tenth plus 2 s, 10 s to 10 minutes). After a clean stop they wait for nothing, if that life lasted at least 2 s longer than the longest of those four: the age of an unclean life is saved once a second, so it can be a second short, or more on a busy machine, and a clean stop saves its exact age. A shorter clean life, such as a check or a migration that opens the directory and shuts down, keeps the wait. When no suspect could get the mark in a life, there is no wait: a step whose last crash came late is started at once and not counted. Nothing else is held back.
+  - Then the suspects whose last death came no later in their run than `crash_window` less 2 s get the mark one at a time, the least recently marked first, each for `crash_window`, and run beside the other handlers. The rest then start together, unmarked. A death while a step holds the mark, a kill from outside included, is recorded at the next open as a `crashed` verdict. A step that ends the process early in its run, every time, is dead-lettered after 3 deaths with `max_replacements(0)`, 5 with 1, and 9 with the default 3.
+  - No suspect gets the mark beside an abandoned handler, while another durable engine is open in the process, on a worker with no slot, with counting off, or once `shutdown` began; suspects then run at once. A second engine opened while suspects wait ends marking for that life. `shutdown` and a drop take the mark off before they wait for handlers.
+  - The inline runner marks no one: it has no monitor to end a window, and its header does not move while a step runs. Its suspects run at once, as on 0.7.1.
+  - A healthy step is very rarely worse off than on 0.7.1, and then it can be replayed from the dead letters. In a model of an application killed at random about every 60 s, about 3 in 1,000 healthy steps of 300 s were dead-lettered, and none of 30 s or 120 s. A step that causes its own memory shortage can be dead-lettered; `max_replacements` is the control.
+  - A damaged, oversized or unreadable file never fails an open. A memory engine and an engine in standby mode count no such death. Shut the engine down before the process exits.
+  - A clean life longer than the application's unclean lives (a check, a migration, or the application stopping cleanly) waives the next wait, and a death on its own within a healthy suspect's window then counts. A crasher in an application that never outlives the quiet wait is not counted, as on 0.7.1.
+  - Going back to 0.7.1 is safe for the data, but 0.7.1 counts process deaths that progress forgave in 0.7.2, and a compaction there makes that permanent.
+
+### Changed
+
+- `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.
+
 ## [0.7.1] - 2026-12-24
 
 Delays and retries wait differently from 0.7.0. They wait on the monotonic clock plus any suspend the system shows, not on the wall clock (D-083, D-084):
@@ -373,7 +400,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0

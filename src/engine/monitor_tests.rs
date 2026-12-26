@@ -14,7 +14,7 @@ use std::{
 use super::*;
 use crate::{
     error::CtxError,
-    ledger::tests::TempDir,
+    ledger::tests::{TempDir, reopened},
     pipeline::{Retry, Step},
 };
 
@@ -134,7 +134,7 @@ fn test_checkpoints_and_subtasks_carry_across_attempts() -> R {
 fn test_checkpoints_and_subtasks_survive_compaction_and_a_restart() -> R {
     let dir = TempDir::new("mon-restate");
     let run = {
-        let engine = Engine::builder().inline().dir(dir.path()).build()?;
+        let engine = reopened(|| Engine::builder().inline().dir(dir.path()).build())?;
         engine.handler("work", |ctx| {
             ctx.subtask("charge", |_| Ok(b"receipt-1".to_vec()))?;
             ctx.checkpoint(b"half")?;
@@ -147,7 +147,7 @@ fn test_checkpoints_and_subtasks_survive_compaction_and_a_restart() -> R {
         engine.shutdown(Duration::from_secs(5))?;
         run
     };
-    let engine = Engine::builder().inline().dir(dir.path()).build()?;
+    let engine = reopened(|| Engine::builder().inline().dir(dir.path()).build())?;
     let detail = engine.monitor().run(run)?.ok_or("no detail")?;
     assert_eq!(detail.steps[0].checkpoint, Some(1));
     assert_eq!(detail.steps[0].subtasks, vec!["charge".to_owned()]);
@@ -841,11 +841,13 @@ fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
     let dir = TempDir::new("mon-history");
     let mut runs = Vec::new();
     {
-        let engine = Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .history(SHARDS) // one per shard
-            .build()?;
+        let engine = reopened(|| {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .history(SHARDS) // one per shard
+                .build()
+        })?;
         engine.handler("a", |_| Ok(()))?;
         engine.pipeline(Pipeline::new("p").on("go").step(Step::new("a")))?;
         for _ in 0..200 {
@@ -855,11 +857,13 @@ fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
         engine.inner().compact()?;
         engine.shutdown(Duration::from_secs(5))?;
     }
-    let engine = Engine::builder()
-        .inline()
-        .dir(dir.path())
-        .history(SHARDS)
-        .build()?;
+    let engine = reopened(|| {
+        Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .history(SHARDS)
+            .build()
+    })?;
     let kept: Vec<RunId> = runs
         .iter()
         .copied()
@@ -878,11 +882,13 @@ fn test_history_keeps_the_newest_runs_across_compaction_and_restart() -> R {
     engine.shutdown(Duration::from_secs(5))?;
 
     // A short retention drops them at the next open.
-    let engine = Engine::builder()
-        .inline()
-        .dir(dir.path())
-        .retention(Duration::ZERO)
-        .build()?;
+    let engine = reopened(|| {
+        Engine::builder()
+            .inline()
+            .dir(dir.path())
+            .retention(Duration::ZERO)
+            .build()
+    })?;
     std::thread::sleep(5 * MS);
     engine.inner().compact()?;
     assert!(engine.monitor().run(last)?.is_none());

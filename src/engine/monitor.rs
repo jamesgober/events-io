@@ -209,11 +209,12 @@ fn push_recent<T>(q: &Mutex<VecDeque<T>>, item: T) {
 }
 
 /// Marks a worker's slot ended when its thread leaves, however it leaves,
-/// and wakes the monitor to see to it.
-struct Ended<'a>(&'a WorkerSlot, &'a Wake);
+/// frees its place in the slot file, and wakes the monitor to see to it.
+struct Ended<'a>(&'a WorkerSlot, &'a Wake, &'a super::alone::Alone);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
+        self.2.free_place(self.0.place);
         self.0.ended.store(true, Ordering::Release);
         self.1.poke();
     }
@@ -272,7 +273,7 @@ impl Inner {
 
     fn spawn_worker(self: &Arc<Self>) -> io::Result<u32> {
         let id = self.mon.next_worker.fetch_add(1, Ordering::AcqRel);
-        let slot = Arc::new(WorkerSlot::new(id));
+        let slot = Arc::new(WorkerSlot::placed(id, self.alone.take_place()));
         lock(&self.mon.workers).push(Arc::clone(&slot));
         let me = Arc::clone(self);
         let s = Arc::clone(&slot);
@@ -287,17 +288,21 @@ impl Inner {
             }
             Err(e) => {
                 lock(&self.mon.workers).retain(|w| w.id != id);
+                self.alone.free_place(slot.place);
                 Err(e)
             }
         }
     }
 
     fn worker_loop(self: Arc<Self>, slot: &Arc<WorkerSlot>) {
-        let _ended = Ended(slot, &self.mon.wake);
-        while let Some(task) = self
+        let _ended = Ended(slot, &self.mon.wake, &self.alone);
+        while let Some(mut task) = self
             .queue
             .pop_unless(|| slot.retired.load(Ordering::Acquire))
         {
+            // The suspect that holds the process's mark (D-088), moved to
+            // the front of the queue for this worker.
+            let suspect = task.alone;
             let lease = self.lease_of(&task);
             let watch = lease.watch();
             let now = lease.taken;
@@ -311,6 +316,9 @@ impl Inner {
             self.mon
                 .wake
                 .notice(now.saturating_add(watch.timeout_ms.min(watch.heartbeat_ms)));
+            if suspect {
+                self.alone_start(&mut task, slot);
+            }
             self.watchdog(now);
             self.publish(|| MonitorEvent::StepStarted {
                 run: task.run,
@@ -337,6 +345,9 @@ impl Inner {
                 }
             }
             super::link::execute(&*self, &task, slot);
+            if suspect {
+                self.alone_finish(&task);
+            }
             slot.release(token);
             if slot.pay_done() {
                 self.queue.done();
@@ -587,6 +598,10 @@ impl Inner {
             if let Some(d) = self.remote_sweep(now) {
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
+            // The slot file's header, the quiet wait and the hold (D-088).
+            if let Some(d) = self.alone_tick(now) {
+                next = Some(next.map_or(d, |n| n.min(d)));
+            }
             if next_health == 0 {
                 // Woken after sleeping idle: something was taken or ended.
                 // Look, and keep looking while work is in flight.
@@ -783,6 +798,7 @@ impl Inner {
             },
         });
         if self.inline {
+            out.push(self.alone_health());
             return out;
         }
         let target = self.mon.target.load(Ordering::Acquire);
@@ -817,6 +833,7 @@ impl Inner {
             },
             detail: format!("restarted {restarts} times"),
         });
+        out.push(self.alone_health());
         #[cfg(feature = "remote")]
         out.push(self.rooms_health());
         out
@@ -955,26 +972,9 @@ impl Inner {
             }
             let spec = &r.spec.steps[usize::from(lease.step)];
             let compensation = r.is_compensation(lease.step);
-            let fences = st.replacements().saturating_add(1);
             let zombies = self.mon.zombies.load(Ordering::Acquire);
-            let why = if fences > spec.watch.replacements {
-                let mut all: Vec<String> = st.fences[st.fence_series..]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                all.push(verdict.to_string());
-                Some(format!(
-                    "{} {:?} is a poison task: its worker was replaced {} time{} ({})",
-                    if compensation {
-                        "the compensation of step"
-                    } else {
-                        "step"
-                    },
-                    &*spec.name,
-                    fences,
-                    if fences == 1 { "" } else { "s" },
-                    all.join(", ")
-                ))
+            let why = if let Some(why) = poison(r, lease.step, verdict) {
+                Some(why)
             } else if abandon && zombies >= self.mon.zombie_cap {
                 Some(format!(
                     "step {:?} was {verdict} while {zombies} abandoned workers were still \
@@ -984,32 +984,15 @@ impl Inner {
             } else {
                 None
             };
-            let mut entries = vec![Entry::TaskFenced {
-                run: lease.run,
-                step: lease.step,
+            let entries = fence_entries(
+                lease.run,
+                lease.step,
                 token,
                 verdict,
-            }];
-            if let Some(why) = &why {
-                entries.push(Entry::StepFailed {
-                    run: lease.run,
-                    step: lease.step,
-                    token,
-                    at_ms: now,
-                    reason: why,
-                    retry_at_ms: None,
-                });
-                entries.push(Entry::RunFinished {
-                    run: lease.run,
-                    at_ms: now,
-                    end: if compensation {
-                        RunEnd::CompensationFailed
-                    } else {
-                        RunEnd::DeadLettered
-                    },
-                    reason: why,
-                });
-            }
+                now,
+                compensation,
+                why.as_deref(),
+            );
             let pipeline = Arc::clone(&r.spec.name);
             let step = spec.name.to_string();
             let Ok(ticket) = self.ledger.submit(&entries) else {
@@ -1046,6 +1029,10 @@ impl Inner {
         if let Some((reached, release)) = lock(&self.mon.faults.fence_hold).take() {
             let _ = reached.send(());
             let _ = release.recv();
+        }
+        // A suspect that holds the process's mark gives it up (D-088).
+        if self.alone.hold.held().0 == lease.token {
+            self.alone_cut(lease.token, super::alone::Cut::Fenced);
         }
         self.publish(|| MonitorEvent::TaskFenced {
             run: lease.run,
@@ -1110,7 +1097,7 @@ impl Inner {
         slot: &WorkerSlot,
         state: &[u8],
     ) -> Result<u64, CtxError> {
-        let (ticket, seq) = {
+        let (ticket, seq, new) = {
             let mut sh = self.shard(&task.run);
             let Some(r) = sh.run(&task.run) else {
                 return Err(CtxError::Fenced);
@@ -1127,6 +1114,10 @@ impl Inner {
                 .checkpoint
                 .as_ref()
                 .map_or(1, |(s, _)| s.saturating_add(1));
+            let new = st
+                .checkpoint
+                .as_ref()
+                .is_none_or(|(_, old)| **old != *state);
             let e = Entry::Checkpoint {
                 run: task.run,
                 step: task.step,
@@ -1142,7 +1133,7 @@ impl Inner {
                         reason: e.to_string(),
                     })?;
             sh.apply(&e);
-            (ticket, seq)
+            (ticket, seq, new)
         };
         self.ledger.wait(ticket).map_err(|e| CtxError::Ledger {
             reason: e.to_string(),
@@ -1150,6 +1141,11 @@ impl Inner {
         slot.checkpoint.store(seq, Ordering::Relaxed);
         // A checkpoint is progress, and a heartbeat.
         slot.progress(task.token.get(), u64::MAX - seq, self.mono());
+        // New data is progress: the step loses its suspicions, and a marked
+        // suspect its mark (D-088).
+        if new {
+            self.alone_progress(task);
+        }
         Ok(seq)
     }
 
@@ -1245,6 +1241,8 @@ impl Inner {
         self.ledger.wait(ticket).map_err(|e| CtxError::Ledger {
             reason: e.to_string(),
         })?;
+        // A sub-task recorded for the first time is progress too (D-088).
+        self.alone_progress(task);
         Ok(output.into())
     }
 
@@ -1286,6 +1284,99 @@ impl Inner {
     pub(crate) fn zombies(&self) -> usize {
         self.mon.zombies.load(Ordering::Acquire)
     }
+
+    /// A task taken away at open, for the snapshot's recent fences: a
+    /// process that died while a suspect held the alone mark (D-088).
+    pub(crate) fn note_stuck(&self, stuck: Stuck) {
+        push_recent(&self.mon.stuck, stuck);
+    }
+
+    /// Counts one abandoned handler more, as a verdict that leaves one
+    /// running does, for the tests that have no real one.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn pretend_abandoned(&self) {
+        self.mon.zombies.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Undoes [`Inner::pretend_abandoned`].
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn pretend_returned(&self) {
+        self.mon.zombies.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The reason a fence of `step` of run `r` with `verdict` makes it a poison
+/// task, if it does: its verdicts in the current attempt series would then
+/// pass the step's `max_replacements`. The monitor's fences and the open's
+/// count of a process that died while a suspect held the mark (D-088) both
+/// check here.
+pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Option<String> {
+    let st = r.steps.get(usize::from(step))?;
+    let spec = r.spec.steps.get(usize::from(step))?;
+    // App crashes before the step's last progress are not counted again
+    // (D-088).
+    let counted = st.counted();
+    if !super::rules::poisoned(counted, spec.watch.replacements) {
+        return None;
+    }
+    let fences = counted.saturating_add(1);
+    let mut all: Vec<String> = st.fences[st.fence_series..]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    all.push(verdict.to_string());
+    Some(format!(
+        "{} {:?} is a poison task: its worker was replaced {} time{} ({})",
+        if r.is_compensation(step) {
+            "the compensation of step"
+        } else {
+            "step"
+        },
+        &*spec.name,
+        fences,
+        if fences == 1 { "" } else { "s" },
+        all.join(", ")
+    ))
+}
+
+/// What a fence records: `TaskFenced`, and with `why` the step's permanent
+/// failure and its run's end.
+pub(crate) fn fence_entries<'a>(
+    run: RunId,
+    step: u16,
+    token: Token,
+    verdict: Verdict,
+    now: u64,
+    compensation: bool,
+    why: Option<&'a str>,
+) -> Vec<Entry<'a>> {
+    let mut entries = vec![Entry::TaskFenced {
+        run,
+        step,
+        token,
+        verdict,
+    }];
+    if let Some(why) = why {
+        entries.push(Entry::StepFailed {
+            run,
+            step,
+            token,
+            at_ms: now,
+            reason: why,
+            retry_at_ms: None,
+        });
+        entries.push(Entry::RunFinished {
+            run,
+            at_ms: now,
+            end: if compensation {
+                RunEnd::CompensationFailed
+            } else {
+                RunEnd::DeadLettered
+            },
+            reason: why,
+        });
+    }
+    entries
 }
 
 /// The verdict on one task in hand, or its next deadline. `quiet` is its
@@ -2284,7 +2375,8 @@ pub enum Health {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ComponentHealth {
-    /// `ledger`, `workers`, `acknowledger` or `monitor`.
+    /// `ledger`, `workers`, `acknowledger`, `monitor`, `local alone` or
+    /// `remote rooms`.
     pub component: &'static str,
     /// Its health.
     pub health: Health,

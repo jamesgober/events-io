@@ -56,6 +56,8 @@ pub(crate) struct Task {
     pub(crate) resume: Option<(u64, Arc<[u8]>)>,
     /// The step's finished sub-tasks when the task was dispatched.
     pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
+    /// A suspect that holds the alone mark, its slot marked so (D-088).
+    pub(crate) alone: bool,
     /// The requests about it that the engine holds, for a task out on a
     /// link (D-087).
     #[cfg(feature = "remote")]
