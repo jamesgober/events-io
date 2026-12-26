@@ -1595,7 +1595,8 @@ mod tests {
             inner.alone.entries.store(true, Ordering::Relaxed);
         }
         inner.slot_set(&t, &WorkerSlot::placed(0, 0));
-        let named = |h: &ComponentHealth| h.detail.matches("p/h runs without the alone mark").count();
+        let named =
+            |h: &ComponentHealth| h.detail.matches("p/h runs without the alone mark").count();
         assert_eq!(named(&inner.alone_health()), 1);
         lock(&inner.alone.late).push(Late {
             token: t.token.get() + 1,
