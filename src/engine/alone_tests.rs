@@ -124,9 +124,20 @@ fn shows(engine: &Engine, text: &str) -> R {
 }
 
 fn slot_file(dir: &TempDir) -> Res<slots::Found> {
-    match slots::read(dir.path()) {
-        slots::Read::Found(f) => Ok(f),
-        other => Err(format!("no slot file: {other:?}").into()),
+    // The engine writes the header in place while these tests read the
+    // file, and a read that meets a write can see half of each: the header
+    // then reads as damaged. Only the next open reads the file in use, once
+    // the process that wrote it is gone, so the tests read it again.
+    let mut tries = 0;
+    loop {
+        match slots::read(dir.path()) {
+            slots::Read::Found(f) => return Ok(f),
+            slots::Read::Damaged if tries < 100 => {
+                tries += 1;
+                std::thread::sleep(MS);
+            }
+            other => return Err(format!("no slot file: {other:?}").into()),
+        }
     }
 }
 
