@@ -671,7 +671,7 @@ fn test_the_inline_runner_marks_no_one_and_counts_nothing() -> R {
     let dir = TempDir::new("alone-inline-none");
     let mut run = None;
     for life in 0..4 {
-        let engine = Engine::builder().inline().dir(dir.path()).build()?;
+        let engine = reopened(|| Engine::builder().inline().dir(dir.path()).build())?;
         let weak = Arc::downgrade(engine.inner());
         engine.handler("h", |_| Ok(()))?;
         engine.pipeline(pipeline(Step::new("h")))?;
@@ -725,11 +725,13 @@ fn test_the_inline_runner_marks_no_one_and_counts_nothing() -> R {
 fn test_the_inline_runner_counts_when_a_test_lets_it_mark() -> R {
     let dir = TempDir::new("alone-inline");
     let inline = |dir: &TempDir| {
-        Engine::builder()
-            .inline()
-            .inline_marks()
-            .dir(dir.path())
-            .build()
+        reopened(|| {
+            Engine::builder()
+                .inline()
+                .inline_marks()
+                .dir(dir.path())
+                .build()
+        })
     };
     let mut run = None;
     for life in 0..4 {
@@ -792,8 +794,10 @@ fn test_a_short_lived_inline_engine_runs_a_suspect_after_a_clean_stop() -> R {
         let k = make_suspect(&dir, &|| Step::new("h"))?;
         let mut done = None;
         for life in 0..5 {
-            let b = Engine::builder().inline().dir(dir.path());
-            let engine = if marks { b.inline_marks() } else { b }.build()?;
+            let engine = reopened(|| {
+                let b = Engine::builder().inline().dir(dir.path());
+                if marks { b.inline_marks() } else { b }.build()
+            })?;
             engine.handler("h", |_| Ok(()))?;
             engine.pipeline(pipeline(Step::new("h")))?;
             engine.run_until_idle()?;

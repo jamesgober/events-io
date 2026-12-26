@@ -534,7 +534,9 @@ impl Lives {
     /// A check that lives `ms` before it shuts down.
     fn check_for(&mut self, ms: u64) -> R {
         self.life += 1;
-        let e = Engine::builder().dir(&self.ledger).workers(1).build()?;
+        let e = crate::ledger::tests::reopened(|| {
+            Engine::builder().dir(&self.ledger).workers(1).build()
+        })?;
         std::thread::sleep(Duration::from_millis(ms));
         e.shutdown(Duration::from_secs(1))?;
         Ok(())

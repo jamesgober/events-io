@@ -10,7 +10,7 @@ use std::{
 use super::*;
 use crate::{
     error::{CtxError, FileError},
-    ledger::tests::TempDir,
+    ledger::tests::{TempDir, reopened},
     pipeline::{CatchUp, Retry, Step, cron::Cron},
 };
 
@@ -20,8 +20,10 @@ fn inline() -> Result<Engine, OpenError> {
     Engine::builder().inline().build()
 }
 
+/// An inline engine on `dir`, built again while another test's child
+/// process still holds the lock a dropped engine let go of.
 fn at_dir(dir: &TempDir) -> Result<Engine, OpenError> {
-    Engine::builder().inline().dir(dir.path()).build()
+    reopened(|| Engine::builder().inline().dir(dir.path()).build())
 }
 
 fn now_retry() -> Retry {
@@ -695,14 +697,16 @@ fn test_a_reopened_directory_compacts_from_what_it_holds() -> R {
     const LIMIT: u64 = 64 * 1024;
     let dir = TempDir::new("eng-reopen-cut");
     let open = || {
-        let mut b = Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .compact_after(LIMIT)
-            .history(10);
-        // Small segments, so a cut frees whole ones.
-        b.ledger.segment_size = 4 * LIMIT;
-        b.build()
+        reopened(|| {
+            let mut b = Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .compact_after(LIMIT)
+                .history(10);
+            // Small segments, so a cut frees whole ones.
+            b.ledger.segment_size = 4 * LIMIT;
+            b.build()
+        })
     };
     let fill = |engine: &Engine, from: u64, bytes: u64| -> R {
         let start = engine.inner().ledger.stats().end;
@@ -757,11 +761,13 @@ fn test_a_reopened_directory_compacts_from_what_it_holds() -> R {
 fn test_compaction_keeps_live_dead_dedupe_and_pipelines_across_a_restart() -> R {
     let dir = TempDir::new("eng-compact");
     let open = || {
-        Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .policy(Policy::new().retries(Retry::attempts(5)))
-            .build()
+        reopened(|| {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .policy(Policy::new().retries(Retry::attempts(5)))
+                .build()
+        })
     };
     let (dead_run, kept) = {
         let engine = open()?;
@@ -866,7 +872,9 @@ fn test_workers_retry_on_the_timer_thread() -> R {
 fn test_a_second_engine_cannot_open_a_held_directory() -> R {
     let dir = TempDir::new("eng-lock");
     let _engine = at_dir(&dir)?;
-    assert!(matches!(at_dir(&dir), Err(OpenError::Locked { .. })));
+    // A plain open: the first engine still holds the directory.
+    let second = Engine::builder().inline().dir(dir.path()).build();
+    assert!(matches!(second, Err(OpenError::Locked { .. })));
     Ok(())
 }
 
@@ -888,7 +896,7 @@ fn test_workers_on_disk_run_pipelines_and_follow_ups_once_and_shut_down_clean() 
     let open = |steps: &Arc<Mutex<HashMap<(RunId, String), u32>>>,
                 follow: &Arc<AtomicUsize>|
      -> Result<Engine, Box<dyn std::error::Error>> {
-        let engine = Engine::builder().dir(dir.path()).workers(4).build()?;
+        let engine = reopened(|| Engine::builder().dir(dir.path()).workers(4).build())?;
         let s = Arc::clone(steps);
         engine.handler("h", move |ctx| {
             *s.lock()
@@ -2195,11 +2203,13 @@ fn test_a_db_write_pipeline_survives_a_restart_and_keeps_its_key() -> R {
     let dir = TempDir::new("db-restart");
     let db = Arc::new(crate::MemoryDatabase::new());
     let open = |db: &Arc<crate::MemoryDatabase>| -> Result<Engine, Box<dyn std::error::Error>> {
-        let engine = Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .database(Arc::clone(db))
-            .build()?;
+        let engine = reopened(|| {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .database(Arc::clone(db))
+                .build()
+        })?;
         engine.pipeline(Pipeline::new("p").on("x").step(Step::db_write("save")))?;
         Ok(engine)
     };
@@ -2355,11 +2365,13 @@ fn test_a_notify_topic_sends_each_notification_once_through_the_outbox() -> R {
     let dir = TempDir::new("notify-topic");
     let got: Seen = Arc::default();
     let open = |got: &Seen| -> Result<Engine, Box<dyn std::error::Error>> {
-        let engine = Engine::builder()
-            .inline()
-            .dir(dir.path())
-            .notify_topic("notify.out")
-            .build()?;
+        let engine = reopened(|| {
+            Engine::builder()
+                .inline()
+                .dir(dir.path())
+                .notify_topic("notify.out")
+                .build()
+        })?;
         compose(&engine)?;
         let g = Arc::clone(got);
         engine.on("notify.out", move |ctx| {
@@ -3443,13 +3455,15 @@ mod http {
         let dir = TempDir::new("http-restart");
         let server = Server::start(false, Vec::new())?;
         let build = |dir: &TempDir| -> Result<Engine, Box<dyn std::error::Error>> {
-            Ok(Engine::builder()
-                .inline()
-                .dir(dir.path())
-                .http(HttpConfig::new().egress(server.egress()))
-                .security_sink(Arc::new(SecurityLog::new()))
-                .wire_key(&KEY)
-                .build()?)
+            Ok(reopened(|| {
+                Engine::builder()
+                    .inline()
+                    .dir(dir.path())
+                    .http(HttpConfig::new().egress(server.egress()))
+                    .security_sink(Arc::new(SecurityLog::new()))
+                    .wire_key(&KEY)
+                    .build()
+            })?)
         };
         let engine = build(&dir)?;
         define(
@@ -3524,11 +3538,13 @@ mod seal {
     }
 
     fn open(dir: &TempDir, keys: &[(u32, &[u8; 32])]) -> Result<Engine, OpenError> {
-        let mut b = Engine::builder().inline().dir(dir.path());
-        for (id, k) in keys {
-            b = b.seal_key(*id, k);
-        }
-        b.build()
+        reopened(|| {
+            let mut b = Engine::builder().inline().dir(dir.path());
+            for (id, k) in keys {
+                b = b.seal_key(*id, k);
+            }
+            b.build()
+        })
     }
 
     fn pay(sealed: bool) -> Pipeline {
@@ -3958,11 +3974,13 @@ mod quota {
     fn test_counts_are_rebuilt_on_replay_and_after_compaction() -> R {
         let dir = TempDir::new("quota-replay");
         let open = || {
-            Engine::builder()
-                .inline()
-                .dir(dir.path())
-                .tenant_quota(2)
-                .build()
+            reopened(|| {
+                Engine::builder()
+                    .inline()
+                    .dir(dir.path())
+                    .tenant_quota(2)
+                    .build()
+            })
         };
         {
             let engine = open()?;

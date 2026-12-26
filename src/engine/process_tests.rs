@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Engine, Pipeline, RunId, RunStatus, Step, Verdict, ledger::tests::TempDir};
+use crate::{
+    Engine, Pipeline, RunId, RunStatus, Step, Verdict,
+    ledger::tests::{TempDir, reopened},
+};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -431,7 +434,7 @@ fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
         health.iter().any(|l| l.contains("ended 27 times in a row")),
         "{health:?}"
     );
-    let engine = Engine::builder().dir(&d.ledger).workers(2).build()?;
+    let engine = reopened(|| Engine::builder().dir(&d.ledger).workers(2).build())?;
     for run in &runs {
         assert!(
             engine.monitor().run(*run)?.ok_or("no such run")?.steps[0]

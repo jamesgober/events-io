@@ -611,7 +611,7 @@ fn test_ledger_dir_of_a_newer_version_is_refused_untouched() -> Result<(), OpenE
     // Twice: a refused open must not cut the records it cannot read, or the
     // second open would succeed on what was left.
     for _ in 0..2 {
-        let r = Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(()));
+        let r = reopened(|| Ledger::open_dir(dir.path(), cfg, &mut |_| Ok(())));
         let err = r.err();
         assert!(
             matches!(err, Some(OpenError::Unsupported { version }) if version == newer),
@@ -681,9 +681,12 @@ fn test_ledger_dir_reopens_and_replays() -> Result<(), OpenError> {
         ledger.close()?;
     }
     let mut log = Vec::new();
-    let (_l, rec) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
-        log.push(seen(e));
-        Ok(())
+    let (_l, rec) = reopened(|| {
+        log.clear();
+        Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+            log.push(seen(e));
+            Ok(())
+        })
     })?;
     assert_eq!(rec.epoch, 2);
     assert_eq!(runs(&log), vec![7]);
@@ -697,7 +700,7 @@ fn test_ledger_dir_second_engine_is_refused_while_first_holds_it() -> Result<(),
     let second = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
     assert!(matches!(second.err(), Some(OpenError::Locked { .. })));
     drop(first);
-    let third = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
+    let third = reopened(|| Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(())));
     assert!(third.is_ok());
     Ok(())
 }
@@ -728,9 +731,12 @@ fn test_ledger_dir_snapshot_drops_old_segments() -> Result<(), OpenError> {
         ledger.close()?;
     }
     let mut log = Vec::new();
-    let (_l, rec) = Ledger::open_dir(dir.path(), cfg, &mut |e| {
-        log.push(seen(e));
-        Ok(())
+    let (_l, rec) = reopened(|| {
+        log.clear();
+        Ledger::open_dir(dir.path(), cfg, &mut |e| {
+            log.push(seen(e));
+            Ok(())
+        })
     })?;
     assert!(rec.snapshot.is_some());
     assert_eq!(runs(&log), vec![9, 10]);
@@ -777,7 +783,7 @@ fn test_ledger_dir_damage_in_the_middle_is_refused() -> Result<(), OpenError> {
         context: "test",
         source,
     })?;
-    let r = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()));
+    let r = reopened(|| Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(())));
     assert!(
         matches!(r.err(), Some(OpenError::Corrupt { .. })),
         "a damaged record with intact ones after it stops the open"
