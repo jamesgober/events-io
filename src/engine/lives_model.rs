@@ -801,3 +801,474 @@ fn print_the_lives_model_tables() {
         }
     }
 }
+
+// ------------------------------------------------------------ the sweep
+
+// Every combination of a step, the application's lives, a check before
+// each start and a job that stops cleanly, run against 0.7.1's rules and
+// these. Unlike the scenarios above, the sweep sees what the code sees:
+// a life's age is the one the header saved, once a second while local
+// work runs, so a death 0.7 s in is a life of about 0 ms; a step's death
+// age is that saved age less its slot's start; a clean stop saves its
+// exact age. Everything is fixed, so one run of a case is enough.
+
+/// When the first local work of a life starts, in s: the header saves the
+/// age then, and every [`rules::SAVE_MS`] after while work is in hand.
+const SWEEP_START: f64 = 0.01;
+/// The lives a case runs, checks and jobs included.
+const SWEEP_LIVES: usize = 120;
+/// The lives of the application that come first in every case, so the
+/// step is a suspect when the order begins.
+const SWEEP_FIRST: usize = 2;
+/// How much later than 0.7.1, in lives that run the application, a
+/// healthy step may finish before the sweep calls the case worse.
+const SWEEP_LATER: usize = 3;
+/// The steps of the sweep, in s.
+const SWEEP_STEPS: [f64; 5] = [1.0, 5.0, 8.0, 30.0, 300.0];
+/// How long the application lives before it dies, in s.
+const SWEEP_APP: [f64; 6] = [0.2, 0.7, 2.0, 5.0, 12.0, 60.0];
+/// How long a check before each start lives, in s.
+const SWEEP_CHECKS: [Option<f64>; 5] = [None, Some(0.005), Some(0.3), Some(1.2), Some(6.0)];
+/// How long a job that stops cleanly lives, in s.
+const SWEEP_JOBS: [Option<f64>; 4] = [None, Some(3.0), Some(9.0), Some(60.0)];
+/// How far into its run the crasher ends the process, in s.
+const SWEEP_CRASHERS: [f64; 2] = [1.0, 6.0];
+
+/// What a life of the sweep is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Opens the directory with no handler and stops cleanly.
+    Check,
+    /// The application: it dies at its age.
+    App,
+    /// The application, stopping cleanly at the job's length.
+    Job,
+}
+
+/// The step a case follows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Probe {
+    /// A healthy step of this many s.
+    Healthy(f64),
+    /// A step that ends the process this many s into its run.
+    Crasher(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Case {
+    probe: Probe,
+    app: f64,
+    check: Option<f64>,
+    job: Option<f64>,
+    /// The lives in turn.
+    order: Vec<Kind>,
+    order_name: &'static str,
+}
+
+impl Case {
+    fn title(&self) -> String {
+        let probe = match self.probe {
+            Probe::Healthy(w) => format!("a healthy step of {w} s"),
+            Probe::Crasher(c) => format!("a crasher at {c} s"),
+        };
+        let opt = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v} s"));
+        format!(
+            "{probe}, the application dies at {} s, check {}, job {}, two lives of the application, then {}",
+            self.app,
+            opt(self.check),
+            opt(self.job),
+            self.order_name
+        )
+    }
+
+    fn life(&self, kind: Kind) -> (f64, bool) {
+        match kind {
+            Kind::Check => (self.check.unwrap_or(0.0), true),
+            Kind::App => (self.app, false),
+            Kind::Job => (self.job.unwrap_or(0.0), true),
+        }
+    }
+}
+
+/// Every case of the sweep. Orders that come out the same once the lives
+/// a case lacks are left out are run once.
+fn sweep_cases() -> Vec<Case> {
+    let mut out: Vec<Case> = Vec::new();
+    let mut probes: Vec<Probe> = SWEEP_STEPS.iter().map(|w| Probe::Healthy(*w)).collect();
+    probes.extend(SWEEP_CRASHERS.iter().map(|c| Probe::Crasher(*c)));
+    let orders: [(&'static str, &[Kind]); 3] = [
+        ("check, app", &[Kind::Check, Kind::App]),
+        ("check, job", &[Kind::Check, Kind::Job]),
+        (
+            "check, app, check, job",
+            &[Kind::Check, Kind::App, Kind::Check, Kind::Job],
+        ),
+    ];
+    for probe in &probes {
+        for app in SWEEP_APP {
+            for check in SWEEP_CHECKS {
+                for job in SWEEP_JOBS {
+                    let mut seen: Vec<Vec<Kind>> = Vec::new();
+                    for (name, kinds) in orders {
+                        let order: Vec<Kind> = kinds
+                            .iter()
+                            .copied()
+                            .filter(|k| match k {
+                                Kind::Check => check.is_some(),
+                                Kind::Job => job.is_some(),
+                                Kind::App => true,
+                            })
+                            .collect();
+                        if !order.iter().any(|k| *k != Kind::Check) || seen.contains(&order) {
+                            continue;
+                        }
+                        seen.push(order.clone());
+                        out.push(Case {
+                            probe: *probe,
+                            app,
+                            check,
+                            job,
+                            order,
+                            order_name: name,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The age the header saved in ms, for a life that ended at `end` s with
+/// local work in hand until `busy` s: the last save at or before both.
+fn saved_ms(end: f64, busy: f64) -> u64 {
+    let until = end.min(busy);
+    if until < SWEEP_START {
+        return 0;
+    }
+    let every = rules::SAVE_MS as f64 / 1000.0;
+    let k = ((until - SWEEP_START) / every).floor();
+    ((SWEEP_START + k * every) * 1000.0).round() as u64
+}
+
+fn ms(s: f64) -> u64 {
+    (s * 1000.0).round() as u64
+}
+
+/// How a case went under one set of rules.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Outcome {
+    /// The life it finished in, and the lives that ran the application
+    /// up to it.
+    done: Option<(usize, usize)>,
+    /// The life it was dead-lettered in, likewise.
+    dead: Option<(usize, usize)>,
+    /// Its counted deaths.
+    counted: u32,
+    /// Whether it ever started.
+    started: bool,
+    /// The deaths of the process the crasher caused.
+    crashes: usize,
+    /// Whether every counted death came in a life whose quiet wait a clean
+    /// life before it had waived, one that really outlived the last
+    /// unclean lives, not only their saved ages.
+    counted_after_waiver: bool,
+    /// Lives of the application that marked with the step a suspect, and
+    /// those of them that ended before it started, after its last count.
+    marking_runs: usize,
+    cut_in_wait: usize,
+    /// The kinds of the lives, with what each did, for a trace.
+    trace: Vec<String>,
+}
+
+/// Runs `case` under 0.7.1's rules (`Rule::Old`) or these.
+fn sweep_run(case: &Case, rule: Rule) -> Outcome {
+    let mut o = Outcome {
+        counted_after_waiver: true,
+        ..Outcome::default()
+    };
+    let (work, crash) = match case.probe {
+        Probe::Healthy(w) => (w, None),
+        Probe::Crasher(c) => (INF, Some(c)),
+    };
+    let mut lives = [0u64; LIVES];
+    // The real ages of the last unclean lives, in s.
+    let mut real = [0f64; LIVES];
+    let mut next = Next::default();
+    let mut waived = false;
+    // The last life waived the wait and really outlived the unclean ones.
+    let mut outlived = false;
+    let mut suspicions: u16 = 0;
+    let mut age_ms: u64 = 0;
+    let mut marked_in: u64 = 0;
+    let mut counted: u32 = 0;
+    let mut app_lives = 0usize;
+    for i in 0..SWEEP_LIVES {
+        let kind = match i.checked_sub(SWEEP_FIRST) {
+            None => Kind::App,
+            Some(k) => case.order[k % case.order.len()],
+        };
+        let (end, clean_end) = case.life(kind);
+        let open = i as u64 + 1;
+        if kind != Kind::Check {
+            app_lives += 1;
+        }
+        let suspect = suspicions >= rules::SUSPECT;
+        let mark = rule == Rule::Code && rules::marks(next, suspect);
+        // When the step starts, and whether it holds the mark.
+        let (t0, alone) = if kind == Kind::Check {
+            (INF, false)
+        } else if mark {
+            let need = quiet_need(&lives, waived);
+            // The monitor looks again a millisecond after the wait ends.
+            let at = if need == 0 {
+                SWEEP_START
+            } else {
+                (need + 1) as f64 / 1000.0
+            };
+            let c = Cand {
+                run: run_id(0),
+                step: 0,
+                suspicions,
+                since: 0,
+                age_ms,
+                marked: marked_in,
+            };
+            (at.max(SWEEP_START), rules::eligible(&c, WINDOW_MS, open))
+        } else {
+            (SWEEP_START, false)
+        };
+        let started = t0 < end;
+        if mark && suspect && kind != Kind::Check {
+            o.marking_runs += 1;
+            if !started {
+                o.cut_in_wait += 1;
+            }
+        }
+        let crash_at = crash.map(|c| t0 + c).filter(|t| started && *t < end);
+        let x = crash_at.unwrap_or(end);
+        let clean = clean_end && crash_at.is_none();
+        let finished = started && t0 + work <= x;
+        if started {
+            o.started = true;
+        }
+        if crash_at.is_some() {
+            o.crashes += 1;
+        }
+        let mut what = format!(
+            "life {open} {kind:?}{} ends {x} s{}",
+            if mark { " marking" } else { "" },
+            if clean { " cleanly" } else { "" }
+        );
+        if started {
+            what.push_str(&format!(
+                ", step from {t0:.3} s{}",
+                if alone { " marked" } else { "" }
+            ));
+        }
+        if finished {
+            o.done = Some((i + 1, app_lives));
+            what.push_str(", finished");
+            o.trace.push(what);
+            break;
+        }
+        let busy = if kind == Kind::Check { 0.0 } else { INF };
+        let lived = if clean { ms(x) } else { saved_ms(x, busy) };
+        if !clean {
+            if started {
+                suspicions += 1;
+                age_ms = rules::death_age(lived, ms(t0));
+            }
+            let window = WINDOW_MS as f64 / 1000.0;
+            let in_window = started && x <= t0 + window;
+            if alone && in_window && rules::counted(true, suspicions - 1) {
+                if !(waived && outlived) {
+                    o.counted_after_waiver = false;
+                }
+                let poisoned = rules::poisoned(counted, MAX);
+                counted += 1;
+                o.marking_runs = 0;
+                o.cut_in_wait = 0;
+                what.push_str(&format!(", counted ({counted})"));
+                if poisoned {
+                    o.dead = Some((i + 1, app_lives));
+                    o.trace.push(what);
+                    break;
+                }
+            }
+            lives.rotate_right(1);
+            lives[0] = lived;
+            real.rotate_right(1);
+            real[0] = x;
+        }
+        if alone && started {
+            marked_in = open;
+        }
+        let waives = rules::waives_wait(clean, lived, &lives);
+        what.push_str(&format!(
+            ", saved {lived} ms{}",
+            if waives { ", waives" } else { "" }
+        ));
+        o.trace.push(what);
+        if rule == Rule::Code {
+            next = rules::next_life(Ended {
+                marking: mark,
+                marked: alone && started,
+                waiting: mark && suspect && kind != Kind::Check && !started,
+                clean,
+                short: clean && !waives,
+                owed: next.owed,
+                waited: next.waited,
+            });
+        }
+        waived = waives;
+        outlived = clean && real.iter().all(|r| x > *r);
+    }
+    o.counted = counted;
+    o
+}
+
+/// How a case of the sweep differs from 0.7.1, by cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Worse {
+    /// A healthy step 0.7.1 finishes is dead-lettered.
+    DeadLettered,
+    /// A healthy step finishes more than [`SWEEP_LATER`] lives that run the
+    /// application later than on 0.7.1, or not at all.
+    Later,
+    /// A healthy step 0.7.1 never finishes either is dead-lettered, and a
+    /// clean life that waived the wait came before each counted death: a
+    /// check, a migration or a job that outlasted the application's unclean
+    /// lives by 2 s. A known limit.
+    AfterLongCleanLife,
+    /// A healthy step 0.7.1 never finishes either is dead-lettered some
+    /// other way.
+    DeadLetteredOther,
+    /// Not worse than 0.7.1, which counts no crasher: a crasher that ends
+    /// the process is never dead-lettered, because no life of the
+    /// application that marked it outlived the quiet wait after its last
+    /// count. The application died on its own, or stopped cleanly, while
+    /// it waited. A known limit.
+    CrasherWaits,
+    /// A crasher is never dead-lettered some other way.
+    CrasherOther,
+    /// A healthy step finishes, or runs on as on 0.7.1, but was counted.
+    CountedOnly,
+}
+
+impl Worse {
+    /// Whether the cause is a known limit or no harm.
+    fn known(self) -> bool {
+        matches!(
+            self,
+            Self::AfterLongCleanLife | Self::CrasherWaits | Self::CountedOnly
+        )
+    }
+}
+
+/// The cases of the sweep that differ from 0.7.1, each with its cause and
+/// how it went under both rules.
+fn sweep() -> Vec<(Worse, Case, Outcome, Outcome)> {
+    let mut out = Vec::new();
+    for case in sweep_cases() {
+        let old = sweep_run(&case, Rule::Old);
+        let code = sweep_run(&case, Rule::Code);
+        let worse = match case.probe {
+            Probe::Healthy(_) => match (old.done, code.done, code.dead) {
+                (Some(_), _, Some(_)) => Some(Worse::DeadLettered),
+                (None, _, Some(_)) if code.counted_after_waiver => Some(Worse::AfterLongCleanLife),
+                (None, _, Some(_)) => Some(Worse::DeadLetteredOther),
+                (Some(_), None, None) => Some(Worse::Later),
+                (Some((_, a)), Some((_, b)), None) if b > a + SWEEP_LATER => Some(Worse::Later),
+                _ => (code.counted > 0).then_some(Worse::CountedOnly),
+            },
+            // A crasher that never ends the process is no crasher here.
+            Probe::Crasher(_) if old.crashes > 0 && code.dead.is_none() => {
+                Some(if code.cut_in_wait == code.marking_runs {
+                    Worse::CrasherWaits
+                } else {
+                    Worse::CrasherOther
+                })
+            }
+            Probe::Crasher(_) => None,
+        };
+        if let Some(w) = worse {
+            out.push((w, case, old, code));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn sweep_lines(worse: &[(Worse, Case, Outcome, Outcome)], traces: bool) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} cases, {} differ from 0.7.1",
+        sweep_cases().len(),
+        worse.len()
+    )];
+    let mut last = None;
+    for (w, case, old, code) in worse {
+        if last != Some(*w) {
+            let n = worse.iter().filter(|x| x.0 == *w).count();
+            let known = if w.known() { "known" } else { "NOT KNOWN" };
+            lines.push(format!("## {w:?}: {n} cases, {known}"));
+            last = Some(*w);
+        }
+        let show = |o: &Outcome| match (o.done, o.dead) {
+            (Some((l, a)), _) => format!("finishes in life {l} (application life {a})"),
+            (_, Some((l, a))) => format!("dead-lettered in life {l} (application life {a})"),
+            _ if o.started => format!("runs on, never finishes ({} crashes)", o.crashes),
+            _ => "never starts".to_owned(),
+        };
+        lines.push(format!(
+            "- {}: 0.7.1 {}; now {}, counted {}{}",
+            case.title(),
+            show(old),
+            show(code),
+            code.counted,
+            if code.counted > 0 && code.counted_after_waiver {
+                ", every count after a clean life that outlived the unclean ones and waived the wait"
+            } else {
+                ""
+            }
+        ));
+        if traces {
+            for t in code.trace.iter().take(24) {
+                lines.push(format!("    {t}"));
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+#[ignore = "prints the sweep's worse cases: run with --nocapture"]
+fn print_the_sweep() {
+    let traces = std::env::var("SWEEP_TRACES").is_ok();
+    let only = std::env::var("SWEEP_ONLY").unwrap_or_default();
+    let worse: Vec<_> = sweep()
+        .into_iter()
+        .filter(|w| w.1.title().contains(&only))
+        .collect();
+    for l in sweep_lines(&worse, traces) {
+        println!("{l}");
+    }
+}
+
+/// The whole sweep, every case against 0.7.1: no healthy step 0.7.1
+/// finishes is dead-lettered or finishes much later, and every case that
+/// differs has a known cause: a clean life that outlasted the
+/// application's unclean ones waived the wait, or a crasher never outlived
+/// the quiet wait in a marking life, as on 0.7.1.
+#[test]
+fn test_the_sweep_finds_no_case_worse_than_0_7_1_but_the_known_limits() {
+    let worse = sweep();
+    let unknown: Vec<String> = sweep_lines(
+        &worse
+            .into_iter()
+            .filter(|w| !w.0.known())
+            .collect::<Vec<_>>(),
+        true,
+    );
+    assert_eq!(unknown.len(), 1, "{}", unknown.join("\n"));
+}
