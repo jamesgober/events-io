@@ -1394,8 +1394,8 @@ pub(crate) fn decode_all(record: &[u8]) -> Result<Vec<Entry<'_>>, DecodeError> {
 }
 
 /// Encodes `entries` as one record in the format the committer would give
-/// it, for tests and the fuzz target.
-#[cfg(any(test, fuzzing))]
+/// it, for tests.
+#[cfg(test)]
 pub(crate) fn encode_record(entries: &[Entry<'_>]) -> Result<Vec<u8>, EncodeError> {
     encode_record_in(record_format(entries), entries)
 }
