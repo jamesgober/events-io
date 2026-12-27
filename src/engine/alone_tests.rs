@@ -2853,3 +2853,227 @@ fn test_slots_of_another_ledger_or_a_restored_one_give_nothing() -> R {
     );
     Ok(())
 }
+
+/// Sends `name` when handler `name` starts, then does `f`.
+fn says(
+    engine: &Engine,
+    name: &'static str,
+    tx: &mpsc::Sender<&'static str>,
+    f: impl Fn() -> Result<(), StepError> + Send + Sync + 'static,
+) -> R {
+    let tx = Mutex::new(tx.clone());
+    engine.handler(name, move |_| {
+        let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(name);
+        f()
+    })?;
+    Ok(())
+}
+
+/// Records one run of `p`, whose step is `h`, without starting it.
+fn recorded(dir: &TempDir, p: Pipeline) -> Res<RunId> {
+    let engine = reopened(|| Engine::builder().dir(dir.path()).inline().build())?;
+    engine.handler("h", |_| Ok(()))?;
+    engine.pipeline(p)?;
+    let k = engine.emit("go", &[1])?.runs[0];
+    engine.shutdown(Duration::ZERO)?;
+    Ok(k)
+}
+
+/// A step whose `TaskStarted` never lands, in any life, is dead-lettered
+/// after the same three deaths as one whose start lands: two give it its
+/// suspicions, the third comes while it holds the mark, and the fourth
+/// open finds it in the dead letters. A replay then runs it to the end.
+#[test]
+fn test_a_step_whose_start_never_lands_is_dead_lettered_after_three_deaths() -> R {
+    let dir = TempDir::new("unseen-three");
+    let k = recorded(&dir, pipeline(Step::new("h").max_replacements(0)))?;
+    let mut deaths = 0;
+    loop {
+        let hang = Hang::default();
+        let engine = open(&dir, |b| b)?;
+        if detail(&engine, k)?.status == RunStatus::DeadLettered {
+            let v = verdicts(&engine, k)?;
+            let (tx, rx) = mpsc::channel();
+            says(&engine, "h", &tx, || Ok(()))?;
+            engine.dead_letters().replay(k)?;
+            assert_eq!(rx.recv_timeout(LONG)?, "h");
+            wait_for("the replay to finish", || {
+                Ok(detail(&engine, k)?.status == RunStatus::Completed)
+            })?;
+            engine.shutdown(Duration::from_secs(5))?;
+            assert_eq!(deaths, 3);
+            assert_eq!(v, vec![Verdict::Crashed]);
+            return Ok(());
+        }
+        assert!(
+            deaths < 6,
+            "never counted: {} suspicions",
+            engine.inner().suspicions(k, 0)
+        );
+        settled(&engine)?;
+        let hold = engine.inner().ledger.hold();
+        let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, starts);
+        let rx = handlers(&engine, &hang, &hang)?;
+        past_quiet(&engine);
+        assert_eq!(started(&rx)?, (1, k));
+        hold.wait_held();
+        engine.inner().die();
+        drop(held);
+        gone(engine, &[&hang])?;
+        deaths += 1;
+    }
+}
+
+/// Three lives of a run whose marked step `h` runs beside `q`, which is
+/// tried again and again; in the third, the run ends while `h` holds the
+/// mark (cancelled, or `q` fails for good), with or without a compaction,
+/// and the process dies. `h` can never run again, so the death counts
+/// nothing: the run is not dead-lettered, and its compensation runs.
+fn ended(compact: bool, fails: bool) -> Res<(RunStatus, Vec<Verdict>)> {
+    let dir = TempDir::new(&format!("unseen-end-{compact}-{fails}"));
+    let p = || {
+        Pipeline::new("p")
+            .on("go")
+            .compensate_on_cancel(true)
+            .step(
+                Step::new("pay")
+                    .compensate("refund")
+                    .retries(Retry::attempts(9).backoff(600_000 * MS, 600_000 * MS)),
+            )
+            .step(Step::new("h").after(["pay"]).max_replacements(0))
+            .step(
+                Step::new("q")
+                    .after(["pay"])
+                    .retries(Retry::attempts(100).backoff(300 * MS, 300 * MS)),
+            )
+    };
+    let mut run = None;
+    for life in 0..3 {
+        let (hang, gate) = (Hang::default(), Hang::default());
+        let engine = open(&dir, |b| b.workers(4))?;
+        let (tx, rx) = mpsc::channel();
+        says(&engine, "pay", &tx, || Ok(()))?;
+        // Its service is down: tried again in ten minutes.
+        says(&engine, "refund", &tx, || Err(StepError::retry("down")))?;
+        let pay = life == 0;
+        let h = hang.clone();
+        says(&engine, "h", &tx, move || {
+            h.wait();
+            Ok(())
+        })?;
+        // `q` is tried again and again, and fails for good once let go in
+        // the third life. It is never a suspect.
+        let (g, etx) = (gate.clone(), Mutex::new(tx.clone()));
+        engine.handler("q", move |_| {
+            if pay || life == 1 {
+                return Err(StepError::retry("not yet"));
+            }
+            g.wait();
+            let _ = etx.lock().unwrap_or_else(PoisonError::into_inner).send("q");
+            Err(StepError::permanent("no"))
+        })?;
+        engine.pipeline(p())?;
+        let k = match run {
+            Some(k) => k,
+            None => engine.emit("go", &[])?.runs[0],
+        };
+        run = Some(k);
+        if pay {
+            assert_eq!(rx.recv_timeout(LONG)?, "pay");
+        }
+        if life == 2 {
+            past_quiet(&engine);
+        }
+        let mut got = rx.recv_timeout(LONG)?;
+        while got != "h" {
+            got = rx.recv_timeout(LONG)?;
+        }
+        if life == 2 {
+            assert!(marks(&dir, k)?.contains(&true));
+            if fails {
+                gate.release();
+                wait_for("the run to compensate", || {
+                    Ok(detail(&engine, k)?.status == RunStatus::Compensating)
+                })?;
+                settled(&engine)?;
+            } else {
+                engine.cancel(k)?;
+            }
+            if compact {
+                engine.inner().compact()?;
+            }
+        }
+        kill(engine, &[&hang, &gate])?;
+    }
+    let k = run.ok_or("no run")?;
+    let engine = open(&dir, |b| b)?;
+    let d = detail(&engine, k)?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok((d.status, d.steps[1].verdicts.clone()))
+}
+
+#[test]
+fn test_a_death_in_a_cancelled_run_counts_nothing() -> R {
+    let plain = ended(false, false)?;
+    let compacted = ended(true, false)?;
+    assert_eq!(plain, (RunStatus::Compensating, vec![]));
+    assert_eq!(compacted, plain);
+    Ok(())
+}
+
+#[test]
+fn test_a_death_in_a_run_a_failure_is_ending_counts_nothing() -> R {
+    let got = ended(false, true)?;
+    assert_eq!(got, (RunStatus::Compensating, vec![]));
+    Ok(())
+}
+
+/// The slot file outlives a stretch in which a version that keeps none
+/// (0.7.1) ran the directory: a rollback and a second upgrade, played by
+/// putting the file aside for that life. The step made progress there, and
+/// a snapshot forgot its tokens. The old slot is not the last life's, and
+/// counts nothing.
+#[test]
+fn test_a_slot_older_than_the_last_life_counts_nothing() -> R {
+    let dir = TempDir::new("unseen-between");
+    let step = || Step::new("h").max_replacements(0);
+    let k = make_suspect(&dir, &step)?;
+    // The marked life, which dies outside the handler's fault.
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let rx = handlers(&engine, &hang, &hang)?;
+    engine.pipeline(pipeline(step()))?;
+    past_quiet(&engine);
+    assert_eq!(started(&rx)?, (1, k));
+    assert_eq!(marks(&dir, k)?, vec![true]);
+    kill(engine, &[&hang])?;
+    // A life without the slot file: the step checkpoints, and a snapshot
+    // is taken.
+    let (file, aside) = (dir.path().join(slots::FILE), dir.path().join("aside"));
+    std::fs::rename(&file, &aside)?;
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let (tx, rx) = mpsc::channel();
+    let (h, tx) = (hang.clone(), Mutex::new(tx));
+    engine.handler("h", move |ctx| {
+        let done = ctx.checkpoint(b"half");
+        let _ = tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(done.is_ok());
+        h.wait();
+        Ok(())
+    })?;
+    engine.pipeline(pipeline(step()))?;
+    assert!(rx.recv_timeout(LONG)?);
+    engine.inner().compact()?;
+    kill(engine, &[&hang])?;
+    std::fs::remove_file(&file)?;
+    std::fs::rename(&aside, &file)?;
+    let engine = open(&dir, |b| b)?;
+    let d = detail(&engine, k)?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(d.status, RunStatus::Running);
+    assert_eq!(d.steps[0].verdicts, vec![]);
+    Ok(())
+}

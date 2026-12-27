@@ -122,8 +122,10 @@ fn ran_unended(shards: &[Shard], r: &Record, epoch: u32) -> bool {
     else {
         return false;
     };
+    let run = sh.live.get(&r.run);
     let seen = rules::Seen {
         live: true,
+        again: run.is_some_and(|run| run.ending.is_none() || run.is_compensation(r.step)),
         settled: matches!(
             step.state,
             StepState::Done { .. } | StepState::Skipped | StepState::Failed

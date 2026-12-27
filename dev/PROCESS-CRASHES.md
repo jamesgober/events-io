@@ -89,6 +89,9 @@ The open reads `slots` after replaying the ledger, and before `after_recovery`.
 pub(crate) struct Seen {
     /// Its run is live: not finished, not in the dead letters.
     pub(crate) live: bool,
+    /// The step can run again: its run is not ending, or it is a
+    /// compensation.
+    pub(crate) again: bool,
     /// The step is done, skipped or failed for good.
     pub(crate) settled: bool,
     /// The token the ledger has it running under, if any.
@@ -102,12 +105,18 @@ pub(crate) struct Seen {
 pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
     let of = u32::try_from(token >> 32).unwrap_or(u32::MAX);
     s.live
+        && s.again
         && !s.settled
         && of != 0
         && of < epoch
-        && (s.running == Some(token) || token > s.newest)
+        && (s.running == Some(token) || (token > s.newest && of + 1 == epoch))
 }
 ```
+
+Two conditions narrow "the slot ran and nothing ended it":
+
+- **`again`: a step that cannot run again is not counted.** A run that is cancelled, or in which another step failed for good, is ending: its forward steps will not be dispatched again, and its compensations run instead. A count there would put the run in the dead letters, and its compensations would wait for a replay. A compensation of an ending run can run again, so it is counted as any step.
+- **`of + 1 == epoch`: "newer than every token" is evidence only for the life just before this open.** A snapshot forgets the tokens of starts, fences, checkpoints and sub-tasks. A slot file that outlived a stretch in which a version that keeps none ran the directory (0.7.1, after a rollback) still names an older attempt, and after a snapshot that attempt's token can be newer than any the ledger kept for the step, though the step moved on. For a slot of an older epoch the ledger must have the step running under the slot's token, as in the earlier draft.
 
 - `core.rs`: `StepRun` gains `newest: Token`, in memory only like `failed_on`, never restated. `apply` raises it to the entry's token for every entry about the step that carries one (`TaskStarted`, `EffectStarted`, `Checkpoint`, `SubtaskDone`, `StepCompleted`, `StepFailed`, `TaskFenced`, `CompensationDone`), whether or not the entry changes the step's state.
 - `alone::open_slots`: the `current` closure builds `Seen` from the shard (`settled` is `Done`, `Skipped` or `Failed`) and calls `rules::ran_unended` with `ledger.epoch()`, this open's. The recheck before a count uses the same call instead of `state == Running { token }`.
@@ -175,14 +184,17 @@ One case gets through: a ledger restored from a backup taken during the same lif
 
 Each in-process test holds the committer at a new test-only point: `ledger::hold::Point::BeforeWrite` with `Hold::kill()`, which makes the held committer drop its batch and stop as after a failed write, so nothing more reaches the file, as when the process dies. Each then calls `die()`, shuts down with no time, and opens the directory again.
 
-1. **A step's own start never lands** (point 1). A one-step run; the hold armed after `emit` returns, so the batch held is the step's `TaskStarted`; the handler blocks. After the open the step has one suspicion. Fails today: 0.
-2. **A later step's start never lands** (point 1). A two-step run, held once step 1's result is durable and step 2's handler blocks. Step 1 is done, step 2 has one suspicion. Fails today: 0.
-3. **A running step restated by a snapshot** (point 1). The handler blocks, a compaction runs, then the death. One suspicion. Fails today: 0.
-4. **A fence whose record never lands** (point 1). A step judged `timed out` and abandoned; the new attempt starts; the fence and the new start are held and dropped. The step has exactly one suspicion, not two. Passes today and guards the newest-token rule.
-5. **A run's start never lands** (point 2). The hold armed before `emit`, which does not return: no handler starts and every slot stays empty. After the open there is no run and nothing in the table. Passes today and guards the order.
-6. **A marked death without its start** (point 4). A suspect with two suspicions, `max_replacements(0)`; in the marking life the hold is armed before the marked attempt's `TaskStarted` is written, and its handler blocks with `alone` in its slot. After the open the step has a `crashed` verdict marked as an app crash, its run is in the dead letters with the crashes as the reason, and reading the ledger file finds no `TaskStarted` under that token. Fails today: no verdict.
+1. **A step's own start never lands** (point 1). A one-step run; the hold armed after `emit` returns, so the batch held is the step's `TaskStarted`; the handler blocks. After the open the step has one suspicion. With the earlier draft: 0.
+2. **A later step's start never lands** (point 1). A two-step run, held once step 1's result is durable and step 2's handler blocks. Step 1 is done, step 2 has one suspicion. With the earlier draft: 0.
+3. **A running step restated by a snapshot** (point 1). The handler blocks, a compaction runs, then the death. One suspicion. With the earlier draft: 0.
+4. **A fence whose record never lands** (point 1). A step judged `timed out` and abandoned; the new attempt starts; the fence and the new start are held and dropped. The step has exactly one suspicion, not two. Passes with the earlier draft too, and guards the newest-token rule.
+5. **A run's start never lands** (point 2). The hold armed before `emit`, which does not return: no handler starts and every slot stays empty. After the open there is no run and nothing in the table. Passes with the earlier draft too, and guards the order.
+6. **A marked death without its start** (point 4). A suspect with two suspicions, `max_replacements(0)`; in the marking life the hold is armed before the marked attempt's `TaskStarted` is written, and its handler blocks with `alone` in its slot. After the open the step has a `crashed` verdict marked as an app crash, its run is in the dead letters with the crashes as the reason, and reading the ledger file finds no `TaskStarted` under that token. With the earlier draft: no verdict.
 7. **Old and foreign slots** (point 5). A slot whose token's epoch is this open's or newer gives nothing; a slot file moved to a fresh directory gives nothing; a slot of a fenced token gives nothing (the existing test 51 of 12.10, kept).
-8. **`ran_unended` in `rules.rs`**, as a table of cases: each field of `Seen` on and off, the token equal to, older than and newer than `newest`, its epoch older, equal and newer.
+8. **`ran_unended` in `rules.rs`**, as a table of cases: each field of `Seen` on and off, the token equal to, older than and newer than `newest`, its epoch older, equal and newer, the life just before the open and an older one.
+9. **Three deaths, no start ever on the disk.** A step with `max_replacements(0)` whose `TaskStarted` is dropped in every life: the fourth open finds its run in the dead letters with one `crashed` verdict, and a replay runs it to the end.
+10. **A death in a run that is ending** (`again`). A run of a payment, a marked step `h` and a step `q` tried again and again; in the marking life the run is cancelled (with and without a compaction after it), or `q` fails for good, while `h` holds the mark, and the process dies. `h` gets no verdict and the run stays `Compensating`.
+11. **A slot older than the last life** (`of + 1 == epoch`). A marked death, then a life with the slot file put aside, in which the step checkpoints and a snapshot is taken, then the slot file put back. The step gets no verdict.
 
 **The lives model** (`lives_model.rs`) gains two draws per death: whether the dying step's `TaskStarted` landed, and whether the previous attempt's record (a fence) landed. The earlier draft's rule, modelled as a death counted only when the start landed, never dead-letters a step whose start never lands; rule 1 gives the same counts whatever the draws, and a healthy step is never charged for a crasher's death.
 

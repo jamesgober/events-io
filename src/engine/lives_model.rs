@@ -452,6 +452,7 @@ fn sim_landing(
                             Land::EPOCH,
                             &rules::Seen {
                                 live: true,
+                                again: true,
                                 settled: false,
                                 running: landed.then_some(Land::TOKEN),
                                 newest: if landed { Land::TOKEN } else { Land::TOKEN - 1 },

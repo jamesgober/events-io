@@ -201,6 +201,11 @@ pub(crate) fn death_age(lived_ms: u64, start_ms: u64) -> u64 {
 pub(crate) struct Seen {
     /// Its run is live: not finished, not in the dead letters.
     pub(crate) live: bool,
+    /// The step can run again: its run is not ending (cancelled, or
+    /// another step failed for good), or it is a compensation. A step that
+    /// cannot is never counted: a count would put its run in the dead
+    /// letters, and its compensations would wait for a replay.
+    pub(crate) again: bool,
     /// The step is done, skipped or failed for good.
     pub(crate) settled: bool,
     /// The token the ledger has it running under, if any.
@@ -217,9 +222,28 @@ pub(crate) struct Seen {
 /// the attempt ended: a result, a failure or a fence under its token, or a
 /// newer attempt. A token whose epoch is not older than the open's comes
 /// from a ledger since rolled back, or from another one.
+///
+/// "Newer than every token" holds only for the life just before this
+/// open: a snapshot forgets the tokens of starts, fences, checkpoints and
+/// sub-tasks, so an older slot could pass it after the step moved on (a
+/// life on 0.7.1, which keeps no slot file, then a snapshot). For a slot of
+/// an older epoch the ledger must have the step running under its token,
+/// as in the first draft of 0.7.2.
 pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
     let of = u32::try_from(token >> 32).unwrap_or(u32::MAX);
-    s.live && !s.settled && of != 0 && of < epoch && (s.running == Some(token) || token > s.newest)
+    s.live
+        && s.again
+        && !s.settled
+        && of != 0
+        && of < epoch
+        && (s.running == Some(token) || (token > s.newest && last_life(of, epoch)))
+}
+
+/// Whether epoch `of` is the life just before an open of epoch `epoch`:
+/// the only life whose slots are evidence without the step running under
+/// their token ([`ran_unended`]).
+fn last_life(of: u32, epoch: u32) -> bool {
+    of.saturating_add(1) == epoch
 }
 
 /// Whether a death is counted against a step: its slot was marked `alone`
@@ -433,6 +457,7 @@ mod tests {
         let t = |epoch: u64, n: u64| (epoch << 32) | n;
         let seen = |running: Option<u64>, newest: u64| Seen {
             live: true,
+            again: true,
             settled: false,
             running,
             newest,
@@ -481,7 +506,32 @@ mod tests {
             (token, 2, seen(None, 0), false),
             (token, 1, seen(Some(token), token), false),
             (t(0, 7), 3, seen(None, 0), false),
-            (t(1, 1), 3, seen(None, 0), true),
+            // A slot of an older life than the one just before the open:
+            // counted only if the ledger has the step running under its
+            // token. Its later tokens may be gone with a snapshot.
+            (t(1, 1), 3, seen(None, 0), false),
+            (t(1, 1), 3, seen(None, t(1, 0)), false),
+            (t(1, 1), 3, seen(Some(t(1, 1)), t(1, 1)), true),
+            // A step that cannot run again: its run is ending, and it is
+            // not a compensation. Running under the token or not.
+            (
+                token,
+                3,
+                Seen {
+                    again: false,
+                    ..seen(Some(token), token)
+                },
+                false,
+            ),
+            (
+                token,
+                3,
+                Seen {
+                    again: false,
+                    ..seen(None, 0)
+                },
+                false,
+            ),
         ];
         for (i, (token, epoch, s, want)) in cases.iter().enumerate() {
             assert_eq!(ran_unended(*token, *epoch, s), *want, "case {i}: {s:?}");
