@@ -482,6 +482,101 @@ fn test_ledger_snapshot_replay_starts_at_last_complete_snapshot() -> Result<(), 
     Ok(())
 }
 
+type R = Result<(), Box<dyn std::error::Error>>;
+
+fn defined(version: u32) -> Entry<'static> {
+    Entry::PipelineDefined {
+        name: "p",
+        version,
+        spec: b"spec",
+    }
+}
+
+/// What replay passed to `apply`: definitions by version, runs by number.
+fn order(store: &SharedMem) -> Result<Vec<String>, OpenError> {
+    Ok(order_and_records(store)?.0)
+}
+
+/// [`order`], and how many records were replayed.
+fn order_and_records(store: &SharedMem) -> Result<(Vec<String>, u64), OpenError> {
+    let mut log = Vec::new();
+    let (_l, rec) = Ledger::open_store(store.clone(), LedgerConfig::default(), &mut |e| {
+        match e {
+            Entry::PipelineDefined { version, .. } => log.push(format!("p{version}")),
+            Entry::RunStarted { run, .. } => log.push(format!("r{}", run.to_bytes()[0])),
+            Entry::SnapshotBegin { .. } => log.push("begin".to_owned()),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((log, rec.records))
+}
+
+#[test]
+fn test_ledger_snapshot_begins_in_one_record_with_what_it_is_given() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    let cfg = LedgerConfig {
+        max_record: 256,
+        ..LedgerConfig::default()
+    };
+    {
+        let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+        ledger.commit(&[defined(1), run_started(1)])?;
+        // Too much for one record: refused, and nothing is written.
+        let big = vec![0u8; 300];
+        let too_large = [Entry::PipelineDefined {
+            name: "p",
+            version: 2,
+            spec: &big,
+        }];
+        assert!(matches!(
+            ledger.begin_snapshot_with(&too_large).err(),
+            Some(LedgerError::TooLarge { limit: 256, .. })
+        ));
+        ledger.close()?;
+    }
+    // The definitions first, then the log as written: no snapshot began.
+    assert_eq!(order(&store)?, ["p1", "p1", "r1"], "nothing of it written");
+    {
+        let (ledger, _) = Ledger::open_store(store.clone(), cfg, &mut |_| Ok(()))?;
+        let snap = ledger.begin_snapshot_with(&[defined(1), defined(2)])?;
+        ledger.commit(&[run_started(2)])?;
+        snap.finish()?;
+        ledger.close()?;
+    }
+    // The open starts at the record, with what it holds right after it.
+    let (log, records) = order_and_records(&store)?;
+    assert_eq!(log, ["p1", "p2", "begin", "p1", "p2", "r2"]);
+    // The begin's record, the run's and the end's.
+    assert_eq!(
+        records, 3,
+        "SnapshotBegin and the definitions in one record"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_ledger_open_applies_the_definitions_before_the_rest() -> Result<(), OpenError> {
+    let store = SharedMem::default();
+    {
+        let (ledger, _, _) = open_mem(&store)?;
+        ledger.commit(&[defined(1), run_started(1)])?;
+        // A run that lands between a snapshot's begin and the definition it
+        // restates, as one written before 0.7.2 could.
+        let snap = ledger.begin_snapshot()?;
+        ledger.commit(&[run_started(2)])?;
+        ledger.commit(&[defined(1)])?;
+        snap.finish()?;
+        ledger.commit(&[defined(2), run_started(3)])?;
+        ledger.close()?;
+    }
+    assert_eq!(
+        order(&store)?,
+        ["p1", "p2", "begin", "r2", "p1", "p2", "r3"]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_ledger_incomplete_snapshot_replays_from_the_head() -> Result<(), OpenError> {
     let store = SharedMem::default();
@@ -1123,5 +1218,121 @@ fn test_ledger_a_committer_that_panics_fails_its_waiters() -> Result<(), Box<dyn
     );
     assert!(ledger.failure().is_some_and(|c| c.contains("panicked")));
     assert!(ledger.submit(&[run_started(3)]).is_err());
+    Ok(())
+}
+
+/// A power cut while a snapshot's first record, `SnapshotBegin` with the
+/// definitions, is being written: at every byte inside the record, the file
+/// cut there or the rest of it never written (zeros). The open treats the
+/// record as a torn tail: everything before it is replayed, nothing of the
+/// record is, and the ledger takes new entries after it.
+#[test]
+fn test_ledger_a_cut_inside_a_snapshots_first_record_is_a_torn_tail() -> R {
+    fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let target = to.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                copy(&e.path(), &target)?;
+            } else {
+                std::fs::copy(e.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    /// The runs replayed, whether a `SnapshotBegin` was, and how many
+    /// definitions of version 7.
+    fn read(dir: &std::path::Path) -> Result<(Vec<u8>, bool, usize, Ledger), OpenError> {
+        let (mut runs, mut begin, mut sevens) = (Vec::new(), false, 0);
+        let (ledger, _) = Ledger::open_dir(dir, LedgerConfig::default(), &mut |e| {
+            match e {
+                Entry::RunStarted { run, .. } => runs.push(run.to_bytes()[0]),
+                Entry::SnapshotBegin { .. } => begin = true,
+                Entry::PipelineDefined { version: 7, .. } => sevens += 1,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok((runs, begin, sevens, ledger))
+    }
+    let spec = b"MARK".repeat(32);
+    let defs: Vec<Entry<'_>> = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| Entry::PipelineDefined {
+            name,
+            version: 7,
+            spec: &spec,
+        })
+        .collect();
+    let fresh = TempDir::new("cut-in-begin");
+    let segment = |dir: &std::path::Path| -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Ok(std::fs::read_dir(dir.join("log"))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "wal"))
+            .ok_or("no segment file")?)
+    };
+    let start = {
+        let (ledger, _) = Ledger::open_dir(fresh.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+        ledger.commit(&[defined(1), run_started(1), run_started(2)])?;
+        // Where the next record starts: everything before it is durable.
+        let start = usize::try_from(std::fs::metadata(segment(fresh.path())?)?.len())?;
+        // The power goes while the record is written: it is the last one.
+        let snap = ledger.begin_snapshot_with(&defs)?;
+        drop(snap);
+        ledger.close()?;
+        start
+    };
+    let seg = segment(fresh.path())?;
+    let name = seg.file_name().ok_or("no name")?;
+    let bytes = std::fs::read(&seg)?;
+    assert!(bytes.len() > start + 3 * 128, "the record is after {start}");
+    {
+        let whole = TempDir::new("cut-in-begin-whole");
+        copy(fresh.path(), whole.path())?;
+        let (runs, begin, sevens, ledger) = read(whole.path())?;
+        ledger.close()?;
+        // Each definition twice: first, then where it is in the log.
+        assert_eq!((runs, begin, sevens), (vec![1, 2], true, 6), "whole");
+    }
+    let mut cuts = 0;
+    for cut in start..bytes.len() {
+        for zeros in [false, true] {
+            let at = TempDir::new("cut-in-begin-at");
+            copy(fresh.path(), at.path())?;
+            let path = at.path().join("log").join(name);
+            let mut torn = bytes.clone();
+            if zeros {
+                torn[cut..].fill(0);
+            } else {
+                torn.truncate(cut);
+            }
+            std::fs::write(&path, &torn)?;
+            let (runs, begin, sevens, ledger) =
+                read(at.path()).map_err(|e| format!("cut at {cut}, zeros {zeros}: {e}"))?;
+            assert_eq!(
+                (runs, begin, sevens),
+                (vec![1, 2], false, 0),
+                "cut at {cut}, zeros {zeros}"
+            );
+            cuts += 1;
+            if cut % 64 == 0 {
+                ledger.commit(&[run_started(3)])?;
+                ledger.close()?;
+                drop(ledger);
+                let (runs, begin, _, ledger) = read(at.path())?;
+                assert_eq!(
+                    (runs, begin),
+                    (vec![1, 2, 3], false),
+                    "after the cut at {cut}"
+                );
+                ledger.close()?;
+            } else {
+                ledger.close()?;
+            }
+        }
+    }
+    assert_eq!(cuts, 2 * (bytes.len() - start), "cuts inside the record");
     Ok(())
 }

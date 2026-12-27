@@ -737,6 +737,10 @@ pub enum Effect {
     /// for an operator to settle, by replaying or discarding it. So does a
     /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
     /// Costs one ledger flush before the handler runs.
+    ///
+    /// Before you replay a dead letter of a run with an at-most-once step,
+    /// check whether that step's effect happened: the replay can run it
+    /// again, even when the letter names another step of the run.
     AtMostOnce,
 }
 

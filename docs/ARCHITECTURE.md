@@ -171,7 +171,7 @@ Both are kept only until the step completes, and are restated by compaction whil
 
 Opening the engine replays the ledger from the last complete snapshot into the shards, resets steps that were running to ready, and then acts: dispatches every ready step (a timer step re-arms its recorded deadline), arms retry timers, sends every unsent follow-up, and starts a run for each cron tick missed while the engine was down, as its `catch_up` says.
 
-Compaction, once the log passes `compact_after`, writes a snapshot into the log: `SnapshotBegin`, every pipeline version, cron position, dedupe key and live or dead run restated as ordinary entries (with each step's checkpoint, sub-tasks and verdicts), and `SnapshotEnd`; then the head of the log before it is cut (D-006, D-018, D-026).
+Compaction, once the log passes `compact_after`, writes a snapshot into the log: `SnapshotBegin` with every pipeline version in the same record, so no run started meanwhile comes between them, then every cron position, dedupe key and live or dead run restated as ordinary entries (with each step's checkpoint, sub-tasks and verdicts), and `SnapshotEnd`; then the head of the log before it is cut (D-006, D-018, D-026).
 
 **Run history.** A completed run moves from the live set into a per-shard history, stripped of its payload, outputs and outbox bodies. The history keeps the newest `history` runs (default 10,000) for at most `retention` (default 7 days); it is restated by compaction and rebuilt at open, so `Monitor::run` can show a finished run's attempts and verdicts after a restart (D-033).
 

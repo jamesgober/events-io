@@ -4084,3 +4084,247 @@ fn test_a_relative_wait_never_ends_before_its_length() {
         }
     }
 }
+
+/// Whether, past the definitions an open applies first, the log names a
+/// pipeline version in a run before it defines it: what an open before
+/// 0.7.2 refuses. Replayed with the ledger alone, as those versions do.
+fn runs_before_their_definitions(dir: &TempDir) -> Result<usize, OpenError> {
+    let mut defined: std::collections::HashSet<(String, u32)> = Default::default();
+    let mut first_pass = true;
+    let mut early = 0;
+    let (ledger, _) = crate::ledger::Ledger::open_dir(
+        dir.path(),
+        crate::ledger::LedgerConfig::default(),
+        &mut |e| {
+            match e {
+                // The definitions the open applies before replaying.
+                Entry::PipelineDefined { .. } | Entry::PipelineDefinedBy { .. } if first_pass => {}
+                Entry::PipelineDefined { name, version, .. } => {
+                    defined.insert(((*name).to_owned(), *version));
+                }
+                Entry::RunStarted {
+                    pipeline, version, ..
+                } => {
+                    first_pass = false;
+                    if !defined.contains(&((*pipeline).to_owned(), *version)) {
+                        early += 1;
+                    }
+                }
+                _ => first_pass = false,
+            }
+            Ok(())
+        },
+    )?;
+    ledger.close().map_err(OpenError::Ledger)?;
+    Ok(early)
+}
+
+/// Runs start on eight threads while the engine compacts: a run can start
+/// just as a snapshot begins. Every life must open, every accepted run
+/// must be found again, and no run may come before the definition of its
+/// pipeline version in what is replayed, so an older version opens the
+/// directory too.
+#[test]
+fn test_a_directory_compacted_under_emits_opens_again() -> R {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    let dir = TempDir::new("compact-under-emits");
+    let open = || {
+        Engine::builder()
+            .dir(dir.path())
+            .workers(2)
+            .history(1_000_000)
+            .build()
+    };
+    let mut sent = 0;
+    for life in 0..10 {
+        let engine = open().map_err(|e| format!("life {life}: {e}"))?;
+        engine.handler("h", |_| Ok(()))?;
+        engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+        let stop = AtomicBool::new(false);
+        let n = AtomicU64::new(0);
+        std::thread::scope(|s| -> R {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        if engine.emit("go", b"x").is_ok() {
+                            n.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
+            let mut out = Ok(());
+            for _ in 0..5 {
+                out = out.and(engine.inner().compact());
+            }
+            stop.store(true, Ordering::Release);
+            Ok(out?)
+        })?;
+        sent += n.load(Ordering::Acquire);
+        engine.shutdown(Duration::from_secs(10))?;
+    }
+    let engine = open()?;
+    let runs: usize = engine
+        .inner()
+        .shards
+        .iter()
+        .map(|s| {
+            let s = lock(s);
+            s.live.len() + s.dead.len() + s.history.len()
+        })
+        .sum();
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(runs as u64, sent, "runs kept");
+    assert_eq!(
+        runs_before_their_definitions(&dir)?,
+        0,
+        "a run comes before its definition"
+    );
+    Ok(())
+}
+
+/// A run whose pipeline version the log defines nowhere is refused as
+/// before, with the same message.
+#[test]
+fn test_a_run_of_a_version_defined_nowhere_is_still_refused() -> R {
+    let dir = TempDir::new("undefined-version");
+    let event = EventId::from_bytes([1; 16]);
+    {
+        let (ledger, _) = crate::ledger::Ledger::open_dir(
+            dir.path(),
+            crate::ledger::LedgerConfig::default(),
+            &mut |_| Ok(()),
+        )?;
+        ledger.commit(&[
+            Entry::EventAccepted {
+                id: event,
+                at_ms: 1,
+                topic: "go",
+                key: None,
+                headers: Vec::new(),
+                payload: b"x",
+                sealed: false,
+            },
+            Entry::RunStarted {
+                run: RunId::from_bytes([2; 16]),
+                at_ms: 1,
+                pipeline: "p",
+                version: 3,
+                event,
+            },
+        ])?;
+        ledger.close()?;
+    }
+    let err = match at_dir(&dir) {
+        Ok(_) => return Err("a run of an undefined version was accepted".into()),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.to_string(),
+        "the ledger has a damaged record at byte 0 with intact records after it \
+         (a run names a pipeline version the ledger does not define); it was not \
+         opened and nothing was cut"
+    );
+    Ok(())
+}
+
+/// Pipeline definitions too large for one record, with the record limit
+/// set low for the test: a compaction holds emits off from before its
+/// `SnapshotBegin` until its last definition. Emits that come meanwhile
+/// wait at the registry and then go through, after the definitions.
+#[test]
+fn test_definitions_over_one_record_hold_emits_off_and_they_go_on_after() -> R {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicU64},
+        time::Instant,
+    };
+    const PIPELINES: usize = 6;
+    let dir = TempDir::new("definitions-over-one-record");
+    let open = || {
+        let mut b = Engine::builder()
+            .dir(dir.path())
+            .workers(2)
+            .history(1_000_000);
+        b.ledger.max_record = 2048;
+        b.build()
+    };
+    let define = |engine: &Engine| -> R {
+        engine.handler("h", |_| Ok(()))?;
+        for p in 0..PIPELINES {
+            let mut pipe = Pipeline::new(&format!("p{p}")).on("go");
+            for s in 0..6 {
+                // Long step names make each definition about 700 bytes.
+                pipe = pipe.step(Step::new(&format!("s{s}{}", "x".repeat(100))).run("h"));
+            }
+            engine.pipeline(pipe)?;
+        }
+        Ok(())
+    };
+    let engine = open()?;
+    define(&engine)?;
+    let inner = Arc::clone(engine.inner());
+    inner.held_off.1.store(300, Ordering::Relaxed);
+    let stop = AtomicBool::new(false);
+    let (sent, failed, longest) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|s| -> R {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let t = Instant::now();
+                    let r = engine.emit("go", b"x");
+                    let ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    longest.fetch_max(ms, Ordering::AcqRel);
+                    match r {
+                        Ok(_) => sent.fetch_add(1, Ordering::AcqRel),
+                        Err(_) => failed.fetch_add(1, Ordering::AcqRel),
+                    };
+                }
+            });
+        }
+        let mut out = Ok(());
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(50));
+            out = out.and(inner.compact());
+        }
+        stop.store(true, Ordering::Release);
+        Ok(out?)
+    })?;
+    assert_eq!(
+        inner.held_off.0.load(Ordering::Relaxed),
+        3,
+        "emits held off"
+    );
+    assert_eq!(failed.load(Ordering::Acquire), 0, "emits failed");
+    assert!(
+        longest.load(Ordering::Acquire) >= 200,
+        "no emit waited for a compaction: longest {} ms",
+        longest.load(Ordering::Acquire)
+    );
+    drop(inner);
+    engine.shutdown(Duration::from_secs(10))?;
+    let engine = open()?;
+    let runs: usize = engine
+        .inner()
+        .shards
+        .iter()
+        .map(|s| {
+            let s = lock(s);
+            s.live.len() + s.dead.len() + s.history.len()
+        })
+        .sum();
+    let versions = engine
+        .inner()
+        .registry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .versions()
+        .count();
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(versions, PIPELINES);
+    assert_eq!(runs as u64, sent.load(Ordering::Acquire) * PIPELINES as u64);
+    assert_eq!(
+        runs_before_their_definitions(&dir)?,
+        0,
+        "a run comes before its definition"
+    );
+    Ok(())
+}

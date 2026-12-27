@@ -11,6 +11,12 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-27
+
+### Fixed
+
+- A directory compacted while other threads emitted could fail to open with an error like `the ledger has a damaged record at byte 0 with intact records after it (a run names a pipeline version the ledger does not define); it was not opened and nothing was cut`. Nothing in the directory is lost or damaged, so do not delete it: 0.7.2 opens it, with every event and run it holds. A run started just as a compaction began could be written ahead of the definition of its pipeline version that the compaction restated, and the compaction then cut the older definition away. An open now reads every definition before the runs, and a compaction writes the definitions in the record that begins it, so no run comes between them. The more threads emit during a compaction, the likelier it was; a later compaction healed the log, so what counted was the last one before the engine stopped, whether by a shutdown, a crash or a takeover. In standby mode, from 0.6.0 on, nearly every directory compacted under emits refused to open, and a standby takeover is exactly when the directory needs to open. Directories from 0.2.0, 0.6.0, 0.7.0 and 0.7.1 were seen to refuse; by reading, every version since 0.2.0 can have it.
+
 ## [0.7.1] - 2026-12-24
 
 Delays and retries wait differently from 0.7.0. They wait on the monotonic clock plus any suspend the system shows, not on the wall clock (D-083, D-084):
@@ -373,7 +379,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/events-io/compare/v0.5.0...v0.6.0

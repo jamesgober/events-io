@@ -627,6 +627,7 @@ let pipeline = Pipeline::new("payout")
 
 - **`AtLeastOnce`** retries until the result is recorded. A crash between the effect and the record makes the effect again, with the same idempotency key, so the step runs exactly once where the target honours the key.
 - **`AtMostOnce`** records `EffectStarted` and waits for it to be durable before the handler runs (one more flush per attempt). If the result is not recorded (the engine stopped, the monitor replaced the worker) or the handler panics or returns `StepError::unknown`, the step is not run again: the run goes to the dead-letter queue at once as `DeadLetterKind::EffectUnknown`, with no compensation. An operator finds out whether the effect happened, then replays (the step runs again) or discards. A failure the handler reports (`retry`, `permanent`) is a result, and is retried or not as usual.
+- Before you replay a dead letter of a run with an at-most-once step, check whether that step's effect happened: the replay can run it again, even when the letter names another step of the run.
 - Compensations always run at least once. A timer step takes no effect policy (`DefineError::InvalidTimer`).
 - B-10 (pinned to two cores, five runs): one step in memory, inline, 1.7 us at least once and 2.7 us at most once; on disk, inline, 2.3 ms and 4.5 ms, the one flush more. With workers the flush is shared by the steps in flight.
 
