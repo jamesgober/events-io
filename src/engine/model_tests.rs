@@ -3303,10 +3303,11 @@ fn test_model_stored_cases_recover_through_standby_takeovers() -> Result<(), Tes
 /// process does for a moment (`Hold::die_at_record`). A reopen before the
 /// death is a clean one, and the count goes on in the next life. After the
 /// death the directory is opened again, and nothing may have run on a
-/// record that never reached it: every step a handler started is past
-/// `Waiting` in what was recovered, and every compensation started belongs
-/// to a run that is ending there. The recovered engine then runs to idle,
-/// and a recovery from a copy must match it.
+/// record that never reached it: every step a handler started comes after
+/// steps that are done or skipped in what was recovered, and every
+/// compensation started belongs to a run that is ending there. The
+/// recovered engine then runs to idle, and a recovery from a copy must
+/// match it.
 ///
 /// Returns whether the process died: false once `at` is past the last
 /// record.
@@ -3470,12 +3471,20 @@ fn after_death(store: &Store, done: &Done, at: u64) -> Result<(), TestCaseError>
                 step
             );
         } else if let Some(i) = r.spec.steps.iter().position(|s| &*s.name == step) {
+            // What it ran on: every step it comes after is done or
+            // skipped. Its own state may be back at `Waiting` after a
+            // replay of its dead run or a cancel of its retry.
+            let lost = r.spec.steps[i]
+                .deps
+                .iter()
+                .find(|&&d| !r.steps[usize::from(d)].state.settled());
             prop_assert!(
-                r.steps[i].state != StepState::Waiting,
-                "record {}: {} ran {:?} on a result never recorded",
+                lost.is_none(),
+                "record {}: {} ran {:?} on a result never recorded (step {:?})",
                 at,
                 run,
-                step
+                step,
+                lost
             );
         }
     }
