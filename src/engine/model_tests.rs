@@ -13,6 +13,9 @@
 //! dead-letter queue and which finish, and what each dedupe key answers. At
 //! the end the engine, run to idle, must agree with it.
 //!
+//! The "fork" pipeline has two branches, so a step of one becomes ready
+//! while the other's task is still out, where a monitor fence can take it.
+//!
 //! The "saga" pipeline compensates: every step has a compensation, which
 //! may fail once or for good (by the payload). Runs may be cancelled. At the
 //! end every compensated or cancelled saga run has undone exactly the steps
@@ -258,6 +261,8 @@ struct Seen {
     checkpoints: HashMap<(RunId, String), Vec<u8>>,
     /// Attempts that resumed from anything else.
     wrong_resume: Vec<String>,
+    /// Every handler start: (run, step, whether it undoes the step).
+    started: Vec<(RunId, String, bool)>,
     /// The steps of each run in the order they completed.
     completed: HashMap<RunId, Vec<String>>,
     /// The steps of each run in the order they were undone.
@@ -736,6 +741,7 @@ fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
             let at = (ctx.run_id(), ctx.step().to_owned());
             {
                 let mut seen = d.lock().map_err(|_| StepError::permanent("poisoned"))?;
+                seen.started.push((at.0, at.1.clone(), false));
                 let want = seen.checkpoints.get(&at).cloned();
                 let got = ctx.resume().map(<[u8]>::to_vec);
                 if got != want {
@@ -781,6 +787,10 @@ fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
     engine
         .handler("u", move |ctx| {
             let input = ctx.input().to_vec();
+            d.lock()
+                .map_err(|_| StepError::permanent("poisoned"))?
+                .started
+                .push((ctx.run_id(), ctx.step().to_owned(), true));
             // A compensation's checkpoint is refused once it is fenced.
             ctx.checkpoint(&[1])?;
             match undo_plan(&input) {
@@ -821,6 +831,18 @@ fn open(store: &Store, done: Option<&Done>) -> Result<Engine, String> {
                         .after(["b", "c"])
                         .when(Condition::output("b").exists()),
                 ),
+        )
+        .map_err(err)?;
+    // Two branches: a step of one becomes ready while the other's is still
+    // out, so a fence of that one has another step of its run to leave
+    // alone.
+    engine
+        .pipeline(
+            Pipeline::new("fork")
+                .on("t.dag")
+                .step(Step::new("a").run("h"))
+                .step(Step::new("b").run("h"))
+                .step(Step::new("c").run("h").after(["a"])),
         )
         .map_err(err)?;
     engine
@@ -1143,10 +1165,14 @@ fn ends_dead(pipeline: &str, payload: &[u8]) -> bool {
         // A panic is an unknown outcome for an at-most-once step.
         return matches!(plan(payload, 0), 2 | 3);
     }
-    let steps = if pipeline == "dag" { 4 } else { 1 };
+    let steps = match pipeline {
+        "dag" => 4,
+        "fork" => 3,
+        _ => 1,
+    };
     // Step c of "dag" (index 2) is skipped unless its condition holds, and
     // a skipped step cannot fail.
-    (0..steps).any(|i| plan(payload, i) == 2 && (i != 2 || runs_c(payload)))
+    (0..steps).any(|i| plan(payload, i) == 2 && (pipeline != "dag" || i != 2 || runs_c(payload)))
 }
 
 /// Step c of "dag" runs when the payload's first byte is even (or there is
@@ -1158,7 +1184,7 @@ fn runs_c(payload: &[u8]) -> bool {
 /// The pipelines a topic starts, in the order the engine reports their runs.
 fn pipelines(topic: &str) -> &'static [&'static str] {
     match topic {
-        "t.dag" => &["dag", "one"],
+        "t.dag" => &["dag", "fork", "one"],
         "t.one" => &["one"],
         "t.saga" => &["one", "saga"],
         "t.wait" => &["one", "timed"],
@@ -1697,6 +1723,15 @@ proptest! {
         ops in proptest::collection::vec(op(), 1..40),
     ) {
         run(&ops, Store::Mem(Shared::default()))?;
+    }
+
+    /// A life that dies at a random record ([`killed`]).
+    #[test]
+    fn prop_model_a_process_that_dies_at_a_random_record_ran_nothing_on_a_lost_one(
+        ops in proptest::collection::vec(op(), 1..40),
+        at in 0u64..120,
+    ) {
+        killed(&ops, at)?;
     }
 }
 
@@ -3254,6 +3289,241 @@ fn test_model_stored_cases_recover_through_standby_takeovers() -> Result<(), Tes
     for ops in stored_cases() {
         let dir = crate::ledger::tests::TempDir::new("model-stored");
         run(&ops, Store::Standby(Arc::new(dir)))?;
+    }
+    Ok(())
+}
+
+/// A life whose process dies at record `at` of the operations' records
+/// (the opens' own records are not counted): the committer writes the
+/// records before it and dies there, every wait fails from then on, and
+/// the rest of the engine goes on until the operations end, as a dying
+/// process does for a moment (`Hold::die_at_record`). A reopen before the
+/// death is a clean one, and the count goes on in the next life. After the
+/// death the directory is opened again, and nothing may have run on a
+/// record that never reached it: every step a handler started is past
+/// `Waiting` in what was recovered, and every compensation started belongs
+/// to a run that is ending there. The recovered engine then runs to idle,
+/// and a recovery from a copy must match it.
+///
+/// Returns whether the process died: false once `at` is past the last
+/// record.
+fn killed(ops: &[Op], at: u64) -> Result<bool, TestCaseError> {
+    let _one = ONE_CASE.lock().unwrap_or_else(PoisonError::into_inner);
+    let fail = |e: String| TestCaseError::fail(format!("record {at}: {e}"));
+    let store = Store::Mem(Shared::default());
+    let done = new_done().map_err(fail)?;
+    let mut engine = open(&store, Some(&done)).map_err(fail)?;
+    engine.inner().ledger.hold().die_at_record(at);
+    let mut clock = now_ms();
+    for op in ops {
+        let died = engine.inner().ledger.hold().died();
+        let inner = Arc::clone(engine.inner());
+        match op {
+            Op::Emit {
+                topic,
+                payload,
+                key,
+                ..
+            } => {
+                let mut b = engine.emit_with(TOPICS[usize::from(*topic)], payload);
+                let k = key.map(|k| [k]);
+                if let Some(k) = &k {
+                    b = b.key(k);
+                }
+                let _ = b.send();
+            }
+            Op::Step => {
+                if let Some(task) = inner.queue.try_pop() {
+                    inner.run_inline(&task);
+                }
+            }
+            Op::Idle => {
+                let _ = engine.run_until_idle();
+            }
+            Op::Compact => {
+                let _ = inner.compact();
+            }
+            Op::Reopen | Op::Mark(_) if died => {
+                // The process is gone: no clean stop.
+                break;
+            }
+            Op::Reopen => {
+                let _ = engine.shutdown(Duration::from_secs(1));
+                engine = match reopened(&inner, &store, &done).map_err(fail)? {
+                    Some(e) => e,
+                    None => return after_death(&store, &done, at).map(|()| true),
+                };
+            }
+            Op::Fence(v) => {
+                if let Some(task) = inner.queue.try_pop() {
+                    let lease = inner.lease_of(&task);
+                    let verdict = VERDICTS[usize::from(*v) % VERDICTS.len()];
+                    if let Some(t) = inner.fence(&lease, verdict, None) {
+                        let _ = inner.ledger.wait(t);
+                    }
+                    inner.run_inline(&task);
+                }
+            }
+            Op::Cancel(i) => {
+                let mut live: Vec<RunId> = inner
+                    .shards
+                    .iter()
+                    .flat_map(|sh| {
+                        let sh = sh.lock().unwrap_or_else(PoisonError::into_inner);
+                        sh.live.keys().copied().collect::<Vec<_>>()
+                    })
+                    .collect();
+                live.sort();
+                if !live.is_empty() {
+                    let _ = engine.cancel(live[usize::from(*i) % live.len()]);
+                }
+            }
+            Op::Cron(months) => {
+                clock += u64::from(*months) * 30 * 86_400_000;
+                let _ = inner.cron_due(clock);
+            }
+            Op::Mark(v) => {
+                if let Some(task) = inner.queue.try_pop() {
+                    let spec = &task.spec.steps[usize::from(task.step)];
+                    if spec.effect != Effect::AtMostOnce {
+                        inner.run_inline(&task);
+                    } else if inner.mark_effect(&task) {
+                        if v % 2 == 0 {
+                            let lease = inner.lease_of(&task);
+                            if let Some(t) = inner.fence(&lease, Verdict::Frozen, None) {
+                                let _ = inner.ledger.wait(t);
+                            }
+                        } else {
+                            let _ = engine.shutdown(Duration::from_secs(1));
+                            engine = match reopened(&inner, &store, &done).map_err(fail)? {
+                                Some(e) => e,
+                                None => return after_death(&store, &done, at).map(|()| true),
+                            };
+                        }
+                    }
+                }
+            }
+            Op::Far(_) => {}
+            Op::Replay(i) | Op::Discard(i) => {
+                if let Ok(dead) = engine.dead_letters().list()
+                    && !dead.is_empty()
+                {
+                    let run = dead[usize::from(*i) % dead.len()].run;
+                    let _ = if matches!(op, Op::Replay(_)) {
+                        engine.dead_letters().replay(run)
+                    } else {
+                        engine.dead_letters().discard(run)
+                    };
+                }
+            }
+        }
+    }
+    if !engine.inner().ledger.hold().died() {
+        let _ = engine.shutdown(Duration::from_secs(1));
+        return Ok(false);
+    }
+    engine.inner().die();
+    drop(engine);
+    after_death(&store, &done, at)?;
+    Ok(true)
+}
+
+/// After a clean stop in a life of [`killed`]: the next life, with the
+/// death still to come armed in it, or `None` if the process died during
+/// the stop.
+fn reopened(old: &super::Inner, store: &Store, done: &Done) -> Result<Option<Engine>, String> {
+    let hold = old.ledger.hold();
+    if hold.died() {
+        return Ok(None);
+    }
+    let engine = open(store, Some(done))?;
+    if let Some(n) = hold.left() {
+        engine.inner().ledger.hold().die_at_record(n);
+    }
+    Ok(Some(engine))
+}
+
+/// The open after the death in [`killed`], and its checks.
+fn after_death(store: &Store, done: &Done, at: u64) -> Result<(), TestCaseError> {
+    let fail = |e: String| TestCaseError::fail(format!("record {at}: {e}"));
+    let started = std::mem::take(&mut done.lock().unwrap_or_else(PoisonError::into_inner).started);
+    let engine = open(store, Some(done)).map_err(fail)?;
+    for (run, step, undo) in &started {
+        let sh = engine.inner().shard(run);
+        let (r, dead) = match (sh.live.get(run), sh.dead.get(run)) {
+            (Some(r), _) => (r, false),
+            (None, Some(r)) => (r, true),
+            // It finished, on the disk.
+            (None, None) => continue,
+        };
+        if *undo {
+            prop_assert!(
+                dead || r.ending.is_some(),
+                "record {}: {} undid {:?} for a failure or cancel never recorded",
+                at,
+                run,
+                step
+            );
+        } else if let Some(i) = r.spec.steps.iter().position(|s| &*s.name == step) {
+            prop_assert!(
+                r.steps[i].state != StepState::Waiting,
+                "record {}: {} ran {:?} on a result never recorded",
+                at,
+                run,
+                step
+            );
+        }
+    }
+    let _ = engine.run_until_idle();
+    engine.inner().settle().map_err(|e| fail(e.to_string()))?;
+    let now = now_ms();
+    let live = summary(&engine, now);
+    let copy = open(&store.copy().map_err(fail)?, None).map_err(fail)?;
+    prop_assert_eq!(
+        &live,
+        &summary(&copy, now),
+        "record {}: recovered state differs from the live state",
+        at
+    );
+    drop(copy);
+    let _ = engine.shutdown(Duration::from_secs(1));
+    Ok(())
+}
+
+/// A fence of one branch of a "fork" run right after the other branch's
+/// step completed, with the process dying at every record: the step after
+/// the completed one never runs on a result that did not reach the disk.
+#[test]
+fn test_model_a_fence_beside_a_lost_result_starts_nothing_at_every_record()
+-> Result<(), TestCaseError> {
+    let ops = [
+        Op::Emit {
+            topic: 0,
+            payload: vec![0],
+            key: None,
+            via: 0,
+        },
+        Op::Step,
+        Op::Step,
+        Op::Fence(0),
+        Op::Idle,
+    ];
+    let mut at = 0;
+    while killed(&ops, at)? {
+        at += 1;
+    }
+    prop_assert!(at > 0, "no record was written");
+    Ok(())
+}
+
+#[test]
+fn test_model_stored_cases_die_at_every_record() -> Result<(), TestCaseError> {
+    for ops in stored_cases() {
+        let mut at = 0;
+        while killed(&ops, at)? {
+            at += 1;
+        }
+        prop_assert!(at > 0, "no record was written");
     }
     Ok(())
 }
