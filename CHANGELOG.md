@@ -38,9 +38,14 @@ To be released as 0.7.3.
   - A clean life longer than the application's unclean lives (a check, a migration, or the application stopping cleanly) waives the next wait, and a death on its own within a healthy suspect's window then counts. A crasher in an application that never outlives the quiet wait is not counted, as on 0.7.1.
   - Going back to 0.7.1 is safe for the data, but 0.7.1 counts process deaths that progress forgave in 0.7.3, and a compaction there makes that permanent.
 
+- An at-most-once step could run twice when an operator replayed a dead letter of its run. A replay of a letter for another step of the run cleared every step's effect record, so a step that had started, and whose outcome was lost, ran again. A started step whose last replacement made it a poison task or met the zombie cap was dead-lettered as `StepFailed`, not `EffectUnknown`, so its letter did not say it may have run. A step fenced while its effect record was on its way to the disk still started once the record landed, after its run was dead-lettered. And a handler that panicked or returned `StepError::unknown` after its run had already been dead-lettered for another step left no mark, so a replay ran it again. Now a replay runs an at-most-once step again only when the letter names it as `EffectUnknown` or the step reported a failure itself; in each of these cases the run comes back to the dead letters as `EffectUnknown` for that step instead. The replay of another step's letter has done this since 0.5.0, when at-most-once steps came in, and 0.7.1 and 0.7.2 have all four. Letters recorded before the upgrade stay as they were: a poison-task letter of a started at-most-once step still runs it again when replayed.
+- A dead letter could name the wrong step: the first failed step of the run by position, not the one whose failure ended the run, so an operator checked the wrong step. 0.7.1 and 0.7.2 have it. It now names the step whose failure ended the run.
+
 ### Changed
 
 - `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.
+- The dead letter of an at-most-once step that may have run says so, and what to do: `step "pay" runs at most once and may have run: the engine stopped or its worker was replaced before its result was recorded. Check whether it happened, then replay to run it again, or discard.` Before, it said the step had started, which is not true when the process died after the effect record reached the disk and before the handler.
+- The docs say what happens to an at-most-once step in a run that is cancelled or compensates while its handler runs (no dead letter, see Known limits in the release notes), and that a restored backup older than a step's effect record runs it again.
 
 ## [0.7.2] - 2026-12-27
 

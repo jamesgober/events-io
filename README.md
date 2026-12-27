@@ -153,7 +153,7 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 ## What shipped in 0.5.0
 
-- **Effect policies:** `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before it runs. A step whose result was never recorded is not run again: its run goes to the dead-letter queue as `EffectUnknown` for an operator to settle.
+- **Effect policies:** `Step::effect(Effect::AtMostOnce)` records that a step's effect started, durably, before it runs. A step whose result was never recorded is not run again: its run goes to the dead-letter queue as `EffectUnknown` for an operator to settle. It runs again only when an operator replays that letter, or when its handler itself reports a failure.
 - **Built-in steps:** `Step::db_write` (through the application's `Database`), `Step::notify` (to a `Notifier`, or as an event on a topic, exactly once), `Step::email` (feature `email`, on smtp-net) and `Step::http` (feature `http`, on http-net). Each sends the step's idempotency key, or a keyed hash of it for outside systems, so a retry is safe on a target that honours it.
 - **The destination check:** an HTTP step's host is resolved once and checked before anything is sent: ports 80 and 443, no loopback, private, link-local or other special ranges, including IPv6 forms that carry such an address. A refusal is a security event on the application's sink and the monitor.
 - **Sealing at rest** (feature `seal`): `Pipeline::sealed(true)` encrypts the pipeline's data in the ledger with AES-256-GCM-SIV from crypt-io; keys rotate through a compaction.

@@ -761,11 +761,18 @@ pub enum Effect {
     /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown)
     /// for an operator to settle, by replaying or discarding it. So does a
     /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
-    /// Costs one ledger flush before the handler runs.
+    /// It runs again only when an operator replays a letter that names it
+    /// as `EffectUnknown`, or when its handler itself reports a failure
+    /// (`retry`, `permanent`), which is a result. Costs one ledger flush
+    /// before the handler runs.
     ///
-    /// Before you replay a dead letter of a run with an at-most-once step,
-    /// check whether that step's effect happened: the replay can run it
-    /// again, even when the letter names another step of the run.
+    /// Two cases need an operator's care. A dead letter written by 0.7.2 or
+    /// earlier stays as it was recorded: a poison-task letter of a started
+    /// at-most-once step runs it again when replayed. And a run that is
+    /// cancelled, or compensates for another step's failure, while this
+    /// step's handler runs ends with no dead letter if that handler's
+    /// outcome is lost: nothing runs it again, but nothing says it may have
+    /// run.
     AtMostOnce,
 }
 
