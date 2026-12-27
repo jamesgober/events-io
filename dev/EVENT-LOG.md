@@ -287,6 +287,7 @@ An event log that keeps events for weeks has to be able to forget one person on 
   - 0.7.0 has an end-to-end test for it (#38): a ledger directory whose records include format 3 opens to `Unsupported`, twice, and no record is cut or rewritten.
   - The only file that changes is wal-db's `synced` mark, which wal-db's own open rewrites before any record is read.
   - In standby mode it refuses too, but only after taking a term (section 7).
+- **Until the engine keeps an entry, it refuses the ledger.** A build between E1 and the step that keeps and restates a format 3 entry decodes it, but its replay refuses the ledger with `OpenError::Unsupported { version: 3 }`, the error 0.7 gives, and cuts nothing. Opening it anyway would let the next compaction drop the entry: the log's id and secret, the kept set, committed positions, bounds, skips and erasures. Each step lifts the refusal for the entries it keeps, in the PR where compaction restates them.
 - 0.8.0 opens 0.7.0 ledgers as today. The event log starts at the end of an older ledger, without backfill.
 - 0.7.0 needs wal-db 1.9 (its `Cargo.toml` asked for 1.8 until 0.7.1). The event log uses nothing newer.
 

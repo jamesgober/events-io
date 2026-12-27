@@ -80,7 +80,7 @@ The 24 h fuzz runs, the chaos run (panics, hangs, slow workers, killed processes
 Each row leaves a build that is safe to release:
 
 - **After A1 to A5:** nothing on disk changes; A5 keeps the slot file's format. The process-crash counting before A2's deferral is a side file, with no ledger entry.
-- **After any of E1 to E7:** nothing public writes the new formats.
+- **After any of E1 to E7:** nothing public writes the new formats. An engine refuses to open a ledger that holds a format 3 entry it does not yet keep and restate, with `OpenError::Unsupported { version: 3 }`, as 0.7 does. Without that, its next compaction would drop the entry: an erasure lost that way lets erased events be served again. A step lifts the refusal for an entry only in the PR where compaction restates it, so the step that first writes an entry restates it too.
 - **After E8:** the event log is public, and this build already reads everything later rows write: markers, chunk generations and `EventsErased` (E3, E6), and positions in their final encoding (E6). So an E8 engine that opens a directory where a later build erased events serves none of them, and a pair of standbys on E8 and a later build agree. Backups are supported as far as E8's docs say: a stopped copy, and `hold_for_backup` only if its test is in.
 - **After E9 and E10:** nothing that E8 cannot read.
 - **After L1 and L2:** nothing on disk.

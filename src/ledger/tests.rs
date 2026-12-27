@@ -1408,3 +1408,133 @@ fn test_ledger_a_sealed_restated_event_replays_in_plaintext()
     assert_eq!(got, vec![true]);
     Ok(())
 }
+
+/// A pinned file from `tests/fixtures`.
+fn fixture(name: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+}
+
+/// A snapshot ended with the event log's entry is found as the last one.
+#[test]
+fn test_a_snapshot_end_with_the_event_log_ends_a_snapshot() -> Result<(), Box<dyn std::error::Error>>
+{
+    let store = SharedMem::default();
+    {
+        let (l, _, _) = open_mem(&store)?;
+        l.commit(&[run_started(1)])?;
+        let snap = l.begin_snapshot()?;
+        let begin = snap.begin;
+        l.commit(&[Entry::SnapshotEnd {
+            begin,
+            events: Some(entry::SnapshotEvents {
+                next: 7,
+                kept: entry::Kept {
+                    patterns: vec!["a"],
+                    max_age_ms: 1,
+                    max_bytes: 1,
+                    erase_by: None,
+                },
+            }),
+        }])?;
+        std::mem::forget(snap);
+        l.close()?;
+    }
+    let (_l, rec, _) = open_mem(&store)?;
+    assert!(rec.snapshot.is_some());
+    Ok(())
+}
+
+fn append_raw(dir: &std::path::Path, body: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = LedgerConfig::default();
+    let wal = Wal::open_segmented_with(dir.join("log"), cfg.segment_size, wal_config(&cfg))?;
+    let _ = wal.append_and_sync(body)?;
+    Ok(())
+}
+
+/// An engine that opens a ledger holding the event log's entries, and does
+/// not act on them, must not compact them away.
+#[test]
+fn test_an_engine_does_not_drop_the_event_logs_entries() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("drops-events");
+    let open = || -> Result<crate::Engine, OpenError> {
+        crate::Engine::builder().inline().dir(dir.path()).build()
+    };
+    let e = open()?;
+    e.shutdown(std::time::Duration::from_secs(5))?;
+    let record = fixture("ledger-format-3.bin")?;
+    let plain: Vec<_> = codec::decode_all(&record)
+        .map_err(|e| e.describe())?
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Entry::EventsStarted { .. }
+                    | Entry::EventsKept(_)
+                    | Entry::SubscriberAt { .. }
+                    | Entry::EventsErased { .. }
+                    | Entry::EventsBound { .. }
+            )
+        })
+        .collect();
+    append_raw(
+        dir.path(),
+        &codec::encode_record(&plain).map_err(|e| e.reason)?,
+    )?;
+    let count = |dir: &std::path::Path| -> Result<usize, Box<dyn std::error::Error>> {
+        let mut n = 0;
+        let (l, _) = reopened(|| {
+            Ledger::open_dir(dir, LedgerConfig::default(), &mut |e| {
+                n += usize::from(codec::needs_format_3(e));
+                Ok(())
+            })
+        })?;
+        l.close()?;
+        Ok(n)
+    };
+    let before = count(dir.path())?;
+    assert_eq!(before, plain.len());
+    let files = dir_bytes(dir.path())?;
+    let e = match reopened(open) {
+        Err(OpenError::Unsupported { version }) => {
+            assert_eq!(version, codec::FORMAT_3);
+            assert_eq!(count(dir.path())?, before);
+            assert_eq!(files.len(), dir_bytes(dir.path())?.len());
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+        Ok(e) => e,
+    };
+    e.inner().compact()?;
+    e.shutdown(std::time::Duration::from_secs(5))?;
+    let after = count(dir.path())?;
+    assert_eq!(
+        after, before,
+        "the engine opened the ledger and its compaction dropped the event log's entries"
+    );
+    Ok(())
+}
+
+/// A unit that fills a record exactly is taken, and one byte more is not.
+#[test]
+fn test_a_unit_at_the_record_limit() -> Result<(), Box<dyn std::error::Error>> {
+    // The smallest limit there is: a format byte, a tag, a length, the name
+    // and a tick make 64 bytes with a name of 60.
+    let cfg = LedgerConfig {
+        max_record: 64,
+        ..LedgerConfig::default()
+    };
+    for (len, fits) in [(60, true), (61, false)] {
+        let name = "p".repeat(len);
+        let (l, _) = Ledger::open_store(SharedMem::default(), cfg, &mut |_| Ok(()))?;
+        let r = l.submit(&[Entry::CronTick {
+            pipeline: &name,
+            tick_ms: 1,
+        }]);
+        assert_eq!(r.is_ok(), fits, "{len}");
+    }
+    Ok(())
+}
