@@ -319,7 +319,7 @@ const fn senseless(e: &Entry<'_>) -> Option<&'static str> {
             term,
             end: Some(BoundEnd { next, ledger }),
         } if next.term != *term || ledger.term != *term => Some(BOUND_IN_ANOTHER_TERM),
-        Entry::EventsErased { digests, .. } if digests.is_empty() => Some(ERASED_NOTHING),
+        Entry::EventsErased { digests: [], .. } => Some(ERASED_NOTHING),
         _ => None,
     }
 }
