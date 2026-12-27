@@ -917,16 +917,57 @@ impl Inner {
     pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
         let ready: Vec<u16> = {
             let mut sh = self.shard(&lease.run);
+            #[cfg(test)]
+            let last = self.ledger.submit(&[]).map_or(0, |t| t.raw());
             let Some(r) = sh.live.get_mut(&lease.run) else {
                 return false;
             };
+            #[cfg(test)]
+            let before: Vec<bool> = r.steps.iter().map(|s| crate::core::goes(s.state)).collect();
             if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
                 return false;
             }
+            // Nothing is recorded: a step the take-back made ready, such
+            // as the next compensation, rests on everything before it.
+            #[cfg(test)]
+            crate::core::stamp(r, &before, Some(lease.step), last);
             r.ready().collect()
         };
-        self.dispatch(lease.run, &ready);
+        self.dispatch_again(lease.run, lease.step, &ready, None);
         true
+    }
+
+    /// Dispatches `step` of `run` again at once, after a fence or a take-
+    /// back (D-044): its new attempt is recorded after what took the old
+    /// one away. The other ready steps of `ready` may be ready from a
+    /// record still on its way to the disk, such as a result they read or
+    /// the failure that started a compensation: they go once everything
+    /// recorded so far is durable (D-024), through the acknowledger.
+    /// `ticket` is the fence's; a take-back records nothing and asks for
+    /// one.
+    fn dispatch_again(&self, run: RunId, step: u16, ready: &[u16], ticket: Option<Ticket>) {
+        let (own, others): (Vec<u16>, Vec<u16>) = ready.iter().partition(|s| **s == step);
+        self.dispatch(run, &own);
+        if others.is_empty() {
+            return;
+        }
+        let ticket = match ticket {
+            Some(t) => Ok(t),
+            None => self.ledger.submit(&[]),
+        };
+        // A ledger that failed or closed takes nothing more: the others go
+        // at the next open.
+        if let Ok(ticket) = ticket {
+            self.after(Act {
+                ticket,
+                run,
+                ready: others,
+                outbox: false,
+                retry: None,
+                compact: false,
+                finished: None,
+            });
+        }
     }
 
     /// Takes a task away from its worker with `verdict`: records the fence,
@@ -1041,13 +1082,6 @@ impl Inner {
             verdict,
             worker: slot.map(|s| s.id),
         });
-        if dead {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: lease.run,
-                pipeline: pipeline.to_string(),
-                status: RunStatus::DeadLettered,
-            });
-        }
         if let Some(s) = slot {
             if abandon {
                 s.abandoned.store(true, Ordering::Release);
@@ -1073,14 +1107,16 @@ impl Inner {
                 outbox: false,
                 retry: None,
                 compact: true,
+                finished: Some((Arc::clone(&pipeline), RunStatus::DeadLettered)),
             });
         } else {
-            // Dispatched at once, without waiting for the fence to be
+            // The step again at once, without waiting for the fence to be
             // durable (PLAN D-044): the new attempt's `TaskStarted` and
             // everything it records come after `TaskFenced` in the ledger,
             // so none of it is durable before the fence is; after a crash
-            // the step is ready again either way.
-            self.dispatch(lease.run, &ready);
+            // the step is ready again either way. Any other ready step, or
+            // in an ending run whatever comes next, waits for the fence.
+            self.dispatch_again(lease.run, lease.step, &ready, Some(ticket));
         }
         if abandon {
             self.top_up();
@@ -1981,6 +2017,13 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
+    /// [`MonitorEvent::RunFinished`] comes once the run's end is durable.
+    /// The other events, and the monitor's snapshots and run details, show
+    /// the state in memory, which can be a flush ahead of the disk: a step
+    /// can be reported done whose result a crash then loses, and the step
+    /// runs again at the next start. Shut the engine down before the
+    /// program exits.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2193,7 +2236,8 @@ pub enum MonitorEvent {
         /// The step that was undone.
         step: String,
     },
-    /// A run finished.
+    /// A run finished. Sent once its end is durable: a program that exits
+    /// on it finds the run ended at its next start.
     RunFinished {
         /// The run.
         run: RunId,

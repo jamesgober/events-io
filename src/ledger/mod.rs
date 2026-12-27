@@ -124,6 +124,14 @@ pub(crate) struct LedgerStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Ticket(u64);
 
+#[cfg(all(test, feature = "remote"))]
+impl Ticket {
+    /// Its place in the submission order, for the tests.
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 enum Command {
     SnapshotBegin { epoch: u32 },
     Truncate { at: u64 },
@@ -598,13 +606,18 @@ impl Ledger {
         // destroyed, as when a thread-local's destructor emits what it held:
         // a panic there would abort the process, so such a submit encodes
         // into a buffer of its own. So does one that finds the buffer in use.
-        match UNIT.try_with(|cell| {
+        let out = match UNIT.try_with(|cell| {
             cell.try_borrow_mut()
                 .map(|mut unit| self.encode_and_append(entries, &mut unit))
         }) {
             Ok(Ok(out)) => out,
             Ok(Err(_)) | Err(_) => self.submit_unbuffered(entries),
+        };
+        #[cfg(test)]
+        if let Ok(t) = &out {
+            submitted::set(t.0);
         }
+        out
     }
 
     /// A submit without this thread's buffer. Out of line: it happens only
@@ -692,6 +705,13 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    /// Whether everything up to `ticket` is on stable storage, for the
+    /// tests' check that nothing is dispatched before what it rests on.
+    #[cfg(test)]
+    pub(crate) fn is_durable(&self, ticket: u64) -> bool {
+        self.shared.durable.is_durable(ticket)
     }
 
     /// How many times the committer waited after a record.
@@ -980,6 +1000,29 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     })
 }
 
+/// The ticket of this thread's last submit, for the tests' check that
+/// nothing is dispatched before what it rests on: the engine applies the
+/// entries it submits on the thread that submitted them, right after, so a
+/// step that an entry makes ready is stamped with that entry's ticket. A
+/// replay sets it to 0: what it applies is on the disk.
+#[cfg(test)]
+pub(crate) mod submitted {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LAST: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The ticket of this thread's last submit, 0 during a replay.
+    pub(crate) fn here() -> u64 {
+        LAST.with(Cell::get)
+    }
+
+    pub(super) fn set(ticket: u64) {
+        LAST.with(|c| c.set(ticket));
+    }
+}
+
 /// Pass 2 over one log: every entry from `from` on, into `apply`.
 fn replay<S: WalStore>(
     wal: &Wal<S>,
@@ -988,6 +1031,8 @@ fn replay<S: WalStore>(
     apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     recovered: &mut Recovered,
 ) -> Result<(), OpenError> {
+    #[cfg(test)]
+    submitted::set(0);
     // The plaintext of one sealed entry at a time.
     let mut opened = Vec::new();
     for record in wal
@@ -1679,6 +1724,17 @@ pub(crate) mod hold {
         pub(crate) fn armed_to_kill(&self, p: Point) -> ToKill<'_> {
             self.arm(p);
             ToKill(self)
+        }
+
+        /// [`armed`](Self::armed), at the first batch that holds an entry
+        /// `when` accepts.
+        pub(crate) fn armed_when(
+            &self,
+            p: Point,
+            when: fn(&super::Entry<'_>) -> bool,
+        ) -> Armed<'_> {
+            self.arm_when(p, when);
+            Armed(self)
         }
 
         /// Lets the committer go on without writing what it holds: it fails
