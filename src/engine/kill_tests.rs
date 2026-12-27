@@ -24,8 +24,11 @@
 //! and every run must end.
 //!
 //! The faults are named by what was wrong; the test fails if any case has
-//! one. `EVENTS_IO_KILL_CASES` sets the number of cases of each kind
-//! (default 8).
+//! one. It fails too if a kind did not reach the faults: too few handler
+//! starts, cases that died or acknowledged runs, and for the remote kind
+//! too few starts on the remote worker or workers that died, each floor
+//! scaled to the number of cases. `EVENTS_IO_KILL_CASES` sets the number
+//! of cases of each kind (default 8); 0 fails.
 
 use std::{
     collections::BTreeMap,
@@ -597,6 +600,7 @@ fn n_cases() -> u64 {
 
 fn assert_clean(kind: Kind, from: u64) {
     let n = n_cases();
+    assert!(n > 0, "{kind:?}: EVENTS_IO_KILL_CASES=0 checks nothing");
     let found = cases(kind, from, n);
     let t = |i: usize| TALLY[kind as usize][i].load(SeqCst);
     println!(
@@ -612,6 +616,26 @@ fn assert_clean(kind: Kind, from: u64) {
         println!("{kind:?}: {what}: {k} of {n} cases, first seed {seed}");
     }
     assert!(found.is_empty(), "{kind:?}: {found:#?}");
+    // A case whose ledger died before its pipeline was defined checks
+    // nothing, so the kind must have reached the faults. With 8 cases each
+    // kind gave over 1,000 handler starts, 6 or more cases that died and
+    // over 50 acknowledged runs, and the remote kind over 40 starts on the
+    // remote worker and 8 workers that died; a single case, as few as 13
+    // starts and 3 runs. The floors leave room for a slow machine.
+    let at_least = |what: &str, got: u64, want: u64| {
+        assert!(
+            got >= want,
+            "{kind:?}: {got} {what} in {n} cases, fewer than {want}"
+        );
+    };
+    at_least("handler starts", t(0), 5 * n);
+    at_least("cases that died before the end", t(2), n / 4);
+    at_least("runs acknowledged", t(3), n);
+    #[cfg(feature = "remote")]
+    if kind == Kind::Remote {
+        at_least("starts on the remote worker", t(1), n / 2);
+        at_least("remote workers that died", t(4), n / 2);
+    }
 }
 
 #[test]
