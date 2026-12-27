@@ -849,12 +849,14 @@ impl Builder {
     /// [`max_replacements`](Self::max_replacements) is the control for that.
     ///
     /// A durable engine notes the step each local worker runs in a small
-    /// file in its ledger directory, with how long the process had lived
-    /// when the step started. When the process ends without
+    /// file in its ledger directory, `slots`, with how long the process had
+    /// lived when the step started. When the process ends without
     /// [`Engine::shutdown`] or a drop, each step that was running gains a
-    /// suspicion; a step with two is a suspect. A return, or progress (a
-    /// checkpoint with new data, or a sub-task recorded for the first
-    /// time), takes all its suspicions away.
+    /// suspicion, however soon after its start the process ended; a step
+    /// with two is a suspect. A return, or progress (a checkpoint with new
+    /// data, or a sub-task recorded for the first time), takes all its
+    /// suspicions away. Back up and restore `slots` together with the
+    /// ledger's `log/`, or delete it, which only forgets suspicions.
     ///
     /// An engine built with [`inline`](Self::inline) marks no suspect: it
     /// has no monitor to end a window, so its suspects run at once and its

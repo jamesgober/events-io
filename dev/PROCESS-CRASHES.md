@@ -62,7 +62,7 @@ The open reads `slots` after replaying the ledger, and before `after_recovery`.
 
 - **The state is `stopped`, or there is no file:** nothing was running, and nothing is counted. `last_lived_ms` is kept as it was (0 with no file), and `quiet_deaths` goes back to 0.
 - **The state is `running`:** the last process died, or was stopped without `shutdown` or a drop. Its `lived_ms` becomes `last_lived_ms`. For each slot whose check holds and whose open number is the header's:
-  - **The slot is the evidence that its attempt ran; the ledger only says whether that attempt has ended** (section 5.1, from 0.8). Per step, only the slot with the newest token is read. It counts if the step's run is live, the step is not done, skipped or failed for good, the token's epoch is older than this open's, and either the ledger has the step running under that token or the token is newer than every token the ledger holds for the step. So a slot whose `TaskStarted` never reached the file counts, and a slot whose attempt the ledger shows ended (a result, a failure, a fence, or a newer attempt) is ignored. 0.7.2 required the `TaskStarted`, and missed every death that came before it was written.
+  - **The slot is the evidence that its attempt ran; the ledger only says whether that attempt has ended** (section 5.1). Per step, only the slot with the newest token is read. It counts if the step's run is live, the step is not done, skipped or failed for good, the token's epoch is older than this open's, and either the ledger has the step running under that token or the token is newer than every token the ledger holds for the step. So a slot whose `TaskStarted` never reached the file counts, and a slot whose attempt the ledger shows ended (a result, a failure, a fence, or a newer attempt) is ignored.
   - **A step a slot shows is a suspect, not guilty.** Its suspicion count in the table goes up by one.
   - **A slot marked `alone`, whose step had two suspicions or more when it started,** is counted. The open records `TaskFenced` with that token and the verdict `crashed`, through the same path as the monitor's fences (`crashed` exists, for a worker thread that ended outside its handler; its doc widens to a process that ended while the handler ran), so the poison check is the existing one: one more than `max_replacements` dead-letters the run, with the reason naming the crashes.
   - **No slot marked `alone`, while a live step had two suspicions or more:** the process died while a suspect waited (section 6), or while it ran without the flag. Nothing is counted for it, and `quiet_deaths` goes up by one. With a slot marked `alone`, `quiet_deaths` goes back to 0.
@@ -74,9 +74,9 @@ The open reads `slots` after replaying the ledger, and before `after_recovery`.
 - **Queued runs are never touched.** Only a step in a slot can be a suspect.
 
 
-### 5.1 Deaths the ledger did not see (0.8)
+### 5.1 Deaths the ledger did not see
 
-`dispatch` submits a step's `TaskStarted` without waiting for it (D-009), and the worker writes its slot as soon as it takes the task. A handler that ends the process at once can do so before the committer writes that record. 0.7.2's open then found the step not running under the slot's token, ignored the slot, and the death left no trace: such a step could end the program at every start, for ever. CI's job "A step dead-lettered for aborting" showed it on a slow runner; with 20 ms added before each committer write, ten quick deaths in a row were never counted, where three is the bound.
+`dispatch` submits a step's `TaskStarted` without waiting for it (D-009), and the worker writes its slot as soon as it takes the task. A handler that ends the process at once can do so before the committer writes that record. An earlier draft of this design required the replayed ledger to have the step running under the slot's token. It found such a step not running, ignored the slot, and the death left no trace: the step could end the program at every start, for ever. CI's job "A step dead-lettered for aborting" showed it on a slow runner; with 20 ms added before each committer write, ten quick deaths in a row were never counted, where three is the bound. So a crash is seen however quickly it comes after the step's start.
 
 **Decided: the slot is the evidence that the attempt ran.** The ledger is asked only whether that attempt has ended. Waiting for `TaskStarted` before the handler runs is not an option: it would put a flush on every local step's path.
 
@@ -128,7 +128,7 @@ pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
 
 **Two cases are different, and the rule covers both.**
 - **A fence.** The monitor dispatches the new attempt at once, without waiting for `TaskFenced` (D-044). If neither is written, the ledger has the step running under the old token. The new attempt's slot has the newer token, so it is the one judged, and the old attempt's slot, if its abandoned handler still ran, is not judged as well.
-- **A compaction.** A snapshot restates no `TaskStarted`, so a step running when the snapshot was taken is replayed as not running, and 0.7.2 also ignored its slot. Its token is newer than any the restated step carries, so rule 1 counts it.
+- **A compaction.** A snapshot restates no `TaskStarted`, so a step running when the snapshot was taken is replayed as not running, and the earlier draft ignored its slot too. Its token is newer than any the restated step carries, so rule 1 counts it.
 
 **The suspicion stays until the run gets there.** It belongs to `(run, step)` whatever state the ledger gives the step, as long as the run is live and the step is not settled; the table keeps an entry while its run is live, and only the step's own return or progress clears it. The rule does not need the ledger's current step to be the slot's, so it would hold if an earlier step's result could be missing.
 
@@ -136,7 +136,7 @@ pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
 
 **Neither case happens: a slot never names a run whose start is not on the disk.** The event and its runs are one unit: `accept` submits `EventAccepted`, any `CronTick`, every `RunStarted` and any `OutboxDone` in one `submit`, so after a crash all of them are in the file or none is. `accept` then waits for that unit before it dispatches anything: an emit with `wait`, a follow-up and a cron start with `wait_uncounted`. Run ids are drawn once in `accept` (`ids.run()`) and recorded in `RunStarted`; replay reads them, it derives nothing. So the run has the same id in every life.
 
-**The design does nothing new here.** A slot whose run is not live is ignored, as in 0.7.2: a run that finished, a run in the dead letters, or a run of another ledger (a slot file copied without its ledger, question 5). The test below holds this order in place.
+**The design does nothing new here.** A slot whose run is not live is ignored: a run that finished, a run in the dead letters, or a run of another ledger (a slot file copied without its ledger, question 5). The test below holds this order in place.
 
 #### 3. The slot is cleared before the result is recorded
 
@@ -145,7 +145,7 @@ pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
 - `link::execute` calls `handler_ended` (`slot_clear`) before `complete`, `compensated` and `fail`; on a false condition before `skip`; on a panicking condition before `fail`; and when `effect_started` is refused, before it returns. A marked step clears under the slot lock (`Hold::returned`), so the monitor can never set `alone` again after that.
 - The inline runner goes through the same `execute`. Remote steps and timer steps have no slot.
 - The one place a slot outlives its attempt's end is a fence: the monitor records it while the abandoned handler still runs, and the slot stays until that handler returns. The ledger then holds the fence under that token, or a newer attempt, so rule 1 ignores the slot. A compaction can restate the fence without its token; then the slot can give one suspicion, never a count: a fenced marked step loses `alone` right after the fence (`alone_cut` with `Cut::Fenced`), and no step is marked while an abandoned handler runs.
-- A failed slot write turns counting off and leaves the slot as it was (section 13). That is as in 0.7.2 and stays an open question.
+- A failed slot write turns counting off and leaves the slot as it was (section 13). It stays an open question.
 
 #### 4. A marked death without its `TaskStarted`
 
@@ -157,7 +157,7 @@ pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
 
 #### 5. Torn, old and foreign slots
 
-0.7.2's ledger check also turned away slots that were not this ledger's last life's. Rule 1 does it this way:
+The earlier draft's check of the running token also turned away slots that were not this ledger's last life's. Without it, these do:
 
 | Slot | What turns it away |
 |---|---|
@@ -184,7 +184,7 @@ Each in-process test holds the committer at a new test-only point: `ledger::hold
 7. **Old and foreign slots** (point 5). A slot whose token's epoch is this open's or newer gives nothing; a slot file moved to a fresh directory gives nothing; a slot of a fenced token gives nothing (the existing test 51 of 12.10, kept).
 8. **`ran_unended` in `rules.rs`**, as a table of cases: each field of `Seen` on and off, the token equal to, older than and newer than `newest`, its epoch older, equal and newer.
 
-**The lives model** (`lives_model.rs`) gains two draws per death: whether the dying step's `TaskStarted` landed, and whether the previous attempt's record (a fence) landed. The 0.7.2 rule, modelled as a death counted only when the start landed, never dead-letters a step whose start never lands; rule 1 gives the same counts whatever the draws, and a healthy step is never charged for a crasher's death.
+**The lives model** (`lives_model.rs`) gains two draws per death: whether the dying step's `TaskStarted` landed, and whether the previous attempt's record (a fence) landed. The earlier draft's rule, modelled as a death counted only when the start landed, never dead-letters a step whose start never lands; rule 1 gives the same counts whatever the draws, and a healthy step is never charged for a crasher's death.
 
 **The CI job "A step dead-lettered for aborting"** runs `poison-new` built with `RUSTFLAGS="--cfg events_io_slow_writes"`, in a target directory of its own so the older versions' builds are untouched. Under that cfg the committer sleeps 20 ms before each write, so the step's handler always aborts before its `TaskStarted` is written, on any runner's disk. The cfg goes in `Cargo.toml`'s `check-cfg` list beside `outage` and `events_io_loom`; the published crate never sets it, so its behaviour is unchanged. The job's bound becomes exact: lives 1, 2 and 3 end by `SIGABRT` (134), and life 4 finds the run in the dead letters and exits with success. Any other sequence fails the job. A second run of the job without the cfg keeps the bound on the real disk.
 

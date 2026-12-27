@@ -432,7 +432,7 @@ impl Policy {
     /// with a `crashed` verdict, once it is sure enough. Each step running
     /// when the process ends without
     /// [`Engine::shutdown`](crate::Engine::shutdown) or a drop gains a
-    /// suspicion; a step with two is a suspect, and a return or progress
+    /// suspicion, however soon after its start the process ended; a step with two is a suspect, and a return or progress
     /// takes its suspicions away. Suspects get the alone mark one at a
     /// time, in a life that marks, after the new process has lived longer
     /// than the last unclean ones did (10 s to 10 minutes, or at once after
@@ -442,7 +442,8 @@ impl Policy {
     /// then included, and a life without marks follows. So a step that ends
     /// the process early in its run, every time, is dead-lettered after
     /// twice this many deaths plus 3: 3 deaths for 0, 5 for 1, 9 for the
-    /// default 3. This is the control for a step that causes its own memory
+    /// default 3. With 0, the process dies three times and the fourth start
+    /// finds the step in the dead letters. This is the control for a step that causes its own memory
     /// shortage too, and a dead letter can always be replayed. A memory
     /// engine and an engine in standby mode count no such death, and
     /// neither does an engine while another durable engine is open in the

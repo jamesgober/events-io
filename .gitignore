@@ -4,6 +4,7 @@
 
 # Rust / Cargo
 /target/
+/target-slow/
 **/*.rs.bk
 
 # Fuzz output

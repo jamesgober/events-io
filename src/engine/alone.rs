@@ -111,6 +111,32 @@ pub(crate) struct Past {
     pub(crate) clean: bool,
 }
 
+/// Whether slot `r` shows an attempt that ran and has no recorded end in
+/// the replayed `shards`, at an open of epoch `epoch` ([`rules::ran_unended`]).
+fn ran_unended(shards: &[Shard], r: &Record, epoch: u32) -> bool {
+    let sh = &shards[shard_of(&r.run)];
+    let Some(step) = sh
+        .live
+        .get(&r.run)
+        .and_then(|run| run.steps.get(usize::from(r.step)))
+    else {
+        return false;
+    };
+    let seen = rules::Seen {
+        live: true,
+        settled: matches!(
+            step.state,
+            StepState::Done { .. } | StepState::Skipped | StepState::Failed
+        ),
+        running: match step.state {
+            StepState::Running { token } => Some(token.get()),
+            _ => None,
+        },
+        newest: step.newest.get(),
+    };
+    rules::ran_unended(r.token, epoch, &seen)
+}
+
 /// What the open found in the slot file and did about it.
 pub(crate) struct Opened {
     pub(crate) file: Option<SlotFile>,
@@ -157,20 +183,12 @@ pub(crate) fn open_slots(
             ));
         }
     };
+    let epoch = ledger.epoch();
     let judged = {
         let shards = &*shards;
-        let current = |r: &Record| {
-            shards[shard_of(&r.run)]
-                .live
-                .get(&r.run)
-                .and_then(|run| run.steps.get(usize::from(r.step)))
-                .is_some_and(|s| {
-                    s.state
-                        == StepState::Running {
-                            token: Token::from_u64(r.token),
-                        }
-                })
-        };
+        // The slot is the evidence that its attempt ran; the ledger says
+        // only whether that attempt ended (`rules::ran_unended`).
+        let current = |r: &Record| ran_unended(shards, r, epoch);
         let live = |run: RunId| shards[shard_of(&run)].live.contains_key(&run);
         slots::judge(found.as_ref(), slots::boot(), current, live)
     };
@@ -193,17 +211,14 @@ pub(crate) fn open_slots(
         };
     }
     for r in &judged.counted {
+        if !ran_unended(shards, r, epoch) {
+            continue;
+        }
         let sh = &mut shards[shard_of(&r.run)];
         let token = Token::from_u64(r.token);
         let Some(run) = sh.live.get(&r.run) else {
             continue;
         };
-        let Some(st) = run.steps.get(usize::from(r.step)) else {
-            continue;
-        };
-        if st.state != (StepState::Running { token }) {
-            continue;
-        }
         let why = monitor::poison(run, r.step, Verdict::Crashed);
         let pipeline = run.spec.name.to_string();
         let step = run

@@ -240,6 +240,38 @@ enum Rule {
     Old,
     /// These rules, through the engine's functions.
     Code,
+    /// These rules, but a death leaves a trace only if the dying step's
+    /// `TaskStarted` reached the disk: the earlier draft of the open's
+    /// check (PROCESS-CRASHES.md section 5.1).
+    Draft,
+}
+
+/// What reaches the disk before a death, drawn per step from a generator
+/// of its own, so the draws of the scenario are those of the Python model
+/// whatever these are.
+#[derive(Debug, Clone, Copy)]
+struct Land {
+    /// The chance that a step in flight has its `TaskStarted` on the disk.
+    start: f64,
+    /// The chance that a step that returned within [`Land::LATE`] of the
+    /// death has its result on the disk. Without it the step runs again;
+    /// its slot was cleared before its result was recorded, so the death
+    /// leaves it no suspicion.
+    result: f64,
+}
+
+impl Land {
+    /// Everything lands, as the Python model assumes.
+    const ALL: Self = Self {
+        start: 1.0,
+        result: 1.0,
+    };
+    /// How close to a death a result may be lost, in s.
+    const LATE: f64 = 0.05;
+    /// The token a step in flight ran under, and the one before it: epoch
+    /// 1, older than the open that judges.
+    const TOKEN: u64 = (1 << 32) | 5;
+    const EPOCH: u32 = 2;
 }
 
 /// The quiet wait in s after the unclean `lives` (s), when the last life
@@ -263,6 +295,23 @@ fn run_id(i: usize) -> RunId {
 /// One series of lives, as the Python model runs it, with the decisions
 /// made by the engine's functions.
 fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut Mt) {
+    sim_landing(steps, end, rule, n, hist, rng, Land::ALL, 0);
+}
+
+/// [`sim`], with what reaches the disk before each death drawn by `land`
+/// from a generator seeded with `seed`.
+#[allow(clippy::too_many_arguments)]
+fn sim_landing(
+    steps: &mut [St],
+    end: End,
+    rule: Rule,
+    n: usize,
+    hist: &[f64],
+    rng: &mut Mt,
+    land: Land,
+    seed: u64,
+) {
+    let mut lr = Mt::seeded(seed);
     let mut lives: Vec<f64> = hist.to_vec();
     let mut next = Next::default();
     let mut clean = false;
@@ -283,7 +332,7 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             .copied()
             .filter(|s| steps[*s].suspicions >= rules::SUSPECT)
             .collect();
-        let mark = rule == Rule::Code && rules::marks(next, !sus.is_empty());
+        let mark = rule != Rule::Old && rules::marks(next, !sus.is_empty());
         let q = quiet(&lives, clean, lived);
         let mut start: Vec<(usize, f64)> = live
             .iter()
@@ -368,8 +417,16 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
         if !cl {
             deaths += 1;
         }
+        // Steps that returned with their result lost: they run again, and
+        // their slots were empty when the process died.
+        let mut returned: Vec<usize> = Vec::new();
         for (s, t0) in &start {
             if Some(*s) != who && t0 + steps[*s].work <= x {
+                let end_at = t0 + steps[*s].work;
+                if !cl && x - end_at < Land::LATE && lr.random() >= land.result {
+                    returned.push(*s);
+                    continue;
+                }
                 steps[*s].state = State::Done;
                 steps[*s].at = Some((i + 1, deaths));
             }
@@ -382,8 +439,29 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
                     .is_none_or(|(_, t0)| *t0 >= x)
             });
         if !cl {
+            // Whether the open sees each step in flight: its slot names it,
+            // and the rule says whether that is evidence.
+            let mut seen = vec![false; steps.len()];
             for (s, t0) in &start {
-                if steps[*s].state == State::Live && *t0 < x {
+                if steps[*s].state == State::Live && *t0 < x && !returned.contains(s) {
+                    let landed = lr.random() < land.start;
+                    seen[*s] = match rule {
+                        Rule::Draft => landed,
+                        _ => rules::ran_unended(
+                            Land::TOKEN,
+                            Land::EPOCH,
+                            &rules::Seen {
+                                live: true,
+                                settled: false,
+                                running: landed.then_some(Land::TOKEN),
+                                newest: if landed { Land::TOKEN } else { Land::TOKEN - 1 },
+                            },
+                        ),
+                    };
+                }
+            }
+            for (s, t0) in &start {
+                if steps[*s].state == State::Live && *t0 < x && seen[*s] {
                     let r = rng.random();
                     // The header is up to a second older than the death.
                     let lived = ((x - r) * 1e6).max(0.0) as u64;
@@ -394,8 +472,8 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             }
             for (s, f, to) in &marks {
                 let alone = *f < x && x <= *to;
-                let had = steps[*s].suspicions - 1;
-                if steps[*s].state == State::Live && rules::counted(alone, had) {
+                let had = steps[*s].suspicions.saturating_sub(1);
+                if steps[*s].state == State::Live && seen[*s] && rules::counted(alone, had) {
                     let poisoned = rules::poisoned(steps[*s].counted, MAX);
                     steps[*s].counted += 1;
                     if poisoned {
@@ -406,7 +484,7 @@ fn sim(steps: &mut [St], end: End, rule: Rule, n: usize, hist: &[f64], rng: &mut
             }
             lives.push(x);
         }
-        if rule == Rule::Code {
+        if rule != Rule::Old {
             let mut ms = [0u64; LIVES];
             for (k, l) in lives.iter().rev().take(LIVES).enumerate() {
                 ms[k] = (l * 1000.0).round() as u64;
@@ -806,6 +884,66 @@ fn test_the_model_keeps_the_promises_of_the_rules() {
     assert!(d.contains("done 1.0000"), "{d}");
     let c4 = line("Lives of 60 s and 5 s", 1, "code S");
     assert!(c4.contains("done 1.0000"), "{c4}");
+}
+
+/// A crasher at 1 s beside a healthy step that returns 10 ms before each
+/// death, neither a suspect at first, in lives that end only by a crash.
+/// Whether each step's `TaskStarted` reaches the disk before the death,
+/// and whether the healthy step's result does, changes nothing under these
+/// rules: the crasher is dead-lettered at the ninth death (2m + 3, with
+/// m = 3) in the same life as when everything lands, and the healthy step
+/// is never charged. Under the earlier draft's rule, where a death counts
+/// only once the start is on the disk, a crasher whose start never lands
+/// is never dead-lettered.
+#[test]
+fn test_a_death_counts_whether_or_not_its_records_landed() {
+    let steps = || {
+        let fresh = |mut s: St| {
+            s.suspicions = 0;
+            s
+        };
+        vec![
+            fresh(st("C", 99.0, Crash::At(1.0))),
+            fresh(st("H", 0.99, Crash::Never)),
+        ]
+    };
+    let run = |rule: Rule, land: Land, k: u64| -> Vec<St> {
+        let mut rng = Mt::seeded(k);
+        let mut s = steps();
+        sim_landing(&mut s, End::Never, rule, 60, &[], &mut rng, land, 1_000 + k);
+        s
+    };
+    for k in 0..20 {
+        let all = run(Rule::Code, Land::ALL, k);
+        assert_eq!(all[0].state, State::Dead, "seed {k}");
+        assert_eq!(all[0].at.map(|a| a.1), Some(9), "seed {k}");
+        for (start, result) in [(0.0, 1.0), (0.5, 1.0), (1.0, 0.0), (0.0, 0.5), (0.5, 0.5)] {
+            let s = run(Rule::Code, Land { start, result }, k);
+            let what = format!("seed {k}, start {start}, result {result}");
+            assert_eq!(s[0].state, State::Dead, "{what}");
+            assert_eq!(s[0].at, all[0].at, "{what}");
+            assert_ne!(
+                s[1].state,
+                State::Dead,
+                "{what}: the healthy step was charged"
+            );
+            assert_eq!(s[1].counted, 0, "{what}");
+        }
+        let draft = run(
+            Rule::Draft,
+            Land {
+                start: 0.0,
+                result: 1.0,
+            },
+            k,
+        );
+        assert_eq!(
+            draft[0].state,
+            State::Live,
+            "seed {k}: the draft counted it"
+        );
+        assert_eq!(draft[0].counted, 0, "seed {k}");
+    }
 }
 
 /// Prints every table, with the repetitions the Python model uses.

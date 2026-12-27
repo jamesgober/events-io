@@ -1315,8 +1315,24 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         let (buf, bounds, upto) = (&cut.bytes, &cut.bounds, cut.upto);
 
         #[cfg(test)]
+        if !buf.is_empty() && shared.hold.at_batch(hold::Point::BeforeWrite, buf, bounds) {
+            // The process died before this write: nothing of it, and
+            // nothing after it, reaches the log.
+            failed_with(
+                shared,
+                shared.lock(),
+                "killed before a write".to_owned(),
+                &mut mode,
+            );
+            return;
+        }
+        // Each write comes late, as on a slow disk, so a handler that ends
+        // the process at once does so before its `TaskStarted` is written
+        // (the CI job "A step dead-lettered for aborting"). Never set in a
+        // published build.
+        #[cfg(events_io_slow_writes)]
         if !buf.is_empty() {
-            shared.hold.at(hold::Point::BeforeWrite);
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut written = (0u64, 0u64);
         // Units of this cut on stable storage, from its first.
@@ -1341,7 +1357,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             let truncated = matches!(cmd, Command::Truncate { .. });
             #[cfg(test)]
             if truncated {
-                shared.hold.at(hold::Point::BeforeTruncate);
+                let _ = shared.hold.at(hold::Point::BeforeTruncate);
             }
             match run(&wal, cmd, &mut record) {
                 Ok(v) => command_result = Some((v, truncated)),
@@ -1447,9 +1463,21 @@ impl Mode for Standby {
 /// while the ledger works.
 #[cold]
 #[inline(never)]
-fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+fn failed<M: Mode>(shared: &Shared, st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+    failed_with(shared, st, e.to_string(), mode);
+}
+
+/// [`failed`], with the cause as text.
+#[cold]
+#[inline(never)]
+fn failed_with<M: Mode>(
+    shared: &Shared,
+    mut st: MutexGuard<'_, State>,
+    cause: String,
+    mode: &mut M,
+) {
     st.failed = true;
-    st.cause = Some(e.to_string());
+    st.cause = Some(cause);
     st.closed = true;
     // Under the state lock, before any caller learns of the failure; the
     // engine checks `failure` (under the same lock) after filling the slot.
@@ -1467,7 +1495,7 @@ fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError,
 #[inline(never)]
 fn fenced(s: &mut Standby, truncated: bool, shared: &Shared) -> Result<(), WalError> {
     #[cfg(test)]
-    shared.hold.at(hold::Point::AfterDurable);
+    let _ = shared.hold.at(hold::Point::AfterDurable);
     #[cfg(not(test))]
     let _ = shared;
     s.fence.check()?;
@@ -1554,6 +1582,10 @@ pub(crate) mod hold {
         armed: Option<Point>,
         held: bool,
         released: bool,
+        /// Released by [`Hold::kill`]: the committer drops what it holds.
+        killed: bool,
+        /// Stop only at a batch holding an entry this accepts.
+        when: Option<fn(&super::Entry<'_>) -> bool>,
     }
 
     /// One stop, armed by a test, taken once by the committer.
@@ -1572,6 +1604,15 @@ pub(crate) mod hold {
         }
     }
 
+    /// Kills its stop when dropped (see [`Hold::armed_to_kill`]).
+    pub(crate) struct ToKill<'a>(&'a Hold);
+
+    impl Drop for ToKill<'_> {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+
     impl Hold {
         fn lock(&self) -> MutexGuard<'_, State> {
             self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1584,7 +1625,27 @@ pub(crate) mod hold {
                 armed: Some(p),
                 held: false,
                 released: false,
+                killed: false,
+                when: None,
             };
+        }
+
+        /// [`arm`](Self::arm), stopping only at a batch that holds an entry
+        /// `when` accepts; the batches before it go through.
+        pub(crate) fn arm_when(&self, p: Point, when: fn(&super::Entry<'_>) -> bool) {
+            self.arm(p);
+            self.lock().when = Some(when);
+        }
+
+        /// [`armed_to_kill`](Self::armed_to_kill), at the first batch that
+        /// holds an entry `when` accepts.
+        pub(crate) fn armed_to_kill_when(
+            &self,
+            p: Point,
+            when: fn(&super::Entry<'_>) -> bool,
+        ) -> ToKill<'_> {
+            self.arm_when(p, when);
+            ToKill(self)
         }
 
         /// Waits until the committer is stopped. A committer that never
@@ -1612,6 +1673,24 @@ pub(crate) mod hold {
             Armed(self)
         }
 
+        /// Arms `p` and returns a guard that kills the stop when dropped:
+        /// the batch held there never reaches the log, as when the process
+        /// dies before the write, and a test that fails ends too.
+        pub(crate) fn armed_to_kill(&self, p: Point) -> ToKill<'_> {
+            self.arm(p);
+            ToKill(self)
+        }
+
+        /// Lets the committer go on without writing what it holds: it fails
+        /// as after a failed write, and the ledger takes nothing more.
+        pub(crate) fn kill(&self) {
+            let mut st = self.lock();
+            st.killed = true;
+            st.released = true;
+            drop(st);
+            self.cv.notify_all();
+        }
+
         /// Lets the committer go on.
         pub(crate) fn release(&self) {
             let mut st = self.lock();
@@ -1620,10 +1699,37 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
-        pub(super) fn at(&self, p: Point) {
+        /// [`at`](Self::at) for a batch of units (`buf` split at `bounds`,
+        /// each without its record's format byte), which an armed filter
+        /// looks into.
+        pub(super) fn at_batch(&self, p: Point, buf: &[u8], bounds: &[usize]) -> bool {
+            let when = {
+                let st = self.lock();
+                if st.armed != Some(p) {
+                    return false;
+                }
+                st.when
+            };
+            if let Some(when) = when {
+                let wanted = bounds.iter().enumerate().any(|(i, start)| {
+                    let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
+                    let mut record = vec![super::codec::FORMAT];
+                    record.extend_from_slice(&buf[*start..end]);
+                    super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when))
+                });
+                if !wanted {
+                    return false;
+                }
+            }
+            self.at(p)
+        }
+
+        /// Stops here if armed for `p`, until released. True if the stop
+        /// was killed: the committer must not write what it holds.
+        pub(super) fn at(&self, p: Point) -> bool {
             let mut st = self.lock();
             if st.armed != Some(p) {
-                return;
+                return false;
             }
             st.held = true;
             self.cv.notify_all();
@@ -1631,6 +1737,7 @@ pub(crate) mod hold {
                 st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
             }
             st.armed = None;
+            st.killed
         }
     }
 }

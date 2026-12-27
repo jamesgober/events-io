@@ -197,6 +197,11 @@ pub(crate) struct StepRun {
     /// The workers that failed attempts of the current series, for the
     /// monitor's misbehaving check. In memory only: not restated.
     pub(crate) failed_on: Vec<u32>,
+    /// The newest token of any entry about the step replayed or recorded,
+    /// for the open's reading of the slot file (D-088): a slot whose token
+    /// is newer names an attempt whose end the ledger does not hold. In
+    /// memory only: not restated.
+    pub(crate) newest: Token,
     /// An at-most-once step's effect started (`EffectStarted`) and no result
     /// has been recorded since: it must not run again (FR-27).
     pub(crate) effect_started: bool,
@@ -227,6 +232,7 @@ impl StepRun {
             fence_app: Vec::new(),
             progress_at: 0,
             failed_on: Vec::new(),
+            newest: Token::from_u64(0),
             effect_started: false,
         }
     }
@@ -909,6 +915,12 @@ impl Shard {
     /// [`start`](Self::start) instead.
     pub(crate) fn apply(&mut self, e: &Entry<'_>) -> Delta {
         let mut d = Delta::default();
+        if let Some((run, step, token)) = attempt_of(e)
+            && let Some(s) = self.run_mut(&run).and_then(|r| r.step_mut(step))
+        {
+            // Whether or not the entry changes the step's state.
+            s.newest = s.newest.max(token);
+        }
         match e {
             Entry::TaskStarted {
                 run, step, token, ..
@@ -1222,6 +1234,35 @@ impl Shard {
             }
             r.advance();
         }
+    }
+}
+
+/// The attempt an entry is about, if it names one by its token.
+fn attempt_of(e: &Entry<'_>) -> Option<(RunId, u16, Token)> {
+    match e {
+        Entry::TaskStarted {
+            run, step, token, ..
+        }
+        | Entry::EffectStarted { run, step, token }
+        | Entry::Checkpoint {
+            run, step, token, ..
+        }
+        | Entry::SubtaskDone {
+            run, step, token, ..
+        }
+        | Entry::StepCompleted {
+            run, step, token, ..
+        }
+        | Entry::StepFailed {
+            run, step, token, ..
+        }
+        | Entry::TaskFenced {
+            run, step, token, ..
+        }
+        | Entry::CompensationDone {
+            run, step, token, ..
+        } => Some((*run, *step, *token)),
+        _ => None,
     }
 }
 
