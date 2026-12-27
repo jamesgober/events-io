@@ -1542,3 +1542,252 @@ fn test_a_unit_at_the_record_limit() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+/// Every format 3 entry is refused by the engine, whatever way it opens the
+/// ledger and wherever the entry stands, and no record is cut or changed.
+#[test]
+fn test_every_format_3_entry_is_refused_on_every_open() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum How {
+        Inline,
+        Workers,
+        Standby,
+        Store,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum At {
+        Tail,
+        InSnapshot,
+        BeforeRecords,
+    }
+    /// Writes one record and gives its position.
+    type Append<'a> = dyn FnMut(&[u8]) -> Result<u64, Box<dyn std::error::Error>> + 'a;
+    let record = fixture("ledger-format-3.bin")?;
+    let all: Vec<_> = codec::decode_all(&record)
+        .map_err(|e| e.describe())?
+        .into_iter()
+        .filter(|e| !codec::is_sealed(e))
+        .collect();
+    let mut cases = 0;
+    for how in [How::Inline, How::Workers, How::Standby, How::Store] {
+        for at in [At::Tail, At::InSnapshot, At::BeforeRecords] {
+            for e in &all {
+                let what = format!("{how:?} {at:?} {e:?}");
+                let write = |append: &mut Append<'_>| -> Result<(), Box<dyn std::error::Error>> {
+                    let rec = |e: &Entry<'_>| {
+                        codec::encode_record(std::slice::from_ref(e)).map_err(|e| e.reason)
+                    };
+                    let _ = append(&rec(&Entry::Epoch { epoch: 1 })?)?;
+                    let end_of_log = matches!(e, Entry::SnapshotEnd { .. });
+                    if at == At::InSnapshot || end_of_log {
+                        let begin = append(&rec(&Entry::SnapshotBegin { epoch: 1 })?)?;
+                        if let Entry::SnapshotEnd { events, .. } = e {
+                            let _ = append(&rec(&Entry::SnapshotEnd {
+                                begin,
+                                events: events.clone(),
+                            })?)?;
+                        } else {
+                            let _ = append(&rec(e)?)?;
+                            let _ = append(&rec(&Entry::SnapshotEnd {
+                                begin,
+                                events: None,
+                            })?)?;
+                        }
+                    } else {
+                        let _ = append(&rec(e)?)?;
+                    }
+                    if at == At::BeforeRecords {
+                        let _ = append(&rec(&Entry::CronTick {
+                            pipeline: "p",
+                            tick_ms: 1,
+                        })?)?;
+                    }
+                    Ok(())
+                };
+                cases += 1;
+                let refused = |r: Result<crate::Engine, OpenError>| {
+                    assert!(
+                        matches!(
+                            r.as_ref().err(),
+                            Some(OpenError::Unsupported { version: 3 })
+                        ),
+                        "{what}: {:?}",
+                        r.err()
+                    );
+                };
+                if how == How::Store {
+                    let store = SharedMem::default();
+                    {
+                        let wal = Wal::with_store(store.clone())?;
+                        write(&mut |b| Ok(wal.append_and_sync(b)?.get()))?;
+                    }
+                    let before = store.bytes().clone();
+                    for _ in 0..2 {
+                        refused(
+                            crate::Engine::builder()
+                                .inline()
+                                .ledger_store(store.clone())
+                                .build(),
+                        );
+                        assert!(*store.bytes() == before, "{what}");
+                    }
+                    continue;
+                }
+                let dir = TempDir::new("refuse-each");
+                let open = || {
+                    let b = crate::Engine::builder().dir(dir.path());
+                    match how {
+                        How::Inline => b.inline(),
+                        How::Standby => b.standby(true),
+                        _ => b.workers(1),
+                    }
+                    .build()
+                };
+                let log = if how == How::Standby {
+                    // A first owner, then its log gets the entry.
+                    open()?.shutdown(std::time::Duration::from_secs(5))?;
+                    dir.path().join("log-1")
+                } else {
+                    dir.path().join("log")
+                };
+                assert!(how != How::Standby || log.is_dir());
+                {
+                    let cfg = LedgerConfig::default();
+                    let wal = reopened(|| {
+                        Wal::open_segmented_with(&log, cfg.segment_size, wal_config(&cfg))
+                            .map_err(|e| open_error(e, "test"))
+                    })?;
+                    write(&mut |b| Ok(wal.append_and_sync(b)?.get()))?;
+                }
+                let segments = || -> Result<Vec<_>, OpenError> {
+                    Ok(dir_bytes(&log)?
+                        .into_iter()
+                        .filter(|(p, _)| p.extension().is_some_and(|x| x == "wal"))
+                        .collect::<Vec<_>>())
+                };
+                let before = segments()?;
+                assert!(!before.is_empty());
+                for _ in 0..2 {
+                    refused(reopened(open));
+                    assert!(segments()? == before, "{what}: a segment changed");
+                }
+            }
+        }
+    }
+    println!("{cases} cases refused");
+    Ok(())
+}
+
+/// A format 3 record torn at every byte, behind a format 3 record that is
+/// whole: refused. Alone: it was never confirmed, and the ledger opens.
+#[test]
+fn test_a_torn_format_3_tail() -> Result<(), Box<dyn std::error::Error>> {
+    let whole = codec::encode_record(&[kept("a")]).map_err(|e| e.reason)?;
+    for first in [true, false] {
+        let store = SharedMem::default();
+        let start = {
+            let wal = Wal::with_store(store.clone())?;
+            let _ = wal.append_and_sync(
+                &codec::encode_record(&[Entry::Epoch { epoch: 1 }]).map_err(|e| e.reason)?,
+            )?;
+            if first {
+                let _ = wal.append_and_sync(&whole)?;
+            }
+            let start = store.bytes().len();
+            let _ = wal.append_and_sync(&whole)?;
+            start
+        };
+        let bytes = store.bytes().clone();
+        for cut in start..bytes.len() {
+            let s = SharedMem::default();
+            *s.bytes() = bytes[..cut].to_vec();
+            let r = crate::Engine::builder()
+                .inline()
+                .ledger_store(s.clone())
+                .build();
+            assert_eq!(
+                matches!(
+                    r.as_ref().err(),
+                    Some(OpenError::Unsupported { version: 3 })
+                ),
+                first,
+                "cut {cut}"
+            );
+            assert_eq!(r.is_ok(), !first, "cut {cut}");
+        }
+    }
+    Ok(())
+}
+
+/// What the design needs to write, and the codec refuses.
+#[test]
+fn test_what_the_event_log_must_be_able_to_write() {
+    let lp = |term, position| entry::LedgerPos { term, position };
+    // Term 2 died halfway through its catch-up: its log's last event came
+    // from term 1's ledger, and so does its next.
+    let halfway = Entry::EventsBound {
+        term: 2,
+        end: Some(entry::BoundEnd {
+            next: entry::EventPos {
+                term: 2,
+                number: 300,
+                anchor: [4; 16],
+            },
+            ledger: lp(1, 4096),
+        }),
+    };
+    let r = codec::encode_record(&[halfway])
+        .map(|_| ())
+        .map_err(|e| e.reason);
+    println!("bound halfway through a catch-up: {r:?}");
+    // A removed chunk whose events all came in one ledger record.
+    let one_record = Entry::EventsSkipped {
+        from: lp(1, 64),
+        to: lp(1, 64),
+        first: 5,
+        count: 3,
+        anchor: [7; 16],
+        reason: entry::SkipReason::SealKeyMissing,
+        note: "",
+        actor: "",
+        at_ms: 1,
+    };
+    let s = codec::encode_record(&[one_record])
+        .map(|_| ())
+        .map_err(|e| e.reason);
+    println!("a skip inside one ledger record: {s:?}");
+    assert!(r.is_ok() && s.is_ok());
+}
+/// An entry that breaks a rule of the format is refused as such, not as
+/// one over the record limit, and nothing is written.
+#[test]
+fn test_an_entry_against_the_format_is_refused_as_invalid() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (l, _) = Ledger::open_store(SharedMem::default(), LedgerConfig::default(), &mut |_| {
+        Ok(())
+    })?;
+    let backwards = Entry::EventsSkipped {
+        from: entry::LedgerPos {
+            term: 1,
+            position: 9,
+        },
+        to: entry::LedgerPos {
+            term: 1,
+            position: 8,
+        },
+        first: 0,
+        count: 1,
+        anchor: [1; 16],
+        reason: entry::SkipReason::SkipEvents,
+        note: "",
+        actor: "",
+        at_ms: 1,
+    };
+    match l.submit(&[backwards]) {
+        Err(LedgerError::Invalid { reason }) => {
+            assert_eq!(reason, "a skip range that ends before it begins");
+        }
+        other => return Err(format!("expected Invalid, got {other:?}").into()),
+    }
+    Ok(())
+}

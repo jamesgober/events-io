@@ -173,8 +173,9 @@ pub(crate) enum Entry<'a> {
     EventsStarted { id: [u8; 16], secret: LogSecret },
     /// The bound of an earlier term's event log, recorded by the engine that
     /// took over: where that term's next event would have been, or `None`
-    /// when the term wrote no event log. Both positions in `end` are in
-    /// `term`: the codec refuses a bound whose end names another.
+    /// when the term wrote no event log. `end.next` is in `term`; the
+    /// ledger position may be in an earlier term (one that died halfway
+    /// through its catch-up), never a later one. The codec refuses either.
     EventsBound { term: u64, end: Option<BoundEnd> },
     /// A subscriber's committed position.
     SubscriberAt {
@@ -186,15 +187,22 @@ pub(crate) enum Entry<'a> {
     },
     /// A subscriber was removed.
     SubscriberRemoved { scope: Scope, name: &'a str },
-    /// Events from ledger position `from` up to `to` (not included) were
-    /// given up: `count` kept events, numbered from `first`. The codec
-    /// refuses a range that does not end after it begins, and numbers that
-    /// pass 64 bits (`first + count`).
+    /// `count` kept events, numbered from `first`, were given up. `first`
+    /// and `count` decide; the ledger positions only locate the range:
+    /// `from` is where its first event is, `to` where the events after it
+    /// resume. Several events share a ledger position, so `from` may equal
+    /// `to` when `count` is above 0. The codec refuses `from` after `to`,
+    /// `from` equal to `to` with no events, and numbers that pass 64 bits
+    /// (`first + count`).
     EventsSkipped {
         from: LedgerPos,
         to: LedgerPos,
         first: u64,
         count: u64,
+        /// The anchor of the position after the range, number `first +
+        /// count`: the id of the last event before it, skipped or not. All
+        /// zeros exactly when `first + count` is 0, as in a position.
+        anchor: [u8; 16],
         reason: SkipReason,
         /// The operator's reason for `SkipEvents`; empty for the engine's
         /// own codes.

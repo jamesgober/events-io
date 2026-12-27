@@ -1112,6 +1112,7 @@ fn encode_unit(
         if let Err(codec::EncodeError {
             reason,
             sealing: true,
+            ..
         }) = result
         {
             // Nothing is written in plaintext in its place.
@@ -1119,6 +1120,15 @@ fn encode_unit(
                 context: "seal an entry",
                 source: std::io::Error::other(reason),
             });
+        }
+        // An entry that breaks a rule of the format is no size problem.
+        if let Err(codec::EncodeError {
+            reason,
+            invalid: true,
+            ..
+        }) = result
+        {
+            return Err(LedgerError::Invalid { reason });
         }
         if result.is_err() || unit.len() > shared.max_record {
             return Err(LedgerError::TooLarge {

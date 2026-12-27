@@ -144,11 +144,14 @@ impl DecodeError {
 }
 
 /// Why an entry could not be encoded: a field is over its limit, or (with
-/// `sealing`) a field to seal could not be.
+/// `sealing`) a field to seal could not be, or (with `invalid`) the entry
+/// breaks a rule of the format whatever its size, such as a range that
+/// ends before it begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncodeError {
     pub(crate) reason: &'static str,
     pub(crate) sealing: bool,
+    pub(crate) invalid: bool,
 }
 
 // ---------------------------------------------------------------- encoding
@@ -171,6 +174,7 @@ pub(crate) fn put_bytes(
         return Err(EncodeError {
             reason: what,
             sealing: false,
+            invalid: false,
         });
     }
     put_varint(out, bytes.len() as u64);
@@ -204,6 +208,7 @@ fn put_field(
         Sealing::Off => Err(EncodeError {
             reason: "a sealed entry with no seal key",
             sealing: true,
+            invalid: false,
         }),
         #[cfg(any(test, fuzzing))]
         Sealing::Verbatim => put_bytes(out, bytes, limit + OVERHEAD, what),
@@ -212,11 +217,13 @@ fn put_field(
                 return Err(EncodeError {
                     reason: what,
                     sealing: false,
+                    invalid: false,
                 });
             }
             let env = s.seal(&place, bytes).map_err(|reason| EncodeError {
                 reason,
                 sealing: true,
+                invalid: false,
             })?;
             put_bytes(out, &env, limit + OVERHEAD, what)
         }
@@ -289,10 +296,17 @@ pub(crate) fn record_format(entries: &[Entry<'_>]) -> u8 {
 
 const ANCHOR_AT_ZERO: &str = "a position at number 0 with an anchor";
 const ZERO_ANCHOR: &str = "a position past number 0 with the zero anchor";
-const SKIP_BACKWARDS: &str = "a skip range that does not end after it begins";
+const SKIP_BACKWARDS: &str = "a skip range that ends before it begins";
+const SKIP_EMPTY: &str = "a skip of no events at one ledger position";
 const SKIP_PAST_64_BITS: &str = "a skip whose numbers pass 64 bits";
-const BOUND_IN_ANOTHER_TERM: &str = "a bound whose end is in another term";
+const BOUND_IN_ANOTHER_TERM: &str = "a bound whose next position is in another term";
+const BOUND_LEDGER_LATER: &str = "a bound whose ledger position is in a later term";
 const ERASED_NOTHING: &str = "an erasure with no digests";
+
+/// Whether an anchor is all zeros, in a `const fn`.
+const fn is_zero(anchor: &[u8; 16]) -> bool {
+    u128::from_ne_bytes(*anchor) == 0
+}
 
 /// Why a format 3 entry whose fields are each within their limits still
 /// has no meaning, if it has none. Nothing the engine writes needs one of
@@ -305,22 +319,54 @@ const fn senseless(e: &Entry<'_>) -> Option<&'static str> {
             to,
             first,
             count,
+            anchor,
             ..
         } => {
-            if from.term > to.term || (from.term == to.term && from.position >= to.position) {
+            // Several events can share a ledger position (one record holds
+            // many), so a range of events may begin and end at the same
+            // one; with no events it says nothing.
+            if from.term > to.term || (from.term == to.term && from.position > to.position) {
                 Some(SKIP_BACKWARDS)
-            } else if first.checked_add(*count).is_none() {
-                Some(SKIP_PAST_64_BITS)
+            } else if from.term == to.term && from.position == to.position && *count == 0 {
+                Some(SKIP_EMPTY)
+            } else if let Some(next) = first.checked_add(*count) {
+                // The anchor of the position after the range, by the rule
+                // every position follows.
+                match (next == 0, is_zero(anchor)) {
+                    (true, false) => Some(ANCHOR_AT_ZERO),
+                    (false, true) => Some(ZERO_ANCHOR),
+                    _ => None,
+                }
             } else {
-                None
+                Some(SKIP_PAST_64_BITS)
             }
         }
         Entry::EventsBound {
             term,
             end: Some(BoundEnd { next, ledger }),
-        } if next.term != *term || ledger.term != *term => Some(BOUND_IN_ANOTHER_TERM),
+        } => {
+            // The next event of a term that died halfway through its
+            // catch-up can still come from an earlier term's ledger, never
+            // from a later one.
+            if next.term != *term {
+                Some(BOUND_IN_ANOTHER_TERM)
+            } else if ledger.term > *term {
+                Some(BOUND_LEDGER_LATER)
+            } else {
+                None
+            }
+        }
         Entry::EventsErased { digests: [], .. } => Some(ERASED_NOTHING),
         _ => None,
+    }
+}
+
+/// An entry that breaks a rule of the format, whatever its size.
+const fn invalid(reason: &'static str) -> EncodeError {
+    EncodeError {
+        reason,
+        sealing: false,
+        invalid: true,
     }
 }
 
@@ -328,6 +374,7 @@ fn over(reason: &'static str) -> EncodeError {
     EncodeError {
         reason,
         sealing: false,
+        invalid: false,
     }
 }
 
@@ -340,10 +387,10 @@ fn put_ledger_pos(out: &mut Vec<u8>, p: &LedgerPos) {
 /// number 0 has it.
 fn put_event_pos(out: &mut Vec<u8>, p: &EventPos) -> Result<(), EncodeError> {
     if p.number == 0 && p.anchor != [0; 16] {
-        return Err(over(ANCHOR_AT_ZERO));
+        return Err(invalid(ANCHOR_AT_ZERO));
     }
     if p.number != 0 && p.anchor == [0; 16] {
-        return Err(over(ZERO_ANCHOR));
+        return Err(invalid(ZERO_ANCHOR));
     }
     put_varint(out, p.term);
     put_varint(out, p.number);
@@ -391,7 +438,7 @@ pub(crate) fn encode(
     sealing: Sealing<'_>,
 ) -> Result<(), EncodeError> {
     if let Some(reason) = senseless(entry) {
-        return Err(over(reason));
+        return Err(invalid(reason));
     }
     let tag = |t: u8, sealed: bool| if sealed { t | SEALED } else { t };
     match entry {
@@ -454,6 +501,7 @@ pub(crate) fn encode(
                 return Err(EncodeError {
                     reason: "too many headers",
                     sealing: false,
+                    invalid: false,
                 });
             }
             put_varint(out, headers.len() as u64);
@@ -600,6 +648,7 @@ pub(crate) fn encode(
                 return Err(EncodeError {
                     reason: "too many outbox entries",
                     sealing: false,
+                    invalid: false,
                 });
             }
             put_varint(out, outbox.len() as u64);
@@ -789,19 +838,21 @@ pub(crate) fn encode(
             to,
             first,
             count,
+            anchor,
             reason,
             note,
             actor,
             at_ms,
         } => {
             if !reason.is_canonical() {
-                return Err(over("a skip reason written as other with a known code"));
+                return Err(invalid("a skip reason written as other with a known code"));
             }
             out.push(TAG_EVENTS_SKIPPED);
             put_ledger_pos(out, from);
             put_ledger_pos(out, to);
             put_varint(out, *first);
             put_varint(out, *count);
+            out.extend_from_slice(anchor);
             out.push(reason.code());
             put_bytes(out, note.as_bytes(), REASON_MAX, "skip note too long")?;
             put_bytes(out, actor.as_bytes(), NAME_MAX, "actor name too long")?;
@@ -856,6 +907,7 @@ pub(crate) fn encode(
                 return Err(EncodeError {
                     reason: "too many runs for one dedupe key",
                     sealing: false,
+                    invalid: false,
                 });
             }
             put_varint(out, runs.len() as u64);
@@ -1399,6 +1451,7 @@ impl<'a> Decoder<'a> {
                 to: r.ledger_pos()?,
                 first: r.varint()?,
                 count: r.varint()?,
+                anchor: r.fixed16()?,
                 reason: SkipReason::from_code(r.u8()?),
                 note: r.str(REASON_MAX, "skip note too long")?,
                 actor: r.str(NAME_MAX, "actor name too long")?,
@@ -1984,16 +2037,22 @@ pub(crate) mod tests {
                 id,
                 secret: LogSecret(s),
             }),
-            // Both positions of an end in the bound's own term.
-            (any::<u64>(), prop::option::of((event_pos(), any::<u64>()))).prop_map(
-                |(term, end)| Entry::EventsBound {
+            // An end's next position in the bound's own term, its ledger
+            // position in that term or an earlier one.
+            (
+                any::<u64>(),
+                prop::option::of((event_pos(), any::<u64>(), any::<u64>()))
+            )
+                .prop_map(|(term, end)| Entry::EventsBound {
                     term,
-                    end: end.map(|(next, position)| BoundEnd {
+                    end: end.map(|(next, ledger_term, position)| BoundEnd {
                         next: EventPos { term, ..next },
-                        ledger: LedgerPos { term, position },
+                        ledger: LedgerPos {
+                            term: ledger_term.min(term),
+                            position,
+                        },
                     }),
-                }
-            ),
+                }),
             (scope(), name(), any::<u16>(), event_pos()).prop_map(
                 |(scope, name, reader, position)| Entry::SubscriberAt {
                     scope,
@@ -2014,18 +2073,28 @@ pub(crate) mod tests {
                 name(),
                 any::<u64>()
             )
-                .prop_filter("an empty range", |(a, b, ..)| a != b)
+                .prop_filter(
+                    "a range of no events at one position",
+                    |(a, b, first, count, ..)| { a != b || (*count > 0 && *first < u64::MAX) }
+                )
                 .prop_map(|(a, b, first, count, code, note, actor, at_ms)| {
                     let (from, to) = if (a.term, a.position) < (b.term, b.position) {
                         (a, b)
                     } else {
                         (b, a)
                     };
+                    let count = count.min(u64::MAX - first);
+                    // Any anchor that is not zero, from the numbers.
+                    let mut anchor = (first ^ count.rotate_left(17) | 1).to_be_bytes().repeat(2);
+                    if first + count == 0 {
+                        anchor.fill(0);
+                    }
                     Entry::EventsSkipped {
                         from,
                         to,
                         first,
-                        count: count.min(u64::MAX - first),
+                        count,
+                        anchor: anchor.try_into().unwrap_or([1; 16]),
                         reason: SkipReason::from_code(code),
                         note,
                         actor,
@@ -2262,6 +2331,7 @@ pub(crate) mod tests {
             Some(EncodeError {
                 reason: "pipeline name too long",
                 sealing: false,
+                invalid: false,
             })
         );
         let headers = vec![
@@ -2286,6 +2356,7 @@ pub(crate) mod tests {
             Some(EncodeError {
                 reason: "too many headers",
                 sealing: false,
+                invalid: false,
             })
         );
         let reason = "r".repeat(REASON_MAX + 1);
@@ -2650,6 +2721,7 @@ pub(crate) mod tests {
                 },
                 first: 300,
                 count: 5,
+                anchor: seq(0x90),
                 reason: SkipReason::SkipEvents,
                 note: "disk lost",
                 actor: "operator",
@@ -2666,6 +2738,7 @@ pub(crate) mod tests {
                 },
                 first: 305,
                 count: 0,
+                anchor: seq(0x90),
                 reason: SkipReason::Other(200),
                 note: "",
                 actor: "",
@@ -3151,38 +3224,59 @@ pub(crate) mod tests {
     }
 
     /// Entries whose fields are each within their limits but mean nothing:
-    /// a skip range that does not end after it begins, skip numbers past 64
-    /// bits, a bound whose end is in another term, an erasure with no
+    /// a skip range that ends before it begins, a skip of no events at one
+    /// ledger position, skip numbers past 64 bits, a skip's anchor against
+    /// the rule of positions, a bound whose next position is in another
+    /// term or whose ledger position is in a later one, an erasure with no
     /// digests. Refused both ways, so later steps can use the numbers
-    /// unchecked.
+    /// unchecked; what the event log needs to write is accepted.
     #[test]
     fn test_entries_that_mean_nothing_are_refused_both_ways() {
         let lp = |term, position| LedgerPos { term, position };
-        let skipped = |from, to, first, count| Entry::EventsSkipped {
+        let skipped_with = |from, to, first, count, anchor| Entry::EventsSkipped {
             from,
             to,
             first,
             count,
+            anchor,
             reason: SkipReason::SkipEvents,
             note: "",
             actor: "",
             at_ms: 0,
         };
+        let skipped = |from, to, first: u64, count: u64| {
+            let anchor = if first.wrapping_add(count) == 0 {
+                [0; 16]
+            } else {
+                [1; 16]
+            };
+            skipped_with(from, to, first, count, anchor)
+        };
         // The range, within a term and across terms.
-        for (from, to) in [
-            (lp(1, 5), lp(1, 5)),
-            (lp(1, 6), lp(1, 5)),
-            (lp(2, 0), lp(1, 9)),
-        ] {
+        for (from, to) in [(lp(1, 6), lp(1, 5)), (lp(2, 0), lp(1, 9))] {
             encode_refused(&skipped(from, to, 0, 0), SKIP_BACKWARDS);
+            encode_refused(&skipped(from, to, 3, 2), SKIP_BACKWARDS);
         }
         round_trips(&skipped(lp(1, 5), lp(1, 6), 0, 0));
         round_trips(&skipped(lp(1, 9), lp(2, 0), 0, 0));
+        // One ledger position: events of one record, but never none.
+        encode_refused(&skipped(lp(1, 5), lp(1, 5), 0, 0), SKIP_EMPTY);
+        encode_refused(&skipped(lp(1, 5), lp(1, 5), 9, 0), SKIP_EMPTY);
+        round_trips(&skipped(lp(1, 5), lp(1, 5), 9, 3));
         // The numbers: the next after the range is `first + count`.
         encode_refused(&skipped(lp(1, 0), lp(1, 1), u64::MAX, 1), SKIP_PAST_64_BITS);
         encode_refused(&skipped(lp(1, 0), lp(1, 1), 1, u64::MAX), SKIP_PAST_64_BITS);
         round_trips(&skipped(lp(1, 0), lp(1, 1), u64::MAX - 1, 1));
         round_trips(&skipped(lp(1, 0), lp(1, 1), u64::MAX, 0));
+        // The anchor after the range follows the rule of a position: zeros
+        // at number 0, and only there.
+        let anchored =
+            |first, count, anchor| skipped_with(lp(1, 0), lp(1, 1), first, count, anchor);
+        encode_refused(&anchored(0, 0, [1; 16]), ANCHOR_AT_ZERO);
+        encode_refused(&anchored(0, 1, [0; 16]), ZERO_ANCHOR);
+        encode_refused(&anchored(7, 0, [0; 16]), ZERO_ANCHOR);
+        round_trips(&anchored(0, 0, [0; 16]));
+        round_trips(&anchored(7, 0, [3; 16]));
         // A bound's end, in its event position and in its ledger position.
         let bound = |term, next_term, ledger_term| Entry::EventsBound {
             term,
@@ -3195,9 +3289,14 @@ pub(crate) mod tests {
                 ledger: lp(ledger_term, 0),
             }),
         };
-        encode_refused(&bound(1, 2, 1), BOUND_IN_ANOTHER_TERM);
-        encode_refused(&bound(1, 1, 0), BOUND_IN_ANOTHER_TERM);
-        round_trips(&bound(1, 1, 1));
+        encode_refused(&bound(2, 1, 1), BOUND_IN_ANOTHER_TERM);
+        encode_refused(&bound(2, 3, 2), BOUND_IN_ANOTHER_TERM);
+        encode_refused(&bound(2, 2, 3), BOUND_LEDGER_LATER);
+        round_trips(&bound(2, 2, 2));
+        // A term that died halfway through its catch-up: its next event
+        // still comes from an earlier term's ledger.
+        round_trips(&bound(2, 2, 1));
+        round_trips(&bound(5, 5, 0));
         // An erasure needs a digest.
         encode_refused(
             &Entry::EventsErased {
@@ -3210,24 +3309,31 @@ pub(crate) mod tests {
             ERASED_NOTHING,
         );
         // The decoder's side, from bytes by hand: refused at the tag.
-        let skip = |fields: &[u8]| {
+        let skip_with = |fields: &[u8], anchor: [u8; 16]| {
             let mut r = vec![FORMAT_3, TAG_EVENTS_SKIPPED];
             r.extend(fields);
+            r.extend(anchor);
             // The code, an empty note and actor, and the time.
             r.extend([1, 0, 0, 0]);
             r
         };
-        refused_at_tag(&skip(&[1, 5, 1, 5, 0, 0]), SKIP_BACKWARDS);
+        let skip = |fields: &[u8]| skip_with(fields, [1; 16]);
+        refused_at_tag(&skip_with(&[1, 0, 1, 1, 0, 0], [1; 16]), ANCHOR_AT_ZERO);
+        refused_at_tag(&skip_with(&[1, 0, 1, 1, 0, 2], [0; 16]), ZERO_ANCHOR);
+        refused_at_tag(&skip(&[1, 5, 1, 5, 0, 0]), SKIP_EMPTY);
+        refused_at_tag(&skip(&[1, 6, 1, 5, 0, 0]), SKIP_BACKWARDS);
         refused_at_tag(&skip(&[2, 0, 1, 9, 0, 0]), SKIP_BACKWARDS);
         let mut past = vec![1, 0, 1, 1];
         put_varint(&mut past, u64::MAX);
         past.push(1);
         refused_at_tag(&skip(&past), SKIP_PAST_64_BITS);
-        for (next_term, ledger_term) in [(2, 1), (1, 2)] {
+        for (next_term, ledger_term, reason) in
+            [(2, 1, BOUND_IN_ANOTHER_TERM), (1, 2, BOUND_LEDGER_LATER)]
+        {
             let mut r = vec![FORMAT_3, TAG_EVENTS_BOUND, 1, 1, next_term, 0];
             r.extend([0; 16]);
             r.extend([ledger_term, 0]);
-            refused_at_tag(&r, BOUND_IN_ANOTHER_TERM);
+            refused_at_tag(&r, reason);
         }
         refused_at_tag(
             &[FORMAT_3, TAG_EVENTS_ERASED, 1, b'h', 0, 1, 1, 0, 0],
@@ -3248,13 +3354,15 @@ pub(crate) mod tests {
             },
             first: 4,
             count: 5,
+            anchor: [9; 16],
             reason,
             note: "n",
             actor: "operator",
             at_ms: 6,
         };
-        // Format, tag, four positions' varints, first and count: the code.
-        let at = 1 + 1 + 4 + 2;
+        // Format, tag, four positions' varints, first, count and the anchor:
+        // the code.
+        let at = 1 + 1 + 4 + 2 + 16;
         let base = enc(&[skipped(SkipReason::SkipEvents)]);
         assert_eq!(base[at], 1);
         for code in 0..=u8::MAX {
@@ -3355,6 +3463,7 @@ pub(crate) mod tests {
             },
             first: u64::MAX - 1,
             count: 1,
+            anchor: [0xff; 16],
             reason: SkipReason::Other(u8::MAX),
             note,
             actor,
@@ -3482,6 +3591,7 @@ pub(crate) mod tests {
                     &v(0),
                     &v(0),
                     &v(0),
+                    &|r: &mut Vec<u8>| r.extend([0u8; 16]),
                     &byte(1),
                     &text(REASON_MAX + 1),
                 ],
@@ -3499,6 +3609,7 @@ pub(crate) mod tests {
                     &v(1),
                     &v(0),
                     &v(0),
+                    &|r: &mut Vec<u8>| r.extend([0u8; 16]),
                     &byte(1),
                     &text(0),
                     &text(NAME_MAX + 1),

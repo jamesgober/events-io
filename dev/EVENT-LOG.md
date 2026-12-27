@@ -156,7 +156,7 @@ What happens when the tailer stalls, in four stages:
    - Work already in flight keeps going in a reserve above the limit (`ledger_reserve`, default 256 MiB): completions, failures, retries, timers, compensations, and a step's follow-ups. A follow-up is part of the step that made it, so it counts as work in flight. It is bounded by the step's own limits (256 follow-ups, 4 MiB in all), and the engine retries a refused follow-up itself, so the run does not stay live until a restart. The same holds for any passing error, `EventsBehind` included. Subscriber commits are not in the reserve: they are held back past the limit (section 5).
    - If even the reserve fills, a writer waits, with no lock held, rather than fail. A worker holds its result and sends it again, as a remote worker does when the engine cannot answer, so nothing is lost and nothing is acknowledged that is not durable. A signal says writers are waiting.
    - Emits recover by themselves once the head can be cut again.
-4. **Giving up is an operator call.** `Engine::skip_events(reason)` (and an operate message, under `OPERATE`) records `EventsSkipped { from, to, first, count, reason, actor, at_ms }` in the ledger, with who gave the events up and when.
+4. **Giving up is an operator call.** `Engine::skip_events(reason)` (and an operate message, under `OPERATE`) records `EventsSkipped { from, to, first, count, anchor, reason, actor, at_ms }` in the ledger, with who gave the events up and when. With nothing to skip, when the event log has synced everything the ledger holds, it returns without writing an entry.
    - The skipped range starts at the event log's last synced position, not at what the tailer last appended.
    - A recorded skip lets the ledger's head cut go without the event-log sync that was failing.
    - The tailer counts the kept events in the skipped range, so the numbers after it stay as derivation gives them. It reopens the event log to try again: wal-db makes a failed sync permanent for its handle.
@@ -288,7 +288,7 @@ An event log that keeps events for weeks has to be able to forget one person on 
   - 0.7.0 has an end-to-end test for it (#38): a ledger directory whose records include format 3 opens to `Unsupported`, twice, and no record is cut or rewritten.
   - The only file that changes is wal-db's `synced` mark, which wal-db's own open rewrites before any record is read.
   - In standby mode it refuses too, but only after taking a term (section 7).
-- **Until the engine keeps an entry, it refuses the ledger.** A build between E1 and the step that keeps and restates a format 3 entry decodes it, but its replay refuses the ledger with `OpenError::Unsupported { version: 3 }`, the error 0.7 gives, and cuts nothing. Opening it anyway would let the next compaction drop the entry: the log's id and secret, the kept set, committed positions, bounds, skips and erasures. Each step lifts the refusal for the entries it keeps, in the PR where compaction restates them.
+- **Until the engine keeps an entry, it refuses the ledger.** A build between E1 and the step that keeps and restates a format 3 entry decodes it, but its replay refuses the ledger with `OpenError::Unsupported { version: 3 }`, the error 0.7 gives, and cuts nothing. In standby mode it refuses too, but as with 0.7 only after it has appended its term to `owner` and created its log, so a supervised standby that keeps restarting uses up a term each time. Opening it anyway would let the next compaction drop the entry: the log's id and secret, the kept set, committed positions, bounds, skips and erasures. Each step lifts the refusal for the entries it keeps, in the PR where compaction restates them.
 - 0.8.0 opens 0.7.0 ledgers as today. The event log starts at the end of an older ledger, without backfill.
 - 0.7.0 needs wal-db 1.9 (its `Cargo.toml` asked for 1.8 until 0.7.1). The event log uses nothing newer.
 
@@ -348,7 +348,7 @@ The format 3 entries follow the codec's rules, as formats 1 and 2 do. An entry i
 | `term` | varint | 64 bits |
 | `end` | presence byte; then the position (term, number, anchor) the old term's next event would have, then the ledger position (term, position) it matches | fixed fields |
 
-- Both terms in `end` are `term`, the old term's. A bound whose end names another term is refused.
+- The position `next` is in `term`, the old term's, and a bound whose `next` names another term is refused. The ledger position may be in `term` or an earlier term, never a later one: a term that died halfway through its catch-up still had its next event coming from an earlier term's ledger, so the bound that the following taker writes for it names that earlier ledger.
 
 **`SubscriberAt`** (tag 27)
 
@@ -377,11 +377,21 @@ The format 3 entries follow the codec's rules, as formats 1 and 2 do. An entry i
 | `to` | a ledger position: the first past the range | fixed fields |
 | `first` | varint: the first event number in the range | 64 bits |
 | `count` | varint: the kept events in the range | 64 bits |
+| `anchor` | 16 bytes: the anchor of position `first + count`, the id of the event just before it | fixed |
 | `reason` | a code byte, then a note as text | note at most 1024 bytes |
 | `actor` | text: `operator` for a local call, the key's name for a remote one, empty for the engine's own codes | 128 bytes |
 | `at_ms` | varint: the wall time of the skip, in milliseconds | 64 bits |
 
-- `from` comes before `to`: in an earlier term, or at a lower position in the same term. A range that does not end after it begins is refused. So is a skip whose `first + count`, the number after the range, passes 64 bits.
+- **`first` and `count` decide which events are gone; `from` and `to` only locate them in the ledger.** Several events can share one ledger position, since a record holds many, and a removed chunk can begin and end inside one record (a chunk closes where `erase_by` changes, say). So `from` is the ledger position of the first event given up, or where the range begins when there is none, and `to` is the position where the events after the range resume, which may be `from` itself. `from` after `to` is refused, and so is `from` equal to `to` with a `count` of 0, which names nothing. So is a skip whose `first + count`, the number after the range, passes 64 bits.
+- **`anchor` makes the position after the range exact from the entry alone,** as `EventsBound.end` and `SnapshotEnd`'s `events_next` are. A reader that meets the range gets `Skipped { reason, resume }`, and `resume` needs it long after the skip: by then `events_next` has moved on, and a chunk header that starts there may not exist (two skips in a row have no chunk between them, and the tailer may go on in the same chunk after a skip). It follows the rule of every anchor: all zeros exactly when `first + count` is 0. With a `count` of 0 it is the anchor of `first` itself, the one form there is.
+- **Every kind of skip knows that id when it writes the entry.** The code that writes skips comes with E3, E7 and E8; each must take it from here:
+
+| Skip | Where the id of the last event given up comes from |
+|---|---|
+| `skip_events` (E7) | the skipped events themselves: the tailer reads them from the ledger to count them, and the ledger cannot be cut before the entry is written |
+| lost at takeover (E8) | `events_next` of the snapshot the ledger now begins with: the missing range runs from the end of the old term's event log up to that position, so its anchor is the id of the last event lost |
+| restored without these events (E8) | `events_next` of the snapshot the copy's ledger begins with, where the range counted from the copy's event log ends |
+| seal key missing (E3, `drop_unreadable`) | the last event of the removed chunks, read before the files go: ids are never sealed. It is also the header anchor of the chunk after them, or `events_next` when none follows |
 
 - The codes are numbers: 1 for `skip_events`, whose note is the operator's reason; 2 for `lost at takeover` (section 7); 3 for `restored without these events` (section 7); 4 for `seal key missing` (section 8). The engine's own codes have an empty note.
 - **Any other code decodes as other, keeping its number,** and is written back as it was read. So a later version can add a reason without a new record format, and a 0.8.0 engine still opens that ledger and gives the reader the number. This is the one code in the ledger read that way: an unknown outbox kind, verdict or run end is still refused. The encoder writes other only with a number this version does not know, so every value has one form.
@@ -415,7 +425,7 @@ The format 3 entries follow the codec's rules, as formats 1 and 2 do. An entry i
 
 ### Decided with the format
 
-- **Positions and ranges that mean nothing are refused** by the encoder and the decoder, so later steps can use the numbers unchecked: an anchor of zeros past number 0, a skip range that does not end after it begins, skip numbers past 64 bits, a bound whose end is in another term, and an erasure with no digests (the tables above).
+- **Positions and ranges that mean nothing are refused** by the encoder and the decoder, so later steps can use the numbers unchecked: an anchor of zeros past number 0 (also a skip's), a skip range that ends before it begins, a skip of no events at one ledger position, skip numbers past 64 bits, a bound whose `next` is in another term or whose ledger position is in a later one, and an erasure with no digests (the tables above). The ledger reports such an entry as `LedgerError::Invalid`, never as `TooLarge`: it is a fault in events-io, not a size.
 - **A second `EventsStarted` with another id or secret is refused at replay,** as damage (`OpenError::Corrupt`). One ledger holds one log, and its secret cannot be replaced (below). The same entry again, as each snapshot restates it, is accepted.
 - **A new tag needs a new format number.** A reader that knows a record's format but meets a tag it does not know reads it as damage (`Corrupt`), not as a newer version, and asks nobody to upgrade. So a new entry, or a new field in an entry, always comes with a new record format, used only by the records that hold it, as format 3 is now. The one value read the other way is `EventsSkipped`'s reason code (above).
 - **Keeping a topic is for good.** Once `EventsStarted` is in the ledger, every snapshot restates it and every `SnapshotEnd` is tag 32, so every compaction writes format 3 records, also after keeping stops (an `EventsKept` with no pattern). From the first kept topic on, 0.7 never opens that directory again. 0.8.0 has no way back; a later version can add one as an entry of its own. The docs of `keep_events` say so when it becomes public (E8), and so do the upgrade notes.
