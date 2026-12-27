@@ -1531,9 +1531,6 @@ fn failed<M: Mode>(shared: &Shared, st: MutexGuard<'_, State>, e: &WalError, mod
     failed_with(shared, st, e.to_string(), mode);
 }
 
-/// [`failed`], with the cause as text.
-#[cold]
-#[inline(never)]
 /// The committer of a process that died ([`hold::Hold::die_at_record`]):
 /// nothing more reaches the log and every wait fails, while appends still
 /// succeed, as the rest of a dying process goes on for a moment without
@@ -1545,6 +1542,9 @@ fn died(shared: &Shared) {
     shared.done.notify_all();
 }
 
+/// [`failed`], with the cause as text.
+#[cold]
+#[inline(never)]
 fn failed_with<M: Mode>(
     shared: &Shared,
     mut st: MutexGuard<'_, State>,
