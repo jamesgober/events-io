@@ -149,7 +149,7 @@ A verdict on a task:
 1. records `TaskFenced { verdict }`, which makes the step ready again;
 2. if the step's verdicts since its last attempt series now exceed `max_replacements` (default 3), or the zombie cap is reached, the same unit also records the step's permanent failure and the run goes to the dead-letter queue with every verdict in its reason: a poison task stops there instead of breaking more workers (D-015, D-036);
 3. abandons the worker if it is still inside the handler (`Frozen`, `Stalled`, `TimedOut`): its slot is marked retired and abandoned, it counts as a zombie until its handler returns, and its result, heartbeats and checkpoints are refused from then on;
-4. dispatches the step again (a new token) at once, without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
+4. dispatches the step again (a new token) without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044). It goes at once when its own last checkpoint or sub-task output is durable, and otherwise once that is, since the new attempt reads it. Any other ready step of the run, or in an ending run the next compensation, goes once the record that made it ready is durable, as after any result (D-089); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
 
 ### A step that ends the process
 

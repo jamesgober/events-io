@@ -917,6 +917,13 @@ impl Inner {
     pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
         let ready: Vec<u16> = {
             let mut sh = self.shard(&lease.run);
+            // Nothing is recorded: a step the take-back makes ready, such as
+            // the next compensation, rests on everything submitted before
+            // it, the ticket of this empty submit. A ledger that failed or
+            // closed takes nothing back: the step goes at the next open.
+            if self.ledger.submit(&[]).is_err() {
+                return false;
+            }
             let Some(r) = sh.live.get_mut(&lease.run) else {
                 return false;
             };
@@ -925,6 +932,8 @@ impl Inner {
             }
             r.ready().collect()
         };
+        // Each step goes once what it rests on is durable (D-089): the
+        // taken-back step at once, unless its progress is still on its way.
         self.dispatch(lease.run, &ready);
         true
     }
@@ -1041,13 +1050,6 @@ impl Inner {
             verdict,
             worker: slot.map(|s| s.id),
         });
-        if dead {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: lease.run,
-                pipeline: pipeline.to_string(),
-                status: RunStatus::DeadLettered,
-            });
-        }
         if let Some(s) = slot {
             if abandon {
                 s.abandoned.store(true, Ordering::Release);
@@ -1073,13 +1075,17 @@ impl Inner {
                 outbox: false,
                 retry: None,
                 compact: true,
+                finished: Some((Arc::clone(&pipeline), RunStatus::DeadLettered)),
             });
         } else {
-            // Dispatched at once, without waiting for the fence to be
-            // durable (PLAN D-044): the new attempt's `TaskStarted` and
-            // everything it records come after `TaskFenced` in the ledger,
-            // so none of it is durable before the fence is; after a crash
-            // the step is ready again either way.
+            // The step again without waiting for the fence to be durable
+            // (PLAN D-044): the new attempt's `TaskStarted` and everything
+            // it records come after `TaskFenced` in the ledger, so none of
+            // it is durable before the fence is; after a crash the step is
+            // ready again either way. It still waits for its own progress,
+            // a checkpoint or sub-task output it will read (D-089). Any
+            // other ready step goes once what made it ready is durable; in
+            // an ending run, whatever the fence made ready waits for it.
             self.dispatch(lease.run, &ready);
         }
         if abandon {
@@ -1166,7 +1172,14 @@ impl Inner {
             return Err(CtxError::Fenced);
         };
         if let Some(o) = st.subtask(name) {
-            return Ok(Some(Arc::clone(o)));
+            // An output another attempt recorded may still be on its way to
+            // the disk: it is used once it is there (D-089).
+            let (o, at) = (Arc::clone(o), st.progress_ticket);
+            drop(sh);
+            self.ledger.wait_stamp(at).map_err(|e| CtxError::Ledger {
+                reason: e.to_string(),
+            })?;
+            return Ok(Some(o));
         }
         if st.state == (StepState::Running { token: task.token }) {
             Ok(None)
@@ -1262,6 +1275,11 @@ impl Inner {
         {
             let _ = h.join();
         }
+    }
+
+    /// Ends every watch: after the acts are drained at shutdown, since a
+    /// run's `RunFinished` goes out from its act.
+    pub(crate) fn stop_watchers(&self) {
         self.mon.watchers.stop();
     }
 
@@ -1981,6 +1999,20 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
+    /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
+    /// after every event of the run published before its end was recorded.
+    /// An event another thread publishes at about the same time, such as
+    /// the `TaskFenced` of a fence recorded just before a cancel, can come
+    /// after it; so, rarely, can the end before it, when a run that ended
+    /// is replayed and ends again at once. If the ledger fails first, it never
+    /// comes: watch for [`MonitorEvent::Health`] with the component
+    /// `"ledger"` going [`Health::Down`] as well. The other events, and the
+    /// monitor's snapshots and run details, show the state in memory, which
+    /// can be a flush ahead of the disk: a step can be reported done whose
+    /// result a crash then loses, and the step runs again at the next
+    /// start. Shut the engine down, with time for what is still on its way
+    /// to the disk, before the program exits.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2193,7 +2225,10 @@ pub enum MonitorEvent {
         /// The step that was undone.
         step: String,
     },
-    /// A run finished.
+    /// A run finished. Sent once its end is durable: a program that exits
+    /// on it finds the run ended at its next start. Never sent if the
+    /// ledger fails before the end is durable; the ledger's
+    /// [`MonitorEvent::Health`] says so.
     RunFinished {
         /// The run.
         run: RunId,

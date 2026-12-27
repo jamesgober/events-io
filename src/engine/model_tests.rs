@@ -3088,3 +3088,175 @@ mod deaths {
         }
     }
 }
+
+/// Four cases the model test found on 21 December 2026, before its
+/// generator changed: the seeds no longer give them, so they are kept as
+/// lists of operations, each run in memory and through standby takeovers.
+/// They use the inline runner, which waits for every record before it acts
+/// on it, so they cannot show a step started on a record still on its way
+/// to the disk; the fault tests in `monitor_tests` do.
+fn stored_cases() -> Vec<Vec<Op>> {
+    vec![
+        // seed 54a4bb1e
+        vec![
+            Op::Discard(116),
+            Op::Step,
+            Op::Emit {
+                topic: 5,
+                payload: vec![198],
+                key: Some(0),
+                via: 15,
+            },
+            Op::Cancel(250),
+            Op::Cron(11),
+            Op::Cancel(12),
+            Op::Step,
+        ],
+        // seed 59225b8c
+        vec![
+            Op::Mark(197),
+            Op::Cron(6),
+            Op::Step,
+            Op::Cancel(75),
+            Op::Fence(97),
+            Op::Far(52),
+            Op::Step,
+            Op::Replay(126),
+            Op::Emit {
+                topic: 5,
+                payload: vec![153, 223],
+                key: None,
+                via: 14,
+            },
+            Op::Reopen,
+            Op::Far(191),
+            Op::Compact,
+            Op::Fence(83),
+            Op::Cancel(111),
+            Op::Step,
+            Op::Cancel(17),
+            Op::Idle,
+            Op::Step,
+            Op::Cron(0),
+            Op::Far(210),
+            Op::Emit {
+                topic: 6,
+                payload: vec![156, 139],
+                key: None,
+                via: 8,
+            },
+            Op::Step,
+            Op::Step,
+            Op::Emit {
+                topic: 8,
+                payload: vec![197, 185, 250],
+                key: None,
+                via: 7,
+            },
+            Op::Compact,
+            Op::Far(225),
+        ],
+        // seed 0c3d482b
+        vec![
+            Op::Step,
+            Op::Idle,
+            Op::Step,
+            Op::Emit {
+                topic: 0,
+                payload: vec![143, 207],
+                key: Some(1),
+                via: 4,
+            },
+            Op::Fence(167),
+            Op::Step,
+            Op::Reopen,
+            Op::Far(95),
+            Op::Emit {
+                topic: 1,
+                payload: vec![14],
+                key: Some(2),
+                via: 8,
+            },
+            Op::Far(54),
+            Op::Cancel(247),
+            Op::Far(131),
+            Op::Step,
+            Op::Emit {
+                topic: 9,
+                payload: vec![242, 100],
+                key: Some(0),
+                via: 5,
+            },
+            Op::Far(17),
+            Op::Step,
+            Op::Emit {
+                topic: 6,
+                payload: vec![222],
+                key: None,
+                via: 1,
+            },
+            Op::Idle,
+            Op::Idle,
+            Op::Reopen,
+            Op::Reopen,
+            Op::Step,
+            Op::Cron(7),
+            Op::Step,
+            Op::Emit {
+                topic: 11,
+                payload: vec![177],
+                key: None,
+                via: 9,
+            },
+            Op::Discard(109),
+            Op::Step,
+            Op::Replay(8),
+        ],
+        // seed f65a6997
+        vec![
+            Op::Step,
+            Op::Step,
+            Op::Far(251),
+            Op::Emit {
+                topic: 11,
+                payload: vec![87],
+                key: Some(1),
+                via: 10,
+            },
+            Op::Far(162),
+            Op::Idle,
+            Op::Step,
+            Op::Step,
+            Op::Emit {
+                topic: 2,
+                payload: vec![39],
+                key: Some(2),
+                via: 8,
+            },
+            Op::Emit {
+                topic: 1,
+                payload: vec![207, 135],
+                key: None,
+                via: 15,
+            },
+            Op::Cron(14),
+        ],
+    ]
+}
+
+#[test]
+fn test_model_stored_cases_recover_the_live_state() -> Result<(), TestCaseError> {
+    for ops in stored_cases() {
+        run(&ops, Store::Mem(Shared::default()))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_model_stored_cases_recover_through_standby_takeovers() -> Result<(), TestCaseError> {
+    for ops in stored_cases() {
+        let dir = crate::ledger::tests::TempDir::new("model-stored");
+        run(&ops, Store::Standby(Arc::new(dir)))?;
+    }
+    Ok(())
+}
