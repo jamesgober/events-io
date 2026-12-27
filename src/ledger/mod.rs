@@ -124,9 +124,9 @@ pub(crate) struct LedgerStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Ticket(u64);
 
-#[cfg(all(test, feature = "remote"))]
+#[cfg(feature = "remote")]
 impl Ticket {
-    /// Its place in the submission order, for the tests.
+    /// Its place in the submission order, as a step's stamp keeps it.
     pub(crate) fn raw(self) -> u64 {
         self.0
     }
@@ -613,7 +613,6 @@ impl Ledger {
             Ok(Ok(out)) => out,
             Ok(Err(_)) | Err(_) => self.submit_unbuffered(entries),
         };
-        #[cfg(test)]
         if let Ok(t) = &out {
             submitted::set(t.0);
         }
@@ -707,11 +706,17 @@ impl Ledger {
         }
     }
 
-    /// Whether everything up to `ticket` is on stable storage, for the
-    /// tests' check that nothing is dispatched before what it rests on.
-    #[cfg(test)]
+    /// Whether everything up to `ticket` (a [`submitted::here`] stamp) is
+    /// on stable storage: what a step rests on, before it is dispatched
+    /// (D-089).
     pub(crate) fn is_durable(&self, ticket: u64) -> bool {
         self.shared.durable.is_durable(ticket)
+    }
+
+    /// Waits until everything up to `ticket` (a [`submitted::here`] stamp)
+    /// is on stable storage.
+    pub(crate) fn wait_stamp(&self, ticket: u64) -> Result<(), LedgerError> {
+        self.wait(Ticket(ticket))
     }
 
     /// How many times the committer waited after a record.
@@ -1000,12 +1005,11 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     })
 }
 
-/// The ticket of this thread's last submit, for the tests' check that
-/// nothing is dispatched before what it rests on: the engine applies the
-/// entries it submits on the thread that submitted them, right after, so a
-/// step that an entry makes ready is stamped with that entry's ticket. A
-/// replay sets it to 0: what it applies is on the disk.
-#[cfg(test)]
+/// The ticket of this thread's last submit, for what a step rests on
+/// (D-089): the engine applies the entries it submits on the thread that
+/// submitted them, right after, so a step that an entry makes ready, or
+/// whose progress it records, is stamped with that entry's ticket. A replay
+/// sets it to 0: what it applies is on the disk.
 pub(crate) mod submitted {
     use std::cell::Cell;
 
@@ -1031,7 +1035,6 @@ fn replay<S: WalStore>(
     apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     recovered: &mut Recovered,
 ) -> Result<(), OpenError> {
-    #[cfg(test)]
     submitted::set(0);
     // The plaintext of one sealed entry at a time.
     let mut opened = Vec::new();

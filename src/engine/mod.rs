@@ -3200,32 +3200,13 @@ impl Inner {
     }
 
     /// Dispatches steps that waited for a handler or a condition just
-    /// registered, once everything recorded so far is durable: a step may
-    /// be ready from a record still on its way to the disk, such as a
-    /// dead-letter replay being written (D-024). The caller waits, as a
-    /// cancel does; registering is rare.
+    /// registered, one at a time, in time linear in their number. A step
+    /// ready from a record still on its way to the disk, such as a
+    /// dead-letter replay being written, waits for it in `dispatch`
+    /// (D-089), on the acknowledger: the caller does not wait.
     pub(crate) fn dispatch_parked(&self, parked: impl IntoIterator<Item = (RunId, u16)>) {
-        let mut by_run: Vec<(RunId, Vec<u16>)> = Vec::new();
         for (run, step) in parked {
-            match by_run.iter_mut().find(|(r, _)| *r == run) {
-                Some((_, steps)) => steps.push(step),
-                None => by_run.push((run, vec![step])),
-            }
-        }
-        if by_run.is_empty() {
-            return;
-        }
-        // A ledger that failed or closed takes nothing more: the steps go
-        // at the next open.
-        let durable = self
-            .ledger
-            .submit(&[])
-            .and_then(|ticket| self.ledger.wait(ticket));
-        if durable.is_err() {
-            return;
-        }
-        for (run, ready) in by_run {
-            self.dispatch(run, &ready);
+            self.dispatch(run, &[step]);
         }
     }
 
@@ -3855,18 +3836,36 @@ impl Inner {
         // relative wait the wall clock when it began. Armed once the shard
         // lock is released, so the wait clock is not read under it.
         let mut timers: Vec<(Ticket, u64, u16, Option<u64>)> = Vec::new();
+        // Steps whose stamp is not durable yet: they go through `after`.
+        let mut late: Vec<u16> = Vec::new();
         {
             let mut sh = self.shard(&run);
-            // Nothing is dispatched before the entry it rests on is durable
-            // (D-024): a result it reads, the failure that started a
-            // compensation, the retry it waits for. Only a fence's own step
-            // goes at once (D-044), and its stamp did not move.
-            #[cfg(test)]
+            // Nothing is dispatched before what it rests on is durable
+            // (D-024, D-089): the entry that made it ready (a result it
+            // reads, the failure that started a compensation, the replay
+            // that brought its run back, the retry it waits for) and its own
+            // last checkpoint or sub-task output. Whoever asks, and however
+            // old the act that names it, a step that is not there yet waits
+            // for the disk. A fence's own step goes at once when its
+            // progress is durable (D-044): the fence did not move its stamp.
             if let Some(r) = sh.live.get(&run) {
                 for &step in steps {
                     if let Some(st) = r.steps.get(usize::from(step))
                         && st.state == StepState::Ready
-                        && !self.ledger.is_durable(st.ready_at)
+                        && !self.ledger.is_durable(st.rests_on())
+                        && !late.contains(&step)
+                    {
+                        late.push(step);
+                    }
+                }
+            }
+            // The check of the gate above, kept apart in the tests.
+            #[cfg(test)]
+            if let Some(r) = sh.live.get(&run) {
+                for &step in steps.iter().filter(|s| !late.contains(s)) {
+                    if let Some(st) = r.steps.get(usize::from(step))
+                        && st.state == StepState::Ready
+                        && !self.ledger.is_durable(st.rests_on())
                     {
                         lock(&self.early).push(format!(
                             "run {run} step {step} ({}{:?}) dispatched before ticket {} was \
@@ -3877,7 +3876,7 @@ impl Inner {
                                 ""
                             },
                             &*r.spec.steps[usize::from(step)].name,
-                            st.ready_at
+                            st.rests_on()
                         ));
                     }
                 }
@@ -3887,9 +3886,10 @@ impl Inner {
             // the dead-letter queue instead (FR-27).
             let marked = sh.live.get(&run).and_then(|r| {
                 steps.iter().copied().find(|&i| {
-                    r.steps
-                        .get(usize::from(i))
-                        .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
+                    !late.contains(&i)
+                        && r.steps
+                            .get(usize::from(i))
+                            .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
                 })
             });
             if let Some(step) = marked {
@@ -3942,7 +3942,7 @@ impl Inner {
                 let Some(st) = r.steps.get(usize::from(step)) else {
                     continue;
                 };
-                if st.state != StepState::Ready {
+                if st.state != StepState::Ready || late.contains(&step) {
                     continue;
                 }
                 let spec = Arc::clone(&r.spec);
@@ -4078,6 +4078,22 @@ impl Inner {
                 };
                 tasks.push(task);
             }
+        }
+        // The steps not there yet go once everything submitted so far is
+        // durable; a ledger that failed or closed takes nothing more, and
+        // they go at the next open.
+        if !late.is_empty()
+            && let Ok(ticket) = self.ledger.submit(&[])
+        {
+            self.after(Act {
+                ticket,
+                run,
+                ready: late,
+                outbox: false,
+                retry: None,
+                compact: false,
+                finished: None,
+            });
         }
         // To the runner, through the link (D-066), or to the connections
         // that serve the task's handler (D-072).
@@ -4814,12 +4830,17 @@ impl Inner {
             // that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
             self.remote_cancelled(run);
-            self.publish(|| MonitorEvent::RunFinished {
+            // Told through the acknowledger, as every other end is, so an
+            // older end of the run still waiting there is told first.
+            self.after(Act {
+                ticket,
                 run,
-                pipeline: pipeline.clone(),
-                status: RunStatus::Cancelled,
+                ready: Vec::new(),
+                outbox: false,
+                retry: None,
+                compact: true,
+                finished: Some((Arc::from(pipeline.as_str()), RunStatus::Cancelled)),
             });
-            self.maybe_compact();
         } else {
             self.publish(|| MonitorEvent::Compensating {
                 run,
@@ -5348,6 +5369,9 @@ impl Inner {
         self.acts
             .wait_empty(until.saturating_duration_since(std::time::Instant::now()));
         self.acts.stop();
+        // The watchers last: the acts drained just now tell of runs that
+        // ended.
+        self.stop_watchers();
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();

@@ -203,16 +203,25 @@ pub(crate) struct StepRun {
     /// memory only: not restated.
     pub(crate) newest: Token,
     /// The ticket of the entry that last made the step ready or put it in
-    /// `Retry`: it must be durable before the step is dispatched. A fence
-    /// does not move it for its own step (D-044). For the tests' check.
-    #[cfg(test)]
+    /// `Retry`, as [`submitted::here`](crate::ledger::submitted::here)
+    /// gives it (0 from a replay). A fence or a take-back does not move it
+    /// for its own step: the fence is not what that step rests on.
     pub(crate) ready_at: u64,
+    /// The ticket of its last checkpoint or sub-task output: what its next
+    /// attempt resumes from or reads (0 from a replay).
+    pub(crate) progress_ticket: u64,
     /// An at-most-once step's effect started (`EffectStarted`) and no result
     /// has been recorded since: it must not run again (FR-27).
     pub(crate) effect_started: bool,
 }
 
 impl StepRun {
+    /// What it rests on: the later of the entry that made it ready and its
+    /// own last progress (D-089). It is dispatched once that is durable.
+    pub(crate) fn rests_on(&self) -> u64 {
+        self.ready_at.max(self.progress_ticket)
+    }
+
     /// The token of the attempt that completed it (0 if it is not done).
     pub(crate) fn done_by(&self) -> Token {
         match self.state {
@@ -238,8 +247,8 @@ impl StepRun {
             progress_at: 0,
             failed_on: Vec::new(),
             newest: Token::from_u64(0),
-            #[cfg(test)]
             ready_at: 0,
+            progress_ticket: 0,
             effect_started: false,
         }
     }
@@ -907,12 +916,8 @@ impl Shard {
             d.dead -= 1;
         }
         let carried = Arc::clone(&event);
-        #[cfg(test)]
         let mut run = Run::new(id, spec, version, event, at_ms);
-        #[cfg(not(test))]
-        let run = Run::new(id, spec, version, event, at_ms);
-        #[cfg(test)]
-        stamp(&mut run, &[], None, crate::ledger::submitted::here());
+        stamp(&mut run, 0, None, crate::ledger::submitted::here());
         if self.live.insert(id, run).is_none() {
             d.live += 1;
             d.event = Some(carried);
@@ -925,19 +930,24 @@ impl Shard {
     pub(crate) fn apply(&mut self, e: &Entry<'_>) -> Delta {
         // Only a live run's steps are dispatched: a replay that brings a
         // run back makes its ready steps new.
-        #[cfg(test)]
-        let before: Vec<bool> = run_of(e)
+        let run = run_of(e);
+        let before = run
             .and_then(|id| self.live.get(&id))
-            .map(|r| r.steps.iter().map(|s| goes(s.state)).collect())
-            .unwrap_or_default();
+            .map_or(0, waiting_mask);
         let d = self.apply_entry(e);
-        #[cfg(test)]
-        if let Some(r) = run_of(e).and_then(|id| self.live.get_mut(&id)) {
+        if let Some(r) = run.and_then(|id| self.live.get_mut(&id)) {
+            let here = crate::ledger::submitted::here();
             let fenced = match e {
                 Entry::TaskFenced { step, .. } => Some(*step),
+                Entry::Checkpoint { step, .. } | Entry::SubtaskDone { step, .. } => {
+                    if let Some(s) = r.step_mut(*step) {
+                        s.progress_ticket = here;
+                    }
+                    None
+                }
                 _ => None,
             };
-            stamp(r, &before, fenced, crate::ledger::submitted::here());
+            stamp(r, before, fenced, here);
         }
         d
     }
@@ -1297,19 +1307,29 @@ fn attempt_of(e: &Entry<'_>) -> Option<(RunId, u16, Token)> {
 
 /// Whether a step in `state` waits to be dispatched: ready, or waiting for
 /// its retry.
-#[cfg(test)]
 pub(crate) fn goes(state: StepState) -> bool {
     matches!(state, StepState::Ready | StepState::Retry { .. })
 }
 
+/// One bit per step of `run` among its first 64 that waits to be dispatched.
+pub(crate) fn waiting_mask(run: &Run) -> u64 {
+    run.steps
+        .iter()
+        .take(64)
+        .enumerate()
+        .filter(|(_, s)| goes(s.state))
+        .fold(0, |m, (i, _)| m | (1 << i))
+}
+
 /// Stamps each step of `run` that waits to be dispatched now and did not
-/// in `before` (one flag per step) with `at`: the ticket of the entry that
-/// made it ready. Not the step a fence or a take-back took away: its new
-/// attempt goes at once and is recorded after the fence (D-044).
-#[cfg(test)]
-pub(crate) fn stamp(run: &mut Run, before: &[bool], fenced: Option<u16>, at: u64) {
+/// in `before` ([`waiting_mask`]) with `at`: the ticket of the entry that
+/// made it ready. A step past the first 64 is stamped again whenever an
+/// entry of its run is applied, which only makes it wait longer. Not the
+/// step a fence or a take-back took away: the fence is not what it rests
+/// on (D-044).
+pub(crate) fn stamp(run: &mut Run, before: u64, fenced: Option<u16>, at: u64) {
     for (i, s) in run.steps.iter_mut().enumerate() {
-        let was = before.get(i).copied().unwrap_or(false);
+        let was = i < 64 && before & (1 << i) != 0;
         if goes(s.state) && !was && fenced.is_none_or(|f| usize::from(f) != i) {
             s.ready_at = at;
         }
