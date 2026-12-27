@@ -1720,6 +1720,10 @@ pub(crate) struct Inner {
     /// Added to the wall clock, so a test can set it back or forward.
     #[cfg(test)]
     wall_skew: std::sync::atomic::AtomicI64,
+    /// Steps dispatched before the entry that made them ready was durable,
+    /// for the tests: dropping the engine fails the test that did it.
+    #[cfg(test)]
+    pub(crate) early: Mutex<Vec<String>>,
     /// The seal keys, when any are configured (D-062).
     sealer: Option<Arc<crate::seal::Sealer>>,
     /// Per-tenant limits and counts, when any limit is set (D-065).
@@ -2380,6 +2384,14 @@ impl Drop for Engine {
         match &self.side {
             Side::Local(inner) => {
                 let _ = inner.shutdown(Duration::ZERO);
+                #[cfg(test)]
+                {
+                    let early = std::mem::take(&mut *lock(&inner.early));
+                    assert!(
+                        early.is_empty() || std::thread::panicking(),
+                        "dispatched before what it rests on was durable: {early:#?}"
+                    );
+                }
             }
             #[cfg(feature = "remote")]
             Side::Connected(c) => c.close(),
@@ -2974,6 +2986,8 @@ impl Inner {
             suspended: clock::Suspended::new(1),
             #[cfg(test)]
             wall_skew: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            early: Mutex::new(Vec::new()),
             quotas,
             any_sealed: AtomicBool::new(!sealed.is_empty()),
             sealed: Mutex::new(sealed),
@@ -3133,9 +3147,7 @@ impl Inner {
             h.conds.insert(Arc::clone(&key), f);
             h.parked.remove(&key).unwrap_or_default()
         };
-        for (run, step) in parked {
-            self.dispatch(run, &[step]);
-        }
+        self.dispatch_parked(parked);
         Ok(())
     }
 
@@ -3156,10 +3168,38 @@ impl Inner {
             h.map.insert(Arc::clone(&key), f);
             h.parked.remove(&key).unwrap_or_default()
         };
-        for (run, step) in parked {
-            self.dispatch(run, &[step]);
-        }
+        self.dispatch_parked(parked);
         Ok(())
+    }
+
+    /// Dispatches steps that waited for a handler or a condition just
+    /// registered, once everything recorded so far is durable: a step may
+    /// be ready from a record still on its way to the disk, such as a
+    /// dead-letter replay being written (D-024). The caller waits, as a
+    /// cancel does; registering is rare.
+    pub(crate) fn dispatch_parked(&self, parked: impl IntoIterator<Item = (RunId, u16)>) {
+        let mut by_run: Vec<(RunId, Vec<u16>)> = Vec::new();
+        for (run, step) in parked {
+            match by_run.iter_mut().find(|(r, _)| *r == run) {
+                Some((_, steps)) => steps.push(step),
+                None => by_run.push((run, vec![step])),
+            }
+        }
+        if by_run.is_empty() {
+            return;
+        }
+        // A ledger that failed or closed takes nothing more: the steps go
+        // at the next open.
+        let durable = self
+            .ledger
+            .submit(&[])
+            .and_then(|ticket| self.ledger.wait(ticket));
+        if durable.is_err() {
+            return;
+        }
+        for (run, ready) in by_run {
+            self.dispatch(run, &ready);
+        }
     }
 
     /// Reads a pipeline file, checks every pipeline in it, then defines them
@@ -3790,6 +3830,31 @@ impl Inner {
         let mut timers: Vec<(Ticket, u64, u16, Option<u64>)> = Vec::new();
         {
             let mut sh = self.shard(&run);
+            // Nothing is dispatched before the entry it rests on is durable
+            // (D-024): a result it reads, the failure that started a
+            // compensation, the retry it waits for. Only a fence's own step
+            // goes at once (D-044), and its stamp did not move.
+            #[cfg(test)]
+            if let Some(r) = sh.live.get(&run) {
+                for &step in steps {
+                    if let Some(st) = r.steps.get(usize::from(step))
+                        && st.state == StepState::Ready
+                        && !self.ledger.is_durable(st.ready_at)
+                    {
+                        lock(&self.early).push(format!(
+                            "run {run} step {step} ({}{:?}) dispatched before ticket {} was \
+                             durable",
+                            if r.is_compensation(step) {
+                                "the compensation of "
+                            } else {
+                                ""
+                            },
+                            &*r.spec.steps[usize::from(step)].name,
+                            st.ready_at
+                        ));
+                    }
+                }
+            }
             // An at-most-once step that started and has no result, after a
             // restart or a replacement, is never run again: its run goes to
             // the dead-letter queue instead (FR-27).
@@ -4759,6 +4824,12 @@ impl Inner {
     }
 
     // ------------------------------------------------------------ dead letters
+
+    /// The ledger's test hold, for tests outside this module.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn ledger_hold(&self) -> &crate::ledger::hold::Hold {
+        self.ledger.hold()
+    }
 
     /// Waits until everything submitted so far is durable: the state a
     /// caller just saw is then on stable storage.

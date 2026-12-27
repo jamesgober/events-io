@@ -1047,3 +1047,267 @@ fn test_a_local_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
     assert_eq!(v.first(), Some(&Verdict::Frozen), "{v:?}");
     Ok(())
 }
+
+// ------------------------------------- nothing runs before its cause is written
+
+/// A durable engine with four workers and a fast monitor.
+fn durable(dir: &TempDir) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(reopened(|| fast(4).dir(dir.path()).build())?)
+}
+
+/// Sends `name` when handler `name` starts, then waits for `gate`.
+fn says(
+    engine: &Engine,
+    name: &'static str,
+    tx: &mpsc::Sender<&'static str>,
+    gate: Option<Arc<AtomicBool>>,
+    then: Result<(), StepError>,
+) -> R {
+    let tx = Mutex::new(tx.clone());
+    engine.handler(name, move |_| {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(name);
+        if let Some(g) = &gate {
+            freeze(g);
+        }
+        then.clone()
+    })?;
+    Ok(())
+}
+
+/// Whether `name` starts within 3 s.
+fn starts(rx: &mpsc::Receiver<&'static str>, name: &str) -> bool {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if rx.recv_timeout(50 * MS).is_ok_and(|n| n == name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The process dies with the committer held: nothing held or queued
+/// reaches the log. Returns the steps the engine dispatched before what
+/// they rest on was durable, taken so that dropping it does not fail.
+fn die_held(
+    engine: Engine,
+    held: crate::ledger::hold::ToKill<'_>,
+    gates: &[&AtomicBool],
+) -> Vec<String> {
+    let early = std::mem::take(&mut *lock(&engine.inner().early));
+    drop(held);
+    let _ = engine.shutdown(Duration::ZERO);
+    for g in gates {
+        g.store(true, Ordering::Release);
+    }
+    early
+}
+
+fn completes(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::StepCompleted { .. })
+}
+
+fn fails(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::StepFailed { .. })
+}
+
+/// `a` and `b` run side by side, and `c` follows `a`. `a` returns, and
+/// while its result waits for the disk, `b` is fenced for its timeout. The
+/// fence sends `b` out again at once (D-044), and nothing else: `c` waits
+/// for `a`'s result to be durable. Through 0.7.1 the fence started `c` as
+/// well, which then ran on an output that a crash could lose, and `a` ran
+/// again.
+#[test]
+fn test_a_fence_starts_no_other_step_before_its_cause_is_durable() -> R {
+    let dir = TempDir::new("fence-sibling");
+    let engine = durable(&dir)?;
+    let (gate_a, gate_b) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, Some(Arc::clone(&gate_a)), Ok(()))?;
+    says(&engine, "b", &tx, Some(Arc::clone(&gate_b)), Ok(()))?;
+    says(&engine, "c", &tx, None, Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("b").after([]).timeout(800 * MS))
+            .step(Step::new("c").after(["a"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    let mut two = [
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+    ];
+    two.sort_unstable();
+    assert_eq!(two, ["a", "b"]);
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, completes);
+    gate_a.store(true, Ordering::Release);
+    hold.wait_held();
+    // `b` is fenced while `a`'s result is held.
+    wait_for("b's fence", || {
+        verdicts(&engine, k) == vec![Verdict::TimedOut]
+    })?;
+    let c = starts(&rx, "c");
+    let early = die_held(engine, held, &[&gate_b]);
+    drop(inner);
+
+    let engine = durable(&dir)?;
+    let a = engine.monitor().run(k)?.ok_or("no run")?.steps[0].state;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_ne!(a, StepStatus::Done, "a's result reached the disk after all");
+    assert!(!c, "c ran on a result that was never recorded: {early:#?}");
+    assert!(early.is_empty(), "{early:#?}");
+    Ok(())
+}
+
+/// `pay` is done, `q` fails for good, and `r`, still running, is fenced
+/// for its timeout while the failure waits for the disk. The compensation
+/// of `pay` waits for the failure to be durable. Through 0.7.1 the fence
+/// started it at once: after a crash the ledger knew nothing of the
+/// failure, `q` ran again and succeeded, and the run completed with its
+/// payment refunded.
+#[test]
+fn test_a_fence_starts_no_compensation_before_its_failure_is_durable() -> R {
+    let dir = TempDir::new("fence-undo");
+    let p = || {
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("pay").compensate("refund"))
+            .step(Step::new("q").after(["pay"]))
+            .step(Step::new("r").after(["pay"]).timeout(800 * MS))
+    };
+    let engine = durable(&dir)?;
+    let (gate_q, gate_r) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "pay", &tx, None, Ok(()))?;
+    says(
+        &engine,
+        "q",
+        &tx,
+        Some(Arc::clone(&gate_q)),
+        Err(StepError::permanent("no")),
+    )?;
+    says(&engine, "r", &tx, Some(Arc::clone(&gate_r)), Ok(()))?;
+    says(&engine, "refund", &tx, None, Ok(()))?;
+    engine.pipeline(p())?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    assert_eq!(rx.recv_timeout(10 * Duration::from_secs(1))?, "pay");
+    let mut two = [
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+    ];
+    two.sort_unstable();
+    assert_eq!(two, ["q", "r"]);
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, fails);
+    gate_q.store(true, Ordering::Release);
+    hold.wait_held();
+    wait_for("r's fence", || {
+        verdicts(&engine, k) == vec![Verdict::TimedOut]
+    })?;
+    let refunded = starts(&rx, "refund");
+    let early = die_held(engine, held, &[&gate_r]);
+    drop(inner);
+
+    // After the death the failure is not in the ledger: the run goes on.
+    let engine = durable(&dir)?;
+    let (tx, _rx) = mpsc::channel();
+    for n in ["pay", "q", "r", "refund"] {
+        says(&engine, n, &tx, None, Ok(()))?;
+    }
+    engine.pipeline(p())?;
+    wait_for("the run to end", || {
+        status(&engine, k) != Some(RunStatus::Running)
+    })?;
+    let end = status(&engine, k);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(end, Some(RunStatus::Completed));
+    assert!(
+        !refunded,
+        "the run completed after its payment was refunded: {early:#?}"
+    );
+    assert!(early.is_empty(), "{early:#?}");
+    Ok(())
+}
+
+fn replays(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::DeadLetterReplayed { .. })
+}
+
+/// A step waits for its handler (it is parked), and its run goes to the
+/// dead letters for another step's failure. A replay is recorded, and the
+/// handler is registered while the replay waits for the disk: the parked
+/// step waits for the replay to be durable, as the replay's own dispatch
+/// does.
+#[test]
+fn test_a_handler_registered_during_a_replay_waits_for_the_replay() -> R {
+    let dir = TempDir::new("parked-replay");
+    // Life 1: both steps run, and the process ends.
+    let engine = durable(&dir)?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+    says(&engine, "h", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+    says(&engine, "z", &tx, None, Ok(()))?;
+    // A DAG: `a` and `h` start together, and `z` follows `a`.
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("h"))
+            .step(Step::new("z").after(["a"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    for _ in 0..2 {
+        rx.recv_timeout(10 * Duration::from_secs(1))?;
+    }
+    engine.inner().settle()?;
+    let _ = engine.shutdown(Duration::ZERO);
+    gate.store(true, Ordering::Release);
+    // Life 2: `a` fails for good, and `h`, with no handler, is parked.
+    let engine = durable(&dir)?;
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, None, Err(StepError::permanent("no")))?;
+    wait_for("the dead letter", || {
+        status(&engine, k) == Some(RunStatus::DeadLettered)
+    })?;
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, replays);
+    let ran = std::thread::scope(|s| -> Result<bool, Box<dyn std::error::Error>> {
+        let replay = s.spawn(|| engine.dead_letters().replay(k));
+        hold.wait_held();
+        // Registering waits for the disk, as the replay does.
+        let register = s.spawn(|| says(&engine, "h", &tx, None, Ok(())).map_err(|e| e.to_string()));
+        let ran = starts(&rx, "h");
+        let early = std::mem::take(&mut *lock(&engine.inner().early));
+        drop(held);
+        let replayed = replay.join().map_err(|_| "the replay panicked")?;
+        assert!(
+            replayed.is_err(),
+            "the replay was acknowledged: {replayed:?}"
+        );
+        register.join().map_err(|_| "the registration panicked")??;
+        assert!(
+            !ran,
+            "h ran in a replay that was never recorded: {early:#?}"
+        );
+        assert!(early.is_empty(), "{early:#?}");
+        Ok(ran)
+    })?;
+    let _ = engine.shutdown(Duration::ZERO);
+    drop(inner);
+    assert!(!ran);
+    Ok(())
+}

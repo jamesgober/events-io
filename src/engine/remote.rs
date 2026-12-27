@@ -426,9 +426,7 @@ impl Inner {
             }
             out
         };
-        for (run, step) in parked {
-            self.dispatch(run, &[step]);
-        }
+        self.dispatch_parked(parked);
         self.pump_remote();
         id
     }
