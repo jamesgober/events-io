@@ -2,10 +2,13 @@
 //! two branches, an input from each, compensations, step timeouts, failures,
 //! retries, cancels, dead-letter replays and compactions, on six workers,
 //! and ends its process at a random moment:
-//! - in memory, on a store that stalls each write by up to 30 ms and dies
-//!   at a random write, every write after it failing too;
+//! - in memory, on a store that stalls each write by up to 30 ms, one in
+//!   64 by 150 ms, and dies at a random write, every write after it
+//!   failing too;
 //! - the same, with one step served by a remote worker on a link
-//!   (feature `remote`);
+//!   (feature `remote`), which at a random moment dies with its handlers
+//!   still running, and a new worker connects at once or three operations
+//!   later;
 //! - on a directory in standby mode, where another engine takes the
 //!   directory over at a random moment, which fences this one at its next
 //!   write.
@@ -86,7 +89,9 @@ impl WalStore for Slow {
     fn write_at(&self, offset: u64, b: &[u8]) -> wal_db::Result<()> {
         let n = self.writes.fetch_add(1, SeqCst) + 1;
         if self.stall > 0 {
-            std::thread::sleep(Duration::from_millis(mix(n) % self.stall));
+            // A disk that stalls now and then for longer.
+            let long = if mix(n ^ 0x51) % 64 == 0 { 150 } else { 0 };
+            std::thread::sleep(Duration::from_millis(mix(n) % self.stall + long));
         }
         self.dead(n)?;
         let mut d = lk(&self.bytes);
@@ -137,8 +142,9 @@ type Saws = Arc<Mutex<Vec<Saw>>>;
 
 /// What the cases of each kind did, so a run shows they reached the
 /// faults: handler starts, starts on the remote worker, cases whose ledger
-/// failed before the end, and acknowledged runs.
-static TALLY: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+/// failed before the end, acknowledged runs, and remote workers that
+/// died.
+static TALLY: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
 
 fn tally(kind: Kind, what: usize, n: u64) {
     TALLY[kind as usize][what].fetch_add(n, SeqCst);
@@ -377,10 +383,19 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     #[cfg(not(feature = "remote"))]
     let remote = false;
     #[cfg(feature = "remote")]
-    let worker = if remote {
+    let mut worker = if remote {
         Some(worker(&engine, &saws, false)?)
     } else {
         None
+    };
+    // The remote worker dies after this many operations, and a new one
+    // connects at once or three operations later.
+    #[cfg(feature = "remote")]
+    let (dies_at, back_at) = if remote {
+        let at = mix(seed ^ 5) % 11;
+        (at, if seed % 2 == 0 { at } else { at + 3 })
+    } else {
+        (u64::MAX, u64::MAX)
     };
     let ready =
         handlers(&engine, &saws, false, remote).and_then(|()| engine.pipeline(pipe()).map(drop));
@@ -397,6 +412,19 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     };
     if ready.is_ok() {
         for i in 0..14u64 {
+            #[cfg(feature = "remote")]
+            {
+                if i == dies_at
+                    && let Some(w) = worker.take()
+                {
+                    // Its handlers still run: it waits for none of them.
+                    let _ = w.shutdown(Duration::ZERO);
+                    tally(kind, 4, 1);
+                }
+                if i == back_at {
+                    worker = Some(self::worker(&engine, &saws, false)?);
+                }
+            }
             if i == fence_at
                 && let Disk::Dir(d) = &disk
             {
@@ -573,11 +601,12 @@ fn assert_clean(kind: Kind, from: u64) {
     let t = |i: usize| TALLY[kind as usize][i].load(SeqCst);
     println!(
         "{kind:?}: {n} cases, {} handler starts, {} on the remote worker, \
-         {} cases died before the end, {} runs acknowledged",
+         {} cases died before the end, {} runs acknowledged, {} workers died",
         t(0),
         t(1),
         t(2),
-        t(3)
+        t(3),
+        t(4)
     );
     for (what, (k, seed)) in &found {
         println!("{kind:?}: {what}: {k} of {n} cases, first seed {seed}");
