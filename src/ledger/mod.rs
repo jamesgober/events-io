@@ -1712,6 +1712,17 @@ pub(crate) mod hold {
             Armed(self)
         }
 
+        /// [`armed`](Self::armed), at the first batch that holds an entry
+        /// `when` accepts.
+        pub(crate) fn armed_when(
+            &self,
+            p: Point,
+            when: fn(&super::Entry<'_>) -> bool,
+        ) -> Armed<'_> {
+            self.arm_when(p, when);
+            Armed(self)
+        }
+
         /// Lets the committer go on without writing what it holds: it fails
         /// as after a failed write, and the ledger takes nothing more.
         pub(crate) fn kill(&self) {

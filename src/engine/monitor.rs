@@ -965,6 +965,7 @@ impl Inner {
                 outbox: false,
                 retry: None,
                 compact: false,
+                finished: None,
             });
         }
     }
@@ -1081,13 +1082,6 @@ impl Inner {
             verdict,
             worker: slot.map(|s| s.id),
         });
-        if dead {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: lease.run,
-                pipeline: pipeline.to_string(),
-                status: RunStatus::DeadLettered,
-            });
-        }
         if let Some(s) = slot {
             if abandon {
                 s.abandoned.store(true, Ordering::Release);
@@ -1113,6 +1107,7 @@ impl Inner {
                 outbox: false,
                 retry: None,
                 compact: true,
+                finished: Some((Arc::clone(&pipeline), RunStatus::DeadLettered)),
             });
         } else {
             // The step again at once, without waiting for the fence to be
@@ -2022,6 +2017,13 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
+    /// [`MonitorEvent::RunFinished`] comes once the run's end is durable.
+    /// The other events, and the monitor's snapshots and run details, show
+    /// the state in memory, which can be a flush ahead of the disk: a step
+    /// can be reported done whose result a crash then loses, and the step
+    /// runs again at the next start. Shut the engine down before the
+    /// program exits.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2234,7 +2236,8 @@ pub enum MonitorEvent {
         /// The step that was undone.
         step: String,
     },
-    /// A run finished.
+    /// A run finished. Sent once its end is durable: a program that exits
+    /// on it finds the run ended at its next start.
     RunFinished {
         /// The run.
         run: RunId,

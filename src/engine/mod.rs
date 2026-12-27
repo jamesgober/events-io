@@ -2726,6 +2726,10 @@ struct Act {
     retry: Option<Arm>,
     /// The run left the live set: a compaction may be due.
     compact: bool,
+    /// The run ended: its pipeline and how, for the watchers, told once
+    /// the end is durable. A program that exits on `RunFinished` then
+    /// finds the run ended at its next start.
+    finished: Option<(Arc<str>, RunStatus)>,
 }
 
 /// An event to accept.
@@ -3867,7 +3871,7 @@ impl Inner {
             });
             if let Some(step) = marked {
                 let Some(r) = sh.live.get(&run) else { return };
-                let pipeline = r.spec.name.to_string();
+                let pipeline = Arc::clone(&r.spec.name);
                 let why = format!(
                     "step {:?} runs at most once and its outcome is unknown: it started, and \
                      the engine stopped or its worker was replaced before its result was \
@@ -3899,11 +3903,6 @@ impl Inner {
                     self.count(d);
                 }
                 drop(sh);
-                self.publish(|| MonitorEvent::RunFinished {
-                    run,
-                    pipeline,
-                    status: RunStatus::DeadLettered,
-                });
                 self.after(Act {
                     ticket,
                     run,
@@ -3911,6 +3910,7 @@ impl Inner {
                     outbox: false,
                     retry: None,
                     compact: true,
+                    finished: Some((pipeline, RunStatus::DeadLettered)),
                 });
                 return;
             }
@@ -4099,6 +4099,7 @@ impl Inner {
                 outbox: false,
                 retry: Some(arm),
                 compact: false,
+                finished: None,
             });
         }
     }
@@ -4226,13 +4227,6 @@ impl Inner {
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
             micros,
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4240,6 +4234,7 @@ impl Inner {
             outbox: !emits.is_empty(),
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&task.spec.name), RunStatus::Completed)),
         });
         Some(ticket)
     }
@@ -4302,13 +4297,6 @@ impl Inner {
             pipeline: task.spec.name.to_string(),
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
         });
-        if let Some(end) = finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::of(end),
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4316,6 +4304,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished.is_some(),
+            finished: finished.map(|end| (Arc::clone(&task.spec.name), RunStatus::of(end))),
         });
         Some(ticket)
     }
@@ -4366,13 +4355,6 @@ impl Inner {
             pipeline: task.spec.name.to_string(),
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4380,6 +4362,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&task.spec.name), RunStatus::Completed)),
         });
         Some(ticket)
     }
@@ -4525,11 +4508,8 @@ impl Inner {
                     err.reason()
                 ),
             }),
-            Then::Dead(end) => self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::of(end),
-            }),
+            // Told once the end is durable.
+            Then::Dead(_) => {}
         }
         self.after(Act {
             ticket,
@@ -4538,6 +4518,10 @@ impl Inner {
             outbox: false,
             retry: retry_at.map(|at| Arm::relative(at, task.step, now, self.wait_clock())),
             compact: matches!(then, Then::Dead(_)),
+            finished: match then {
+                Then::Dead(end) => Some((Arc::clone(&task.spec.name), RunStatus::of(end))),
+                _ => None,
+            },
         });
         Some(ticket)
     }
@@ -4559,6 +4543,13 @@ impl Inner {
     }
 
     fn act(&self, a: Act) {
+        if let Some((pipeline, status)) = a.finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: a.run,
+                pipeline: pipeline.to_string(),
+                status,
+            });
+        }
         if !a.ready.is_empty() {
             self.dispatch(a.run, &a.ready);
         }
@@ -4725,13 +4716,6 @@ impl Inner {
             step: spec.steps[usize::from(step)].name.to_string(),
             micros: 0,
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run,
-                pipeline: spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run,
@@ -4739,6 +4723,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&spec.name), RunStatus::Completed)),
         });
     }
 

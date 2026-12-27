@@ -1311,3 +1311,54 @@ fn test_a_handler_registered_during_a_replay_waits_for_the_replay() -> R {
     assert!(!ran);
     Ok(())
 }
+
+/// Watchers hear that a run finished once its end is on the disk: a
+/// program that exits on `RunFinished` finds the run ended at its next
+/// start. The step's own event, and the monitor's status, come first.
+#[test]
+fn test_run_finished_is_told_once_the_end_is_durable() -> R {
+    let dir = TempDir::new("finished-durable");
+    let engine = durable(&dir)?;
+    engine.handler("h", |_| Ok(()))?;
+    one_step(&engine, Step::new("h"))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    engine.inner().settle()?;
+    let hold = engine.inner().ledger.hold();
+    let held = hold.armed_when(crate::ledger::hold::Point::BeforeWrite, completes);
+    let k = run_of(&engine.emit("job.run", b"")?)?;
+    hold.wait_held();
+    // The step's event comes while its record is held.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now()))? {
+            MonitorEvent::StepCompleted { .. } => break,
+            MonitorEvent::RunFinished { .. } => {
+                return Err("RunFinished came before the end was durable".into());
+            }
+            _ => {}
+        }
+    }
+    let early = rx
+        .recv_timeout(300 * MS)
+        .ok()
+        .filter(|e| matches!(e, MonitorEvent::RunFinished { .. }));
+    drop(held);
+    let mut told = early.is_some();
+    while !told {
+        told = matches!(
+            rx.recv_timeout(10 * Duration::from_secs(1))?,
+            MonitorEvent::RunFinished {
+                status: RunStatus::Completed,
+                ..
+            }
+        );
+    }
+    assert_eq!(status(&engine, k), Some(RunStatus::Completed));
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(
+        early.is_none(),
+        "RunFinished came before the end was durable: {early:?}"
+    );
+    Ok(())
+}
