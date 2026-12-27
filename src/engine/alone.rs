@@ -221,7 +221,8 @@ pub(crate) fn open_slots(
         let Some(run) = sh.live.get(&r.run) else {
             continue;
         };
-        let why = monitor::poison(run, r.step, Verdict::Crashed);
+        let end = monitor::poison_end(run, r.step);
+        let why = monitor::letter_reason(monitor::poison(run, r.step, Verdict::Crashed), end);
         let pipeline = run.spec.name.to_string();
         let step = run
             .spec
@@ -234,7 +235,7 @@ pub(crate) fn open_slots(
             token,
             Verdict::Crashed,
             now,
-            run.is_compensation(r.step),
+            end,
             why.as_deref(),
         );
         match ledger.submit(&entries) {

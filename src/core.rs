@@ -1202,8 +1202,9 @@ impl Shard {
                         s.series = s.failures.len();
                         s.fence_series = s.fences.len();
                         s.failed_on.clear();
-                        // The operator settled it: the step may run again.
-                        s.effect_started = false;
+                        // `effect_started` stays: the failure that settles
+                        // an at-most-once step clears it, so a step still
+                        // marked is one the letter did not name.
                         if matches!(s.state, StepState::Failed | StepState::Retry { .. }) {
                             s.state = StepState::Waiting;
                         }

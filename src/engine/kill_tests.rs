@@ -1237,3 +1237,6 @@ fn test_kill_around_an_at_most_once_effect_never_repeats_it_and_counts_the_handl
         );
     }
 }
+
+#[path = "amo_kill_tests.rs"]
+mod amo_kill_tests;

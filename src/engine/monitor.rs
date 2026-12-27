@@ -980,7 +980,7 @@ impl Inner {
                 return None;
             }
             let spec = &r.spec.steps[usize::from(lease.step)];
-            let compensation = r.is_compensation(lease.step);
+            let end = poison_end(r, lease.step);
             let zombies = self.mon.zombies.load(Ordering::Acquire);
             let why = if let Some(why) = poison(r, lease.step, verdict) {
                 Some(why)
@@ -993,13 +993,14 @@ impl Inner {
             } else {
                 None
             };
+            let why = letter_reason(why, end);
             let entries = fence_entries(
                 lease.run,
                 lease.step,
                 token,
                 verdict,
                 now,
-                compensation,
+                end,
                 why.as_deref(),
             );
             let pipeline = Arc::clone(&r.spec.name);
@@ -1357,6 +1358,38 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
     ))
 }
 
+/// What the dead letter of an at-most-once step that may have run tells the
+/// operator to do.
+pub(crate) const SETTLE: &str =
+    "Check whether it happened, then replay to run it again, or discard.";
+
+/// The reason a last fence records, `why`, for a run that ends as `end`: a
+/// started at-most-once step says it may have run, and what to do.
+pub(crate) fn letter_reason(why: Option<String>, end: RunEnd) -> Option<String> {
+    match (why, end) {
+        (Some(w), RunEnd::EffectUnknown) => Some(format!(
+            "{w}; it runs at most once and may have run. {SETTLE}"
+        )),
+        (w, _) => w,
+    }
+}
+
+/// How the run ends when a fence of `step` is its last: a started
+/// at-most-once step may have had its effect.
+pub(crate) fn poison_end(r: &crate::core::Run, step: u16) -> RunEnd {
+    if r.is_compensation(step) {
+        RunEnd::CompensationFailed
+    } else if r
+        .steps
+        .get(usize::from(step))
+        .is_some_and(|s| s.effect_started)
+    {
+        RunEnd::EffectUnknown
+    } else {
+        RunEnd::DeadLettered
+    }
+}
+
 /// What a fence records: `TaskFenced`, and with `why` the step's permanent
 /// failure and its run's end.
 pub(crate) fn fence_entries<'a>(
@@ -1365,7 +1398,7 @@ pub(crate) fn fence_entries<'a>(
     token: Token,
     verdict: Verdict,
     now: u64,
-    compensation: bool,
+    end: RunEnd,
     why: Option<&'a str>,
 ) -> Vec<Entry<'a>> {
     let mut entries = vec![Entry::TaskFenced {
@@ -1386,11 +1419,7 @@ pub(crate) fn fence_entries<'a>(
         entries.push(Entry::RunFinished {
             run,
             at_ms: now,
-            end: if compensation {
-                RunEnd::CompensationFailed
-            } else {
-                RunEnd::DeadLettered
-            },
+            end,
             reason: why,
         });
     }

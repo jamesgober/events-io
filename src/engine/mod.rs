@@ -57,7 +57,7 @@ pub use monitor::{
     StepLatency, StepStatus, Stuck, TaskFilter, TaskInfo, Verdict, WatchHandle, WorkerInfo,
     WorkerState,
 };
-use monitor::{Monitoring, WorkerSlot};
+use monitor::{Monitoring, SETTLE, WorkerSlot};
 use queue::{Queue, Timers};
 pub use quota::NO_TENANT;
 pub(crate) use quota::TENANT_HEADER;
@@ -243,15 +243,20 @@ pub struct DeadLetter {
 #[non_exhaustive]
 pub enum DeadLetterKind {
     /// A step failed for good, with nothing to compensate: a permanent
-    /// error, its attempts used up, a poison task or the zombie cap.
+    /// error, its attempts used up, a poison task or the zombie cap. A
+    /// started at-most-once step that is a poison task or meets the zombie
+    /// cap is [`EffectUnknown`](Self::EffectUnknown) instead.
     StepFailed,
     /// A compensation failed for good. A replay runs the compensations left.
     CompensationFailed,
-    /// An [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step started and
-    /// its outcome is unknown: the engine stopped or its worker was replaced
-    /// before its result was recorded, or its handler panicked or returned
-    /// [`StepError::unknown`]. Find out whether the effect happened, then
-    /// replay the run (the step runs again) or discard it.
+    /// An [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step may have
+    /// run, and its outcome is unknown: the engine stopped or its worker was
+    /// replaced before its result was recorded, its last replacement made it
+    /// a poison task or met the zombie cap, or its handler panicked or
+    /// returned [`StepError::unknown`]. Its effect record was written, so it
+    /// may also never have started. Find out whether the effect happened,
+    /// then replay the run (the step runs again) or discard it. The letter
+    /// names this step even when another step's failure ended the run.
     EffectUnknown,
 }
 
@@ -3904,9 +3909,8 @@ impl Inner {
                 let Some(r) = sh.live.get(&run) else { return };
                 let pipeline = Arc::clone(&r.spec.name);
                 let why = format!(
-                    "step {:?} runs at most once and its outcome is unknown: it started, and \
-                     the engine stopped or its worker was replaced before its result was \
-                     recorded",
+                    "step {:?} runs at most once and may have run: the engine stopped or its \
+                     worker was replaced before its result was recorded. {SETTLE}",
                     &*r.spec.steps[usize::from(step)].name
                 );
                 let now = self.wall();
@@ -4188,7 +4192,9 @@ impl Inner {
             sh.apply(&entry);
             ticket
         };
-        self.ledger.wait(ticket).is_ok()
+        // Fenced while the record was on its way: its run may be settled by
+        // now, so the handler must not start.
+        self.ledger.wait(ticket).is_ok() && self.current(task).0
     }
 
     /// Records a completion, if the task still holds its step.
@@ -4473,7 +4479,7 @@ impl Inner {
             };
             let why = if unknown {
                 format!(
-                    "step {:?} runs at most once and its outcome is unknown: {}",
+                    "step {:?} runs at most once and may have run: {}. {SETTLE}",
                     &*spec.name,
                     err.reason()
                 )
@@ -4498,6 +4504,16 @@ impl Inner {
                 reason: err.reason(),
                 retry_at_ms: retry_at,
             }];
+            // In a run already dead-lettered or ending, no letter says the
+            // outcome is unknown: the step stays marked, so a replay
+            // dead-letters it as such and never runs it.
+            if unknown && then == Then::Nothing {
+                entries.push(Entry::EffectStarted {
+                    run: task.run,
+                    step: task.step,
+                    token: task.token,
+                });
+            }
             match then {
                 Then::Nothing => {}
                 Then::Compensate => entries.push(Entry::Compensating {
@@ -4892,7 +4908,18 @@ impl Inner {
                     .enumerate()
                     .filter(|(_, s)| s.state == StepState::Failed)
                     .map(|(i, _)| i);
-                let failed = if compensation {
+                // Another step can fail after the run ended: the letter names
+                // the one whose failure ended it, recorded with the end.
+                let ended_by = r.end.as_ref().and_then(|e| {
+                    r.steps.iter().enumerate().position(|(i, s)| {
+                        s.state == StepState::Failed
+                            && s.failures.last().is_some_and(|f| f.at_ms == e.at_ms)
+                            && e.reason.contains(&format!("{:?}", &*r.spec.steps[i].name))
+                    })
+                });
+                let failed = if !compensation && ended_by.is_some() {
+                    ended_by
+                } else if compensation {
                     failed_steps.next_back()
                 } else {
                     failed_steps.next()
