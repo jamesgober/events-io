@@ -1585,6 +1585,125 @@ fn test_a_task_taken_back_starts_no_other_step_before_its_cause_is_durable() -> 
     Ok(())
 }
 
+/// A remote task taken back because it never started is the last thing its
+/// failed run waited for: the compensation this makes ready waits until the
+/// failure that called for it is durable.
+#[test]
+fn test_a_task_taken_back_starts_no_compensation_before_its_failure_is_durable() -> R {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = crate::ledger::tests::TempDir::new("withdraw-undo");
+    let log = Arc::new(SecurityLog::new());
+    let owner = crate::test_net::listening(|| {
+        Engine::builder()
+            .dir(dir.path())
+            .workers(2)
+            .health_every(Duration::from_millis(20))
+            .probe_timeout(Duration::from_millis(200))
+            .listen("127.0.0.1:0")
+            .peer_key(worker_key())
+            .security_sink(log.clone())
+            .build()
+    })?;
+    let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+    let gate = Arc::new(AtomicBool::new(false));
+    {
+        let (tx, gate) = (Mutex::new(tx.clone()), Arc::clone(&gate));
+        owner.handler("a", move |_| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send("a");
+            while !gate.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(crate::StepError::permanent("no"))
+        })?;
+        owner.handler("pay", |_| Ok(()))?;
+    }
+    {
+        let tx = Mutex::new(tx);
+        owner.handler("c", move |_| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send("c");
+            Ok(())
+        })?;
+    }
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["b".to_owned()], catch.clone());
+    // Its first probe goes unanswered, so it takes tasks after 200 ms.
+    wait("the raw worker to take tasks", || {
+        owner
+            .monitor()
+            .snapshot()
+            .is_ok_and(|s| s.remote_workers.len() == 1 && catch.probes().len() == 1)
+    })?;
+    std::thread::sleep(Duration::from_millis(300));
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("pay").compensate("c"))
+            .step(Step::new("a"))
+            .step(
+                Step::new("b")
+                    .after(["pay"])
+                    .heartbeat_timeout(Duration::from_millis(400)),
+            ),
+    )?;
+    let run = owner.emit("p.in", b"")?.runs[0];
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10))?, "a");
+    wait("b on the raw worker", || !catch.got().is_empty())?;
+    let first = catch.got()[0];
+    owner.inner().settle()?;
+    let inner = Arc::clone(owner.inner());
+    let hold = inner.ledger_hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, |e| {
+        matches!(e, crate::ledger::entry::Entry::StepFailed { .. })
+    });
+    gate.store(true, Ordering::Release);
+    hold.wait_held();
+    // Every probe is answered: it runs nothing, so `b` is taken back.
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    wait("b to be taken back", || {
+        let probes = catch.probes();
+        let done = answered.load(Ordering::Relaxed);
+        for nonce in probes.iter().skip(done) {
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens: Vec::new(),
+            });
+        }
+        answered.store(probes.len(), Ordering::Relaxed);
+        catch.cancels().iter().any(|t| t.token == first.token)
+    })?;
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut started_c = false;
+    while !started_c && Instant::now() < until {
+        started_c = rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok_and(|n| n == "c");
+    }
+    let early = std::mem::take(
+        &mut *inner
+            .early
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let verdicts = owner.monitor().run(run)?.ok_or("no run")?.steps[2]
+        .verdicts
+        .clone();
+    drop(held);
+    c.close();
+    let _ = owner.shutdown(Duration::ZERO);
+    drop(inner);
+    assert!(
+        verdicts.is_empty(),
+        "b was fenced, not taken back: {verdicts:?}"
+    );
+    assert!(
+        !started_c,
+        "the refund ran for a failure that was never recorded: {early:#?}"
+    );
+    assert!(early.is_empty(), "{early:#?}");
+    Ok(())
+}
+
 /// A task whose worker recorded a checkpoint without asking to hold it
 /// has run: judged lost, it is fenced and counts against the poison limit
 /// (here 0), so its run is dead-lettered at once instead of the task being
