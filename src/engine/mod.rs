@@ -106,6 +106,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What tells one dead letter of a run from the next: when the run ended,
+/// and how many failures and verdicts its steps had. A run replayed that
+/// dies again gets a later end, and one more failure or verdict at least.
+fn letter_of(r: &core::Run) -> (u64, usize) {
+    let marks = r
+        .steps
+        .iter()
+        .map(|s| s.failures.len() + s.fences.len())
+        .sum();
+    (r.end.as_ref().map_or(0, |e| e.at_ms), marks)
+}
+
 /// Applies `f` to `a` atomically; `false` (and no change) when `f` refuses.
 /// (`fetch_update` is deprecated from Rust 1.100 and its replacement is
 /// newer than the MSRV.)
@@ -4964,29 +4976,36 @@ impl Inner {
             return Err(DeadLetterError::ShuttingDown);
         }
         // An effect letter is not replayed while an attempt taken away may
-        // still make the effect: the replay would make it again. Read
+        // still make the effect: the replay would make it again. Asked
         // without the shard lock, which the serving table is never held
-        // with.
-        let effect = {
-            let sh = self.shard(&run);
-            let r = sh
-                .dead
-                .get(&run)
-                .ok_or(DeadLetterError::UnknownRun { run })?;
-            r.end
-                .as_ref()
-                .is_some_and(|e| e.kind == RunEnd::EffectUnknown)
-                .then(|| Arc::clone(&r.spec))
-        };
-        if let Some(spec) = effect
-            && let Some((step, worker)) = self.effect_still_running(run, &spec)
-        {
-            return Err(DeadLetterError::StillRunning { run, step, worker });
-        }
-        let (ticket, ready) = {
+        // with; the letter is read again under the lock, and one that
+        // changed meanwhile (another replay ran the run and it died again)
+        // is asked about again.
+        let (ticket, ready) = loop {
+            let (letter, effect) = {
+                let sh = self.shard(&run);
+                let r = sh
+                    .dead
+                    .get(&run)
+                    .ok_or(DeadLetterError::UnknownRun { run })?;
+                let effect = r
+                    .end
+                    .as_ref()
+                    .is_some_and(|e| e.kind == RunEnd::EffectUnknown)
+                    .then(|| Arc::clone(&r.spec));
+                (letter_of(r), effect)
+            };
+            if let Some(spec) = effect
+                && let Some((step, worker)) = self.effect_still_running(run, &spec)
+            {
+                return Err(DeadLetterError::StillRunning { run, step, worker });
+            }
             let mut sh = self.shard(&run);
-            if !sh.dead.contains_key(&run) {
+            let Some(r) = sh.dead.get(&run) else {
                 return Err(DeadLetterError::UnknownRun { run });
+            };
+            if letter_of(r) != letter {
+                continue;
             }
             if !self.reserve(1) {
                 return Err(DeadLetterError::Busy {
@@ -5017,7 +5036,7 @@ impl Inner {
                 .get(&run)
                 .map(|r| r.ready().collect())
                 .unwrap_or_default();
-            (ticket, ready)
+            break (ticket, ready);
         };
         self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
         self.dispatch(run, &ready);
