@@ -1064,6 +1064,10 @@ impl Shard {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
                     };
+                    // A retry rests on its failure. No path is known that
+                    // dispatches one before the failure is durable, since
+                    // the retry's timer is armed only then; the stamp is
+                    // kept so none can.
                     s.ready_at = here();
                     r.advance();
                 }
