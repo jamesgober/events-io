@@ -2879,17 +2879,24 @@ fn recorded(dir: &TempDir, p: Pipeline) -> Res<RunId> {
     Ok(k)
 }
 
-/// A step whose `TaskStarted` never lands, in any life, is dead-lettered
-/// after the same three deaths as one whose start lands: two give it its
-/// suspicions, the third comes while it holds the mark, and the fourth
-/// open finds it in the dead letters. A replay then runs it to the end.
-#[test]
-fn test_a_step_whose_start_never_lands_is_dead_lettered_after_three_deaths() -> R {
-    let dir = TempDir::new("unseen-three");
+/// Lives of a step whose `TaskStarted` never lands, each ended by the step's
+/// death, until an open finds its run in the dead letters; a replay then
+/// runs it to the end. With `gap`, the open after that many deaths dies
+/// once after its epoch is written and before the slot file is rewritten.
+/// Returns the deaths and the verdicts.
+fn unseen_lives(name: &str, gap: Option<usize>) -> Res<(usize, Vec<Verdict>)> {
+    let dir = TempDir::new(name);
     let k = recorded(&dir, pipeline(Step::new("h").max_replacements(0)))?;
     let mut deaths = 0;
     loop {
         let hang = Hang::default();
+        if gap == Some(deaths) && deaths > 0 {
+            let died = Engine::builder()
+                .dir(dir.path())
+                .dies_before_slots()
+                .build();
+            assert!(died.is_err(), "the open went on past its epoch");
+        }
         let engine = open(&dir, |b| b)?;
         if detail(&engine, k)?.status == RunStatus::DeadLettered {
             let v = verdicts(&engine, k)?;
@@ -2901,9 +2908,7 @@ fn test_a_step_whose_start_never_lands_is_dead_lettered_after_three_deaths() -> 
                 Ok(detail(&engine, k)?.status == RunStatus::Completed)
             })?;
             engine.shutdown(Duration::from_secs(5))?;
-            assert_eq!(deaths, 3);
-            assert_eq!(v, vec![Verdict::Crashed]);
-            return Ok(());
+            return Ok((deaths, v));
         }
         assert!(
             deaths < 6,
@@ -2922,6 +2927,35 @@ fn test_a_step_whose_start_never_lands_is_dead_lettered_after_three_deaths() -> 
         gone(engine, &[&hang])?;
         deaths += 1;
     }
+}
+
+/// A step whose `TaskStarted` never lands, in any life, is dead-lettered
+/// after the same three deaths as one whose start lands: two give it its
+/// suspicions, the third comes while it holds the mark, and the fourth
+/// open finds it in the dead letters.
+#[test]
+fn test_a_step_whose_start_never_lands_is_dead_lettered_after_three_deaths() -> R {
+    assert_eq!(
+        unseen_lives("unseen-three", None)?,
+        (3, vec![Verdict::Crashed])
+    );
+    Ok(())
+}
+
+/// An open that dies after writing its epoch and before rewriting the
+/// slot file leaves the last life's slot two epochs back: the next open
+/// does not count a death whose start never landed, as it cannot tell it
+/// from a slot kept from an older life. The count is one lower, never
+/// higher. After a death that gave a suspicion the step is dead-lettered
+/// one life later; after the marked death, two, as a marking life that
+/// ends with no count is followed by a free one.
+#[test]
+fn test_an_open_that_dies_before_the_slot_file_loses_one_death_at_most() -> R {
+    for (gap, deaths) in [(1, 4), (2, 4), (3, 5)] {
+        let got = unseen_lives(&format!("unseen-gap-{gap}"), Some(gap))?;
+        assert_eq!(got, (deaths, vec![Verdict::Crashed]), "after death {gap}");
+    }
+    Ok(())
 }
 
 /// Three lives of a run whose marked step `h` runs beside `q`, which is

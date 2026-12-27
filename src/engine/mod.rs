@@ -333,6 +333,10 @@ pub struct Builder {
     /// that drive the marks by hand.
     #[cfg(test)]
     inline_marks: bool,
+    /// The open stops after the ledger wrote its epoch and before the
+    /// slot file is read, as when the process dies there.
+    #[cfg(test)]
+    dies_before_slots: bool,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -428,6 +432,8 @@ impl Default for Builder {
             crash_window: Duration::from_secs(10),
             #[cfg(test)]
             inline_marks: false,
+            #[cfg(test)]
+            dies_before_slots: false,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -968,6 +974,14 @@ impl Builder {
     pub(crate) fn inline_marks(mut self) -> Self {
         self.owned.push("inline_marks");
         self.inline_marks = true;
+        self
+    }
+
+    /// The open fails after the ledger wrote its epoch and before the slot
+    /// file is read or rewritten, as when the process dies there.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn dies_before_slots(mut self) -> Self {
+        self.dies_before_slots = true;
         self
     }
 
@@ -2878,6 +2892,13 @@ impl Inner {
         let hold_ms = u64::try_from(b.crash_window.as_millis()).unwrap_or(u64::MAX);
         // After the replay and before `after_recovery`, which readies the
         // steps a dead process was running.
+        #[cfg(test)]
+        if b.dies_before_slots {
+            return Err(OpenError::InvalidConfig {
+                what: "test",
+                reason: "the process died before the slot file was read".to_owned(),
+            });
+        }
         let (alone, counted) = match &slots_dir {
             Some(dir) => {
                 let places = if b.inline {
