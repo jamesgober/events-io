@@ -280,6 +280,7 @@ fn test_crash_ledger_a_snapshot_begun_with_definitions_is_whole_or_absent() {
         ledger.close().map_err(|e| e.to_string())
     }
     fn whole(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        CHECKS.fetch_add(1, Ordering::Relaxed);
         // The bytes of the definitions on the disk: some but not all of
         // them is a record torn inside. Other bytes can match by chance,
         // a few at most.
@@ -337,14 +338,21 @@ fn test_crash_ledger_a_snapshot_begun_with_definitions_is_whole_or_absent() {
         }
         ledger.close().map_err(|e| e.to_string())
     }
+    // Runs of the check: on each crash state, on each state of a second
+    // crash inside recovery, and once on the final disk with no crash. And
+    // those that found the first record torn.
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
     static TORN: AtomicUsize = AtomicUsize::new(0);
     let report = Outage::new().model(model().block(16)).run(begun, whole);
     match report {
         Ok(r) => {
-            let torn = TORN.load(Ordering::Relaxed);
-            println!("{r}; {torn} with the first record torn inside");
+            let (checks, torn) = (CHECKS.load(Ordering::Relaxed), TORN.load(Ordering::Relaxed));
+            println!(
+                "{r}; the check ran {checks} times (on those states, and once on the final disk \
+                 with no crash), {torn} of them on a disk with the first record torn inside"
+            );
             assert!(r.states_checked > 50, "{r}");
-            assert!(torn > 0, "no crash state tore the first record: {r}");
+            assert!(torn > 0, "no check found the first record torn: {r}");
         }
         Err(e) => panic!("{e}"),
     }

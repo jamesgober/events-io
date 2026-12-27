@@ -206,6 +206,34 @@ jobs:
           done
           target/release/poison-new replay "$dir"
 
+  # The crate as crates.io serves it: cargo package, the .crate unpacked
+  # outside the checkout, and its tests with default and all features. The
+  # tests read their files from the crate's own root, so one that reads a
+  # file the package leaves out fails here.
+  package:
+    name: The packaged crate passes its tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package
+        run: cargo package
+      - name: Unpack outside the checkout
+        shell: bash
+        run: |
+          crate=$(ls target/package/events-io-*.crate)
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf "$crate" -C "$RUNNER_TEMP/unpacked"
+          echo "PACKAGED=$RUNNER_TEMP/unpacked/$(basename "$crate" .crate)" >> "$GITHUB_ENV"
+      - name: Test the packaged crate (default features)
+        working-directory: ${{ env.PACKAGED }}
+        run: cargo test
+      - name: Test the packaged crate (all features)
+        working-directory: ${{ env.PACKAGED }}
+        run: cargo test --all-features
+
   # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
   # needs neither NASM nor CMake: both are removed here before building.
   windows-bare:
@@ -336,7 +364,7 @@ jobs:
         # cargo-fuzz makes only when no corpus is named.
         run: |
           mkdir -p fuzz/corpus/spec_decode
-          cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode fuzz/corpus/spec_decode fuzz/seeds/spec_decode -- -max_total_time=60
+          cargo fuzz run --target x86_64-unknown-linux-gnu spec_decode fuzz/corpus/spec_decode tests/seeds/spec_decode -- -max_total_time=60
       - name: Fuzz pipeline_file for 300 seconds
         run: cargo fuzz run --target x86_64-unknown-linux-gnu pipeline_file -- -max_total_time=300
       - name: Fuzz cron for 300 seconds
@@ -358,11 +386,11 @@ jobs:
         # message and a stream of them, so the run starts deep in the codec.
         run: |
           mkdir -p fuzz/corpus/wire_decode
-          cargo fuzz run --target x86_64-unknown-linux-gnu wire_decode fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -max_total_time=300
+          cargo fuzz run --target x86_64-unknown-linux-gnu wire_decode fuzz/corpus/wire_decode tests/seeds/wire_decode -- -max_total_time=300
       - name: Fuzz hello for 120 seconds
         run: |
           mkdir -p fuzz/corpus/hello
-          cargo fuzz run --target x86_64-unknown-linux-gnu hello fuzz/corpus/hello fuzz/seeds/hello -- -max_total_time=120
+          cargo fuzz run --target x86_64-unknown-linux-gnu hello fuzz/corpus/hello tests/seeds/hello -- -max_total_time=120
 
   security:
     name: Security (audit + deny)
