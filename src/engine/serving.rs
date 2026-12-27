@@ -116,6 +116,10 @@ const SHOW_TAKEN_BACK: u32 = 2;
 /// takes are not counted, as after a restart.
 const MAX_COUNTED_STEPS: usize = 65_536;
 
+/// The most started tasks taken away that the table remembers the run and
+/// step of; past it the oldest is forgotten.
+const MAX_GONE: usize = 65_536;
+
 /// Where to send a task's `Cancel`.
 pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
 
@@ -162,6 +166,12 @@ struct Table {
     /// counts from nothing. An entry goes when the step's worker asks to
     /// hold a task, its result is recorded, or its run is cancelled.
     taken_back: HashMap<(RunId, u16), TakenBack>,
+    /// The run and step of each started task taken away whose worker may
+    /// still run it, oldest first: a probe's or a new connection's answer
+    /// that lists the token says the attempt is not over. In memory only: a
+    /// restart knows none of them.
+    gone: HashMap<u64, (RunId, u16)>,
+    gone_order: VecDeque<u64>,
 }
 
 /// A step's tasks taken back without being asked for.
@@ -729,6 +739,7 @@ impl Serving {
         let l = t.leases.remove(&token)?;
         if !l.settled {
             t.stopping(l.server, token, l.silence_ms, now);
+            t.note_gone(token, &l);
         }
         Some(t.cancel_of(&l))
     }
@@ -765,6 +776,7 @@ impl Serving {
         for token in tokens {
             if let Some(l) = t.leases.remove(&token) {
                 t.stopping(l.server, token, l.silence_ms, now);
+                t.note_gone(token, &l);
                 out.extend(t.cancel_of(&l));
             }
         }
@@ -1028,6 +1040,11 @@ impl Serving {
                 Verdict::Lost | Verdict::Dead => t.free(l.server),
                 _ => t.stopping(l.server, token, l.silence_ms, now),
             }
+            // A dead connection's worker may still run it, and say so on a
+            // new connection.
+            if verdict != Verdict::Lost {
+                t.note_gone(token, &l);
+            }
             out.reopened = true;
             let cancel = match verdict {
                 Verdict::Dead => None,
@@ -1058,6 +1075,13 @@ impl Serving {
                 started,
                 cancel,
             });
+        }
+        // Tasks this sweep took away are asked about too: the monitor must
+        // wake for them, though nothing else is due.
+        for s in t.servers.values() {
+            if s.open && !s.stopping.is_empty() && s.ask_at > 0 {
+                earliest(&mut out.next, s.ask_at);
+            }
         }
         let gone: Vec<ServerId> = t
             .servers
@@ -1090,6 +1114,8 @@ impl Serving {
         // tokens, and every token asked about is looked up in it.
         let answered: HashSet<u64> = tokens.iter().copied().collect();
         let mut out = Probed::default();
+        // Tasks taken away that this answer shows have ended.
+        let mut ended = Vec::new();
         for token in &probe.tokens {
             if let Some(l) = t.leases.get_mut(token)
                 && !l.settled
@@ -1150,6 +1176,7 @@ impl Serving {
             } else if s.stopping.remove(token).is_some() {
                 s.held = s.held.saturating_sub(1);
                 out.freed = true;
+                ended.push(*token);
             }
         }
         if s.open {
@@ -1173,7 +1200,40 @@ impl Serving {
         if s.stopping.is_empty() {
             s.ask_at = 0;
         }
+        for token in ended {
+            t.gone.remove(&token);
+        }
         out
+    }
+
+    /// A started task of run `run`, of a step `of` takes, taken away while
+    /// its worker still runs it, as far as the table knows: listed by an
+    /// open connection's last answer, or not asked about yet. The step, the
+    /// worker's number and its instance. A connection that closed, and an
+    /// engine that restarted, know nothing of the tasks they had.
+    pub(crate) fn still_running(
+        &self,
+        run: RunId,
+        of: impl Fn(u16) -> bool,
+    ) -> Option<(u16, u32, Option<String>)> {
+        let t = lock(&self.table);
+        t.servers
+            .iter()
+            .filter(|(_, s)| s.open)
+            .find_map(|(id, s)| {
+                s.stopping.keys().find_map(|token| {
+                    t.gone
+                        .get(token)
+                        .filter(|(r, step)| *r == run && of(*step))
+                        .map(|(_, step)| {
+                            (
+                                *step,
+                                worker_id(*id),
+                                s.instance.as_deref().map(str::to_owned),
+                            )
+                        })
+                })
+            })
     }
 
     /// One of `worker`'s failed attempts was followed by a success on
@@ -1314,6 +1374,22 @@ impl Table {
     /// still run there: it keeps its room until a probe's answer no longer
     /// lists it, asked `window` from now, at most `ASK_MS`. A closed
     /// connection's room is freed instead.
+    /// Remembers the run and step of `token`, taken away from `l`'s
+    /// worker, if the worker asked to hold it: its handler may still run.
+    fn note_gone(&mut self, token: u64, l: &Lease) {
+        if !l.started {
+            return;
+        }
+        if self.gone.insert(token, (l.task.run, l.task.step)).is_none() {
+            self.gone_order.push_back(token);
+        }
+        while self.gone_order.len() > MAX_GONE {
+            if let Some(old) = self.gone_order.pop_front() {
+                self.gone.remove(&old);
+            }
+        }
+    }
+
     fn stopping(&mut self, id: ServerId, token: u64, window: u64, now: u64) {
         match self.servers.get_mut(&id) {
             Some(s) if s.open => {

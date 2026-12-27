@@ -979,6 +979,10 @@ impl Inner {
             {
                 return None;
             }
+            // Seen by a replay of the letter this may write, from now on.
+            if abandon && let Some(s) = slot {
+                s.left_inside.store(true, Ordering::Release);
+            }
             let spec = &r.spec.steps[usize::from(lease.step)];
             let end = poison_end(r, lease.step);
             let zombies = self.mon.zombies.load(Ordering::Acquire);
@@ -1304,6 +1308,63 @@ impl Inner {
         self.mon.zombies.load(Ordering::Acquire)
     }
 
+    /// An attempt of an at-most-once step of run `run`, which runs `spec`,
+    /// that was taken away and may still make its effect, as far as this
+    /// engine knows: the step's name and where it runs. Here, a worker
+    /// abandoned inside the step whose thread has not ended; on a link
+    /// (feature `remote`), a task taken away that its worker's connection
+    /// still lists, or has not been asked about yet. A link that was lost,
+    /// and anything before a restart, are not known.
+    pub(crate) fn effect_still_running(&self, run: RunId, spec: &Spec) -> Option<(String, String)> {
+        let once = |step: u16| {
+            spec.steps
+                .get(usize::from(step))
+                .filter(|s| s.effect == crate::Effect::AtMostOnce)
+                .map(|s| s.name.to_string())
+        };
+        let here = lock(&self.mon.workers).iter().find_map(|w| {
+            if !w.left_inside.load(Ordering::Acquire) || w.ended.load(Ordering::Acquire) {
+                return None;
+            }
+            let l = w.last_lease().filter(|l| l.run == run)?;
+            once(l.step).map(|name| {
+                (
+                    name,
+                    format!(
+                        "worker {} of this process, taken away inside the step",
+                        w.id
+                    ),
+                )
+            })
+        });
+        if here.is_some() {
+            return here;
+        }
+        #[cfg(feature = "remote")]
+        if let Some((step, worker, instance)) =
+            self.serving.still_running(run, |step| once(step).is_some())
+        {
+            return once(step).map(|name| {
+                (
+                    name,
+                    instance.map_or_else(
+                        || format!("remote worker {worker:#x}"),
+                        |i| format!("remote worker {i}"),
+                    ),
+                )
+            });
+        }
+        None
+    }
+
+    /// Whether dead run `run` has an at-most-once attempt that may still
+    /// make its effect, as [`Inner::effect_still_running`] knows.
+    #[cfg(test)]
+    pub(crate) fn dead_effect_still_runs(&self, run: RunId) -> bool {
+        let spec = self.shard(&run).dead.get(&run).map(|r| Arc::clone(&r.spec));
+        spec.is_some_and(|s| self.effect_still_running(run, &s).is_some())
+    }
+
     /// A task taken away at open, for the snapshot's recent fences: a
     /// process that died while a suspect held the alone mark (D-088).
     pub(crate) fn note_stuck(&self, stuck: Stuck) {
@@ -1359,9 +1420,12 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
 }
 
 /// What the dead letter of an at-most-once step that may have run tells the
-/// operator to do.
-pub(crate) const SETTLE: &str =
-    "Check whether it happened, then replay to run it again, or discard.";
+/// operator to do. The attempt that started may still run (a handler taken
+/// away, a remote worker cut off or outliving its engine), so the check
+/// comes once its worker has stopped.
+pub(crate) const SETTLE: &str = "Its attempt may still be running and could make the effect \
+     later: once its worker has stopped, check whether it happened, then replay to run it \
+     again, or discard.";
 
 /// The reason a last fence records, `why`, for a run that ends as `end`: a
 /// started at-most-once step says it may have run, and what to do.

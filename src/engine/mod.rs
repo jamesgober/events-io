@@ -254,9 +254,17 @@ pub enum DeadLetterKind {
     /// replaced before its result was recorded, its last replacement made it
     /// a poison task or met the zombie cap, or its handler panicked or
     /// returned [`StepError::unknown`]. Its effect record was written, so it
-    /// may also never have started. Find out whether the effect happened,
-    /// then replay the run (the step runs again) or discard it. The letter
-    /// names this step even when another step's failure ended the run.
+    /// may also never have started. The attempt that started may still be
+    /// running, and make the effect after the letter was written: a handler
+    /// taken away at its timeout keeps running, and so does a remote worker
+    /// cut off from the engine or outliving it. Once that worker has
+    /// stopped, find out whether the effect happened, then replay the run
+    /// (the step runs again) or discard it. A replay is refused with
+    /// [`DeadLetterError::StillRunning`] while the engine knows the attempt
+    /// runs: in this process, or on a remote worker's open connection. It
+    /// does not know of one on a connection that was lost, or from before a
+    /// restart. The letter names this step even when another step's failure
+    /// ended the run.
     EffectUnknown,
 }
 
@@ -2659,6 +2667,9 @@ impl DeadLetters<'_> {
     /// # Errors
     ///
     /// [`DeadLetterError::UnknownRun`] if the run is not in the queue;
+    /// [`DeadLetterError::StillRunning`] for an
+    /// [`EffectUnknown`](DeadLetterKind::EffectUnknown) letter whose
+    /// at-most-once step has an attempt the engine knows still runs;
     /// `Busy`, `ShuttingDown` or `Ledger` otherwise.
     ///
     /// # Examples
@@ -4951,6 +4962,26 @@ impl Inner {
     pub(crate) fn dead_replay(&self, run: RunId) -> Result<(), DeadLetterError> {
         if !self.running() {
             return Err(DeadLetterError::ShuttingDown);
+        }
+        // An effect letter is not replayed while an attempt taken away may
+        // still make the effect: the replay would make it again. Read
+        // without the shard lock, which the serving table is never held
+        // with.
+        let effect = {
+            let sh = self.shard(&run);
+            let r = sh
+                .dead
+                .get(&run)
+                .ok_or(DeadLetterError::UnknownRun { run })?;
+            r.end
+                .as_ref()
+                .is_some_and(|e| e.kind == RunEnd::EffectUnknown)
+                .then(|| Arc::clone(&r.spec))
+        };
+        if let Some(spec) = effect
+            && let Some((step, worker)) = self.effect_still_running(run, &spec)
+        {
+            return Err(DeadLetterError::StillRunning { run, step, worker });
         }
         let (ticket, ready) = {
             let mut sh = self.shard(&run);

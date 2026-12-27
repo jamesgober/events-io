@@ -766,6 +766,19 @@ pub enum Effect {
     /// (`retry`, `permanent`), which is a result. Costs one ledger flush
     /// before the handler runs.
     ///
+    /// The engine never starts the step twice on its own, but it cannot
+    /// stop an attempt it took away: a handler past its timeout keeps
+    /// running, and so does a remote worker cut off from the engine or
+    /// outliving it, and either can make the effect after the letter. An
+    /// operator checks once that worker has stopped; a replay is refused
+    /// while the engine knows the attempt runs, here or on a remote
+    /// worker's open connection, but not on a lost connection or after a
+    /// restart. A restart frees a handler that hangs for good. What closes
+    /// it: give the outside service
+    /// [`Ctx::idempotency_key`](crate::Ctx::idempotency_key), the same for
+    /// every attempt of the step in its run, replays included, so the
+    /// service refuses a second request with it.
+    ///
     /// Two cases need an operator's care. A dead letter written by 0.7.2 or
     /// earlier stays as it was recorded: a poison-task letter of a started
     /// at-most-once step runs it again when replayed. And a run that is

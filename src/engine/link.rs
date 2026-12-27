@@ -242,6 +242,14 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
             return;
         }
         core.handler_starts(task, slot);
+        // Taken away since the mark was recorded: fenced by the monitor
+        // here, or on a connected worker by a cancel or a lease that lapsed
+        // while the answer came. Its letter says the effect may have
+        // happened; the handler must not make it now.
+        if !slot.holds(task.token.get()) {
+            core.handler_ended(task, slot);
+            return;
+        }
     }
     let started = Instant::now();
     let mut ctx = Ctx::new(task, core, slot);
@@ -316,6 +324,9 @@ mod tests {
     struct Recorder<'a> {
         core: &'a Inner,
         said: Mutex<Vec<&'static str>>,
+        /// A slot fenced once the effect mark is answered: a cancel, or a
+        /// lease that lapsed, while the answer came back.
+        cut: Option<&'a WorkerSlot>,
     }
 
     impl Recorder<'_> {
@@ -345,7 +356,11 @@ mod tests {
         }
         fn effect_started(&self, task: &Task) -> bool {
             self.say("effect_started");
-            ToCore::effect_started(self.core, task)
+            let marked = ToCore::effect_started(self.core, task);
+            if let Some(s) = self.cut {
+                s.fence(task.token.get());
+            }
+            marked
         }
         fn checkpoint(
             &self,
@@ -412,6 +427,7 @@ mod tests {
         let rec = Recorder {
             core: inner,
             said: Mutex::new(Vec::new()),
+            cut: None,
         };
         rec.emit(&Accept {
             topic,
@@ -504,9 +520,39 @@ mod tests {
         let rec = Recorder {
             core: inner,
             said: Mutex::new(Vec::new()),
+            cut: None,
         };
         execute(&rec, &task, &WorkerSlot::new(0));
         assert_eq!(rec.said(), ["hold"]);
+        Ok(())
+    }
+
+    /// The task is taken away while the answer to its effect mark comes
+    /// back (on a connected worker, a cancel or a lease that lapsed): the
+    /// handler does not start, and nothing more is said.
+    #[test]
+    fn test_an_at_most_once_task_taken_away_after_its_mark_never_starts() -> R {
+        let engine = engine()?;
+        let inner = engine.inner();
+        let slot = WorkerSlot::new(0);
+        let rec = Recorder {
+            core: inner,
+            said: Mutex::new(Vec::new()),
+            cut: Some(&slot),
+        };
+        rec.emit(&Accept {
+            topic: "t.once",
+            payload: b"in",
+            key: None,
+            headers: Vec::new(),
+            strict: true,
+            capacity: true,
+            cron: None,
+        })?;
+        let task = inner.queue.try_pop().ok_or("no task was delivered")?;
+        slot.take_bare(task.token.get(), ToCore::mono(&**inner), 0);
+        execute(&rec, &task, &slot);
+        assert_eq!(rec.said(), ["emit", "hold", "effect_started"]);
         Ok(())
     }
 }

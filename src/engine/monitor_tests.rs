@@ -2121,3 +2121,84 @@ fn test_a_dead_letter_names_the_step_whose_failure_ended_the_run() -> R {
     assert!(l[0].reason.contains("q refused"), "{}", l[0].reason);
     Ok(())
 }
+
+/// `pay` times out while its handler holds off its effect: the letter says
+/// it may have run, and an operator finds it has not. A replay now would
+/// run it beside the attempt still inside, which makes the effect later:
+/// twice. The replay is refused, naming the step and the worker, until
+/// that handler returns; the effect then shows it happened, and the
+/// operator discards.
+#[test]
+fn test_an_effect_letter_is_not_replayed_while_its_attempt_still_runs() -> R {
+    let engine = fast(2).build()?;
+    let made = Arc::new(AtomicU32::new(0));
+    let inside = Arc::new(AtomicU32::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    {
+        let (made, inside, gate) = (Arc::clone(&made), Arc::clone(&inside), Arc::clone(&gate));
+        engine.handler("pay", move |_| {
+            if inside.fetch_add(1, Ordering::AcqRel) == 0 {
+                freeze(&gate);
+            }
+            made.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })?;
+    }
+    one_step(
+        &engine,
+        Step::new("pay")
+            .effect(crate::Effect::AtMostOnce)
+            .timeout(100 * MS),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    let mut letter = None;
+    wait_for("the letter", || {
+        letter = engine
+            .dead_letters()
+            .list()
+            .ok()
+            .and_then(|l| l.into_iter().find(|d| d.run == run));
+        letter.is_some()
+    })?;
+    let letter = letter.ok_or("no letter")?;
+    assert_eq!(letter.kind, DeadLetterKind::EffectUnknown);
+    assert!(
+        letter.reason.contains("may still be running"),
+        "{}",
+        letter.reason
+    );
+    assert_eq!(
+        made.load(Ordering::Acquire),
+        0,
+        "the effect is not made yet"
+    );
+    let refused = engine.dead_letters().replay(run);
+    println!("replay while the attempt runs: {refused:?}");
+    gate.store(true, Ordering::Release);
+    match refused {
+        Err(DeadLetterError::StillRunning {
+            run: r,
+            step,
+            worker,
+        }) => {
+            assert_eq!((r, step.as_str()), (run, "pay"));
+            assert!(worker.contains("of this process"), "{worker}");
+        }
+        other => {
+            wait_for("both effects", || made.load(Ordering::Acquire) == 2)?;
+            return Err(
+                format!("the replay was not refused: {other:?}, effects made twice").into(),
+            );
+        }
+    }
+    // The attempt ends: its effect happened, so the operator discards.
+    wait_for("the effect", || made.load(Ordering::Acquire) == 1)?;
+    wait_for("the attempt to end", || {
+        !engine.inner().dead_effect_still_runs(run)
+    })?;
+    engine.dead_letters().discard(run)?;
+    std::thread::sleep(100 * MS);
+    assert_eq!(made.load(Ordering::Acquire), 1);
+    engine.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}

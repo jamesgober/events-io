@@ -192,7 +192,7 @@ The foundation from 0.1.0 is unchanged: the ids (`RunId`, `EventId`, `Token`, `I
 
 - **A pub/sub bus:** in-process callbacks are `mod-events`; a topic bus is `event-distro`. events-io routes events to pipelines, durably.
 - **A worker pool library:** generic job dispatch with a self-sizing controller is `task-io`. events-io ships a small fixed local runner and will run on task-io once it is published.
-- **Exactly-once effects on targets that cannot honour a key:** every step completion is recorded once, and every step gets an idempotency key that stays the same across retries and restarts. A step that crashes after its effect and before its completion is recorded runs again, and the target must use the key to apply it once; or, with `Effect::AtMostOnce`, it is never run again and an operator settles it.
+- **Exactly-once effects on targets that cannot honour a key:** every step completion is recorded once, and every step gets an idempotency key that stays the same across retries and restarts. A step that crashes after its effect and before its completion is recorded runs again, and the target must use the key to apply it once; or, with `Effect::AtMostOnce`, it is never run again and an operator settles it. Even then an attempt taken away, such as a remote worker cut off from the engine, can still make the effect after its letter is replayed: only a target that refuses a second request with the key stops that.
 - **A storage engine:** the ledger is `wal-db`.
 - **A scripting engine:** step logic is Rust code or another service. Pipeline files describe structure and policy, never code.
 

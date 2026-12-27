@@ -785,6 +785,9 @@ impl Inner {
                 send_cancel(c);
             }
             self.pump_remote();
+            // Its worker is asked whether it still runs it: the monitor
+            // plans that question.
+            self.mon.wake.poke();
         }
     }
 
@@ -797,6 +800,7 @@ impl Inner {
         }
         if !cancels.is_empty() {
             self.pump_remote();
+            self.mon.wake.poke();
         }
     }
 

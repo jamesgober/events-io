@@ -4052,3 +4052,169 @@ fn test_an_error_answer_to_a_sub_task_renews_the_workers_lease() -> R {
     assert!(!answered_then_silent(true)?, "fenced after the error");
     Ok(())
 }
+
+/// What two attempts of `pay` share: the effects made, the calls, the gate
+/// the first call waits behind, and the idempotency key each call had.
+#[derive(Clone, Default)]
+struct Pay {
+    made: Arc<std::sync::atomic::AtomicU32>,
+    calls: Arc<std::sync::atomic::AtomicU32>,
+    go: Arc<std::sync::atomic::AtomicBool>,
+    keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl Pay {
+    /// Serves `pay` on `w`: the first call holds off its effect until `go`.
+    fn serve(&self, w: &Engine) -> R {
+        use std::sync::atomic::Ordering::SeqCst;
+        let p = self.clone();
+        w.handler("pay", move |ctx| {
+            p.keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ctx.idempotency_key().to_string());
+            if p.calls.fetch_add(1, SeqCst) == 0 {
+                while !p.go.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            p.made.fetch_add(1, SeqCst);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn made(&self) -> u32 {
+        self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn open(&self) {
+        self.go.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Waits for `run`'s dead letter, which must be `EffectUnknown`.
+fn effect_letter(
+    owner: &Engine,
+    run: RunId,
+) -> Result<crate::DeadLetter, Box<dyn std::error::Error>> {
+    wait("the letter", || {
+        owner
+            .dead_letters()
+            .list()
+            .is_ok_and(|l| l.iter().any(|d| d.run == run))
+    })?;
+    let d = owner
+        .dead_letters()
+        .list()?
+        .into_iter()
+        .find(|d| d.run == run)
+        .ok_or("no letter")?;
+    assert_eq!(d.kind, crate::DeadLetterKind::EffectUnknown, "{}", d.reason);
+    Ok(d)
+}
+
+/// A remote `pay` times out while its handler holds off its effect. The
+/// letter says it may have run, and an operator finds it has not; the
+/// worker's connection still lists the task, so a replay, which would run
+/// it beside the attempt still inside, is refused, naming the step and the
+/// worker. Once the handler returned and the worker said so, the effect
+/// shows it happened, and the operator discards.
+#[test]
+fn test_an_effect_letter_is_not_replayed_while_a_remote_worker_still_runs_it() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .effect(Effect::AtMostOnce)
+                .timeout(Duration::from_millis(150)),
+        ),
+    )?;
+    let w = worker(&owner, 2)?;
+    let pay = Pay::default();
+    pay.serve(&w)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    let letter = effect_letter(&owner, run)?;
+    assert!(
+        letter.reason.contains("may still be running"),
+        "{}",
+        letter.reason
+    );
+    assert_eq!(pay.made(), 0, "the effect is not made yet");
+    let refused = owner.dead_letters().replay(run);
+    println!("replay while the remote attempt runs: {refused:?}");
+    pay.open();
+    match refused {
+        Err(crate::DeadLetterError::StillRunning { step, worker, .. }) => {
+            assert_eq!(step, "pay");
+            assert!(worker.starts_with("remote worker"), "{worker}");
+        }
+        other => {
+            wait("both effects", || pay.made() == 2)?;
+            return Err(
+                format!("the replay was not refused: {other:?}, effects made twice").into(),
+            );
+        }
+    }
+    wait("the effect", || pay.made() == 1)?;
+    wait("the worker to say the attempt ended", || {
+        !owner.inner().dead_effect_still_runs(run)
+    })?;
+    owner.dead_letters().discard(run)?;
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(pay.made(), 1);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The limit, as the docs give it: a remote worker cut off from the engine
+/// while its at-most-once handler runs. The engine judges the task dead and
+/// letters it; it cannot know that the handler still runs, so it takes a
+/// replay, and the cut-off worker makes the effect after the replay made
+/// it: twice. Both attempts carried the same idempotency key, which an
+/// outside service that remembers keys uses to refuse the second.
+#[test]
+fn test_a_remote_worker_cut_off_inside_an_effect_can_make_it_after_a_replay() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .effect(Effect::AtMostOnce)
+                .heartbeat_timeout(Duration::from_millis(300)),
+        ),
+    )?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
+    let cut_off = sim_worker(&sim)?;
+    let pay = Pay::default();
+    pay.serve(&cut_off)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    wait("the first call", || {
+        pay.calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    sim.split(true);
+    sim.cut();
+    effect_letter(&owner, run)?;
+    assert_eq!(pay.made(), 0, "the effect is not made yet");
+    let other = worker(&owner, 1)?;
+    pay.serve(&other)?;
+    owner.dead_letters().replay(run)?;
+    wait("the replay's effect", || pay.made() == 1)?;
+    pay.open();
+    wait("the cut-off worker's effect", || pay.made() == 2)?;
+    let keys = pay
+        .keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!("cut off: effects {}, keys {keys:?}", pay.made());
+    other.shutdown(Duration::from_secs(1))?;
+    cut_off.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the attempts' keys differ");
+    Ok(())
+}

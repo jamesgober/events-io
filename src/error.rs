@@ -815,6 +815,24 @@ pub enum DeadLetterError {
     },
     /// The engine is shutting down.
     ShuttingDown,
+    /// A replay of an
+    /// [`EffectUnknown`](crate::DeadLetterKind::EffectUnknown) letter,
+    /// refused: an attempt of its at-most-once step was taken away while
+    /// it ran, and may still make the effect. A replay now could make it
+    /// twice. Wait until that attempt ends, or stop the worker or the
+    /// application it runs in (a restart frees a handler that hangs for
+    /// good), then check whether the effect happened before you replay or
+    /// discard. The engine knows of such an attempt in this process, and on
+    /// a remote worker's open connection; not on a connection that was
+    /// lost, nor from before a restart.
+    StillRunning {
+        /// The run.
+        run: crate::RunId,
+        /// The step whose attempt may still run.
+        step: String,
+        /// Where it runs: a worker of this process, or a remote worker.
+        worker: String,
+    },
     /// The operation could not be recorded.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
@@ -851,6 +869,13 @@ impl fmt::Display for DeadLetterError {
                 "{limit} runs are in flight; retry later or raise `max_in_flight`"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
+            Self::StillRunning { run, step, worker } => write!(
+                f,
+                "step {step:?} of run {run} may still be running on {worker}, and could \
+                 still make its effect: wait until it ends, or stop that worker or the \
+                 application, then check whether the effect happened before you replay \
+                 or discard"
+            ),
             Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,

@@ -292,8 +292,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// The key this step's effects carry: the same on every attempt, after a
-    /// worker is replaced, and after a restart. Pass it to anything that can
-    /// apply a request once per key.
+    /// worker is replaced, after a restart, and when its dead letter is
+    /// replayed. Pass it to anything that can apply a request once per key:
+    /// for an [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step it is
+    /// what stops an attempt taken away, still running, from making the
+    /// effect a second time.
     #[must_use]
     pub fn idempotency_key(&self) -> &IdempotencyKey {
         &self.task.key

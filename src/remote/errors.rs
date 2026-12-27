@@ -57,6 +57,9 @@ pub(crate) mod code {
     pub(crate) const NOT_CONFIGURED: u16 = 16;
     /// A named condition is not registered on the engine.
     pub(crate) const UNKNOWN_CONDITION: u16 = 17;
+    /// An effect letter's attempt may still run; the subject is the step,
+    /// the reason where it runs.
+    pub(crate) const STILL_RUNNING: u16 = 18;
 }
 
 /// A ledger failure's kind, as `code::LEDGER` carries it.
@@ -332,6 +335,9 @@ pub(crate) fn of_dead(e: &DeadLetterError) -> WireError {
         }
         .with(ledger_kind(l), &l.to_string()),
         DeadLetterError::NotAllowed { reason } => WireError::new(code::NOT_ALLOWED, reason.clone()),
+        DeadLetterError::StillRunning { step, worker, .. } => {
+            WireError::new(code::STILL_RUNNING, worker.clone()).with(0, step)
+        }
         DeadLetterError::Remote { code, reason } => WireError::new(*code, reason.clone()),
         _ => w,
     }
@@ -349,6 +355,11 @@ pub(crate) fn dead(w: &WireError, run: RunId) -> DeadLetterError {
         code::LEDGER => DeadLetterError::Ledger(ledger_of(w)),
         code::NOT_ALLOWED => DeadLetterError::NotAllowed {
             reason: w.reason.clone(),
+        },
+        code::STILL_RUNNING => DeadLetterError::StillRunning {
+            run,
+            step: w.subject.clone(),
+            worker: w.reason.clone(),
         },
         code => DeadLetterError::Remote {
             code,
@@ -442,6 +453,11 @@ mod tests {
             DeadLetterError::UnknownRun { run: run() },
             DeadLetterError::Busy { limit: 3 },
             DeadLetterError::ShuttingDown,
+            DeadLetterError::StillRunning {
+                run: run(),
+                step: "pay".into(),
+                worker: "remote worker w-1".into(),
+            },
             DeadLetterError::Ledger(LedgerError::Failed),
         ];
         for e in &deads {
