@@ -11,7 +11,7 @@
 
 ## [Unreleased]
 
-## [0.7.2] - 2026-12-26
+To be released as 0.7.3.
 
 ### Added
 
@@ -36,11 +36,17 @@
   - Back up and restore `slots` together with `log/`, or delete it, which only forgets suspicions.
   - A damaged, oversized or unreadable file never fails an open. A memory engine and an engine in standby mode count no such death. Shut the engine down before the process exits.
   - A clean life longer than the application's unclean lives (a check, a migration, or the application stopping cleanly) waives the next wait, and a death on its own within a healthy suspect's window then counts. A crasher in an application that never outlives the quiet wait is not counted, as on 0.7.1.
-  - Going back to 0.7.1 is safe for the data, but 0.7.1 counts process deaths that progress forgave in 0.7.2, and a compaction there makes that permanent.
+  - Going back to 0.7.1 is safe for the data, but 0.7.1 counts process deaths that progress forgave in 0.7.3, and a compaction there makes that permanent.
 
 ### Changed
 
 - `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.
+
+## [0.7.2] - 2026-12-27
+
+### Fixed
+
+- A directory compacted while other threads emitted could fail to open with an error like `the ledger has a damaged record at byte 0 with intact records after it (a run names a pipeline version the ledger does not define); it was not opened and nothing was cut`. Nothing in the directory is lost or damaged, so do not delete it: 0.7.2 opens it, with every event and run it holds. A run started just as a compaction began could be written ahead of the definition of its pipeline version that the compaction restated, and the compaction then cut the older definition away. An open now reads every definition before the runs, and a compaction writes the definitions in the record that begins it, so no run comes between them. The more threads emit during a compaction, the likelier it was; a later compaction healed the log, so what counted was the last one before the engine stopped, whether by a shutdown, a crash or a takeover. Plain engines from 0.2.0 on and standby engines from 0.6.0 on have it: with eight threads emitting and `compact_after` at 16 KiB, every version from 0.2.0 to 0.7.1 refused most such directories, and with every engine default and 20 kB events 0.7.1 refused 3 of 3, and one try on each older version refused on all but 0.5.0. In standby mode nearly every directory compacted under emits refused to open, and a standby takeover is exactly when the directory needs to open. A plain engine with small events and the default history keeps most of its log as kept runs and puts compaction off; that is no protection, since with larger events the defaults fail too. Only 0.7.1 is on crates.io; earlier versions are release tags.
 
 ## [0.7.1] - 2026-12-24
 

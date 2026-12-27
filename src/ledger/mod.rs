@@ -26,8 +26,9 @@
 //!
 //! # Compaction
 //!
-//! A snapshot is written into the log itself: `SnapshotBegin` as its own
-//! record, then the caller restates its live state as ordinary entries, then
+//! A snapshot is written into the log itself: `SnapshotBegin` first in its
+//! own record, with the entries the caller wants there (the pipeline
+//! definitions), then the caller restates its live state as ordinary entries, then
 //! `SnapshotEnd { begin }`, then the head of the log is cut at `begin`. On
 //! open, the last complete snapshot is found and replay starts at its
 //! `SnapshotBegin`; an incomplete snapshot is replayed like any other entries,
@@ -125,8 +126,14 @@ pub(crate) struct LedgerStats {
 pub(crate) struct Ticket(u64);
 
 enum Command {
-    SnapshotBegin { epoch: u32 },
-    Truncate { at: u64 },
+    /// `SnapshotBegin`, then the entries encoded in `with`, in one record.
+    SnapshotBegin {
+        epoch: u32,
+        with: Vec<u8>,
+    },
+    Truncate {
+        at: u64,
+    },
 }
 
 struct State {
@@ -508,11 +515,20 @@ impl Ledger {
             Some((at, begin)) if at == i => Lsn::new(begin),
             _ => Lsn::new(0),
         };
+        let here = standby.as_ref().map_or(0, |s| s.old.len());
+        // The pipeline definitions first. Before 0.7.2 a snapshot restated
+        // them as units after its `SnapshotBegin`, and a run started on
+        // another thread could land between the two; the head cut then took
+        // the older definition away, so such a run names a version defined
+        // only after it. Applying a definition twice changes nothing.
+        for (i, w) in &chain {
+            replay_definitions(w, from(*i), apply)?;
+        }
+        replay_definitions(&wal, from(here), apply)?;
         for (i, w) in &chain {
             replay(w, from(*i), sealer.as_deref(), apply, &mut recovered)?;
         }
         drop(chain);
-        let here = standby.as_ref().map_or(0, |s| s.old.len());
         replay(&wal, from(here), sealer.as_deref(), apply, &mut recovered)?;
 
         let epoch = max_epoch
@@ -774,13 +790,37 @@ impl Ledger {
     /// Starts a snapshot: writes `SnapshotBegin` as its own durable record
     /// and returns a guard that knows its position. The caller then submits
     /// its live state and calls [`Snapshot::finish`].
+    #[cfg(test)]
     pub(crate) fn begin_snapshot(&self) -> Result<Snapshot<'_>, LedgerError> {
+        self.begin_snapshot_with(&[])
+    }
+
+    /// [`begin_snapshot`](Self::begin_snapshot), with `with` in the same
+    /// record after `SnapshotBegin`, so no unit another thread submits can
+    /// come between them, and replay meets them before anything else. Every
+    /// version since 0.2.0 reads such a record: a snapshot begins at a
+    /// record whose first entry is `SnapshotBegin`, and the rest of it is
+    /// replayed. Nothing is written if `with` does not fit in one record.
+    pub(crate) fn begin_snapshot_with(
+        &self,
+        with: &[Entry<'_>],
+    ) -> Result<Snapshot<'_>, LedgerError> {
+        let mut unit = Vec::new();
+        encode_unit(&self.shared, with, &mut unit)?;
+        // The format byte and `SnapshotBegin`, at most 6 bytes.
+        if unit.len() + 16 > self.shared.max_record {
+            return Err(LedgerError::TooLarge {
+                size: unit.len(),
+                limit: self.shared.max_record,
+            });
+        }
         let guard = self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let begin = self.run_command(Command::SnapshotBegin {
             epoch: self.epoch(),
+            with: unit,
         })?;
         Ok(Snapshot {
             ledger: self,
@@ -1017,6 +1057,33 @@ pub(crate) mod submitted {
     pub(super) fn set(ticket: u64) {
         LAST.with(|c| c.set(ticket));
     }
+}
+
+/// Passes the pipeline definitions from `from` on to `apply`, and nothing
+/// else. A definition is never sealed, so nothing is opened.
+fn replay_definitions<S: WalStore>(
+    wal: &Wal<S>,
+    from: Lsn,
+    apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
+    submitted::set(0);
+    for record in wal
+        .iter_from(from)
+        .map_err(|e| open_error(e, "read the log"))?
+    {
+        let record = record.map_err(|e| open_error(e, "read the log"))?;
+        let lsn = record.lsn().get();
+        for item in decoder(&record, lsn)? {
+            let entry = item?;
+            if matches!(
+                entry,
+                Entry::PipelineDefined { .. } | Entry::PipelineDefinedBy { .. }
+            ) {
+                apply(&entry)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pass 2 over one log: every entry from `from` on, into `apply`.
@@ -1583,11 +1650,13 @@ fn fenced(s: &mut Standby, truncated: bool, shared: &Shared) -> Result<(), WalEr
 
 fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Result<u64, WalError> {
     match command {
-        Command::SnapshotBegin { epoch } => {
+        Command::SnapshotBegin { epoch, with } => {
             record.clear();
             record.push(codec::FORMAT);
-            // A two-field entry cannot exceed any limit.
+            // A two-field entry cannot exceed any limit, and `with` was
+            // checked to fit beside it.
             let _ = codec::encode(&Entry::SnapshotBegin { epoch }, record, codec::Sealing::Off);
+            record.extend_from_slice(&with);
             wal.append_and_sync(record).map(Lsn::get)
         }
         Command::Truncate { at } => wal.truncate_before(Lsn::new(at)).map(Lsn::get),

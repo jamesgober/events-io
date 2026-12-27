@@ -1,6 +1,6 @@
 # Counting a step that kills the engine's process
 
-A design, for review before any code. The code lands in its own PR after 0.7.1, as 0.7.2, before the deferral of the lone `TaskStarted` flush (A2 in the 0.8 plan). When it lands, its decision goes into `PLAN.md` section 18.
+A design, for review before any code. The code lands in its own PR after 0.7.1, as 0.7.3, before the deferral of the lone `TaskStarted` flush (A2 in the 0.8 plan). When it lands, its decision goes into `PLAN.md` section 18.
 
 ## 1. The problem
 
@@ -564,7 +564,7 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 
 - **At `crash_window`, first:** a crash later in a step's run than about 8 s with the default window is not counted (memory that runs out after 30 s, say); health names the step; a larger window catches it.
 - **At `max_replacements`:** a step that causes its own memory shortage can be dead-lettered, and this is the control; a dead letter can always be replayed. The deaths before the dead letters are twice this plus 3.
-- **Everywhere:** a healthy step is very rarely worse off than on 0.7.1, and then it can be replayed. The 0.7.2 notes give the model's numbers (12.9).
+- **Everywhere:** a healthy step is very rarely worse off than on 0.7.1, and then it can be replayed. The 0.7.3 notes give the model's numbers (12.9).
 - **A kill from outside counts** if it lands while a step holds the mark: a deploy, the OOM killer, SIGKILL. A free life follows.
 - **A power cut or a system crash while a step holds the mark** can count it once on Windows and macOS. Only Linux and Android record the boot.
 - **The cost** is two positioned writes per local step (one before the handler or condition, one after) and a header write about once a second while local work runs, none of them flushed. A return or progress of a step in the table adds one more. There is one flush per open, and one per clean stop. Durable runs of very short local steps at full load are about 4 to 5% slower for it (section 13).
@@ -575,7 +575,7 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 
 ## 13. Getting the slot writes' cost back (0.8)
 
-0.7.2 made durable runs of very short local steps about 4 to 5% slower at full load. In two A/Bs against 0.7.1 on Linux, B-8 (3-step runs, durable, 8 workers, 16 emitters, steps that do nothing) measured 3.7%, 3.8% and 4.8% slower in the three sets of one, and 5.44% in the other (23,334 to 21,913 runs/s, worse in 27 of 27 rounds), with the device flush unchanged. The cost is the two positioned writes per local step of section 9. By calculation, assuming the workers were the limit, that is about 4 to 7 us of worker time per step, so a step that does 1 ms of work pays under 1%. B-1's durable acknowledgement is unchanged, and the first task after an open takes about 27 us longer, once: the worker's first slot write after the open's flush.
+0.7.3 made durable runs of very short local steps about 4 to 5% slower at full load. In two A/Bs against 0.7.1 on Linux, B-8 (3-step runs, durable, 8 workers, 16 emitters, steps that do nothing) measured 3.7%, 3.8% and 4.8% slower in the three sets of one, and 5.44% in the other (23,334 to 21,913 runs/s, worse in 27 of 27 rounds), with the device flush unchanged. The cost is the two positioned writes per local step of section 9. By calculation, assuming the workers were the limit, that is about 4 to 7 us of worker time per step, so a step that does 1 ms of work pays under 1%. B-1's durable acknowledgement is unchanged, and the first task after an open takes about 27 us longer, once: the worker's first slot write after the open's flush.
 
 The target for 0.8.0 (PLAN-0.8 A5): B-8 within 1% of 0.7.1, with every crash test, alone test and model unchanged. Each option is measured by the same-job A/B method before one is chosen, and they can be combined.
 
