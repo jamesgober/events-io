@@ -123,6 +123,26 @@ fn shows(engine: &Engine, text: &str) -> R {
     })
 }
 
+/// Checks that health gives a late suspect's last death as `jumped` ms
+/// into its run, by the clock the tests move. The header goes on being
+/// written as real time passes, so on a loaded machine slow to end the
+/// life the age it says may be some seconds more, up to the real time the
+/// test took so far: waiting for exactly the jump timed out then.
+fn says_late(detail: &str, jumped: u64, since: Instant) -> R {
+    let secs: u64 = detail
+        .split("came about ")
+        .nth(1)
+        .and_then(|rest| rest.split(" s into its run").next())
+        .ok_or_else(|| format!("no age of a late death: {detail}"))?
+        .parse()?;
+    let real = u64::try_from(since.elapsed().as_millis())?;
+    let (least, most) = ((jumped + 500) / 1_000, (jumped + real + 500) / 1_000);
+    if !(least..=most).contains(&secs) {
+        return Err(format!("{secs} s, not {least} to {most} s: {detail}").into());
+    }
+    Ok(())
+}
+
 fn slot_file(dir: &TempDir) -> Res<slots::Found> {
     // The engine writes the header in place while these tests read the
     // file, and a read that meets a write can see half of each: the header
@@ -908,8 +928,9 @@ fn test_a_check_before_each_start_keeps_the_quiet_wait() -> R {
 /// returns, health no longer names it.
 #[test]
 fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
-    const LATE: &str = "came about 12 s into its run";
+    const LATE: &str = "p/h runs without the alone mark: its last death came about ";
     const LARGER: &str = "a larger crash_window would count them";
+    let since = Instant::now();
     let dir = TempDir::new("alone-late-health");
     let mut run = None;
     for _ in 0..2 {
@@ -937,11 +958,9 @@ fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
     // Well inside the shortest quiet wait, of 10 s.
     assert_eq!(rx.recv_timeout(2_000 * MS)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![false]);
-    shows(
-        &engine,
-        "p/h runs without the alone mark: its last death came about 12 s",
-    )?;
+    shows(&engine, LATE)?;
     let part = alone_part(&engine)?;
+    says_late(&part.detail, 12_000, since)?;
     assert_eq!(part.health, Health::Slow);
     assert!(part.detail.contains(LARGER), "{}", part.detail);
     lived(&engine, &dir, 12_000)?;
@@ -953,10 +972,8 @@ fn test_health_names_a_suspect_too_late_for_the_window_while_it_runs() -> R {
     engine.pipeline(pipeline(Step::new("h")))?;
     assert!(!slot_file(&dir)?.header.marking);
     assert_eq!(started(&rx)?, (1, k));
-    shows(
-        &engine,
-        "p/h runs without the alone mark: its last death came about 12 s",
-    )?;
+    shows(&engine, LATE)?;
+    says_late(&alone_part(&engine)?.detail, 12_000, since)?;
     assert!(alone_part(&engine)?.detail.contains(LARGER));
     hang.release();
     wait_for("the step to finish", || {
@@ -2309,6 +2326,7 @@ fn late_and_early(dir: &TempDir) -> Res<(RunId, RunId)> {
 /// mark, and the late one waits until the marks are over.
 #[test]
 fn test_a_late_suspect_beside_an_eligible_one_keeps_the_quiet_wait() -> R {
+    let since = Instant::now();
     let dir = TempDir::new("alone-late-beside");
     let (late, early) = late_and_early(&dir)?;
     let hang = Hang::default();
@@ -2319,7 +2337,7 @@ fn test_a_late_suspect_beside_an_eligible_one_keeps_the_quiet_wait() -> R {
     assert!(slot_file(&dir)?.header.marking);
     shows(&engine, "for the quiet time: ")?;
     let said = alone_part(&engine)?.detail;
-    assert!(said.contains("came about 12 s into its run"), "{said}");
+    says_late(&said, 12_000, since)?;
     assert!(
         rx.recv_timeout(200 * MS).is_err(),
         "a suspect ran in the wait"
