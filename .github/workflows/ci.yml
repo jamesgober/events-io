@@ -227,6 +227,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/unpacked"
           tar -xzf "$crate" -C "$RUNNER_TEMP/unpacked"
           echo "PACKAGED=$RUNNER_TEMP/unpacked/$(basename "$crate" .crate)" >> "$GITHUB_ENV"
+      # The exclude list names single files, so a key added to tests/data
+      # later would ship unnoticed. No private key ships: fail on a PEM
+      # private-key header at the start of a line, and name the file.
+      - name: No private key in the package
+        shell: bash
+        run: |
+          if grep -rlE '^-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----' "$PACKAGED"; then
+            echo "the files above contain a private key and would be published"; exit 1
+          fi
       - name: Test the packaged crate (default features)
         working-directory: ${{ env.PACKAGED }}
         run: cargo test
