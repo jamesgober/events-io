@@ -91,6 +91,13 @@ pub(super) trait ToCore: Send + Sync {
     /// The condition or handler of `task` returned or panicked: its slot
     /// is cleared, before the result is recorded.
     fn handler_ended(&self, _task: &Task, _worker: &WorkerSlot) {}
+
+    /// The condition of at-most-once `task` passed, and its effect record
+    /// is about to be flushed: a durable engine empties the worker's slot
+    /// for that wait, keeping a marked suspect's mark, so a death there is
+    /// not counted against a step whose handler has not run. The slot is
+    /// written again before the handler ([`handler_starts`](Self::handler_starts)).
+    fn effect_waits(&self, _task: &Task, _worker: &WorkerSlot) {}
 }
 
 /// How the core hands a task to a peer.
@@ -175,6 +182,10 @@ impl ToCore for Inner {
     fn handler_ended(&self, task: &Task, worker: &WorkerSlot) {
         self.slot_clear(task, worker);
     }
+
+    fn effect_waits(&self, task: &Task, worker: &WorkerSlot) {
+        self.slot_pause(task, worker);
+    }
 }
 
 /// Runs one task on a peer and reports its result to the core. A task that
@@ -221,9 +232,16 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         }
     }
     let at_most_once = task.spec.steps[usize::from(task.step)].effect == Effect::AtMostOnce;
-    if at_most_once && !asking(core, slot, || core.effect_started(task)) {
-        core.handler_ended(task, slot);
-        return;
+    if at_most_once {
+        // Only the time in the condition and the handler is watched: the
+        // slot is empty while the effect record is flushed, and written
+        // again before the handler.
+        core.effect_waits(task, slot);
+        if !asking(core, slot, || core.effect_started(task)) {
+            core.handler_ended(task, slot);
+            return;
+        }
+        core.handler_starts(task, slot);
     }
     let started = Instant::now();
     let mut ctx = Ctx::new(task, core, slot);
