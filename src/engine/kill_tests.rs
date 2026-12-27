@@ -1082,6 +1082,12 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
     let mut seen = Vec::new();
     let mut bad = Vec::new();
     let mut k = None;
+    // The case's events in order, printed and kept if it goes wrong.
+    let t0 = Instant::now();
+    let mut events: Vec<String> = Vec::new();
+    let mut note = |what: String| {
+        events.push(format!("{:>6} ms  {what}", t0.elapsed().as_millis()));
+    };
     for _ in 0..(seed / 5) % 3 {
         let (hang, inside) = (Hang::default(), Arc::new(AtomicU64::new(0)));
         let engine = open(&dir, |b| b)?;
@@ -1101,6 +1107,7 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
         });
         wait_for("the condition", || Ok(inside.load(SeqCst) == 1))?;
         kill(engine, &[&hang])?;
+        note(format!("a life dies inside the condition of {k:?}"));
     }
     let mut durable = false;
     let mut before: Option<(Vec<Verdict>, u16)> = None;
@@ -1114,6 +1121,22 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
             },
         };
         let l = amo_life(&dir, &effects, at)?;
+        let opened = |run| {
+            detail(&l.engine, run).map_or_else(
+                |e| format!("no detail: {e}"),
+                |d| {
+                    format!(
+                        "{:?}, step {:?}, attempts {}, verdicts {:?}",
+                        d.status, d.steps[0].state, d.steps[0].attempts, d.steps[0].verdicts
+                    )
+                },
+            )
+        };
+        note(format!(
+            "life {life} opens, to end at {at:?}: the run is {}; effects {}",
+            k.map_or_else(|| "not started".to_owned(), opened),
+            effects.load(SeqCst)
+        ));
         // What the open counted for the death before.
         if let (Some(k), Some((v0, s0))) = (k, before.take()) {
             let v = verdicts(&l.engine, k)?;
@@ -1171,6 +1194,14 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
             });
             let d = detail(&l.engine, run)?;
             let dead = l.engine.dead_letters().list()?;
+            note(format!(
+                "the last life ends: {:?}, letters {:?}, effects {}",
+                d.status,
+                dead.iter()
+                    .map(|x| (x.kind, x.reason.clone()))
+                    .collect::<Vec<_>>(),
+                effects.load(SeqCst)
+            ));
             l.engine.shutdown(Duration::from_secs(5))?;
             ended?;
             if d.status != end {
@@ -1182,7 +1213,21 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
             break;
         };
         match at {
-            At::Lost | At::Flushed | At::Returned => hold.wait_held(),
+            At::Lost | At::Flushed | At::Returned => {
+                hold.wait_held();
+                // The write the stop took must be the one it waits for.
+                let wanted = if at == At::Returned {
+                    "StepCompleted"
+                } else {
+                    "EffectStarted"
+                };
+                if !hold.taken().iter().any(|e| e.starts_with(wanted)) {
+                    bad.push(format!(
+                        "life {life} stopped at {at:?} on another write: {:?}",
+                        hold.taken()
+                    ));
+                }
+            }
             At::Entered => wait_for("the handler", || Ok(l.stage.load(SeqCst) == 1))?,
             At::Done => wait_for("the effect", || Ok(l.stage.load(SeqCst) == 2))?,
         }
@@ -1195,6 +1240,12 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
             l.engine.inner().alone.hold.held().0 != 0
         };
         seen.push((at, marked));
+        note(format!(
+            "life {life} is stopped at {at:?}: marked {marked}, stage {}, effects {}, the write held: {:?}",
+            l.stage.load(SeqCst),
+            effects.load(SeqCst),
+            hold.taken()
+        ));
         before = Some((
             verdicts(&l.engine, run)?,
             l.engine.inner().suspicions(run, 0),
@@ -1227,6 +1278,10 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
         wait_for("the dead life to let go of its directory", || {
             Ok(weak.upgrade().is_none())
         })?;
+        note(format!(
+            "life {life} died; the effect record counted as durable: {durable}; effects {}",
+            effects.load(SeqCst)
+        ));
         if effects.load(SeqCst) > 1 {
             break;
         }
@@ -1239,6 +1294,13 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
     // the step; never twice.
     if n > 1 || (n == 1) != (did || !durable) {
         bad.push(format!("the effect was done {n} times after {seen:?}"));
+    }
+    if !bad.is_empty() {
+        println!("at most once {seed}: {bad:?}, the events in order:");
+        for e in &events {
+            println!("  {e}");
+        }
+        keep_as(&format!("amo-case-{seed}"), Some(dir.path()), None, &events);
     }
     Ok((seen, bad))
 }

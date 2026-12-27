@@ -1747,6 +1747,8 @@ pub(crate) mod hold {
         killed: bool,
         /// Stop only at a batch holding an entry this accepts.
         when: Option<fn(&super::Entry<'_>) -> bool>,
+        /// The entries of the batch a filtered stop took, as shown.
+        taken: Vec<String>,
     }
 
     /// One stop, armed by a test, taken once by the committer.
@@ -1789,10 +1791,15 @@ pub(crate) mod hold {
         }
 
         /// [`arm`](Self::arm), stopping only at a batch that holds an entry
-        /// `when` accepts; the batches before it go through.
+        /// `when` accepts; the batches before it go through. Armed with its
+        /// filter at once: armed first and filtered after, a batch that
+        /// came between was stopped whatever it held.
         pub(crate) fn arm_when(&self, p: Point, when: fn(&super::Entry<'_>) -> bool) {
-            self.arm(p);
-            self.lock().when = Some(when);
+            *self.lock() = State {
+                armed: Some(p),
+                when: Some(when),
+                ..State::default()
+            };
         }
 
         /// [`armed_to_kill`](Self::armed_to_kill), at the first batch that
@@ -1862,6 +1869,11 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
+        /// The entries of the batch a filtered stop took, as shown.
+        pub(crate) fn taken(&self) -> Vec<String> {
+            self.lock().taken.clone()
+        }
+
         /// Lets the committer go on.
         pub(crate) fn release(&self) {
             let mut st = self.lock();
@@ -1918,15 +1930,21 @@ pub(crate) mod hold {
                 st.when
             };
             if let Some(when) = when {
-                let wanted = bounds.iter().enumerate().any(|(i, start)| {
+                let mut taken = Vec::new();
+                let mut wanted = false;
+                for (i, start) in bounds.iter().enumerate() {
                     let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
                     let mut record = vec![super::codec::FORMAT];
                     record.extend_from_slice(&buf[*start..end]);
-                    super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when))
-                });
+                    if let Ok(es) = super::codec::decode_all(&record) {
+                        wanted |= es.iter().any(when);
+                        taken.extend(es.iter().map(|e| format!("{e:?}")));
+                    }
+                }
                 if !wanted {
                     return Stop::Go;
                 }
+                self.lock().taken = taken;
             }
             if self.at(p) { Stop::Kill } else { Stop::Go }
         }
