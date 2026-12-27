@@ -4,7 +4,7 @@
 //! - `crash DIR`: opens `DIR` with a step whose handler aborts the process,
 //!   with `max_replacements(0)`. Run it again after each abort: once the
 //!   step is in the dead letters, it says so and exits with success. Only
-//!   a version that counts such deaths (0.7.2 on) ever gets there.
+//!   a version that counts such deaths (0.7.3 on) ever gets there.
 //! - `list DIR`: the dead letters must be exactly that run, its step with
 //!   `crashed` verdicts only.
 //! - `replay DIR`: replays it, with a handler that returns, and waits for

@@ -946,6 +946,19 @@ impl Shard {
         if let Some((run, step, token)) = attempt_of(e)
             && let Some(s) = self.run_mut(&run).and_then(|r| r.step_mut(step))
         {
+            // An entry an attempt makes while it runs. After a snapshot,
+            // which restates no start, it shows the attempt was running.
+            if token > s.newest
+                && s.state == StepState::Ready
+                && matches!(
+                    e,
+                    Entry::Checkpoint { .. }
+                        | Entry::SubtaskDone { .. }
+                        | Entry::EffectStarted { .. }
+                )
+            {
+                s.state = StepState::Running { token };
+            }
             // Whether or not the entry changes the step's state.
             s.newest = s.newest.max(token);
         }
@@ -1051,6 +1064,10 @@ impl Shard {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
                     };
+                    // A retry rests on its failure. No path is known that
+                    // dispatches one before the failure is durable, since
+                    // the retry's timer is armed only then; the stamp is
+                    // kept so none can.
                     s.ready_at = here();
                     r.advance();
                 }

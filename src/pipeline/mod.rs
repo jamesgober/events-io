@@ -753,14 +753,19 @@ pub enum Effect {
     /// the idempotency key.
     #[default]
     AtLeastOnce,
-    /// Never runs twice. The engine records, durably, that the step's effect
-    /// started before its handler runs. A step that started and has no
-    /// result, because the engine stopped or its worker was replaced, is
-    /// not run again: its run goes to the dead-letter queue as
+    /// Never run again by the engine on its own. The engine records,
+    /// durably, that the step's effect started before its handler runs. A
+    /// step that started and has no result, because the engine stopped or
+    /// its worker was replaced, is not run again: its run goes to the
+    /// dead-letter queue as
     /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown)
     /// for an operator to settle, by replaying or discarding it. So does a
     /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
     /// Costs one ledger flush before the handler runs.
+    ///
+    /// Before you replay a dead letter of a run with an at-most-once step,
+    /// check whether that step's effect happened: the replay can run it
+    /// again, even when the letter names another step of the run.
     AtMostOnce,
 }
 

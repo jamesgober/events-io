@@ -228,7 +228,7 @@ pub(crate) struct Seen {
 /// sub-tasks, so an older slot could pass it after the step moved on (a
 /// life on 0.7.1, which keeps no slot file, then a snapshot). For a slot of
 /// an older epoch the ledger must have the step running under its token,
-/// as in the first draft of 0.7.2.
+/// as in the first draft of 0.7.3.
 pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
     let of = u32::try_from(token >> 32).unwrap_or(u32::MAX);
     s.live

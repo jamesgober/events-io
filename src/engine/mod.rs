@@ -1723,6 +1723,10 @@ pub(crate) struct Inner {
     /// How many times compaction was considered, for the tests.
     #[cfg(test)]
     compact_passes: AtomicU64,
+    /// How many compactions held emits off, and how long each waits with
+    /// them held off after its definitions, for the tests.
+    #[cfg(test)]
+    held_off: (AtomicU64, AtomicU64),
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor and the timers use.
     epoch: Instant,
@@ -3001,6 +3005,8 @@ impl Inner {
             compact_wanted: AtomicBool::new(recovered.fenced_logs > 0),
             #[cfg(test)]
             compact_passes: AtomicU64::new(0),
+            #[cfg(test)]
+            held_off: (AtomicU64::new(0), AtomicU64::new(0)),
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
@@ -5157,25 +5163,73 @@ impl Inner {
     /// The snapshot and the cut, for [`Inner::compact`], which holds the
     /// compaction lock.
     fn write_snapshot(&self) -> Result<(), LedgerError> {
-        let snap = self.ledger.begin_snapshot()?;
-        {
-            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+        // Every pipeline version, as the entries that define it.
+        fn defined(reg: &Registry) -> Vec<Entry<'_>> {
+            let mut out = Vec::new();
             for v in reg.versions() {
-                let mut unit = vec![Entry::PipelineDefined {
+                out.push(Entry::PipelineDefined {
                     name: &v.spec.name,
                     version: v.version,
                     spec: &v.encoded,
-                }];
+                });
                 if let Some((key_id, key_name)) = &v.by {
-                    unit.push(Entry::PipelineDefinedBy {
+                    out.push(Entry::PipelineDefinedBy {
                         name: &v.spec.name,
                         version: v.version,
                         key_id: *key_id,
                         key_name,
                     });
                 }
-                self.ledger.submit(&unit)?;
             }
+            out
+        }
+        let snap;
+        {
+            // The definitions go in `SnapshotBegin`'s own record. Written as
+            // units after it, a run an emit started on another thread could
+            // land between them, ahead of the restated definition of its
+            // pipeline version, and the head cut would take the older one
+            // away: the next open would find a run whose version is defined
+            // only later. The registry is read before the record and held
+            // until it is written, so a version defined meanwhile is either
+            // in it or recorded after it.
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+            let begun = self.ledger.begin_snapshot_with(&defined(&reg));
+            drop(reg);
+            snap = match begun {
+                Ok(snap) => snap,
+                Err(LedgerError::TooLarge { .. }) => {
+                    // More definitions than one record holds: emits are
+                    // held off instead, from before `SnapshotBegin` until
+                    // the last definition is submitted. An emit holds the
+                    // registry until its run is submitted.
+                    let reg = self
+                        .registry
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let snap = self.ledger.begin_snapshot_with(&[])?;
+                    let defined = defined(&reg);
+                    let mut rest = defined.as_slice();
+                    while !rest.is_empty() {
+                        // A definition and the key that wrote it, together.
+                        let n = match rest.get(1) {
+                            Some(Entry::PipelineDefinedBy { .. }) => 2,
+                            _ => 1,
+                        };
+                        let (unit, after) = rest.split_at(n.min(rest.len()));
+                        self.ledger.submit(unit)?;
+                        rest = after;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.held_off.0.fetch_add(1, Ordering::Relaxed);
+                        let ms = self.held_off.1.load(Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    snap
+                }
+                Err(e) => return Err(e),
+            };
             for (name, slot) in lock(&self.crons).iter() {
                 self.ledger.submit(&[Entry::CronTick {
                     pipeline: name,
