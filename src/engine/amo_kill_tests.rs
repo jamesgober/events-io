@@ -407,11 +407,12 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
         println!("at most once, {kind:?} {seed}: the events of {ids:?} in order:");
         for e in &events {
             if ids.iter().any(|id| e.contains(id.as_str()))
-                || e.contains(" begins")
-                || e.contains(" ends")
-                || e.contains("killed")
-                || e.contains("connects")
-                || e.contains("died")
+                || e.ends_with(" begins")
+                || e.contains(" ends: ")
+                || e.ends_with(" ends with its life")
+                || e.ends_with(" is killed")
+                || e.ends_with(" connects")
+                || e.ends_with("its ledger died")
             {
                 println!("  {e}");
             }
