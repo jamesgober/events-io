@@ -124,14 +124,6 @@ pub(crate) struct LedgerStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Ticket(u64);
 
-#[cfg(feature = "remote")]
-impl Ticket {
-    /// Its place in the submission order, as a step's stamp keeps it.
-    pub(crate) fn raw(self) -> u64 {
-        self.0
-    }
-}
-
 enum Command {
     SnapshotBegin { epoch: u32 },
     Truncate { at: u64 },

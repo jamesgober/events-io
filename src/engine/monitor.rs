@@ -917,17 +917,19 @@ impl Inner {
     pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
         let ready: Vec<u16> = {
             let mut sh = self.shard(&lease.run);
-            let last = self.ledger.submit(&[]).map_or(u64::MAX, |t| t.raw());
+            // Nothing is recorded: a step the take-back makes ready, such as
+            // the next compensation, rests on everything submitted before
+            // it, the ticket of this empty submit. A ledger that failed or
+            // closed takes nothing back: the step goes at the next open.
+            if self.ledger.submit(&[]).is_err() {
+                return false;
+            }
             let Some(r) = sh.live.get_mut(&lease.run) else {
                 return false;
             };
-            let before = crate::core::waiting_mask(r);
             if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
                 return false;
             }
-            // Nothing is recorded: a step the take-back made ready, such
-            // as the next compensation, rests on everything before it.
-            crate::core::stamp(r, before, Some(lease.step), last);
             r.ready().collect()
         };
         // Each step goes once what it rests on is durable (D-089): the
@@ -1998,7 +2000,11 @@ impl Monitor {
     /// shuts down.
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
-    /// after the run's other events. If the ledger fails first, it never
+    /// after every event of the run published before its end was recorded.
+    /// An event another thread publishes at about the same time, such as
+    /// the `TaskFenced` of a fence recorded just before a cancel, can come
+    /// after it; so, rarely, can the end before it, when a run that ended
+    /// is replayed and ends again at once. If the ledger fails first, it never
     /// comes: watch for [`MonitorEvent::Health`] with the component
     /// `"ledger"` going [`Health::Down`] as well. The other events, and the
     /// monitor's snapshots and run details, show the state in memory, which
