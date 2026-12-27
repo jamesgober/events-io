@@ -552,11 +552,9 @@ impl Inner {
                 },
                 Err(e) => ctx_answer(&e),
             },
+            // An output found in memory is answered once it is durable:
+            // `subtask_recorded` waits for it.
             OwnedAsk::SubtaskRecorded(name) => match Inner::subtask_recorded(self, &task, name) {
-                // An output found in memory is answered once it is durable.
-                Ok(Some(_)) if self.barrier().is_err() => {
-                    TaskAnswer::Failed("the ledger failed".to_owned())
-                }
                 Ok(value) => TaskAnswer::Ack {
                     status: Status::Recorded,
                     seq: None,
