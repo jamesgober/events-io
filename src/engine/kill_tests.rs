@@ -23,15 +23,33 @@
 //! and every acknowledged emit has its run. Then the engine runs again,
 //! and every run must end.
 //!
+//! A case is stuck when runs are live, its ledger works, and for
+//! [`STILL`] nothing moves: no record written, no handler started, no run
+//! ended. A slow disk only makes the cases churn, each attempt timed out
+//! and replaced until the step is dead-lettered, which writes records all
+//! the while; a wake-up left out moves nothing. Suspects held aside for
+//! the quiet wait (D-088) are waiting by design, so that time is not
+//! still; while cases run side by side, several counting engines share the
+//! process and suspects start at once, so none is held. No case may take
+//! longer than [`ALL`] in all. A stuck case prints
+//! what every part waits for (the ledger's counts, the quiet wait, the
+//! monitor's snapshot, each live run's steps with what they rest on) and
+//! keeps its directory, or its in-memory log, under `target/kill-kept`.
+//! The standby kind's step timeouts add four of its ledger's measured
+//! durable writes, so its cases test the takeover and not the disk.
+//!
 //! The faults are named by what was wrong; the test fails if any case has
 //! one. It fails too if a kind did not reach the faults: too few handler
 //! starts, cases that died or acknowledged runs, and for the remote kind
 //! too few starts on the remote worker or workers that died, each floor
 //! scaled to the number of cases. `EVENTS_IO_KILL_CASES` sets the number
-//! of cases of each kind (default 8); 0 fails.
+//! of cases of each kind (default 8); 0 fails. `EVENTS_IO_KILL_EXTRA` sets
+//! what every kind's step timeouts add, in milliseconds, in place of the
+//! standby kind's measured allowance.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -44,7 +62,7 @@ use wal_db::WalStore;
 use super::*;
 use crate::{
     core::StepState,
-    ledger::tests::TempDir,
+    ledger::{entry::Entry, tests::TempDir},
     pipeline::{Retry, Step},
 };
 
@@ -147,7 +165,10 @@ type Saws = Arc<Mutex<Vec<Saw>>>;
 /// faults: handler starts, starts on the remote worker, cases whose ledger
 /// failed before the end, acknowledged runs, and remote workers that
 /// died.
-static TALLY: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+/// The standby kind also adds up its restarts: how long they took in
+/// milliseconds, how many held suspects for the quiet wait, and those
+/// waits in milliseconds.
+static TALLY: [[AtomicU64; 8]; 3] = [const { [const { AtomicU64::new(0) }; 8] }; 3];
 
 fn tally(kind: Kind, what: usize, n: u64) {
     TALLY[kind as usize][what].fetch_add(n, SeqCst);
@@ -169,8 +190,15 @@ fn h_of(run: RunId, step: &str) -> u64 {
 
 /// One handler's body: notes what it was given, then a sub-task, a
 /// checkpoint, and by its run and step a failure for good, a failure once,
-/// or a pause past its timeout (unless `calm`).
-fn body(ctx: &mut Ctx<'_>, saws: &Saws, undo: bool, calm: bool) -> Result<(), StepError> {
+/// or a pause past its timeout (unless `calm`). `extra` is what the step's
+/// timeout adds for the disk, in milliseconds: the pause adds it too.
+fn body(
+    ctx: &mut Ctx<'_>,
+    saws: &Saws,
+    undo: bool,
+    calm: bool,
+    extra: u64,
+) -> Result<(), StepError> {
     let me = Saw {
         run: ctx.run_id(),
         step: ctx.step().to_owned(),
@@ -198,7 +226,7 @@ fn body(ctx: &mut Ctx<'_>, saws: &Saws, undo: bool, calm: bool) -> Result<(), St
             0 if !undo => return Err(StepError::permanent("no")),
             1 if ctx.attempt() == 1 => return Err(StepError::retry("once")),
             2 | 3 => std::thread::sleep(Duration::from_millis(
-                mix(r ^ u64::from(ctx.attempt())) % 40,
+                mix(r ^ u64::from(ctx.attempt())) % (40 + extra),
             )),
             _ => {}
         }
@@ -207,25 +235,32 @@ fn body(ctx: &mut Ctx<'_>, saws: &Saws, undo: bool, calm: bool) -> Result<(), St
     Ok(())
 }
 
-fn handlers(e: &Engine, saws: &Saws, calm: bool, remote: bool) -> Result<(), DefineError> {
+fn handlers(
+    e: &Engine,
+    saws: &Saws,
+    calm: bool,
+    remote: bool,
+    extra: u64,
+) -> Result<(), DefineError> {
     for undo in [false, true] {
         let saws = Arc::clone(saws);
         e.handler(if undo { "u" } else { "h" }, move |ctx| {
-            body(ctx, &saws, undo, calm)
+            body(ctx, &saws, undo, calm, extra)
         })?;
     }
     if !remote {
         let saws = Arc::clone(saws);
-        e.handler("r", move |ctx| body(ctx, &saws, false, calm))?;
+        e.handler("r", move |ctx| body(ctx, &saws, false, calm, extra))?;
     }
     Ok(())
 }
 
 /// Two branches, `a` then `c` and `b` then `d`, joined by `e`; `c`, `d`
 /// and `e` each read a step's output; `a`, `b` and `c` compensate. Step `d`
-/// runs handler `r`, which a remote worker may serve.
-fn pipe() -> Pipeline {
-    let t = Duration::from_millis(12);
+/// runs handler `r`, which a remote worker may serve. The timeouts are
+/// 12 ms and `extra` more.
+fn pipe(extra: u64) -> Pipeline {
+    let t = Duration::from_millis(12 + extra);
     let s = |n: &str| Step::new(n).run("h").timeout(t);
     Pipeline::new("p")
         .on("go")
@@ -356,23 +391,190 @@ fn worker(owner: &Engine, saws: &Saws, calm: bool) -> Result<Engine, String> {
         if !calm {
             tally(Kind::Remote, 1, 1);
         }
-        body(ctx, &saws, false, calm)
+        body(ctx, &saws, false, calm, 0)
     })
     .map_err(|e| format!("worker handler: {e}"))?;
     Ok(w)
 }
 
-/// Waits until no run is live, the ledger failed, or `secs` passed: true
-/// if runs were still live at the end with the ledger working.
-fn settles(engine: &Engine, secs: u64) -> bool {
-    let until = Instant::now() + Duration::from_secs(secs);
+/// How long a case may move nothing while runs are live.
+const STILL: Duration = Duration::from_secs(10);
+/// How long a case may take to settle in all.
+const ALL: Duration = Duration::from_secs(600);
+
+/// The longest of five durable writes of `engine`'s ledger, in
+/// milliseconds: each an `Epoch` entry with the epoch the ledger has,
+/// which changes nothing.
+fn write_ms(engine: &Engine) -> Result<u64, String> {
+    let l = &engine.inner().ledger;
+    let mut most = 0;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let ticket = l
+            .submit(&[Entry::Epoch { epoch: l.epoch() }])
+            .map_err(|e| format!("measure: {e}"))?;
+        l.wait(ticket).map_err(|e| format!("measure: {e}"))?;
+        most = most.max(u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
+    Ok(most)
+}
+
+/// Suspects held aside for the quiet wait, with how long it has left in
+/// milliseconds, as the engine's health tells it.
+fn quiet(engine: &Engine) -> Option<u64> {
+    let h = engine.inner().alone_health();
+    let (_, rest) = h.detail.split_once("for the quiet time: ")?;
+    let secs: u64 = rest.split(' ').next()?.parse().ok()?;
+    Some(secs * 1_000)
+}
+
+/// How a case settled.
+struct Settled {
+    /// What every part waited for, if it was stuck.
+    stuck: Option<String>,
+    /// How long it took.
+    took: Duration,
+    /// The most quiet wait it saw left while suspects were held, in
+    /// milliseconds.
+    quiet_ms: Option<u64>,
+}
+
+/// Waits until no run is live or the ledger failed. Stuck: runs live, the
+/// ledger working, and for [`STILL`] no record written, no handler started
+/// and no run ended, the quiet wait aside; or [`ALL`] passed.
+fn settle(engine: &Engine, saws: &Saws, acked: &[RunId]) -> Settled {
+    let start = Instant::now();
+    let moved = || {
+        (
+            engine.inner().ledger.stats().records,
+            lk(saws).len(),
+            engine.inner().counts().0,
+        )
+    };
+    let mut last = moved();
+    let mut since = start;
+    let mut quiet_ms = None;
     while engine.inner().counts().0 > 0 && engine.inner().ledger.failure().is_none() {
-        if Instant::now() > until {
-            return true;
+        let now = moved();
+        let held = quiet(engine);
+        if held.is_some() {
+            quiet_ms = quiet_ms.max(held);
+        }
+        if now != last || held.is_some() {
+            last = now;
+            since = Instant::now();
+        }
+        if since.elapsed() > STILL || start.elapsed() > ALL {
+            return Settled {
+                stuck: Some(dump(engine, acked)),
+                took: start.elapsed(),
+                quiet_ms,
+            };
         }
         std::thread::sleep(Duration::from_millis(3));
     }
-    false
+    Settled {
+        stuck: None,
+        took: start.elapsed(),
+        quiet_ms,
+    }
+}
+
+/// What every part of a stuck engine waits for: the ledger, the quiet
+/// wait, the monitor's snapshot (workers, tasks, health), and each live run
+/// of `acked` with its steps and what they rest on.
+fn dump(engine: &Engine, acked: &[RunId]) -> String {
+    let inner = engine.inner();
+    let l = &inner.ledger;
+    let st = l.stats();
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "ledger: end {}, head {}, records {}, flushes {}, failure {:?}",
+        st.end,
+        st.head,
+        st.records,
+        st.flushes,
+        l.failure()
+    );
+    let _ = writeln!(
+        s,
+        "live runs {}, suspects held aside {}, alone: {}",
+        inner.counts().0,
+        inner.queue.aside_len(),
+        inner.alone_health().detail
+    );
+    match engine.monitor().snapshot() {
+        Ok(snap) => {
+            let mut j = Vec::new();
+            let _ = snap.write_json(&mut j);
+            let _ = writeln!(s, "snapshot: {}", String::from_utf8_lossy(&j));
+        }
+        Err(e) => {
+            let _ = writeln!(s, "snapshot: {e}");
+        }
+    }
+    for id in acked.iter().collect::<BTreeSet<_>>() {
+        let sh = inner.shard(id);
+        let Some(r) = sh.find(id) else { continue };
+        if r.end.is_some() {
+            continue;
+        }
+        let _ = writeln!(
+            s,
+            "run {id}: remaining {}, outbox {}, ending {}",
+            r.remaining,
+            r.outbox_pending,
+            r.ending.is_some()
+        );
+        for (i, step) in r.steps.iter().enumerate() {
+            let name = r.spec.steps.get(i).map_or("?", |x| &*x.name);
+            let undo = u16::try_from(i).is_ok_and(|i| r.is_compensation(i));
+            let rests = step.rests_on();
+            let _ = writeln!(
+                s,
+                "  {}{name}: {:?}, rests on {rests} (durable {}), fences {}, effect {}",
+                if undo { "undo " } else { "" },
+                step.state,
+                l.is_durable(rests),
+                step.fences.len(),
+                step.effect_started
+            );
+        }
+    }
+    s
+}
+
+/// Keeps what a stuck case left under `target/kill-kept`: the directory,
+/// or the in-memory log as one file.
+fn keep(disk: &Disk, kind: Kind, seed: u64) {
+    let to = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("kill-kept")
+        .join(format!("{kind:?}-{seed}"));
+    let _ = std::fs::create_dir_all(&to);
+    match disk {
+        Disk::Dir(d) => copy_dir(d.path(), &to),
+        Disk::Memory(m) => {
+            let _ = std::fs::write(to.join("log"), &*lk(&m.bytes));
+        }
+    }
+    println!("{kind:?} {seed}: kept in {}", to.display());
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    let Ok(list) = std::fs::read_dir(from) else {
+        return;
+    };
+    for e in list.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            let _ = std::fs::create_dir_all(&dst);
+            copy_dir(&src, &dst);
+        } else {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
 }
 
 /// The faults of one case, by kind.
@@ -381,6 +583,18 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     let mut acked = Vec::new();
     let mut bad: BTreeMap<&'static str, u32> = BTreeMap::new();
     let (engine, disk) = first(kind, seed)?;
+    // The standby kind's timeouts allow for its disk: a handler makes two
+    // durable writes, and each gets twice what the slowest of five took.
+    // `EVENTS_IO_KILL_EXTRA` sets the allowance instead (0: none, so a slow
+    // disk makes every attempt time out).
+    let extra = match std::env::var("EVENTS_IO_KILL_EXTRA")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(ms) => ms,
+        None if kind == Kind::Standby => 4 * write_ms(&engine)?,
+        None => 0,
+    };
     #[cfg(feature = "remote")]
     let remote = kind == Kind::Remote;
     #[cfg(not(feature = "remote"))]
@@ -400,8 +614,8 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     } else {
         (u64::MAX, u64::MAX)
     };
-    let ready =
-        handlers(&engine, &saws, false, remote).and_then(|()| engine.pipeline(pipe()).map(drop));
+    let ready = handlers(&engine, &saws, false, remote, extra)
+        .and_then(|()| engine.pipeline(pipe(extra)).map(drop));
     if let Err(e) = &ready
         && engine.inner().ledger.failure().is_none()
     {
@@ -454,8 +668,14 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
             }
         }
     }
-    if settles(&engine, 25) {
+    let first_life = settle(&engine, &saws, &acked);
+    if let Some(why) = &first_life.stuck {
         *bad.entry("stuck").or_default() += 1;
+        println!(
+            "{kind:?} {seed}: stuck after {:?}, extra {extra} ms\n{why}",
+            first_life.took
+        );
+        keep(&disk, kind, seed);
     }
     if engine.inner().ledger.failure().is_some() {
         tally(kind, 2, 1);
@@ -490,9 +710,26 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     // It goes on: every run ends.
     let on = disk.open(6).map_err(|e| format!("go on: {e}"))?;
     let calm: Saws = Arc::default();
-    handlers(&on, &calm, true, false).map_err(|e| e.to_string())?;
-    if settles(&on, 25) {
+    handlers(&on, &calm, true, false, extra).map_err(|e| e.to_string())?;
+    let again = settle(&on, &calm, &acked);
+    if let Some(why) = &again.stuck {
         *bad.entry("stuck after the restart").or_default() += 1;
+        println!(
+            "{kind:?} {seed}: stuck after the restart, after {:?}, extra {extra} ms\n{why}",
+            again.took
+        );
+        keep(&disk, kind, seed);
+    }
+    if kind == Kind::Standby {
+        tally(
+            kind,
+            5,
+            u64::try_from(again.took.as_millis()).unwrap_or(u64::MAX),
+        );
+        if let Some(q) = again.quiet_ms {
+            tally(kind, 6, 1);
+            tally(kind, 7, q);
+        }
     }
     let gone = std::panic::AssertUnwindSafe(|| on.shutdown(Duration::from_secs(2)));
     if std::panic::catch_unwind(gone).is_err() {
@@ -612,6 +849,14 @@ fn assert_clean(kind: Kind, from: u64) {
         t(3),
         t(4)
     );
+    if kind == Kind::Standby {
+        println!(
+            "{kind:?}: restarts took {} ms in all; {} held suspects for a quiet wait, {} ms of waits in all",
+            t(5),
+            t(6),
+            t(7)
+        );
+    }
     for (what, (k, seed)) in &found {
         println!("{kind:?}: {what}: {k} of {n} cases, first seed {seed}");
     }
