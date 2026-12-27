@@ -26,6 +26,15 @@
 //! The faults are named by what was wrong; the test fails if any case has
 //! one. `EVENTS_IO_KILL_CASES` sets the number of cases of each kind
 //! (default 8).
+//!
+//! A last kind ends lives of a durable engine around an at-most-once
+//! step's effect, on a directory with its slot file: while its effect
+//! record is written (lost, or reaching the disk after the death), inside
+//! its handler before and after the effect, and after its handler returned
+//! with its result not yet written; with the step a suspect or not, and
+//! holding the alone mark or not. Each open must count exactly the deaths inside the
+//! handler, and the effect is never done twice. It runs 15 cases for each
+//! 8 of `EVENTS_IO_KILL_CASES`.
 
 use std::{
     collections::BTreeMap,
@@ -628,4 +637,334 @@ fn test_kill_with_a_remote_worker_at_a_random_write_runs_nothing_on_a_lost_recor
 #[test]
 fn test_kill_by_a_standby_takeover_runs_nothing_on_a_lost_record() {
     assert_clean(Kind::Standby, 20_001);
+}
+
+// ---------------------------------------- kills around an at-most-once effect
+
+/// Where a life of an at-most-once case ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum At {
+    /// The step's effect record is being written, and never reaches the
+    /// disk.
+    Lost,
+    /// The step's effect record is being written, and reaches the disk
+    /// after the process died, so its handler never starts.
+    Flushed,
+    /// The handler started, before the effect.
+    Entered,
+    /// The handler did the effect, and has not returned.
+    Done,
+    /// The handler returned, and its result never reaches the disk.
+    Returned,
+}
+
+const AT: [At; 5] = [At::Lost, At::Flushed, At::Entered, At::Done, At::Returned];
+
+/// Whether a death at `at` counts against the step: only one while its
+/// handler runs. In the wait for the effect record its slot is empty, and
+/// a handler that returned has cleared its slot before its result is
+/// written.
+fn counts(at: At) -> bool {
+    matches!(at, At::Entered | At::Done)
+}
+
+/// One life of an at-most-once case's step `h`, behind condition `c`.
+struct Life {
+    engine: Engine,
+    /// False once the process is dead: its handler does nothing more.
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    /// Where its handler waits at `Entered` and `Done`, and where a handler
+    /// that starts in a dead process waits until the life is gone.
+    gate: super::alone_tests::Hang,
+    /// 1 once the handler started, 2 once it did the effect.
+    stage: Arc<AtomicU64>,
+    /// Whether the step held the alone mark while its handler ran.
+    marked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn amo_pipe() -> Pipeline {
+    Pipeline::new("p").on("go").step(
+        Step::new("h")
+            .effect(crate::Effect::AtMostOnce)
+            .when(crate::Condition::named("c")),
+    )
+}
+
+/// A life whose condition passes and whose handler counts its effects in
+/// `effects`, stopping where `at` says.
+fn amo_life(
+    dir: &TempDir,
+    effects: &Arc<AtomicU64>,
+    at: Option<At>,
+) -> super::alone_tests::Res<Life> {
+    let life = Life {
+        engine: super::alone_tests::open(dir, |b| b)?,
+        alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        gate: super::alone_tests::Hang::default(),
+        stage: Arc::default(),
+        marked: Arc::default(),
+    };
+    life.engine.condition("c", |_| true)?;
+    let (alive, gate, stage, marked) = (
+        Arc::clone(&life.alive),
+        life.gate.clone(),
+        Arc::clone(&life.stage),
+        Arc::clone(&life.marked),
+    );
+    let inner = Arc::downgrade(life.engine.inner());
+    let effects = Arc::clone(effects);
+    life.engine.handler("h", move |_| {
+        let held = inner.upgrade().is_some_and(|i| i.alone.hold.held().0 != 0);
+        marked.store(held, SeqCst);
+        stage.store(1, SeqCst);
+        if at == Some(At::Entered) || !alive.load(SeqCst) {
+            gate.wait();
+        }
+        if !alive.load(SeqCst) {
+            return Ok(());
+        }
+        effects.fetch_add(1, SeqCst);
+        stage.store(2, SeqCst);
+        if at == Some(At::Done) {
+            gate.wait();
+        }
+        Ok(())
+    })?;
+    Ok(life)
+}
+
+/// What one at-most-once case saw: each kill point it ended a life at,
+/// whether the step held the alone mark then, and what was wrong.
+type AmoSeen = (Vec<(At, bool)>, Vec<String>);
+
+/// One at-most-once case: the step is made a suspect by deaths inside its
+/// condition (none, one or two, by the seed), then lives end at kill
+/// points, the first by the seed and the rest at random, until its effect
+/// record is on the disk; a last life runs it to the end. Each open must
+/// count exactly the deaths in its handler, and the effect is never done
+/// twice.
+fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
+    use super::alone_tests::{Hang, detail, gone, kill, open, past_quiet, verdicts, wait_for};
+    let dir = TempDir::new(&format!("kill-amo-{seed}"));
+    let effects = Arc::new(AtomicU64::new(0));
+    let mut seen = Vec::new();
+    let mut bad = Vec::new();
+    let mut k = None;
+    for _ in 0..(seed / 5) % 3 {
+        let (hang, inside) = (Hang::default(), Arc::new(AtomicU64::new(0)));
+        let engine = open(&dir, |b| b)?;
+        {
+            let (hang, inside) = (hang.clone(), Arc::clone(&inside));
+            engine.condition("c", move |_| {
+                inside.store(1, SeqCst);
+                hang.wait();
+                true
+            })?;
+        }
+        engine.handler("h", |_| Ok(()))?;
+        engine.pipeline(amo_pipe())?;
+        k = Some(match k {
+            Some(k) => k,
+            None => engine.emit("go", b"")?.runs[0],
+        });
+        wait_for("the condition", || Ok(inside.load(SeqCst) == 1))?;
+        kill(engine, &[&hang])?;
+    }
+    let mut durable = false;
+    let mut before: Option<(Vec<Verdict>, u16)> = None;
+    for life in 0u64.. {
+        let at = match life {
+            0 => Some(AT[usize::try_from(seed % 5)?]),
+            _ if durable || life > 3 => None,
+            _ => match mix(seed ^ (life << 8)) % 6 {
+                5 => None,
+                i => Some(AT[usize::try_from(i)?]),
+            },
+        };
+        let l = amo_life(&dir, &effects, at)?;
+        // What the open counted for the death before.
+        if let (Some(k), Some((v0, s0))) = (k, before.take()) {
+            let v = verdicts(&l.engine, k)?;
+            let s = l.engine.inner().suspicions(k, 0);
+            if let Some(&(at, marked)) = seen.last() {
+                let crashed = |v: &[Verdict]| v.iter().filter(|x| **x == Verdict::Crashed).count();
+                let want_crash = counts(at) && marked;
+                if crashed(&v) != crashed(&v0) + usize::from(want_crash) {
+                    bad.push(format!(
+                        "{at:?} marked {marked}: verdicts {v0:?} then {v:?}"
+                    ));
+                }
+                let ok = match at {
+                    At::Lost | At::Flushed => s == s0,
+                    At::Returned => s <= s0,
+                    At::Entered | At::Done => marked || s == s0 + 1,
+                };
+                if !ok {
+                    bad.push(format!("{at:?} marked {marked}: suspicions {s0} then {s}"));
+                }
+            }
+        }
+        // Dropped before the life ends, which waits for the last.
+        let inner = Arc::clone(l.engine.inner());
+        let hold = inner.ledger.hold();
+        let effect = |e: &crate::ledger::entry::Entry<'_>| {
+            matches!(e, crate::ledger::entry::Entry::EffectStarted { .. })
+        };
+        let result = |e: &crate::ledger::entry::Entry<'_>| {
+            matches!(e, crate::ledger::entry::Entry::StepCompleted { .. })
+        };
+        use crate::ledger::hold::Point::BeforeWrite;
+        let killer = match at {
+            Some(At::Lost) => Some(hold.armed_to_kill_when(BeforeWrite, effect)),
+            Some(At::Returned) => Some(hold.armed_to_kill_when(BeforeWrite, result)),
+            _ => None,
+        };
+        let freer = (at == Some(At::Flushed)).then(|| hold.armed_when(BeforeWrite, effect));
+        l.engine.pipeline(amo_pipe())?;
+        let run = match k {
+            Some(k) => k,
+            None => l.engine.emit("go", b"")?.runs[0],
+        };
+        k = Some(run);
+        past_quiet(&l.engine);
+        let Some(at) = at else {
+            // The last life: the step runs, or its run is dead-lettered.
+            let end = if durable {
+                RunStatus::DeadLettered
+            } else {
+                RunStatus::Completed
+            };
+            let ended = wait_for("the run to end", || {
+                Ok(detail(&l.engine, run)?.status != RunStatus::Running)
+            });
+            let d = detail(&l.engine, run)?;
+            let dead = l.engine.dead_letters().list()?;
+            l.engine.shutdown(Duration::from_secs(5))?;
+            ended?;
+            if d.status != end {
+                bad.push(format!("the run ended {:?}, not {end:?}", d.status));
+            }
+            if durable && dead.first().map(|x| x.kind) != Some(DeadLetterKind::EffectUnknown) {
+                bad.push(format!("dead letters {dead:?}"));
+            }
+            break;
+        };
+        match at {
+            At::Lost | At::Flushed | At::Returned => hold.wait_held(),
+            At::Entered => wait_for("the handler", || Ok(l.stage.load(SeqCst) == 1))?,
+            At::Done => wait_for("the effect", || Ok(l.stage.load(SeqCst) == 2))?,
+        }
+        std::thread::sleep(Duration::from_millis(mix(seed ^ life ^ 0x77) % 8));
+        // A marked suspect's hold ends when its handler returns: at
+        // `Returned`, whether it held the mark while its handler ran.
+        let marked = if at == At::Returned {
+            l.marked.load(SeqCst)
+        } else {
+            l.engine.inner().alone.hold.held().0 != 0
+        };
+        seen.push((at, marked));
+        before = Some((
+            verdicts(&l.engine, run)?,
+            l.engine.inner().suspicions(run, 0),
+        ));
+        // The process dies: nothing more reaches the slot file.
+        l.alive.store(false, SeqCst);
+        let weak = Arc::downgrade(l.engine.inner());
+        l.engine.inner().die();
+        drop(killer);
+        drop(freer);
+        drop(inner);
+        match at {
+            At::Flushed => {
+                // The record reaches the disk; the worker is told, and its
+                // handler starts in the dead process and does nothing.
+                wait_for("the record", || Ok(l.stage.load(SeqCst) == 1))?;
+                durable = true;
+                kill(l.engine, &[&l.gate])?;
+            }
+            At::Entered | At::Done => {
+                durable = true;
+                kill(l.engine, &[&l.gate])?;
+            }
+            At::Lost => gone(l.engine, &[&l.gate])?,
+            At::Returned => {
+                durable = true;
+                gone(l.engine, &[&l.gate])?;
+            }
+        }
+        wait_for("the dead life to let go of its directory", || {
+            Ok(weak.upgrade().is_none())
+        })?;
+        if effects.load(SeqCst) > 1 {
+            break;
+        }
+    }
+    let n = effects.load(SeqCst);
+    let did = seen
+        .iter()
+        .any(|(at, _)| matches!(at, At::Done | At::Returned));
+    // Done once if a handler did it before a death, or the last life ran
+    // the step; never twice.
+    if n > 1 || (n == 1) != (did || !durable) {
+        bad.push(format!("the effect was done {n} times after {seen:?}"));
+    }
+    Ok((seen, bad))
+}
+
+/// Kills around an at-most-once step's effect, at each point and with
+/// none, one or two deaths before: a death while its handler runs counts
+/// against it (a `crashed` verdict if it held the mark, a suspicion if
+/// not), a death while its effect record is written or after its handler
+/// returned counts nothing, and its effect is never done twice.
+#[test]
+fn test_kill_around_an_at_most_once_effect_never_repeats_it_and_counts_the_handler() {
+    let n = 15 * n_cases().div_ceil(8).max(1);
+    let next = AtomicU64::new(1);
+    let all: Mutex<BTreeMap<String, (u32, u64)>> = Mutex::default();
+    let hit: Mutex<BTreeMap<(At, bool), u32>> = Mutex::default();
+    std::thread::scope(|s| {
+        for _ in 0..5 {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, SeqCst);
+                    if k > n {
+                        return;
+                    }
+                    match amo_case(k) {
+                        Ok((seen, bad)) => {
+                            for x in seen {
+                                *lk(&hit).entry(x).or_default() += 1;
+                            }
+                            for what in bad {
+                                lk(&all).entry(what).or_insert((0, k)).0 += 1;
+                            }
+                        }
+                        Err(e) => {
+                            lk(&all)
+                                .entry(format!("could not run: {e}"))
+                                .or_insert((0, k))
+                                .0 += 1;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let hit = hit.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let found = all.into_inner().unwrap_or_else(PoisonError::into_inner);
+    println!("at most once: {n} cases, lives ended (point, marked): {hit:?}");
+    for (what, (k, seed)) in &found {
+        println!("at most once: {what}: {k} cases, first seed {seed}");
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    for at in AT {
+        assert!(
+            hit.contains_key(&(at, false)),
+            "no unmarked life ended at {at:?}"
+        );
+        assert!(
+            hit.contains_key(&(at, true)),
+            "no marked life ended at {at:?}"
+        );
+    }
 }

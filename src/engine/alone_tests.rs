@@ -21,14 +21,14 @@ use crate::{
     pipeline::{Retry, Step},
 };
 
-type R = Result<(), Box<dyn std::error::Error>>;
-type Res<T> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type R = Result<(), Box<dyn std::error::Error>>;
+pub(super) type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const MS: Duration = Duration::from_millis(1);
 const LONG: Duration = Duration::from_secs(20);
 
 /// Waits up to 20 seconds for `cond`.
-fn wait_for(what: &str, mut cond: impl FnMut() -> Res<bool>) -> R {
+pub(super) fn wait_for(what: &str, mut cond: impl FnMut() -> Res<bool>) -> R {
     let until = Instant::now() + LONG;
     while !cond()? {
         if Instant::now() > until {
@@ -42,10 +42,10 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> Res<bool>) -> R {
 /// Where a life's handlers block. Released when the life dies: they return
 /// then, into a closed ledger, as a dead process's handlers never return.
 #[derive(Clone, Default)]
-struct Hang(Arc<(Mutex<bool>, Condvar)>);
+pub(super) struct Hang(Arc<(Mutex<bool>, Condvar)>);
 
 impl Hang {
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let (m, c) = &*self.0;
         let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
         while !*g {
@@ -63,7 +63,7 @@ impl Hang {
         *g
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         let (m, c) = &*self.0;
         *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
         c.notify_all();
@@ -72,7 +72,7 @@ impl Hang {
 
 /// Ends a life as a dead process ends, and waits until its directory is
 /// free.
-fn kill(engine: Engine, hangs: &[&Hang]) -> R {
+pub(super) fn kill(engine: Engine, hangs: &[&Hang]) -> R {
     let weak = Arc::downgrade(engine.inner());
     engine.inner().die();
     engine.shutdown(Duration::ZERO)?;
@@ -86,7 +86,7 @@ fn kill(engine: Engine, hangs: &[&Hang]) -> R {
 
 /// Passes the quiet wait at once: the clock it runs on jumps past its
 /// longest.
-fn past_quiet(engine: &Engine) {
+pub(super) fn past_quiet(engine: &Engine) {
     let inner = engine.inner();
     inner.jump(700_000);
     inner.mon.wake.poke();
@@ -96,7 +96,7 @@ fn past_quiet(engine: &Engine) {
 /// hold a worker between taking a task and its lease for longer than two
 /// checks 20 ms apart, and the check would judge the task lost, a verdict
 /// these tests do not expect.
-fn open(dir: &TempDir, f: impl Fn(Builder) -> Builder) -> Res<Engine> {
+pub(super) fn open(dir: &TempDir, f: impl Fn(Builder) -> Builder) -> Res<Engine> {
     Ok(reopened(|| {
         f(Engine::builder()
             .dir(dir.path())
@@ -152,11 +152,11 @@ fn marks(dir: &TempDir, run: RunId) -> Res<Vec<bool>> {
         .collect())
 }
 
-fn detail(engine: &Engine, run: RunId) -> Res<RunDetail> {
+pub(super) fn detail(engine: &Engine, run: RunId) -> Res<RunDetail> {
     Ok(engine.monitor().run(run)?.ok_or("no such run")?)
 }
 
-fn verdicts(engine: &Engine, run: RunId) -> Res<Vec<Verdict>> {
+pub(super) fn verdicts(engine: &Engine, run: RunId) -> Res<Vec<Verdict>> {
     Ok(detail(engine, run)?.steps[0].verdicts.clone())
 }
 
@@ -2487,7 +2487,7 @@ fn test_a_torn_header_loses_the_slot_file_but_no_counted_death() -> R {
 /// that dies before that write: the caller has called `die()` and killed
 /// the hold, so nothing more reaches the slot file and the held batch never
 /// reaches the ledger. Waits until the directory is free.
-fn gone(engine: Engine, hangs: &[&Hang]) -> R {
+pub(super) fn gone(engine: Engine, hangs: &[&Hang]) -> R {
     let weak = Arc::downgrade(engine.inner());
     // The ledger failed at the kill, so the shutdown may say so.
     let _ = engine.shutdown(Duration::ZERO);
@@ -3208,5 +3208,101 @@ fn test_a_death_while_the_effect_record_is_flushed_is_not_counted() -> R {
         "its slot was set in the wait: {in_slot:?}"
     );
     assert!(!ran, "its handler ran before its effect record was durable");
+    Ok(())
+}
+
+/// A marked at-most-once suspect whose process dies after its handler did
+/// its effect and before its result is recorded is counted: a `crashed`
+/// verdict, as for any step that ends the process while it holds the
+/// mark. Its effect record was on the disk before its handler started, so
+/// it never runs again: its run goes to the dead letters, and the effect
+/// was done once.
+#[test]
+fn test_a_death_after_an_at_most_once_effect_is_counted_and_never_repeats_it() -> R {
+    let dir = TempDir::new("alone-effect-done");
+    let step = || {
+        Step::new("h")
+            .effect(crate::Effect::AtMostOnce)
+            .when(crate::Condition::named("c"))
+    };
+    let effects = Arc::new(AtomicU32::new(0));
+    // The handler does its effect, then waits on `after` before it returns.
+    let on = |engine: &Engine, after: &Hang| -> R {
+        let (effects, after) = (Arc::clone(&effects), after.clone());
+        engine.handler("h", move |_| {
+            effects.fetch_add(1, Ordering::AcqRel);
+            after.wait();
+            Ok(())
+        })?;
+        Ok(())
+    };
+    // Two lives die inside its condition, before any effect record: it is
+    // a suspect, and may run again.
+    let mut k = None;
+    for _ in 0..2 {
+        let (hang, inside) = (Hang::default(), Arc::new(AtomicU32::new(0)));
+        let engine = open(&dir, |b| b)?;
+        {
+            let (hang, inside) = (hang.clone(), Arc::clone(&inside));
+            engine.condition("c", move |_| {
+                inside.store(1, Ordering::Release);
+                hang.wait();
+                true
+            })?;
+        }
+        on(&engine, &hang)?;
+        engine.pipeline(pipeline(step()))?;
+        let r = match k {
+            Some(r) => r,
+            None => engine.emit("go", &[1])?.runs[0],
+        };
+        k = Some(r);
+        wait_for("the condition", || Ok(inside.load(Ordering::Acquire) == 1))?;
+        kill(engine, &[&hang])?;
+    }
+    let k = k.ok_or("no run")?;
+    assert_eq!(effects.load(Ordering::Acquire), 0);
+
+    // A marking life: the suspect gets the mark, its effect record reaches
+    // the disk, its handler does the effect, and the process dies before
+    // the result is written.
+    let after = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    engine.condition("c", |_| true)?;
+    on(&engine, &after)?;
+    engine.pipeline(pipeline(step()))?;
+    assert_eq!(engine.inner().suspicions(k, 0), 2);
+    past_quiet(&engine);
+    wait_for("the effect", || Ok(effects.load(Ordering::Acquire) == 1))?;
+    let marked = engine.inner().alone.hold.held().0;
+    // The process dies: nothing more reaches the slot file, and the result
+    // the handler then returns never reaches the ledger.
+    let hold = engine.inner().ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, |e| {
+        matches!(e, crate::ledger::entry::Entry::StepCompleted { .. })
+    });
+    engine.inner().die();
+    after.release();
+    hold.wait_held();
+    drop(held);
+    gone(engine, &[])?;
+    assert_eq!(effects.load(Ordering::Acquire), 1);
+    assert_ne!(marked, 0, "the suspect did not hold the mark");
+
+    let engine = open(&dir, |b| b)?;
+    engine.condition("c", |_| true)?;
+    on(&engine, &Hang::default())?;
+    engine.pipeline(pipeline(step()))?;
+    wait_for("the run to be dead-lettered", || {
+        Ok(detail(&engine, k)?.status == RunStatus::DeadLettered)
+    })?;
+    let v = verdicts(&engine, k)?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(v, vec![Verdict::Crashed], "the death was not counted");
+    assert_eq!(
+        effects.load(Ordering::Acquire),
+        1,
+        "the effect ran again after the death"
+    );
     Ok(())
 }
