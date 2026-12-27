@@ -3425,6 +3425,8 @@ fn killed(ops: &[Op], at: u64) -> Result<bool, TestCaseError> {
         let _ = engine.shutdown(Duration::from_secs(1));
         return Ok(false);
     }
+    // A memory engine keeps no slot file; elsewhere nothing more reaches it.
+    #[cfg(not(events_io_loom))]
     engine.inner().die();
     drop(engine);
     after_death(&store, &done, at)?;

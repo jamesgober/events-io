@@ -1772,7 +1772,9 @@ pub(crate) mod hold {
 
         /// Arms `p` and returns a guard that kills the stop when dropped:
         /// the batch held there never reaches the log, as when the process
-        /// dies before the write, and a test that fails ends too.
+        /// dies before the write, and a test that fails ends too. Only the
+        /// counting tests use it, which loom's build leaves out.
+        #[cfg_attr(events_io_loom, allow(dead_code))]
         pub(crate) fn armed_to_kill(&self, p: Point) -> ToKill<'_> {
             self.arm(p);
             ToKill(self)
