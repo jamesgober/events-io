@@ -93,8 +93,9 @@ fn amo_handlers(
     Ok(())
 }
 
-fn amo_pipeline(seed: u64) -> Pipeline {
-    let t = Duration::from_millis(25);
+/// Step timeouts of 25 ms and `extra` more.
+fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
+    let t = Duration::from_millis(25 + extra);
     let max = if seed % 2 == 0 { 0 } else { 100 };
     let once = |n: &str| {
         Step::new(n)
@@ -108,7 +109,7 @@ fn amo_pipeline(seed: u64) -> Pipeline {
         .step(
             once("mail")
                 .after([])
-                .heartbeat_timeout(Duration::from_millis(400)),
+                .heartbeat_timeout(Duration::from_millis(400 + extra)),
         )
         .step(Step::new("other").after([]))
         .step(Step::new("last").run("other").after(["pay", "other"]));
@@ -177,8 +178,9 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                     .map_err(|e| format!("open: {e}"))?
             }
         };
+        let extra = extra_ms(&engine, kind)?;
         let ready = amo_handlers(&engine, &world, bad, seed, life, !remote)
-            .and_then(|()| engine.pipeline(amo_pipeline(seed)).map(drop));
+            .and_then(|()| engine.pipeline(amo_pipeline(seed, extra)).map(drop));
         #[cfg(feature = "remote")]
         let connect = || -> Result<Engine, String> {
             let addr = engine
@@ -254,7 +256,10 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                 std::thread::sleep(Duration::from_millis(mix(r ^ 3) % 12));
             }
         }
-        if life == 3 && settles(&engine, 25) {
+        if life == 3
+            && let Some(why) = settle(&engine, &Saws::default(), &runs).stuck
+        {
+            println!("at most once, {kind:?} {seed}: stuck\n{why}");
             lk(bad).entry("stuck".to_owned()).or_insert((0, seed)).0 += 1;
         }
         if engine.inner().ledger.failure().is_some() {

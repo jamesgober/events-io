@@ -428,6 +428,21 @@ fn write_ms(engine: &Engine) -> Result<u64, String> {
     Ok(most)
 }
 
+/// What a case's step timeouts add, in milliseconds: `EVENTS_IO_KILL_EXTRA`,
+/// or for the standby kind four of its ledger's measured durable writes.
+fn extra_ms(engine: &Engine, kind: Kind) -> Result<u64, String> {
+    Ok(
+        match std::env::var("EVENTS_IO_KILL_EXTRA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            Some(ms) => ms,
+            None if kind == Kind::Standby => 4 * write_ms(engine)?,
+            None => 0,
+        },
+    )
+}
+
 /// Suspects held aside for the quiet wait, with how long it has left in
 /// milliseconds, as the engine's health tells it.
 fn quiet(engine: &Engine) -> Option<u64> {
@@ -596,14 +611,7 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     // durable writes, and each gets twice what the slowest of five took.
     // `EVENTS_IO_KILL_EXTRA` sets the allowance instead (0: none, so a slow
     // disk makes every attempt time out).
-    let extra = match std::env::var("EVENTS_IO_KILL_EXTRA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        Some(ms) => ms,
-        None if kind == Kind::Standby => 4 * write_ms(&engine)?,
-        None => 0,
-    };
+    let extra = extra_ms(&engine, kind)?;
     #[cfg(feature = "remote")]
     let remote = kind == Kind::Remote;
     #[cfg(not(feature = "remote"))]
