@@ -216,6 +216,23 @@ jobs:
             target/release/poison-$v replay "$RUNNER_TEMP/poison/$v"
           done
           target/release/poison-new replay "$dir"
+      # The same four lives built without the slowed writes, on the
+      # runner's own disk: the step's start may reach the disk before the
+      # abort or not, and the bound is the same.
+      - name: A step dead-lettered for aborting, at the disk's own speed
+        run: |
+          set -u
+          dir="$RUNNER_TEMP/poison-real/dir"
+          for life in 1 2 3 4; do
+            status=0
+            target/release/poison-new crash "$dir" || status=$?
+            if [ "$life" -le 3 ] && [ "$status" -ne 134 ]; then
+              echo "life $life ended with status $status, not 134 (SIGABRT)"; exit 1
+            fi
+            if [ "$life" -eq 4 ] && [ "$status" -ne 0 ]; then
+              echo "life 4 ended with status $status: the step was not dead-lettered after 3 deaths"; exit 1
+            fi
+          done
 
   # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
   # needs neither NASM nor CMake: both are removed here before building.
