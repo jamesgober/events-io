@@ -11,15 +11,11 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- A death while an at-most-once step waits for its effect record to reach the disk, after its condition and before its handler, is no longer counted against the step. 0.7.2 counted it, as a `crashed` verdict for a marked step and a suspicion for any other, though its handler had not run. Only the time in the condition and the handler is watched now: the worker's slot is empty during that wait, a marked step keeps its mark, and its window starts with its handler. Such a step writes its slot twice more per task, with no flush.
-
 ## [0.7.2] - 2026-12-26
 
 ### Added
 
-- `Builder::crash_window`: how long a suspect step holds the alone mark, from its handler's start, 10 s by default and at least 1 s (D-088). A crash later in a step's run than this less 2 s is not counted: with the default, a step that ends the process after about 8 s, such as one whose memory runs out after 30 s, runs again at every start as on 0.7.1. Health names it while it waits or runs, and a larger window catches it. An at-most-once step that is being watched is also watched while it waits for its effect record to reach the disk, before its handler starts. A death then counts against it. The inline runner has no window and counts no such crash.
+- `Builder::crash_window`: how long a suspect step holds the alone mark, from its handler's start, 10 s by default and at least 1 s (D-088). A crash later in a step's run than this less 2 s is not counted: with the default, a step that ends the process after about 8 s, such as one whose memory runs out after 30 s, runs again at every start as on 0.7.1. Health names it while it waits or runs, and a larger window catches it. Only the time in the condition and the handler is watched: an at-most-once step's slot is empty while its effect record is written to the disk, between its condition and its handler, so a death in that wait is not counted against it; a marked step keeps its mark, and its window starts with its handler. The inline runner has no window and counts no such crash.
 - The `local alone` health part. It is `Slow` while a suspect step waits or runs. It names the first waiting suspect, how long it has waited and why: the quiet time with the time left, or the suspect that holds the mark. It counts the other suspects waiting. For a suspect that runs it says whether it holds the mark and how long its window has left, runs on after its window ended, or started without the mark, and why. A suspect whose last death came too late for the window is named with that age while it waits beside one that can be marked and while it runs, in any life, with a note that a larger `crash_window` would count it. In a free life it says the life marks no suspect. While processes keep dying with no suspect marked, it says how many times in a row, and that nothing was counted.
 
 ### Fixed
