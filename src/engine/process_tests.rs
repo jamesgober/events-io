@@ -16,7 +16,7 @@ use std::{
 
 use crate::{
     Engine, Pipeline, RunId, RunStatus, Step, Verdict,
-    ledger::tests::{TempDir, reopened},
+    ledger::tests::{ChildLogs, TempDir, reopened},
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -274,10 +274,11 @@ fn two_child() -> R {
 
 // ------------------------------------------------------------ the tests
 
-/// This test binary as a child with `role`, on `dir`, writing marks to
-/// `marks`.
-fn spawn(role: &str, dir: &Path, marks: &Path) -> Res<Child> {
-    Ok(Command::new(std::env::current_exe()?)
+/// This test binary as a child with `role`, on the test's ledger, writing
+/// marks to its marks directory, and its stderr to its logs.
+fn spawn(role: &str, d: &Dirs) -> Res<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args([
             "--ignored",
             "--exact",
@@ -286,11 +287,11 @@ fn spawn(role: &str, dir: &Path, marks: &Path) -> Res<Child> {
             "-q",
         ])
         .env(ROLE, role)
-        .env(DIR, dir)
-        .env(MARKS, marks)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?)
+        .env(DIR, &d.ledger)
+        .env(MARKS, &d.marks)
+        .stdout(Stdio::null());
+    d.logs.attach(&mut command)?;
+    Ok(command.spawn()?)
 }
 
 /// Waits for a child to end; true if it ended by itself with success.
@@ -321,7 +322,10 @@ fn marks(dir: &Path) -> Res<Vec<String>> {
     Ok(out)
 }
 
+/// The test's directories. The logs come first, so they are shown before
+/// the directory is removed.
 struct Dirs {
+    logs: ChildLogs,
     _tmp: TempDir,
     ledger: PathBuf,
     marks: PathBuf,
@@ -334,6 +338,7 @@ fn dirs(name: &str) -> Res<Dirs> {
     std::fs::create_dir_all(&ledger)?;
     std::fs::create_dir_all(&marks)?;
     Ok(Dirs {
+        logs: ChildLogs::new(tmp.path().join("stderr")),
         _tmp: tmp,
         ledger,
         marks,
@@ -352,7 +357,7 @@ fn test_process_a_step_that_aborts_its_process_is_dead_lettered() -> R {
     let mut deaths = 0;
     let mut done = false;
     while deaths < 8 {
-        if ended(spawn("killer", &d.ledger, &d.marks)?, 180)? {
+        if ended(spawn("killer", &d)?, 180)? {
             done = true;
             break;
         }
@@ -390,7 +395,7 @@ fn test_process_a_step_that_aborts_its_process_is_dead_lettered() -> R {
 #[test]
 fn test_process_an_exit_after_shutdown_leaves_no_suspect() -> R {
     let d = dirs("process-stopped")?;
-    assert!(!ended(spawn("stopper", &d.ledger, &d.marks)?, 120)?);
+    assert!(!ended(spawn("stopper", &d)?, 120)?);
     assert_eq!(marks(&d.marks)?, vec!["stopped".to_owned()]);
     match super::slots::read(&d.ledger) {
         super::slots::Read::Found(f) => {
@@ -418,7 +423,7 @@ fn test_process_an_exit_after_shutdown_leaves_no_suspect() -> R {
 fn test_process_an_app_that_aborts_itself_counts_no_healthy_step() -> R {
     let d = dirs("process-restarts")?;
     for life in 0..30 {
-        assert!(!ended(spawn("restarts", &d.ledger, &d.marks)?, 120)?);
+        assert!(!ended(spawn("restarts", &d)?, 120)?);
         match super::slots::read(&d.ledger) {
             super::slots::Read::Found(f) => {
                 assert!(
@@ -489,7 +494,7 @@ fn lives_at_ages(role: &str, ages: &[u64], lives: usize) -> Res<(usize, Vec<Verd
     for life in 0..lives {
         let age = ages.get(life).or(ages.last()).copied().unwrap_or(0);
         std::fs::write(d.marks.join("age"), age.to_string())?;
-        assert!(!ended(spawn(role, &d.ledger, &d.marks)?, 90)?);
+        assert!(!ended(spawn(role, &d)?, 90)?);
         let copy = TempDir::new(&format!("process-look-{role}-{}-{life}", ages.len()));
         copy_dir(&d.ledger, copy.path())?;
         let run = load_runs(&d.marks.join("runs"))?[0];

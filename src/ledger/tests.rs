@@ -132,6 +132,83 @@ impl Drop for TempDir {
     }
 }
 
+/// The most lines of one child's stderr that [`ChildLogs`] shows.
+const CHILD_LOG_LINES: usize = 40;
+
+/// Where the child processes of a test write their stderr, a file each in
+/// a directory of the test's, so that a failing test shows why a child
+/// failed. Each child runs with `--nocapture`, so what its test prints
+/// before it exits or aborts reaches the file. On drop, the last
+/// [`CHILD_LOG_LINES`] lines of every file that is not empty are printed:
+/// the test harness shows them with the failure of a test that fails,
+/// whether it panicked or returned an error, and keeps them out of the
+/// output of one that passes. Drop it before the directory is removed, and
+/// after the children have ended.
+pub(crate) struct ChildLogs {
+    dir: PathBuf,
+    next: AtomicU64,
+}
+
+impl ChildLogs {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// Sends the stderr of `command`, a child test, to a file of its own.
+    pub(crate) fn attach(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let file = std::fs::File::create(self.dir.join(format!("child-{n:03}.stderr")))?;
+        command.arg("--nocapture").stderr(file);
+        Ok(())
+    }
+
+    /// The last lines of each child's stderr that is not empty, oldest
+    /// child first.
+    pub(crate) fn tails(&self) -> String {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "stderr"))
+            .collect();
+        paths.sort();
+        let mut out = String::new();
+        for path in paths {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.iter().all(|l| l.trim().is_empty()) {
+                continue;
+            }
+            let from = lines.len().saturating_sub(CHILD_LOG_LINES);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            out.push_str(&format!(
+                "---- {}, the last {} of {} lines\n",
+                name.unwrap_or_default(),
+                lines.len() - from,
+                lines.len()
+            ));
+            for line in &lines[from..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+impl Drop for ChildLogs {
+    fn drop(&mut self) {
+        let tails = self.tails();
+        if !tails.is_empty() {
+            eprintln!("the children's stderr:\n{tails}");
+        }
+    }
+}
+
 /// An engine or a ledger from `build`, built again while its directory is
 /// locked, for up to 5 s: for the tests that drop an engine or a ledger and
 /// open its directory again at once. A child process that another test
