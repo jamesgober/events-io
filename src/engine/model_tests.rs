@@ -3092,6 +3092,9 @@ mod deaths {
 /// Four cases the model test found on 21 December 2026, before its
 /// generator changed: the seeds no longer give them, so they are kept as
 /// lists of operations, each run in memory and through standby takeovers.
+/// They use the inline runner, which waits for every record before it acts
+/// on it, so they cannot show a step started on a record still on its way
+/// to the disk; the fault tests in `monitor_tests` do.
 fn stored_cases() -> Vec<Vec<Op>> {
     vec![
         // seed 54a4bb1e
