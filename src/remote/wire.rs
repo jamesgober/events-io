@@ -2016,6 +2016,9 @@ mod tests {
     fn test_wire_seeds_decode() -> R {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
         let (wire, hello) = (root.join("wire_decode"), root.join("hello"));
+        if crate::ledger::tests::fixture_left_out(&root) {
+            return Ok(());
+        }
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&wire)?;
             std::fs::create_dir_all(&hello)?;

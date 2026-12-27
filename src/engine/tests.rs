@@ -2682,6 +2682,13 @@ mod http {
         std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
     }
 
+    /// True in a packaged crate, which has no `tests/data`.
+    fn data_left_out() -> bool {
+        crate::ledger::tests::fixture_left_out(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data"),
+        )
+    }
+
     /// What the test server does with one request.
     #[derive(Clone)]
     enum Act {
@@ -2971,6 +2978,9 @@ mod http {
 
     #[test]
     fn test_an_http_step_posts_its_input_with_a_derived_idempotency_key() -> R {
+        if data_left_out() {
+            return Ok(());
+        }
         let server = Server::start(false, Vec::new())?;
         let (engine, log) = open_for(&server)?;
         let request = Http::post(&server.url("/v1/orders?src=test"))
@@ -3010,6 +3020,9 @@ mod http {
 
     #[test]
     fn test_http_statuses_retry_fail_or_are_unknown() -> R {
+        if data_left_out() {
+            return Ok(());
+        }
         // Retried statuses, then a success: two requests, one key.
         for s in [408, 425, 429, 503] {
             let server = Server::start(
@@ -3073,6 +3086,9 @@ mod http {
 
     #[test]
     fn test_a_reply_lost_after_the_request_is_resent_with_the_same_key_or_dead_lettered() -> R {
+        if data_left_out() {
+            return Ok(());
+        }
         // The server drops the first two requests on purpose. A connection
         // the machine itself fails to open (Windows' WSAENOBUFS under load,
         // dev/PLAN.md 11.4) is an attempt too, retried as nothing was sent,
@@ -3125,6 +3141,9 @@ mod http {
 
     #[test]
     fn test_a_key_honouring_target_applies_a_retried_request_once() -> R {
+        if data_left_out() {
+            return Ok(());
+        }
         // C-2: the first try is applied and its reply lost; the retry
         // carries the same key, and the target applies nothing twice.
         let server = Server::start(false, vec![Act::HonourThenDrop, Act::Honour])?;
@@ -3289,6 +3308,9 @@ mod http {
 
     #[test]
     fn test_https_verifies_the_server_and_carries_credentials_only_there() -> R {
+        if data_left_out() {
+            return Ok(());
+        }
         let server = Server::start(true, Vec::new())?;
         let cfg = HttpConfig::new()
             .egress(server.egress())

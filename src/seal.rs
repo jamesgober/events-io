@@ -288,6 +288,9 @@ mod tests {
             .seal_with(&PLACE, b"events-io sealed output", &[0x5a; 12])
             .unwrap();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sealed-v1.bin");
+        if crate::ledger::tests::fixture_left_out(std::path::Path::new(path)) {
+            return;
+        }
         if std::env::var_os("EVENTS_IO_WRITE_GOLDEN").is_some() {
             std::fs::write(path, &got).unwrap();
         }

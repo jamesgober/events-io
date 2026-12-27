@@ -2645,6 +2645,9 @@ mod tests {
     #[test]
     fn test_spec_decode_seeds_decode() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/spec_decode");
+        if crate::ledger::tests::fixture_left_out(&dir) {
+            return Ok(());
+        }
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&dir)?;
             for (i, spec) in seed_specs()?.iter().enumerate() {

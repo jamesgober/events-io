@@ -209,6 +209,21 @@ impl Drop for ChildLogs {
     }
 }
 
+/// True when `path`, a fixture under `tests/` or `fuzz/`, is missing from
+/// a packaged crate (from crates.io or `cargo package`), which leaves those
+/// directories out: a test that reads it then skips, and says so. In the
+/// repository a missing fixture is still a failure.
+pub(crate) fn fixture_left_out(path: &std::path::Path) -> bool {
+    let packaged = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("Cargo.toml.orig")
+        .exists();
+    if packaged && !path.exists() {
+        eprintln!("skipped: {} is not in the packaged crate", path.display());
+        return true;
+    }
+    false
+}
+
 /// An engine or a ledger from `build`, built again while its directory is
 /// locked, for up to 5 s: for the tests that drop an engine or a ledger and
 /// open its directory again at once. A child process that another test
