@@ -413,6 +413,15 @@ The format 3 entries follow the codec's rules, as formats 1 and 2 do. An entry i
 | `events_next` | a position (term, number, anchor): where the next event goes, at `begin` | fixed fields |
 | the kept set in force at `begin` | the four fields of `EventsKept`, in its order | `EventsKept`'s limits |
 
+### Decided with the format
+
+- **Positions and ranges that mean nothing are refused** by the encoder and the decoder, so later steps can use the numbers unchecked: an anchor of zeros past number 0, a skip range that does not end after it begins, skip numbers past 64 bits, a bound whose end is in another term, and an erasure with no digests (the tables above).
+- **A second `EventsStarted` with another id or secret is refused at replay,** as damage (`OpenError::Corrupt`). One ledger holds one log, and its secret cannot be replaced (below). The same entry again, as each snapshot restates it, is accepted.
+- **A new tag needs a new format number.** A reader that knows a record's format but meets a tag it does not know reads it as damage (`Corrupt`), not as a newer version, and asks nobody to upgrade. So a new entry, or a new field in an entry, always comes with a new record format, used only by the records that hold it, as format 3 is now. The one value read the other way is `EventsSkipped`'s reason code (above).
+- **Keeping a topic is for good.** Once `EventsStarted` is in the ledger, every snapshot restates it and every `SnapshotEnd` is tag 32, so every compaction writes format 3 records, also after keeping stops (an `EventsKept` with no pattern). From the first kept topic on, 0.7 never opens that directory again. 0.8.0 has no way back; a later version can add one as an entry of its own. The docs of `keep_events` say so when it becomes public (E8), and so do the upgrade notes.
+- **Groups of readers (section 11) need no format change on two conditions:** the number of readers in a group is the number of its `SubscriberAt` entries, one index for each reader, counted from 0 with none missing, and a resize writes the `SubscriberRemoved` and every new `SubscriberAt` in one unit, so no replay sees readers of the old size beside readers of the new.
+- **Who and when.** `EventsSkipped` and `EventsErased` name their actor and their wall time, as `DeadLetterDiscarded` names its actor, so an audit of the ledger shows who gave events up or erased a person's, and when.
+
 ### The log's secret
 
 - **`EventsStarted` holds the secret in plain text.** Sealing (D-062) covers the payload fields of five entries (`EventAccepted`, `Checkpoint`, `SubtaskDone`, `StepCompleted` and `DedupeKept`), never this one. So the secret is in the clear in every ledger, with seal keys or without, and in every copy of the directory. The docs of `keep_events` say so.
@@ -441,7 +450,7 @@ One log order means one subscriber is one ordered stream. Several readers can sh
 
 - Each record already carries its events' topic hashes. A per-event hash of a chosen key (the dedupe key, or a header) has room reserved in the event-log record now.
 - A subscriber group of n readers would give reader i the events whose hash mod n is i.
-  - Each reader keeps its own committed position: `SubscriberAt` already carries the reader's index.
+  - Each reader keeps its own committed position: `SubscriberAt` already carries the reader's index. A group of n readers has exactly n entries, indexes counted from 0 with none missing, and a resize writes `SubscriberRemoved` and all the new entries in one unit (section 10).
   - It reads the whole stream, and skips the events that are not its own using the per-record hashes.
   - Order per key holds, and nothing else changes in the ledger or the log.
 - The cost is that every reader scans the whole stream's record headers. That is cheap next to decoding. If it is not cheap enough, per-key partitions are the later step, and they would need a format change.
