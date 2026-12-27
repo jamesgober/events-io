@@ -243,8 +243,10 @@ jobs:
           done
 
   # The kill tests again with every ledger write 20 ms late, as on a slow
-  # disk: the cases churn, attempts timing out and replaced, and must still
-  # settle, and a restart after such a life must end too.
+  # disk. The standby kind's timeouts allow for the measured writes, so its
+  # cases test the takeover; the second step takes that allowance away, so
+  # every attempt times out against its own writes and is replaced, and the
+  # cases churn and must still settle, a restart after such a life too.
   kills-slow:
     name: Kill tests on a slow disk (Linux)
     if: github.event_name != 'schedule'
@@ -257,6 +259,11 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings --cfg events_io_slow_writes"
         run: cargo test --features remote --lib kill_tests -- --nocapture
+      - name: Standby kills on a slow disk, with no allowance for it
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_slow_writes"
+          EVENTS_IO_KILL_EXTRA: "0"
+        run: cargo test --features remote --lib kill_tests::test_kill_by_a_standby -- --nocapture
       - name: Keep what a stuck kill case left
         if: failure()
         uses: actions/upload-artifact@v4
