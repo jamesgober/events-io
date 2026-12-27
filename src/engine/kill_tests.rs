@@ -1,0 +1,602 @@
+//! Random kills under the threaded runner. Each case runs a pipeline with
+//! two branches, an input from each, compensations, step timeouts, failures,
+//! retries, cancels, dead-letter replays and compactions, on six workers,
+//! and ends its process at a random moment:
+//! - in memory, on a store that stalls each write by up to 30 ms and dies
+//!   at a random write, every write after it failing too;
+//! - the same, with one step served by a remote worker on a link
+//!   (feature `remote`);
+//! - on a directory in standby mode, where another engine takes the
+//!   directory over at a random moment, which fences this one at its next
+//!   write.
+//!
+//! Every handler notes what it was given: its input, the checkpoint it
+//! resumed from, a sub-task output it got without running it, and whether
+//! it undoes a step. After the death the disk, as it was left, is opened
+//! again and must hold everything a handler was given: an input is the
+//! recorded output of a step that is done, a resumed checkpoint and a
+//! sub-task output are recorded for a step that has not ended, a
+//! compensation belongs to a run that is ending or ended by compensating,
+//! and every acknowledged emit has its run. Then the engine runs again,
+//! and every run must end.
+//!
+//! The faults are named by what was wrong; the test fails if any case has
+//! one. `EVENTS_IO_KILL_CASES` sets the number of cases of each kind
+//! (default 8).
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use wal_db::WalStore;
+
+use super::*;
+use crate::{
+    core::StepState,
+    ledger::tests::TempDir,
+    pipeline::{Retry, Step},
+};
+
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A seeded mix: the same seed gives the same case.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// An in-memory store whose writes stall, and which dies at a write.
+#[derive(Clone, Default)]
+struct Slow {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    writes: Arc<AtomicU64>,
+    /// The write that fails, and every one after it; 0: none.
+    kill: u64,
+    /// Each write stalls up to this many milliseconds less one.
+    stall: u64,
+}
+
+impl Slow {
+    fn dead(&self, n: u64) -> wal_db::Result<()> {
+        if self.kill != 0 && n >= self.kill {
+            return Err(std::io::Error::other("killed").into());
+        }
+        Ok(())
+    }
+
+    /// The bytes as they were left, on a store that neither stalls nor dies.
+    fn left(&self) -> Self {
+        Self {
+            bytes: Arc::new(Mutex::new(lk(&self.bytes).clone())),
+            ..Self::default()
+        }
+    }
+}
+
+impl WalStore for Slow {
+    fn write_at(&self, offset: u64, b: &[u8]) -> wal_db::Result<()> {
+        let n = self.writes.fetch_add(1, SeqCst) + 1;
+        if self.stall > 0 {
+            std::thread::sleep(Duration::from_millis(mix(n) % self.stall));
+        }
+        self.dead(n)?;
+        let mut d = lk(&self.bytes);
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        if d.len() < at + b.len() {
+            d.resize(at + b.len(), 0);
+        }
+        d[at..at + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        let d = lk(&self.bytes);
+        let at = usize::try_from(offset).unwrap_or(usize::MAX).min(d.len());
+        let n = buf.len().min(d.len() - at);
+        buf[..n].copy_from_slice(&d[at..at + n]);
+        Ok(n)
+    }
+
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.dead(self.writes.load(SeqCst))?;
+        lk(&self.bytes).truncate(usize::try_from(len).unwrap_or(usize::MAX));
+        Ok(())
+    }
+
+    fn sync(&self) -> wal_db::Result<()> {
+        self.dead(self.writes.load(SeqCst))
+    }
+
+    fn len(&self) -> wal_db::Result<u64> {
+        Ok(lk(&self.bytes).len() as u64)
+    }
+}
+
+/// What a handler was given.
+#[derive(Debug, Clone)]
+struct Saw {
+    run: RunId,
+    step: String,
+    undo: bool,
+    input: Vec<u8>,
+    resume: Option<Vec<u8>>,
+    /// A sub-task's output it got without running it.
+    sub: Option<Vec<u8>>,
+}
+
+type Saws = Arc<Mutex<Vec<Saw>>>;
+
+/// What the cases of each kind did, so a run shows they reached the
+/// faults: handler starts, starts on the remote worker, cases whose ledger
+/// failed before the end, and acknowledged runs.
+static TALLY: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+
+fn tally(kind: Kind, what: usize, n: u64) {
+    TALLY[kind as usize][what].fetch_add(n, SeqCst);
+}
+
+/// A value never handed out before, so every output, checkpoint and
+/// sub-task output is told apart, and later ones sort after earlier ones.
+fn fresh() -> Vec<u8> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, SeqCst).to_be_bytes().to_vec()
+}
+
+fn h_of(run: RunId, step: &str) -> u64 {
+    run.to_bytes()
+        .iter()
+        .chain(step.as_bytes())
+        .fold(7u64, |x, c| mix(x ^ u64::from(*c)))
+}
+
+/// One handler's body: notes what it was given, then a sub-task, a
+/// checkpoint, and by its run and step a failure for good, a failure once,
+/// or a pause past its timeout (unless `calm`).
+fn body(ctx: &mut Ctx<'_>, saws: &Saws, undo: bool, calm: bool) -> Result<(), StepError> {
+    let me = Saw {
+        run: ctx.run_id(),
+        step: ctx.step().to_owned(),
+        undo,
+        input: ctx.input().to_vec(),
+        resume: ctx.resume().map(<[u8]>::to_vec),
+        sub: None,
+    };
+    lk(saws).push(me.clone());
+    let r = mix(h_of(me.run, &me.step) ^ u64::from(undo));
+    let mut ran = false;
+    let s = ctx.subtask("s", |_| {
+        ran = true;
+        Ok(fresh())
+    })?;
+    if !ran {
+        lk(saws).push(Saw {
+            sub: Some(s),
+            ..me.clone()
+        });
+    }
+    ctx.checkpoint(&fresh())?;
+    if !calm {
+        match r % 8 {
+            0 if !undo => return Err(StepError::permanent("no")),
+            1 if ctx.attempt() == 1 => return Err(StepError::retry("once")),
+            2 | 3 => std::thread::sleep(Duration::from_millis(
+                mix(r ^ u64::from(ctx.attempt())) % 40,
+            )),
+            _ => {}
+        }
+    }
+    ctx.set_output(&fresh())?;
+    Ok(())
+}
+
+fn handlers(e: &Engine, saws: &Saws, calm: bool, remote: bool) -> Result<(), DefineError> {
+    for undo in [false, true] {
+        let saws = Arc::clone(saws);
+        e.handler(if undo { "u" } else { "h" }, move |ctx| {
+            body(ctx, &saws, undo, calm)
+        })?;
+    }
+    if !remote {
+        let saws = Arc::clone(saws);
+        e.handler("r", move |ctx| body(ctx, &saws, false, calm))?;
+    }
+    Ok(())
+}
+
+/// Two branches, `a` then `c` and `b` then `d`, joined by `e`; `c`, `d`
+/// and `e` each read a step's output; `a`, `b` and `c` compensate. Step `d`
+/// runs handler `r`, which a remote worker may serve.
+fn pipe() -> Pipeline {
+    let t = Duration::from_millis(12);
+    let s = |n: &str| Step::new(n).run("h").timeout(t);
+    Pipeline::new("p")
+        .on("go")
+        .compensate_on_cancel(true)
+        .step(s("a").compensate("u"))
+        .step(s("b").after([]).compensate("u"))
+        .step(s("c").after(["a"]).input("a").compensate("u"))
+        .step(
+            Step::new("d")
+                .run("r")
+                .heartbeat_timeout(Duration::from_millis(400))
+                .after(["b"])
+                .input("b"),
+        )
+        .step(s("e").after(["c", "d"]).input("c"))
+}
+
+fn policy() -> Policy {
+    Policy::new()
+        .retries(Retry::attempts(3).backoff(Duration::ZERO, Duration::ZERO))
+        .max_replacements(100)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Memory,
+    #[cfg(feature = "remote")]
+    Remote,
+    Standby,
+}
+
+/// Where a case keeps its ledger.
+enum Disk {
+    Memory(Slow),
+    Dir(TempDir),
+}
+
+impl Disk {
+    /// An engine on the disk as it was left: `workers` threads, or the
+    /// inline runner with none.
+    fn open(&self, workers: usize) -> Result<Engine, OpenError> {
+        let b = Engine::builder()
+            .history(100_000)
+            .health_every(Duration::from_millis(10))
+            .zombie_cap(100_000)
+            .policy(policy());
+        let b = match self {
+            Self::Memory(s) => b.ledger_store(s.left()),
+            Self::Dir(d) => b.dir(d.path()).standby(true),
+        };
+        if workers == 0 {
+            b.inline()
+        } else {
+            b.workers(workers)
+        }
+        .build()
+    }
+}
+
+#[cfg(feature = "remote")]
+const SECRET: [u8; 32] = [7; 32];
+
+/// The engine that dies, and where it keeps its ledger.
+fn first(kind: Kind, seed: u64) -> Result<(Engine, Disk), String> {
+    let b = Engine::builder()
+        .workers(6)
+        .history(100_000)
+        .health_every(Duration::from_millis(10))
+        .zombie_cap(100_000)
+        .policy(policy());
+    let (engine, disk) = match kind {
+        Kind::Standby => {
+            let dir = TempDir::new(&format!("kill-standby-{seed}"));
+            let e = b.dir(dir.path()).standby(true).build();
+            (e.map_err(|e| format!("open: {e}"))?, Disk::Dir(dir))
+        }
+        _ => {
+            let store = Slow {
+                kill: if seed % 5 == 0 { 0 } else { 6 + mix(seed) % 90 },
+                stall: 1 + mix(seed ^ 9) % 30,
+                ..Slow::default()
+            };
+            #[cfg(feature = "remote")]
+            if kind == Kind::Remote {
+                let s = store.clone();
+                let log = Arc::new(crate::SecurityLog::new());
+                let e = crate::test_net::listening(|| {
+                    Engine::builder()
+                        .workers(6)
+                        .history(100_000)
+                        .health_every(Duration::from_millis(10))
+                        .zombie_cap(100_000)
+                        .policy(policy())
+                        .ledger_store(s.clone())
+                        .listen("127.0.0.1:0")
+                        .peer_key(
+                            crate::PeerKey::new("worker", 1, &SECRET).rights(crate::Rights::ALL),
+                        )
+                        .security_sink(log.clone())
+                        .build()
+                })
+                .map_err(|e| format!("open: {e}"))?;
+                return Ok((e, Disk::Memory(store)));
+            }
+            let e = b.ledger_store(store.clone()).build();
+            (e.map_err(|e| format!("open: {e}"))?, Disk::Memory(store))
+        }
+    };
+    Ok((engine, disk))
+}
+
+/// A remote worker serving `r` for `owner`.
+#[cfg(feature = "remote")]
+fn worker(owner: &Engine, saws: &Saws, calm: bool) -> Result<Engine, String> {
+    let addr = owner
+        .listening()
+        .first()
+        .map(ToString::to_string)
+        .ok_or("not listening")?;
+    let w = Engine::builder()
+        .connect(&[&addr], crate::RemoteKey::new(1, &SECRET))
+        .remote_timeout(Duration::from_secs(10))
+        .workers(2)
+        .build()
+        .map_err(|e| format!("worker: {e}"))?;
+    let saws = Arc::clone(saws);
+    w.handler("r", move |ctx| {
+        if !calm {
+            tally(Kind::Remote, 1, 1);
+        }
+        body(ctx, &saws, false, calm)
+    })
+    .map_err(|e| format!("worker handler: {e}"))?;
+    Ok(w)
+}
+
+/// Waits until no run is live, the ledger failed, or `secs` passed: true
+/// if runs were still live at the end with the ledger working.
+fn settles(engine: &Engine, secs: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while engine.inner().counts().0 > 0 && engine.inner().ledger.failure().is_none() {
+        if Instant::now() > until {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    false
+}
+
+/// The faults of one case, by kind.
+fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
+    let saws: Saws = Arc::default();
+    let mut acked = Vec::new();
+    let mut bad: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let (engine, disk) = first(kind, seed)?;
+    #[cfg(feature = "remote")]
+    let remote = kind == Kind::Remote;
+    #[cfg(not(feature = "remote"))]
+    let remote = false;
+    #[cfg(feature = "remote")]
+    let worker = if remote {
+        Some(worker(&engine, &saws, false)?)
+    } else {
+        None
+    };
+    let ready =
+        handlers(&engine, &saws, false, remote).and_then(|()| engine.pipeline(pipe()).map(drop));
+    if let Err(e) = &ready
+        && engine.inner().ledger.failure().is_none()
+    {
+        return Err(format!("define: {e}"));
+    }
+    // The standby case is taken over after this many operations.
+    let fence_at = if kind == Kind::Standby {
+        mix(seed ^ 3) % 16
+    } else {
+        u64::MAX
+    };
+    if ready.is_ok() {
+        for i in 0..14u64 {
+            if i == fence_at
+                && let Disk::Dir(d) = &disk
+            {
+                let _ = crate::ledger::owner::take_over(
+                    d.path(),
+                    crate::ledger::LedgerConfig::default().segment_size,
+                );
+            }
+            let r = mix(seed.wrapping_mul(1000) + i);
+            match engine.emit("go", b"x") {
+                Ok(e) => acked.extend(e.runs),
+                Err(_) => break,
+            }
+            let pick = acked[usize::try_from(r >> 8).unwrap_or(0) % acked.len()];
+            match r % 6 {
+                0 => drop(engine.cancel(pick)),
+                1 | 2 => {
+                    if let Some(d) = engine.inner().dead_list().first() {
+                        let _ = engine.dead_letters().replay(d.run);
+                    }
+                }
+                3 => drop(engine.inner().compact()),
+                _ => {}
+            }
+        }
+    }
+    if settles(&engine, 25) {
+        *bad.entry("stuck").or_default() += 1;
+    }
+    if engine.inner().ledger.failure().is_some() {
+        tally(kind, 2, 1);
+    }
+    // The tests' own check panics when the engine is dropped.
+    let gone = std::panic::AssertUnwindSafe(|| engine.shutdown(Duration::from_millis(200)));
+    if std::panic::catch_unwind(gone).is_err() {
+        *bad.entry("dispatched before what it rests on was durable")
+            .or_default() += 1;
+    }
+    #[cfg(feature = "remote")]
+    if let Some(w) = worker {
+        let _ = w.shutdown(Duration::from_millis(200));
+    }
+    let saw = lk(&saws).clone();
+    tally(
+        kind,
+        0,
+        saw.iter().filter(|s| s.sub.is_none()).count() as u64,
+    );
+    tally(kind, 3, acked.len() as u64);
+    let back = disk.open(0).map_err(|e| format!("recover: {e}"))?;
+    for s in &saw {
+        check(&back, s, &mut bad);
+    }
+    for k in &acked {
+        if back.inner().shard(k).find(k).is_none() {
+            *bad.entry("lost run").or_default() += 1;
+        }
+    }
+    drop(back);
+    // It goes on: every run ends.
+    let on = disk.open(6).map_err(|e| format!("go on: {e}"))?;
+    let calm: Saws = Arc::default();
+    handlers(&on, &calm, true, false).map_err(|e| e.to_string())?;
+    if settles(&on, 25) {
+        *bad.entry("stuck after the restart").or_default() += 1;
+    }
+    let gone = std::panic::AssertUnwindSafe(|| on.shutdown(Duration::from_secs(2)));
+    if std::panic::catch_unwind(gone).is_err() {
+        *bad.entry("dispatched before what it rests on was durable, restarted")
+            .or_default() += 1;
+    }
+    Ok(bad)
+}
+
+/// What the recovered ledger must hold for one thing a handler was given.
+fn check(back: &Engine, s: &Saw, bad: &mut BTreeMap<&'static str, u32>) {
+    let sh = back.inner().shard(&s.run);
+    let Some(r) = sh.find(&s.run) else {
+        *bad.entry("a handler ran for a run the disk does not know")
+            .or_default() += 1;
+        return;
+    };
+    let fwd = r.spec.forward;
+    let i = r.spec.steps[..fwd]
+        .iter()
+        .position(|x| *x.name == *s.step)
+        .unwrap_or(0);
+    let mut me = i;
+    if s.undo {
+        let undoing = r.ending.is_some()
+            || r.end.as_ref().is_some_and(|e| {
+                matches!(
+                    e.kind,
+                    RunEnd::Compensated | RunEnd::Cancelled | RunEnd::CompensationFailed
+                )
+            });
+        if !undoing {
+            *bad.entry("a compensation ran for a failure or cancel not on the disk")
+                .or_default() += 1;
+        }
+        me = (fwd..r.steps.len())
+            .find(|k| r.spec.steps[*k].undoes == u16::try_from(i).ok())
+            .unwrap_or(i);
+    } else if let Some(src) = r.spec.steps[i].input {
+        let from = &r.steps[usize::from(src)];
+        let same = from.output.as_deref() == Some(&s.input[..]);
+        if !matches!(from.state, StepState::Done { .. }) || (!same && r.end.is_none()) {
+            *bad.entry("a step ran on an input not on the disk")
+                .or_default() += 1;
+        }
+    }
+    let st = &r.steps[me];
+    let open = !st.state.settled() && r.end.is_none();
+    if open
+        && let Some(x) = &s.resume
+        && st.checkpoint.as_ref().is_none_or(|(_, c)| **c < **x)
+    {
+        *bad.entry("an attempt resumed from a checkpoint not on the disk")
+            .or_default() += 1;
+    }
+    if open
+        && let Some(x) = &s.sub
+        && st.subtask("s").is_none_or(|c| **c != **x)
+    {
+        *bad.entry("an attempt used a sub-task output not on the disk")
+            .or_default() += 1;
+    }
+}
+
+/// Runs `n` cases of `kind` from seed `from`, five at a time: the faults
+/// by name, with the number of cases and the first seed of each.
+fn cases(kind: Kind, from: u64, n: u64) -> BTreeMap<String, (u32, u64)> {
+    let next = AtomicU64::new(from);
+    let all: Mutex<BTreeMap<String, (u32, u64)>> = Mutex::default();
+    std::thread::scope(|s| {
+        for _ in 0..5 {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, SeqCst);
+                    if k >= from + n {
+                        return;
+                    }
+                    let got = case(kind, k);
+                    let mut a = lk(&all);
+                    match got {
+                        Ok(b) => {
+                            for what in b.keys() {
+                                let e = a.entry((*what).to_owned()).or_insert((0, k));
+                                e.0 += 1;
+                                e.1 = e.1.min(k);
+                            }
+                        }
+                        Err(e) => {
+                            a.entry(format!("could not run: {e}")).or_insert((0, k)).0 += 1;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    all.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn n_cases() -> u64 {
+    std::env::var("EVENTS_IO_KILL_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+}
+
+fn assert_clean(kind: Kind, from: u64) {
+    let n = n_cases();
+    let found = cases(kind, from, n);
+    let t = |i: usize| TALLY[kind as usize][i].load(SeqCst);
+    println!(
+        "{kind:?}: {n} cases, {} handler starts, {} on the remote worker, \
+         {} cases died before the end, {} runs acknowledged",
+        t(0),
+        t(1),
+        t(2),
+        t(3)
+    );
+    for (what, (k, seed)) in &found {
+        println!("{kind:?}: {what}: {k} of {n} cases, first seed {seed}");
+    }
+    assert!(found.is_empty(), "{kind:?}: {found:#?}");
+}
+
+#[test]
+fn test_kill_in_memory_at_a_random_write_runs_nothing_on_a_lost_record() {
+    assert_clean(Kind::Memory, 1);
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn test_kill_with_a_remote_worker_at_a_random_write_runs_nothing_on_a_lost_record() {
+    assert_clean(Kind::Remote, 10_001);
+}
+
+#[test]
+fn test_kill_by_a_standby_takeover_runs_nothing_on_a_lost_record() {
+    assert_clean(Kind::Standby, 20_001);
+}

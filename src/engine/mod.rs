@@ -5570,6 +5570,8 @@ mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
 #[cfg(all(test, not(events_io_loom)))]
+mod kill_tests;
+#[cfg(all(test, not(events_io_loom)))]
 mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_tests;
