@@ -4807,12 +4807,17 @@ impl Inner {
             // that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
             self.remote_cancelled(run);
-            self.publish(|| MonitorEvent::RunFinished {
+            // Told through the acknowledger, as every other end is, so an
+            // older end of the run still waiting there is told first.
+            self.after(Act {
+                ticket,
                 run,
-                pipeline: pipeline.clone(),
-                status: RunStatus::Cancelled,
+                ready: Vec::new(),
+                outbox: false,
+                retry: None,
+                compact: true,
+                finished: Some((Arc::from(pipeline.as_str()), RunStatus::Cancelled)),
             });
-            self.maybe_compact();
         } else {
             self.publish(|| MonitorEvent::Compensating {
                 run,
@@ -5341,6 +5346,9 @@ impl Inner {
         self.acts
             .wait_empty(until.saturating_duration_since(std::time::Instant::now()));
         self.acts.stop();
+        // The watchers last: the acts drained just now tell of runs that
+        // ended.
+        self.stop_watchers();
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();

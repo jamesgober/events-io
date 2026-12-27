@@ -1273,6 +1273,11 @@ impl Inner {
         {
             let _ = h.join();
         }
+    }
+
+    /// Ends every watch: after the acts are drained at shutdown, since a
+    /// run's `RunFinished` goes out from its act.
+    pub(crate) fn stop_watchers(&self) {
         self.mon.watchers.stop();
     }
 
@@ -1992,12 +1997,15 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
-    /// [`MonitorEvent::RunFinished`] comes once the run's end is durable.
-    /// The other events, and the monitor's snapshots and run details, show
-    /// the state in memory, which can be a flush ahead of the disk: a step
-    /// can be reported done whose result a crash then loses, and the step
-    /// runs again at the next start. Shut the engine down before the
-    /// program exits.
+    /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
+    /// after the run's other events. If the ledger fails first, it never
+    /// comes: watch for [`MonitorEvent::Health`] with the component
+    /// `"ledger"` going [`Health::Down`] as well. The other events, and the
+    /// monitor's snapshots and run details, show the state in memory, which
+    /// can be a flush ahead of the disk: a step can be reported done whose
+    /// result a crash then loses, and the step runs again at the next
+    /// start. Shut the engine down, with time for what is still on its way
+    /// to the disk, before the program exits.
     ///
     /// # Examples
     ///
@@ -2212,7 +2220,9 @@ pub enum MonitorEvent {
         step: String,
     },
     /// A run finished. Sent once its end is durable: a program that exits
-    /// on it finds the run ended at its next start.
+    /// on it finds the run ended at its next start. Never sent if the
+    /// ledger fails before the end is durable; the ledger's
+    /// [`MonitorEvent::Health`] says so.
     RunFinished {
         /// The run.
         run: RunId,

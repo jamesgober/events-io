@@ -1568,6 +1568,110 @@ fn test_an_old_act_starts_no_step_of_a_replay_not_on_the_disk() -> R {
     Ok(())
 }
 
+/// The run dies, is replayed and cancelled while the acknowledger is
+/// behind: the watcher hears of the cancel first and of the old death last.
+#[test]
+fn test_run_finished_events_of_one_run_come_in_order() -> R {
+    let dir = TempDir::new("finished-order");
+    let engine = durable(&dir)?;
+    let (go, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(true));
+    let g = Arc::clone(&go);
+    engine.handler("h", move |_| {
+        freeze(&g);
+        if first.swap(false, Ordering::SeqCst) {
+            return Err(StepError::permanent("no"));
+        }
+        std::thread::sleep(100 * MS);
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    let k = run_of(&engine.emit("go", b"")?)?;
+    let inner = Arc::clone(engine.inner());
+    // The acknowledger is busy with a run on another shard.
+    let o = loop {
+        let r = inner.ids.run();
+        if shard_of(&r) != shard_of(&k) {
+            break r;
+        }
+    };
+    let stop = inner.shard(&o);
+    inner.after(Act {
+        ticket: inner.ledger.submit(&[])?,
+        run: o,
+        ready: vec![0],
+        outbox: false,
+        retry: None,
+        compact: false,
+        finished: None,
+    });
+    go.store(true, Ordering::Release);
+    wait_for("the dead letter", || inner.shard(&k).dead.contains_key(&k))?;
+    engine.dead_letters().replay(k)?;
+    engine.cancel(k)?;
+    drop(stop);
+    drop(inner);
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        if let MonitorEvent::RunFinished { status, .. } =
+            rx.recv_timeout(Duration::from_secs(10))?
+        {
+            ends.push(status);
+        }
+    }
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(ends, [RunStatus::DeadLettered, RunStatus::Cancelled]);
+    Ok(())
+}
+
+/// A run ends, and the engine is shut down with time to spare while the end
+/// is on its way to the disk: the run is recorded, and its watcher should
+/// hear that it finished.
+#[test]
+fn test_a_shutdown_still_tells_a_run_that_finished() -> R {
+    let dir = TempDir::new("finished-shutdown");
+    let engine = reopened(|| fast(4).dir(dir.path()).build())?;
+    let go = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&go);
+    engine.handler("h", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("h"))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    let k = run_of(&engine.emit("job.run", b"")?)?;
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let held = inner
+        .ledger
+        .hold()
+        .armed(crate::ledger::hold::Point::BeforeWrite);
+    go.store(true, Ordering::Release);
+    inner.ledger.hold().wait_held();
+    wait_for("the end in memory", || {
+        status(&engine, k) == Some(RunStatus::Completed)
+    })?;
+    let t = std::thread::spawn(move || {
+        engine
+            .shutdown(Duration::from_secs(10))
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(300 * MS);
+    drop(held);
+    t.join().map_err(|_| "shutdown panicked")??;
+    drop(inner);
+    let told = rx
+        .try_iter()
+        .any(|e| matches!(e, MonitorEvent::RunFinished { .. }));
+    let engine = reopened(|| fast(4).dir(dir.path()).build())?;
+    println!("recorded: {:?}, told: {told}", status(&engine, k));
+    drop(engine);
+    assert!(told, "the run is recorded as finished and nobody was told");
+    Ok(())
+}
+
 /// Registering a handler after a restart releases the steps that waited for
 /// it. How long that takes, by their number.
 #[test]
