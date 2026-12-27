@@ -2009,12 +2009,12 @@ mod tests {
         Ok(())
     }
 
-    /// Writes the fuzz targets' seed corpora, `fuzz/seeds/wire_decode/` and
-    /// `fuzz/seeds/hello/`, when `EVENTS_IO_WRITE_SEEDS` is set; otherwise
+    /// Writes the fuzz targets' seed corpora, `tests/seeds/wire_decode/` and
+    /// `tests/seeds/hello/`, when `EVENTS_IO_WRITE_SEEDS` is set; otherwise
     /// checks that every committed seed still decodes.
     #[test]
     fn test_wire_seeds_decode() -> R {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
+        let root = crate::test_files::path("tests/seeds");
         let (wire, hello) = (root.join("wire_decode"), root.join("hello"));
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&wire)?;
@@ -2097,8 +2097,7 @@ mod tests {
             std::fs::write(hello.join("reply"), &r)?;
         }
         let mut decoded = 0;
-        for entry in std::fs::read_dir(&wire)? {
-            let path = entry?.path();
+        for path in crate::test_files::list("tests/seeds/wire_decode")? {
             let bytes = std::fs::read(&path)?;
             fuzz_check(&bytes)?;
             if path.file_name().is_some_and(|n| n == "stream") {
@@ -2117,8 +2116,8 @@ mod tests {
             "seeds missing in {}",
             wire.display()
         );
-        for entry in std::fs::read_dir(&hello)? {
-            let bytes = std::fs::read(entry?.path())?;
+        for path in crate::test_files::list("tests/seeds/hello")? {
+            let bytes = std::fs::read(path)?;
             fuzz_hello(&bytes)?;
             assert!(Hello::decode(&bytes).is_ok() || HelloReply::decode(&bytes).is_ok());
         }

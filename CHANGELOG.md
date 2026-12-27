@@ -38,6 +38,8 @@ To be released as 0.7.3.
   - A clean life longer than the application's unclean lives (a check, a migration, or the application stopping cleanly) waives the next wait, and a death on its own within a healthy suspect's window then counts. A crasher in an application that never outlives the quiet wait is not counted, as on 0.7.1.
   - Going back to 0.7.1 is safe for the data, but 0.7.1 counts process deaths that progress forgave in 0.7.3, and a compaction there makes that permanent.
 
+- The packaged crate, as crates.io serves it, failed 8 of its own tests with all features and 1 with default features: the package left out the files they read. It now ships the sealed envelope's golden file, the fuzz seed corpora, which are now kept in `tests/seeds`, and the HTTP tests' CA certificate. No private key ships: the HTTPS test, which needs the test server's key, skips in a packaged crate and says so. A new CI job packages the crate, unpacks it outside the checkout and runs its tests with default and all features. The 0.7.1 and 0.7.2 packages have the failures; the library itself is not affected.
+
 ### Changed
 
 - `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.

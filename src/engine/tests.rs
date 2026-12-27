@@ -2678,8 +2678,12 @@ mod http {
 
     const KEY: [u8; crate::WIRE_KEY_LEN] = [9; crate::WIRE_KEY_LEN];
 
-    fn data(name: &str) -> Result<Vec<u8>, std::io::Error> {
-        std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
+    /// The test server's CA certificate, and its own certificate and key,
+    /// from `tests/data`. The package ships only the CA certificate, so no
+    /// private key ships; crypt-io makes no certificates, so the HTTPS test
+    /// skips in a packaged crate and says so.
+    fn data(name: &str) -> Result<Vec<u8>, String> {
+        crate::test_files::read(&format!("tests/data/{name}"))
     }
 
     /// What the test server does with one request.
@@ -3289,6 +3293,9 @@ mod http {
 
     #[test]
     fn test_https_verifies_the_server_and_carries_credentials_only_there() -> R {
+        if crate::test_files::left_out("tests/data/http-site.key") {
+            return Ok(());
+        }
         let server = Server::start(true, Vec::new())?;
         let cfg = HttpConfig::new()
             .egress(server.egress())
