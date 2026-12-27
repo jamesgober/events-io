@@ -333,6 +333,10 @@ pub struct Builder {
     /// that drive the marks by hand.
     #[cfg(test)]
     inline_marks: bool,
+    /// The open stops after the ledger wrote its epoch and before the
+    /// slot file is read, as when the process dies there.
+    #[cfg(test)]
+    dies_before_slots: bool,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -428,6 +432,8 @@ impl Default for Builder {
             crash_window: Duration::from_secs(10),
             #[cfg(test)]
             inline_marks: false,
+            #[cfg(test)]
+            dies_before_slots: false,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -849,12 +855,14 @@ impl Builder {
     /// [`max_replacements`](Self::max_replacements) is the control for that.
     ///
     /// A durable engine notes the step each local worker runs in a small
-    /// file in its ledger directory, with how long the process had lived
-    /// when the step started. When the process ends without
+    /// file in its ledger directory, `slots`, with how long the process had
+    /// lived when the step started. When the process ends without
     /// [`Engine::shutdown`] or a drop, each step that was running gains a
-    /// suspicion; a step with two is a suspect. A return, or progress (a
-    /// checkpoint with new data, or a sub-task recorded for the first
-    /// time), takes all its suspicions away.
+    /// suspicion, however soon after its start the process ended; a step
+    /// with two is a suspect. A return, or progress (a checkpoint with new
+    /// data, or a sub-task recorded for the first time), takes all its
+    /// suspicions away. Back up and restore `slots` together with the
+    /// ledger's `log/`, or delete it, which only forgets suspicions.
     ///
     /// An engine built with [`inline`](Self::inline) marks no suspect: it
     /// has no monitor to end a window, so its suspects run at once and its
@@ -966,6 +974,14 @@ impl Builder {
     pub(crate) fn inline_marks(mut self) -> Self {
         self.owned.push("inline_marks");
         self.inline_marks = true;
+        self
+    }
+
+    /// The open fails after the ledger wrote its epoch and before the slot
+    /// file is read or rewritten, as when the process dies there.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn dies_before_slots(mut self) -> Self {
+        self.dies_before_slots = true;
         self
     }
 
@@ -2880,6 +2896,13 @@ impl Inner {
         let hold_ms = u64::try_from(b.crash_window.as_millis()).unwrap_or(u64::MAX);
         // After the replay and before `after_recovery`, which readies the
         // steps a dead process was running.
+        #[cfg(test)]
+        if b.dies_before_slots {
+            return Err(OpenError::InvalidConfig {
+                what: "test",
+                reason: "the process died before the slot file was read".to_owned(),
+            });
+        }
         let (alone, counted) = match &slots_dir {
             Some(dir) => {
                 let places = if b.inline {
@@ -5600,6 +5623,8 @@ mod alone_tests;
 mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod kill_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]

@@ -58,6 +58,14 @@ jobs:
         run: cargo test --all-features
       - name: Test (no default features)
         run: cargo test --no-default-features
+      # A kill case that gives up keeps what it left here.
+      - name: Keep what a stuck kill case left
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kill-kept-${{ matrix.os }}-${{ matrix.rust }}
+          path: target/kill-kept
+          if-no-files-found: ignore
       # The process tests at real ages: an application that aborts itself
       # at fixed and varied ages over seven lives. About four minutes, so
       # once, on Linux.
@@ -165,6 +173,14 @@ jobs:
           for v in new v070 v071; do
             cargo build --release --manifest-path tests/compat/$v/Cargo.toml --target-dir target
           done
+      # Each ledger write comes 20 ms late, as on a slow disk, so the
+      # handler's abort comes before its `TaskStarted` is written: the case
+      # the open must still count. Its own target directory, since the flag
+      # rebuilds everything.
+      - name: Build the abort check with slow ledger writes
+        env:
+          RUSTFLAGS: --cfg events_io_slow_writes
+        run: cargo build --release --manifest-path tests/compat/new/Cargo.toml --bin poison-new --target-dir target-slow
       - name: Abort a step, then open with each older version and again with this one
         run: |
           set -u
@@ -182,29 +198,72 @@ jobs:
           abort
           target/release/compat-new finish "$dir" "$RUNNER_TEMP/compat/after-this"
       # This version dead-letters a step that aborts its process, with
-      # max_replacements(0): each life must end by SIGABRT (exit status 134)
-      # until an open finds the step in the dead letters. 0.7.0 and 0.7.1
-      # then list it with its crashed verdict and replay it, each on a copy.
+      # max_replacements(0), and its writes slowed so the abort comes before
+      # the step's start is written: lives 1 and 2 each give a suspicion,
+      # life 3 runs it alone and is counted, and life 4 finds it in the dead
+      # letters. So lives 1 to 3 end by SIGABRT (exit status 134) and life 4
+      # with success, exactly. 0.7.0 and 0.7.1 then list it with its crashed
+      # verdict and replay it, each on a copy.
       - name: A step dead-lettered for aborting, listed and replayed by each older version
         run: |
           set -u
           dir="$RUNNER_TEMP/poison/dir"
-          done=0
-          for life in 1 2 3 4 5 6; do
+          for life in 1 2 3 4; do
             status=0
-            target/release/poison-new crash "$dir" || status=$?
-            if [ "$status" -eq 0 ]; then done=1; break; fi
-            if [ "$status" -ne 134 ]; then
+            target-slow/release/poison-new crash "$dir" || status=$?
+            if [ "$life" -le 3 ] && [ "$status" -ne 134 ]; then
               echo "life $life ended with status $status, not 134 (SIGABRT)"; exit 1
             fi
+            if [ "$life" -eq 4 ] && [ "$status" -ne 0 ]; then
+              echo "life 4 ended with status $status: the step was not dead-lettered after 3 deaths"; exit 1
+            fi
           done
-          if [ "$done" -ne 1 ]; then echo "the step was never dead-lettered"; exit 1; fi
           for v in v070 v071; do
             cp -r "$dir" "$RUNNER_TEMP/poison/$v"
             target/release/poison-$v list "$RUNNER_TEMP/poison/$v"
             target/release/poison-$v replay "$RUNNER_TEMP/poison/$v"
           done
           target/release/poison-new replay "$dir"
+      # The same four lives built without the slowed writes, on the
+      # runner's own disk: the step's start may reach the disk before the
+      # abort or not, and the bound is the same.
+      - name: A step dead-lettered for aborting, at the disk's own speed
+        run: |
+          set -u
+          dir="$RUNNER_TEMP/poison-real/dir"
+          for life in 1 2 3 4; do
+            status=0
+            target/release/poison-new crash "$dir" || status=$?
+            if [ "$life" -le 3 ] && [ "$status" -ne 134 ]; then
+              echo "life $life ended with status $status, not 134 (SIGABRT)"; exit 1
+            fi
+            if [ "$life" -eq 4 ] && [ "$status" -ne 0 ]; then
+              echo "life 4 ended with status $status: the step was not dead-lettered after 3 deaths"; exit 1
+            fi
+          done
+
+  # The kill tests again with every ledger write 20 ms late, as on a slow
+  # disk: the cases churn, attempts timing out and replaced, and must still
+  # settle, and a restart after such a life must end too.
+  kills-slow:
+    name: Kill tests on a slow disk (Linux)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Kill tests with slow ledger writes
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_slow_writes"
+        run: cargo test --features remote --lib kill_tests -- --nocapture
+      - name: Keep what a stuck kill case left
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kill-kept-slow
+          path: target/kill-kept
+          if-no-files-found: ignore
 
   # The email step's TLS is aws-lc. With `prebuilt-nasm`, a Windows build
   # needs neither NASM nor CMake: both are removed here before building.

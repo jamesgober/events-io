@@ -410,14 +410,15 @@ pub(crate) struct Judged {
     pub(crate) next: Next,
 }
 
-/// Decides what the last process left: `current` says whether the replayed
-/// ledger has a step running under a slot's token (its `TaskStarted` is the
-/// step's last, with no verdict or result after it), and `live` whether a
-/// run is live. A file in state `running` was left by a process that died
-/// or was not shut down: each slot written under its open number whose
-/// step is still current gains a suspicion, and one marked `alone` whose
-/// step had two or more already is counted. On another boot the slots are
-/// ignored: the system went down, which is no step's fault.
+/// Decides what the last process left: `current` says whether a slot shows
+/// an attempt that ran and whose end the replayed ledger does not hold
+/// ([`rules::ran_unended`](super::rules::ran_unended)), and `live` whether
+/// a run is live. A file in state `running` was left by a process that died
+/// or was not shut down. Of the slots written under its open number, the
+/// one with the newest token per step is judged: if it is current, the
+/// step gains a suspicion, and if it is marked `alone` and the step had two
+/// or more already, it is counted. On another boot the slots are ignored:
+/// the system went down, which is no step's fault.
 pub(crate) fn judge(
     found: Option<&Found>,
     boot: [u8; 16],
@@ -479,10 +480,25 @@ pub(crate) fn judge(
         .iter()
         .any(|((run, _), s)| s.suspicions >= SUSPECT && live(*run));
     let mut any_alone = false;
+    // Per step, only the slot with the newest token is judged: one death
+    // gives one suspicion, however many workers named the step (an
+    // abandoned handler beside the attempt that replaced it).
+    let mut newest: HashMap<(RunId, u16), u64> = HashMap::new();
     for (r, written) in f.slots.iter().flatten() {
-        if *written != f.header.open || !current(r) {
+        if *written == f.header.open {
+            let n = newest.entry((r.run, r.step)).or_insert(r.token);
+            *n = (*n).max(r.token);
+        }
+    }
+    for (r, written) in f.slots.iter().flatten() {
+        if *written != f.header.open
+            || newest.get(&(r.run, r.step)) != Some(&r.token)
+            || !current(r)
+        {
             continue;
         }
+        // A second slot under the same token is not judged again.
+        newest.remove(&(r.run, r.step));
         let had = before.get(&(r.run, r.step)).map_or(0, |s| s.suspicions);
         let e = j
             .table

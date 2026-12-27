@@ -1688,25 +1688,25 @@ fn test_registering_after_a_restart_takes_time_in_line_with_the_waiting_runs() -
     Ok(())
 }
 
-/// A run of 100 steps: 24 checkpoint in a loop, and one past the first 64
-/// becomes ready 400 ms after the emit. Each entry of the run stamped the
-/// steps past the 64th again, so each time the step was dispatched another
-/// checkpoint had moved its stamp, and it could wait for as long as the
-/// others kept recording: here 0.5 to 1.7 s, in each run at least one try
-/// past 0.7 s. It starts within 300 ms of being ready, as a step among the
-/// first 64 does (0.40 to 0.43 s after the emit).
+/// A run of 100 steps: 24 checkpoint in a loop, and steps 60 and 90 come
+/// after one that returns 400 ms after the emit, so both are made ready by
+/// the same entry. Each entry of the run stamped the steps past the 64th
+/// again, so each time step 90 was dispatched another checkpoint had moved
+/// its stamp, and it could wait for as long as the others kept recording:
+/// here 0.1 to 3.6 s after step 60, in every run. Both rest on the same
+/// record, so they start together, however slow the disk: within 0.2 ms
+/// here.
 #[test]
 fn test_a_step_past_the_first_64_starts_while_others_of_its_run_record() -> R {
     let busy = 24usize;
-    for at in [60usize, 90, 90, 90] {
+    for _ in 0..4 {
         let dir = TempDir::new("wide-busy");
         let engine = Engine::builder()
             .dir(dir.path())
-            .workers(busy + 4)
+            .workers(busy + 5)
             .build()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel::<Instant>();
-        let tx = Mutex::new(tx);
+        let (tx, rx) = mpsc::channel::<(usize, Instant)>();
         let s = Arc::clone(&stop);
         engine.handler("busy", move |ctx| {
             let t = Instant::now();
@@ -1722,15 +1722,21 @@ fn test_a_step_past_the_first_64_starts_while_others_of_its_run_record() -> R {
             Ok(())
         })?;
         engine.handler("quick", |_| Ok(()))?;
-        let s = Arc::clone(&stop);
-        engine.handler("late", move |_| {
-            s.store(true, Ordering::Release);
-            let _ = tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .send(Instant::now());
-            Ok(())
-        })?;
+        for (name, at) in [("sixty", 60usize), ("ninety", 90)] {
+            let (s, tx) = (Arc::clone(&stop), Mutex::new(tx.clone()));
+            engine.handler(name, move |_| {
+                let now = Instant::now();
+                // The others stop once the step past the 64th has started.
+                if at == 90 {
+                    s.store(true, Ordering::Release);
+                }
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send((at, now));
+                Ok(())
+            })?;
+        }
         let mut p = Pipeline::new("p").on("go");
         for i in 0..100usize {
             let n = format!("s{i}");
@@ -1741,20 +1747,29 @@ fn test_a_step_past_the_first_64_starts_while_others_of_its_run_record() -> R {
                     .timeout(Duration::from_secs(60))
             } else if i == 4 {
                 Step::new(&n).run("first").after([])
-            } else if i == at {
-                Step::new(&n).run("late").after(["s4"])
+            } else if i == 60 {
+                Step::new(&n).run("sixty").after(["s4"])
+            } else if i == 90 {
+                Step::new(&n).run("ninety").after(["s4"])
             } else {
                 Step::new(&n).run("quick").after([])
             });
         }
         engine.pipeline(p)?;
-        let t = Instant::now();
         engine.emit("go", b"")?;
-        let started = rx.recv_timeout(Duration::from_secs(20))? - t;
+        let mut at = [None, None];
+        for _ in 0..2 {
+            let (step, t) = rx.recv_timeout(Duration::from_secs(20))?;
+            at[usize::from(step == 90)] = Some(t);
+        }
         engine.shutdown(Duration::from_secs(5))?;
+        let (Some(sixty), Some(ninety)) = (at[0], at[1]) else {
+            return Err("a step did not start".into());
+        };
+        let late = ninety.saturating_duration_since(sixty);
         assert!(
-            started < 700 * MS,
-            "step {at} started {started:?} after the emit, ready at 400 ms"
+            late < 50 * MS,
+            "step 90 started {late:?} after step 60, both ready from the same record"
         );
     }
     Ok(())

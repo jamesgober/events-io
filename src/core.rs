@@ -197,6 +197,11 @@ pub(crate) struct StepRun {
     /// The workers that failed attempts of the current series, for the
     /// monitor's misbehaving check. In memory only: not restated.
     pub(crate) failed_on: Vec<u32>,
+    /// The newest token of any entry about the step replayed or recorded,
+    /// for the open's reading of the slot file (D-088): a slot whose token
+    /// is newer names an attempt whose end the ledger does not hold. In
+    /// memory only: not restated.
+    pub(crate) newest: Token,
     /// The ticket of the entry that last made the step ready or put it in
     /// `Retry`, as [`submitted::here`](crate::ledger::submitted::here)
     /// gives it (0 from a replay), set where the step's state changes. A
@@ -242,6 +247,7 @@ impl StepRun {
             fence_app: Vec::new(),
             progress_at: 0,
             failed_on: Vec::new(),
+            newest: Token::from_u64(0),
             ready_at: 0,
             progress_ticket: 0,
             effect_started: false,
@@ -937,6 +943,25 @@ impl Shard {
 
     fn apply_entry(&mut self, e: &Entry<'_>) -> Delta {
         let mut d = Delta::default();
+        if let Some((run, step, token)) = attempt_of(e)
+            && let Some(s) = self.run_mut(&run).and_then(|r| r.step_mut(step))
+        {
+            // An entry an attempt makes while it runs. After a snapshot,
+            // which restates no start, it shows the attempt was running.
+            if token > s.newest
+                && s.state == StepState::Ready
+                && matches!(
+                    e,
+                    Entry::Checkpoint { .. }
+                        | Entry::SubtaskDone { .. }
+                        | Entry::EffectStarted { .. }
+                )
+            {
+                s.state = StepState::Running { token };
+            }
+            // Whether or not the entry changes the step's state.
+            s.newest = s.newest.max(token);
+        }
         match e {
             Entry::TaskStarted {
                 run, step, token, ..
@@ -1039,6 +1064,10 @@ impl Shard {
                         Some(at_ms) => StepState::Retry { at_ms: *at_ms },
                         None => StepState::Failed,
                     };
+                    // A retry rests on its failure. No path is known that
+                    // dispatches one before the failure is durable, since
+                    // the retry's timer is armed only then; the stamp is
+                    // kept so none can.
                     s.ready_at = here();
                     r.advance();
                 }
@@ -1257,6 +1286,35 @@ impl Shard {
             }
             r.advance();
         }
+    }
+}
+
+/// The attempt an entry is about, if it names one by its token.
+fn attempt_of(e: &Entry<'_>) -> Option<(RunId, u16, Token)> {
+    match e {
+        Entry::TaskStarted {
+            run, step, token, ..
+        }
+        | Entry::EffectStarted { run, step, token }
+        | Entry::Checkpoint {
+            run, step, token, ..
+        }
+        | Entry::SubtaskDone {
+            run, step, token, ..
+        }
+        | Entry::StepCompleted {
+            run, step, token, ..
+        }
+        | Entry::StepFailed {
+            run, step, token, ..
+        }
+        | Entry::TaskFenced {
+            run, step, token, ..
+        }
+        | Entry::CompensationDone {
+            run, step, token, ..
+        } => Some((*run, *step, *token)),
+        _ => None,
     }
 }
 

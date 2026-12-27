@@ -146,7 +146,7 @@ name = "memory"
 harness = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(events_io_loom)', 'cfg(fuzzing)', 'cfg(windows_path)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)', 'cfg(events_io_loom)', 'cfg(fuzzing)', 'cfg(windows_path)', 'cfg(events_io_slow_writes)'] }
 
 
 # RELEASE PROFILE

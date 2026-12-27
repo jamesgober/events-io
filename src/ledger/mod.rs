@@ -1422,16 +1422,48 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
         let (buf, bounds, upto) = (&cut.bytes, &cut.bounds, cut.upto);
 
         #[cfg(test)]
-        if !buf.is_empty() && shared.hold.at_batch(hold::Point::BeforeWrite, buf, bounds) {
-            // The process died before this write: nothing of it, and
-            // nothing after it, reaches the log.
-            failed_with(
-                shared,
-                shared.lock(),
-                "killed before a write".to_owned(),
-                &mut mode,
-            );
-            return;
+        if !buf.is_empty() {
+            match shared.hold.at_batch(hold::Point::BeforeWrite, buf, bounds) {
+                hold::Stop::Go => {}
+                hold::Stop::Kill => {
+                    // The process died before this write: nothing of it,
+                    // and nothing after it, reaches the log.
+                    failed_with(
+                        shared,
+                        shared.lock(),
+                        "killed before a write".to_owned(),
+                        &mut mode,
+                    );
+                    return;
+                }
+                hold::Stop::Die(k) => {
+                    // The process dies at this batch's unit `k`: the units
+                    // before it reach the log and nobody hears of them.
+                    if let Some(end) = bounds.get(k).copied().filter(|_| k > 0) {
+                        let mut written = (0u64, 0u64);
+                        let mut synced = 0usize;
+                        let _ = write_batch(
+                            &wal,
+                            &buf[..end],
+                            &bounds[..k],
+                            shared.max_record,
+                            &mut record,
+                            &mut written,
+                            &mut synced,
+                        );
+                    }
+                    died(shared);
+                    return;
+                }
+            }
+        }
+        // Each write comes late, as on a slow disk, so a handler that ends
+        // the process at once does so before its `TaskStarted` is written
+        // (the CI job "A step dead-lettered for aborting"). Never set in a
+        // published build.
+        #[cfg(events_io_slow_writes)]
+        if !buf.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut written = (0u64, 0u64);
         // Units of this cut on stable storage, from its first.
@@ -1566,6 +1598,17 @@ fn failed<M: Mode>(shared: &Shared, st: MutexGuard<'_, State>, e: &WalError, mod
     failed_with(shared, st, e.to_string(), mode);
 }
 
+/// The committer of a process that died ([`hold::Hold::die_at_record`]):
+/// nothing more reaches the log and every wait fails, while appends still
+/// succeed, as the rest of a dying process goes on for a moment without
+/// knowing. Whatever it does without waiting for the log shows.
+#[cfg(test)]
+fn died(shared: &Shared) {
+    shared.lock().closed = true;
+    shared.durable.end();
+    shared.done.notify_all();
+}
+
 /// [`failed`], with the cause as text.
 #[cold]
 #[inline(never)]
@@ -1678,8 +1721,25 @@ pub(crate) mod hold {
         BeforeTruncate,
     }
 
+    /// What the committer does with a batch at a stop.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stop {
+        /// Writes it.
+        Go,
+        /// Drops it and fails, as after a failed write.
+        Kill,
+        /// Writes its first units, this many, and dies (see
+        /// [`Hold::die_at_record`]).
+        Die(usize),
+    }
+
     #[derive(Debug, Default)]
     struct State {
+        /// Records still to go before the committer dies
+        /// ([`Hold::die_at_record`]).
+        die_in: Option<u64>,
+        /// The committer died there.
+        died: bool,
         armed: Option<Point>,
         held: bool,
         released: bool,
@@ -1705,7 +1765,7 @@ pub(crate) mod hold {
         }
     }
 
-    /// Kills its stop when dropped (see [`Hold::armed_to_kill_when`]).
+    /// Kills its stop when dropped (see [`Hold::armed_to_kill`]).
     pub(crate) struct ToKill<'a>(&'a Hold);
 
     impl Drop for ToKill<'_> {
@@ -1724,10 +1784,7 @@ pub(crate) mod hold {
             let mut st = self.lock();
             *st = State {
                 armed: Some(p),
-                held: false,
-                released: false,
-                killed: false,
-                when: None,
+                ..State::default()
             };
         }
 
@@ -1738,10 +1795,8 @@ pub(crate) mod hold {
             self.lock().when = Some(when);
         }
 
-        /// Arms `p` at the first batch that holds an entry `when` accepts,
-        /// and returns a guard that kills the stop when dropped: the batch
-        /// held there never reaches the log, as when the process dies
-        /// before the write, and a test that fails ends too.
+        /// [`armed_to_kill`](Self::armed_to_kill), at the first batch that
+        /// holds an entry `when` accepts.
         pub(crate) fn armed_to_kill_when(
             &self,
             p: Point,
@@ -1776,6 +1831,16 @@ pub(crate) mod hold {
             Armed(self)
         }
 
+        /// Arms `p` and returns a guard that kills the stop when dropped:
+        /// the batch held there never reaches the log, as when the process
+        /// dies before the write, and a test that fails ends too. Only the
+        /// counting tests use it, which loom's build leaves out.
+        #[cfg_attr(events_io_loom, allow(dead_code))]
+        pub(crate) fn armed_to_kill(&self, p: Point) -> ToKill<'_> {
+            self.arm(p);
+            ToKill(self)
+        }
+
         /// [`armed`](Self::armed), at the first batch that holds an entry
         /// `when` accepts.
         pub(crate) fn armed_when(
@@ -1805,14 +1870,50 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
+        /// The committer dies when it reaches record `n` (0 is the next one
+        /// it writes; records count units, one per submit): the records
+        /// before it reach the log, that one and every later one never do,
+        /// every wait fails from then on, and appends still succeed, so
+        /// whatever the engine does without waiting for the log goes on.
+        /// It does not block, and a process that writes fewer records lives
+        /// on.
+        pub(crate) fn die_at_record(&self, n: u64) {
+            *self.lock() = State {
+                die_in: Some(n),
+                ..State::default()
+            };
+        }
+
+        /// The records still to go before the committer dies, if it is to.
+        pub(crate) fn left(&self) -> Option<u64> {
+            self.lock().die_in
+        }
+
+        /// Whether the committer died at the record
+        /// [`die_at_record`](Self::die_at_record) named.
+        pub(crate) fn died(&self) -> bool {
+            self.lock().died
+        }
+
         /// [`at`](Self::at) for a batch of units (`buf` split at `bounds`,
         /// each without its record's format byte), which an armed filter
         /// looks into.
-        pub(super) fn at_batch(&self, p: Point, buf: &[u8], bounds: &[usize]) -> bool {
+        pub(super) fn at_batch(&self, p: Point, buf: &[u8], bounds: &[usize]) -> Stop {
             let when = {
-                let st = self.lock();
+                let mut st = self.lock();
+                if p == Point::BeforeWrite
+                    && let Some(n) = st.die_in
+                {
+                    let units = bounds.len() as u64;
+                    if n < units {
+                        st.die_in = None;
+                        st.died = true;
+                        return Stop::Die(usize::try_from(n).unwrap_or(0));
+                    }
+                    st.die_in = Some(n - units);
+                }
                 if st.armed != Some(p) {
-                    return false;
+                    return Stop::Go;
                 }
                 st.when
             };
@@ -1824,10 +1925,10 @@ pub(crate) mod hold {
                     super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when))
                 });
                 if !wanted {
-                    return false;
+                    return Stop::Go;
                 }
             }
-            self.at(p)
+            if self.at(p) { Stop::Kill } else { Stop::Go }
         }
 
         /// Stops here if armed for `p`, until released. True if the stop
