@@ -3111,3 +3111,46 @@ fn test_a_slot_older_than_the_last_life_counts_nothing() -> R {
     assert_eq!(d.steps[0].verdicts, vec![]);
     Ok(())
 }
+
+/// A step runs, a snapshot is taken, the step writes a checkpoint, and the
+/// process dies. The snapshot restates no start, and the checkpoint carries
+/// the attempt's token: the death gives a suspicion all the same.
+#[test]
+fn test_a_checkpoint_after_a_snapshot_does_not_hide_the_death() -> R {
+    let dir = TempDir::new("snapshot-checkpoint");
+    let hang = Hang::default();
+    let engine = open(&dir, |b| b)?;
+    let (tx, rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    {
+        let (tx, go_rx, hang) = (Mutex::new(tx), Mutex::new(go_rx), hang.clone());
+        engine.handler("h", move |ctx| {
+            let say = |n: u8| {
+                let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(n);
+            };
+            say(1);
+            let _ = go_rx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(LONG);
+            ctx.checkpoint(b"x")?;
+            say(2);
+            hang.wait();
+            Ok(())
+        })?;
+    }
+    engine.pipeline(pipeline(Step::new("h")))?;
+    let k = engine.emit("go", b"")?.runs[0];
+    assert_eq!(rx.recv_timeout(LONG)?, 1);
+    settled(&engine)?;
+    engine.inner().compact()?;
+    go_tx.send(())?;
+    assert_eq!(rx.recv_timeout(LONG)?, 2);
+    kill(engine, &[&hang])?;
+
+    let engine = open(&dir, |b| b)?;
+    let n = engine.inner().suspicions(k, 0);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(n, 1, "the death after the checkpoint left no trace");
+    Ok(())
+}

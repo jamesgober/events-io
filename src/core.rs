@@ -946,6 +946,19 @@ impl Shard {
         if let Some((run, step, token)) = attempt_of(e)
             && let Some(s) = self.run_mut(&run).and_then(|r| r.step_mut(step))
         {
+            // An entry an attempt makes while it runs. After a snapshot,
+            // which restates no start, it shows the attempt was running.
+            if token > s.newest
+                && s.state == StepState::Ready
+                && matches!(
+                    e,
+                    Entry::Checkpoint { .. }
+                        | Entry::SubtaskDone { .. }
+                        | Entry::EffectStarted { .. }
+                )
+            {
+                s.state = StepState::Running { token };
+            }
             // Whether or not the entry changes the step's state.
             s.newest = s.newest.max(token);
         }
