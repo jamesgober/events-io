@@ -113,7 +113,7 @@ pub(crate) struct Past {
 
 /// Whether slot `r` shows an attempt that ran and has no recorded end in
 /// the replayed `shards`, at an open of epoch `epoch` ([`rules::ran_unended`]).
-fn ran_unended(shards: &[Shard], r: &Record, epoch: u32) -> bool {
+pub(super) fn ran_unended(shards: &[Shard], r: &Record, epoch: u32) -> bool {
     let sh = &shards[shard_of(&r.run)];
     let Some(step) = sh
         .live
