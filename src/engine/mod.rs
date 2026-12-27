@@ -834,6 +834,10 @@ impl Builder {
     /// How long a suspect step holds the alone mark at most, from its
     /// handler's start (default 10 seconds; at least 1 second).
     ///
+    /// An at-most-once step that is being watched is also watched while it
+    /// waits for its effect record to reach the disk, before its handler
+    /// starts. A death then counts against it.
+    ///
     /// **A crash later in a step's run than this less 2 seconds is not
     /// counted.** With the default, a step that ends the process after
     /// about 8 s, such as one whose memory runs out after 30 s, runs again
