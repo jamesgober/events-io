@@ -6,7 +6,20 @@
 //! ledger. An effect may be made again only if its handler reported a
 //! failure, or its run was replayed while the dead letter named it as an
 //! unknown outcome.
-use std::collections::HashMap;
+//!
+//! A handler that starts in a process that has died (its life ended, or
+//! its remote worker was killed) makes no effect, as a real death ends its
+//! threads. An attempt that outlives the engine that letters it is a limit
+//! the docs give, and a test of its own shows it
+//! (`test_a_remote_worker_cut_off_inside_an_effect_can_make_it_after_a_replay`).
+//! The operator replays an `EffectUnknown` letter as settled only if the
+//! engine takes the replay. A case with a fault prints its events in order
+//! for the runs concerned, and keeps them all, with its directory or its
+//! in-memory log, under `target/kill-kept`.
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering::SeqCst as Sc},
+};
 
 use super::*;
 
@@ -19,19 +32,72 @@ struct Effect {
     replayed: Option<(DeadLetterKind, String)>,
 }
 
-type World = Arc<Mutex<HashMap<(RunId, String), Effect>>>;
 type Bad = Arc<Mutex<BTreeMap<String, (u32, u64)>>>;
 
-fn effect(
-    ctx: &mut Ctx<'_>,
-    world: &World,
-    bad: &Bad,
+/// One case: its effects, its events in order, and the runs whose effect
+/// was made twice.
+struct Case {
     seed: u64,
-    life: u64,
-) -> Result<(), StepError> {
+    world: Mutex<HashMap<(RunId, String), Effect>>,
+    bad: Bad,
+    t0: Instant,
+    events: Mutex<Vec<String>>,
+    twice: Mutex<Vec<RunId>>,
+}
+
+impl Case {
+    fn new(seed: u64, bad: &Bad) -> Self {
+        Self {
+            seed,
+            world: Mutex::default(),
+            bad: Arc::clone(bad),
+            t0: Instant::now(),
+            events: Mutex::default(),
+            twice: Mutex::default(),
+        }
+    }
+
+    fn note(&self, what: impl AsRef<str>) {
+        let ms = self.t0.elapsed().as_millis();
+        lk(&self.events).push(format!("{ms:>6} ms  {}", what.as_ref()));
+    }
+}
+
+/// The process a handler runs in, as the events name it, and whether it
+/// is still alive.
+#[derive(Clone)]
+struct Process {
+    name: Arc<str>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Process {
+    fn new(name: String) -> Self {
+        Self {
+            name: name.into(),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn dies(&self) {
+        self.alive.store(false, Sc);
+    }
+}
+
+fn effect(ctx: &mut Ctx<'_>, case: &Case, by: &Process, life: u64) -> Result<(), StepError> {
     let at = (ctx.run_id(), ctx.step().to_owned());
+    if !by.alive.load(Sc) {
+        case.note(format!(
+            "{}: {} of {:?}, attempt {}, starts in a dead process: no effect",
+            by.name,
+            at.1,
+            at.0,
+            ctx.attempt()
+        ));
+        return Err(StepError::retry("the process is gone"));
+    }
     let n = {
-        let mut w = lk(world);
+        let mut w = lk(&case.world);
         let e = w.entry(at.clone()).or_default();
         if e.open {
             let what = match &e.replayed {
@@ -43,15 +109,31 @@ fn effect(
                     format!("made twice after a replay of a {k:?} letter of another step")
                 }
             };
-            lk(bad).entry(what).or_insert((0, seed)).0 += 1;
+            lk(&case.bad).entry(what).or_insert((0, case.seed)).0 += 1;
+            lk(&case.twice).push(at.0);
         }
         e.open = true;
         e.made += 1;
         e.made
     };
     let r = mix(h_of(at.0, &at.1) ^ (u64::from(n) << 7) ^ life);
+    let does = match r % 10 {
+        0 => "answers unknown",
+        1 => "fails, to retry",
+        2 => "fails for good",
+        3 | 4 => "sleeps up to 60 ms",
+        5 => "panics",
+        _ => "sleeps up to 8 ms",
+    };
+    case.note(format!(
+        "{}: {} of {:?}, attempt {}, effect {n}, then {does}",
+        by.name,
+        at.1,
+        at.0,
+        ctx.attempt()
+    ));
     let failed = |e: StepError| {
-        if let Some(x) = lk(world).get_mut(&at) {
+        if let Some(x) = lk(&case.world).get_mut(&at) {
             x.open = false;
         }
         Err(e)
@@ -69,9 +151,8 @@ fn effect(
 
 fn amo_handlers(
     e: &Engine,
-    world: &World,
-    bad: &Bad,
-    seed: u64,
+    case: &Arc<Case>,
+    by: &Process,
     life: u64,
     local_mail: bool,
 ) -> Result<(), DefineError> {
@@ -79,8 +160,8 @@ fn amo_handlers(
         if name == "mail" && !local_mail {
             continue;
         }
-        let (world, bad) = (Arc::clone(world), Arc::clone(bad));
-        e.handler(name, move |ctx| effect(ctx, &world, &bad, seed, life))?;
+        let (case, by) = (Arc::clone(case), by.clone());
+        e.handler(name, move |ctx| effect(ctx, &case, &by, life))?;
     }
     e.handler("other", move |ctx| {
         let r = mix(h_of(ctx.run_id(), ctx.step()) ^ (life << 9) ^ u64::from(ctx.attempt()));
@@ -121,13 +202,17 @@ fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
 }
 
 fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> {
-    let world: World = Arc::default();
+    let case = Arc::new(Case::new(seed, bad));
     let mut store = Slow::default();
     let dir = TempDir::new(&format!("amo-kill-{seed}"));
     let mut runs: Vec<RunId> = Vec::new();
     let (mut died, mut replays) = (0, 0);
+    #[cfg(feature = "remote")]
+    let mut workers = 0u32;
     for life in 0..4u64 {
         let r = mix(seed.wrapping_mul(31) + life);
+        case.note(format!("life {life} begins"));
+        let here = Process::new(format!("life {life}"));
         let build = |b: Builder| {
             b.workers(6)
                 .history(100_000)
@@ -179,10 +264,10 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             }
         };
         let extra = extra_ms(&engine, kind)?;
-        let ready = amo_handlers(&engine, &world, bad, seed, life, !remote)
+        let ready = amo_handlers(&engine, &case, &here, life, !remote)
             .and_then(|()| engine.pipeline(amo_pipeline(seed, extra)).map(drop));
         #[cfg(feature = "remote")]
-        let connect = || -> Result<Engine, String> {
+        let mut connect = || -> Result<(Engine, Process), String> {
             let addr = engine
                 .listening()
                 .first()
@@ -194,10 +279,13 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                 .workers(2)
                 .build()
                 .map_err(|e| format!("worker: {e}"))?;
-            let (world, b) = (Arc::clone(&world), Arc::clone(bad));
-            w.handler("mail", move |ctx| effect(ctx, &world, &b, seed, life))
+            workers += 1;
+            let by = Process::new(format!("remote worker {workers} of life {life}"));
+            case.note(format!("{} connects", by.name));
+            let (c, b) = (Arc::clone(&case), by.clone());
+            w.handler("mail", move |ctx| effect(ctx, &c, &b, life))
                 .map_err(|e| e.to_string())?;
-            Ok(w)
+            Ok((w, by))
         };
         #[cfg(feature = "remote")]
         let mut worker = if remote { Some(connect()?) } else { None };
@@ -205,6 +293,7 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             for i in 0..40u64 {
                 let r = mix(r ^ (i << 20));
                 if kind == Kind::Standby && life < 3 && i == 10 + mix(r) % 25 {
+                    case.note(format!("life {life}: its directory is taken over"));
                     let _ = crate::ledger::owner::take_over(
                         dir.path(),
                         crate::ledger::LedgerConfig::default().segment_size,
@@ -212,20 +301,28 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                 }
                 #[cfg(feature = "remote")]
                 if remote && i == 12 + life * 3 {
-                    if let Some(w) = worker.take() {
+                    if let Some((w, by)) = worker.take() {
+                        // Its handlers are left running, as dead threads
+                        // would be: none of them makes an effect from now.
+                        by.dies();
+                        case.note(format!("{} is killed", by.name));
                         let _ = w.shutdown(Duration::ZERO);
                     }
                     worker = Some(connect()?);
                 }
                 match r % 8 {
                     0..=2 => match engine.emit("go", b"x") {
-                        Ok(e) => runs.extend(e.runs),
+                        Ok(e) => {
+                            case.note(format!("life {life}: run {:?} starts", e.runs));
+                            runs.extend(e.runs);
+                        }
                         Err(_) => break,
                     },
                     3 if !runs.is_empty() => {
                         let k = runs[usize::try_from(r >> 8).unwrap_or(0) % runs.len()];
                         if mix(r) % 4 == 0 {
-                            drop(engine.cancel(k));
+                            let c = engine.cancel(k);
+                            case.note(format!("life {life}: cancel {k:?}: {:?}", c.map(drop)));
                         }
                     }
                     4 => drop(engine.inner().compact()),
@@ -233,22 +330,42 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                         let dead = engine.inner().dead_list();
                         if !dead.is_empty() {
                             let d = &dead[usize::try_from(r >> 9).unwrap_or(0) % dead.len()];
+                            // The operator settles what the letter names,
+                            // before the replay, so an attempt it starts
+                            // is not taken for the old one. A replay the
+                            // engine refuses settles nothing.
+                            let mut was = Vec::new();
                             {
-                                // The operator settles what the letter names.
-                                let mut w = lk(&world);
+                                let mut w = lk(&case.world);
                                 for n in ["pay", "mail"] {
-                                    {
-                                        // Also a step not started yet: it can start late.
-                                        let e = w.entry((d.run, n.to_owned())).or_default();
-                                        e.replayed = Some((d.kind, d.step.clone()));
-                                        if d.kind == DeadLetterKind::EffectUnknown && d.step == n {
-                                            e.open = false;
-                                        }
+                                    // Also a step not started yet: it can start late.
+                                    let e = w.entry((d.run, n.to_owned())).or_default();
+                                    was.push((n, e.clone()));
+                                    e.replayed = Some((d.kind, d.step.clone()));
+                                    if d.kind == DeadLetterKind::EffectUnknown && d.step == n {
+                                        e.open = false;
                                     }
                                 }
                             }
-                            if engine.dead_letters().replay(d.run).is_ok() {
+                            let got = engine.dead_letters().replay(d.run);
+                            case.note(format!(
+                                "life {life}: replay of {:?}, {:?} letter of {}: {:?} ({})",
+                                d.run,
+                                d.kind,
+                                d.step,
+                                got.as_ref().map(|()| "taken").map_err(ToString::to_string),
+                                d.reason
+                            ));
+                            if got.is_ok() {
                                 replays += 1;
+                            } else {
+                                let mut w = lk(&case.world);
+                                for (n, before) in was {
+                                    if let Some(e) = w.get_mut(&(d.run, n.to_owned())) {
+                                        e.open |= before.open;
+                                        e.replayed = before.replayed;
+                                    }
+                                }
                             }
                         }
                     }
@@ -261,18 +378,51 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
         {
             println!("at most once, {kind:?} {seed}: stuck\n{why}");
             lk(bad).entry("stuck".to_owned()).or_insert((0, seed)).0 += 1;
+            lk(&case.twice).extend(runs.iter().copied());
         }
         if engine.inner().ledger.failure().is_some() {
             died += 1;
+            case.note(format!("life {life}: its ledger died"));
         }
+        // The process ends: what it still runs makes no effect.
+        here.dies();
         let _ = std::mem::take(&mut *lock(&engine.inner().early));
-        let _ = engine.shutdown(Duration::from_millis(200));
+        let shut = engine.shutdown(Duration::from_millis(200));
+        case.note(format!(
+            "life {life} ends: {:?}",
+            shut.map(|s| s.busy_workers)
+        ));
         #[cfg(feature = "remote")]
-        if let Some(w) = worker {
+        if let Some((w, by)) = worker {
+            by.dies();
             let _ = w.shutdown(Duration::from_millis(200));
+            case.note(format!("{} ends with its life", by.name));
         }
     }
-    let made = lk(&world).values().map(|e| u64::from(e.made)).sum();
+    let made = lk(&case.world).values().map(|e| u64::from(e.made)).sum();
+    let twice = lk(&case.twice).clone();
+    if !twice.is_empty() {
+        let events = lk(&case.events).clone();
+        let ids: Vec<String> = twice.iter().map(|r| format!("{r:?}")).collect();
+        println!("at most once, {kind:?} {seed}: the events of {ids:?} in order:");
+        for e in &events {
+            if ids.iter().any(|id| e.contains(id.as_str()))
+                || e.contains(" begins")
+                || e.contains(" ends")
+                || e.contains("killed")
+                || e.contains("connects")
+                || e.contains("died")
+            {
+                println!("  {e}");
+            }
+        }
+        let name = format!("amo-{kind:?}-{seed}");
+        if kind == Kind::Standby {
+            keep_as(&name, Some(dir.path()), None, &events);
+        } else {
+            keep_as(&name, None, Some(&store), &events);
+        }
+    }
     Ok((made, died, replays))
 }
 

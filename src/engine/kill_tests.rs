@@ -34,7 +34,9 @@
 //! longer than [`ALL`] in all. A stuck case prints
 //! what every part waits for (the ledger's counts, the quiet wait, the
 //! monitor's snapshot, each live run's steps with what they rest on) and
-//! keeps its directory, or its in-memory log, under `target/kill-kept`.
+//! keeps its directory, or its in-memory log, under `target/kill-kept`. So
+//! does a case with any other fault, with its events in order: what each
+//! handler was given, and the runs acknowledged.
 //! The standby kind's step timeouts add four of its ledger's measured
 //! durable writes, so its cases test the takeover and not the disk.
 //!
@@ -569,21 +571,55 @@ fn dump(engine: &Engine, acked: &[RunId]) -> String {
     s
 }
 
-/// Keeps what a stuck case left under `target/kill-kept`: the directory,
-/// or the in-memory log as one file.
-fn keep(disk: &Disk, kind: Kind, seed: u64) {
+/// Keeps what a case left under `target/kill-kept/{name}`: the directory
+/// `dir`, or the in-memory log `mem` as one file, and its events in order
+/// as the file `events`.
+fn keep_as(name: &str, dir: Option<&std::path::Path>, mem: Option<&Slow>, events: &[String]) {
     let to = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("kill-kept")
-        .join(format!("{kind:?}-{seed}"));
+        .join(name);
     let _ = std::fs::create_dir_all(&to);
-    match disk {
-        Disk::Dir(d) => copy_dir(d.path(), &to),
-        Disk::Memory(m) => {
-            let _ = std::fs::write(to.join("log"), &*lk(&m.bytes));
-        }
+    if let Some(d) = dir {
+        copy_dir(d, &to);
     }
-    println!("{kind:?} {seed}: kept in {}", to.display());
+    if let Some(m) = mem {
+        let _ = std::fs::write(to.join("log"), &*lk(&m.bytes));
+    }
+    if !events.is_empty() {
+        let _ = std::fs::write(to.join("events"), events.join("\n") + "\n");
+    }
+    println!("{name}: kept in {}", to.display());
+}
+
+/// Keeps what a failing case left on `disk`, with its events.
+fn keep(disk: &Disk, kind: Kind, seed: u64, events: &[String]) {
+    let name = format!("{kind:?}-{seed}");
+    match disk {
+        Disk::Dir(d) => keep_as(&name, Some(d.path()), None, events),
+        Disk::Memory(m) => keep_as(&name, None, Some(m), events),
+    }
+}
+
+/// A case's events in order: each thing a handler was given, then the runs
+/// acknowledged.
+fn events_of(saws: &Saws, acked: &[RunId]) -> Vec<String> {
+    let mut out: Vec<String> = lk(saws)
+        .iter()
+        .map(|s| {
+            format!(
+                "{}{} of {:?}: input {:02x?}, resumed {:02x?}, sub-task output {:02x?}",
+                if s.undo { "undo " } else { "" },
+                s.step,
+                s.run,
+                s.input,
+                s.resume,
+                s.sub
+            )
+        })
+        .collect();
+    out.push(format!("acknowledged: {acked:?}"));
+    out
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
@@ -692,7 +728,7 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
             "{kind:?} {seed}: stuck after {:?}, extra {extra} ms\n{why}",
             first_life.took
         );
-        keep(&disk, kind, seed);
+        keep(&disk, kind, seed, &events_of(&saws, &acked));
     }
     if engine.inner().ledger.failure().is_some() {
         tally(kind, 2, 1);
@@ -724,6 +760,14 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
         }
     }
     drop(back);
+    // A fault found on the disk: kept as the first life left it, with what
+    // its handlers were given, before the next life changes it.
+    let mut kept = first_life.stuck.is_some();
+    if !kept && !bad.is_empty() {
+        println!("{kind:?} {seed}: {bad:?}");
+        keep(&disk, kind, seed, &events_of(&saws, &acked));
+        kept = true;
+    }
     // It goes on: every run ends.
     let on = disk.open(6).map_err(|e| format!("go on: {e}"))?;
     let calm: Saws = Arc::default();
@@ -735,7 +779,8 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
             "{kind:?} {seed}: stuck after the restart, after {:?}, extra {extra} ms\n{why}",
             again.took
         );
-        keep(&disk, kind, seed);
+        keep(&disk, kind, seed, &events_of(&saws, &acked));
+        kept = true;
     }
     if kind == Kind::Standby {
         tally(
@@ -752,6 +797,10 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     if std::panic::catch_unwind(gone).is_err() {
         *bad.entry("dispatched before what it rests on was durable, restarted")
             .or_default() += 1;
+    }
+    if !kept && !bad.is_empty() {
+        println!("{kind:?} {seed}: {bad:?}");
+        keep(&disk, kind, seed, &events_of(&saws, &acked));
     }
     Ok(bad)
 }
