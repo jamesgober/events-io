@@ -1013,7 +1013,6 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     })
 }
 
-/// Pass 2 over one log: every entry from `from` on, into `apply`.
 /// Passes the pipeline definitions from `from` on to `apply`, and nothing
 /// else. A definition is never sealed, so nothing is opened.
 fn replay_definitions<S: WalStore>(
@@ -1040,6 +1039,7 @@ fn replay_definitions<S: WalStore>(
     Ok(())
 }
 
+/// Pass 2 over one log: every entry from `from` on, into `apply`.
 fn replay<S: WalStore>(
     wal: &Wal<S>,
     from: Lsn,
