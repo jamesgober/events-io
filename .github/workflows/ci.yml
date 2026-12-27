@@ -173,6 +173,14 @@ jobs:
           for v in new v070 v071; do
             cargo build --release --manifest-path tests/compat/$v/Cargo.toml --target-dir target
           done
+      # Records this version writes that 0.7.0 and 0.7.1 never wrote (a
+      # discard of a run that ended without a letter, a step's result after
+      # its run ended), in a directory each older version must open and
+      # find every run as it was (src/engine/compat_tests.rs).
+      - name: Older versions open a directory with records they never wrote
+        env:
+          EVENTS_IO_COMPAT_BIN: target/release
+        run: cargo test --lib -- --ignored compat_
       # Each ledger write comes 20 ms late, as on a slow disk, so the
       # handler's abort comes before its `TaskStarted` is written: the case
       # the open must still count. Its own target directory, since the flag

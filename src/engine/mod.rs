@@ -5700,6 +5700,8 @@ fn replay_entry(
 mod alone_tests;
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod compat_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
 #[cfg(all(test, not(events_io_loom)))]

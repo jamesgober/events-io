@@ -7,6 +7,11 @@
 //!   file `running` with the step in a slot.
 //! - `finish DIR MARK`: the step's handler writes `MARK`; waits for it, then
 //!   shuts down.
+//! - `look DIR RUN...`: opens `DIR` and prints, one line each, the status
+//!   of each run named (in hex, as a run id is shown), then the number of
+//!   dead letters and of live runs, and shuts down. For the checks of a
+//!   directory that a later engine wrote with records an older one never
+//!   wrote (`compat_` tests in the crate).
 
 use std::{
     env,
@@ -14,16 +19,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-use events_io::{Engine, StepError};
+use events_io::{Engine, RunId, StepError};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let (mode, dir) = match args.as_slice() {
         [mode, dir, ..] => (mode.as_str(), PathBuf::from(dir)),
-        _ => return Err("usage: compat abort DIR | compat finish DIR MARK".into()),
+        _ => return Err("usage: compat abort DIR | compat finish DIR MARK | compat look DIR RUN...".into()),
     };
     let engine = Engine::open(&dir)?;
     match mode {
+        "look" => {
+            for hex in args.iter().skip(2) {
+                let status = engine
+                    .monitor()
+                    .run(run_id(hex)?)?
+                    .map_or_else(|| "missing".to_owned(), |d| format!("{:?}", d.status));
+                println!("{hex} {status}");
+            }
+            println!("letters {}", engine.dead_letters().list()?.len());
+            println!("live {}", engine.monitor().snapshot()?.live_runs);
+            engine.shutdown(Duration::from_secs(10))?;
+            Ok(())
+        }
         "abort" => {
             engine.on("compat.go", |_| std::process::abort())?;
             engine.emit("compat.go", b"")?;
@@ -48,4 +66,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => Err(format!("unknown mode {mode:?}").into()),
     }
+}
+
+/// A run id from the 32 hex digits it is shown as.
+fn run_id(hex: &str) -> Result<RunId, Box<dyn std::error::Error>> {
+    let mut bytes = [0u8; 16];
+    if hex.len() != 32 {
+        return Err(format!("not a run id: {hex:?}").into());
+    }
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2).ok_or("not hex")?, 16)?;
+    }
+    Ok(RunId::from_bytes(bytes))
 }
