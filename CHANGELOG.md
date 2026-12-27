@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A death while an at-most-once step waits for its effect record to reach the disk, after its condition and before its handler, is no longer counted against the step. 0.7.2 counted it, as a `crashed` verdict for a marked step and a suspicion for any other, though its handler had not run. Only the time in the condition and the handler is watched now: the worker's slot is empty during that wait, a marked step keeps its mark, and its window starts with its handler. Such a step writes its slot twice more per task, with no flush.
+
 ## [0.7.2] - 2026-12-26
 
 ### Added

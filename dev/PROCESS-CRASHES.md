@@ -53,6 +53,7 @@ Writes are positioned (`FileExt::write_at` on Unix, `seek_write` on Windows) on 
 
 1. **Before the handler starts:** the worker writes its slot (run, step, token, flags, open number, check), with no flush.
 2. **As soon as the handler returns or panics:** it writes the slot back to zeros, before it records the result. A suspect that ran alone also clears its entry in the suspect table (section 6), with no flush.
+3. **An at-most-once step** writes its slot before its condition, zeroes it before it waits for its effect record to reach the disk, and writes it again before its handler. The step keeps its suspicions through that wait, and a marked step its mark, but its window stands still and starts again with the handler. A death in the wait, when the handler has not run, finds no step in the slot. Two more writes for such a step, with no flush.
 
 So a death after the handler returned, while the result is recorded or anywhere else in the engine, finds no step in the slot. No ledger entry, no flush and no format change: E1 does not depend on any of it.
 
@@ -143,7 +144,7 @@ A healthy step that happened to be running in two deaths waits for the quiet tim
 
 ## 9. Cost
 
-Two positioned writes of 64 bytes per local task, with no flush: one before the handler, one after. One read, one write and one flush per open.
+Two positioned writes of 64 bytes per local task, with no flush: one before the handler, one after. An at-most-once step adds two, around its effect record's wait, beside that record's own flush. One read, one write and one flush per open.
 
 - The monitor's tick: one positioned write of the 64-byte header about once a second while local work is in flight, with no flush.
 - While no suspect waits or runs, the dispatcher's alone gate is one load per local task. The slot lock is taken only by a worker running a suspect alone, and a suspect that returns alone writes its table entry once more.
@@ -211,7 +212,7 @@ Each life marks or is free, decided at the open from what the header says of the
 2. **Who may be marked** (`rules::eligible`): a suspect whose last death came at most `crash_window` less 2 s into its run, and that was not marked in this open. A step whose death came later is never marked, so a death past the window never counts. With a window of 2 s or less, only deaths at age 0 are marked.
 3. **One at a time, the least recently marked first** (`rules::mark_order`): by the open each was last marked in, then the open it became a suspect at. The table keeps both.
 4. The marked suspect goes to the front of the queue, and the next free worker runs it beside the other handlers. Its slot is marked `alone`.
-5. **A flat window from its handler's start,** on the monotonic clock: `crash_window`, 10 s by default, at least 1 s. An at-most-once step that is being watched is also watched while it waits for its effect record to reach the disk, before its handler starts. A death then counts against it. The mark comes off when the suspect returns, makes progress, a verdict fences it, its window ends, another engine opens in the process, or `shutdown` begins. The next is then marked.
+5. **A flat window from its handler's start,** on the monotonic clock: `crash_window`, 10 s by default, at least 1 s. Only the time in the condition and the handler is watched. An at-most-once step's slot is empty while its effect record is written to the disk, between its condition and its handler, so a death in that wait is not counted against it; a marked step keeps its mark, and its window starts with its handler. The mark comes off when the suspect returns, makes progress, a verdict fences it, its window ends, another engine opens in the process, or `shutdown` begins. The next is then marked.
 6. **Once none is left to mark, the rest start together, unmarked.** Later suspects in this life run at once.
 7. **No quiet wait when no suspect could be marked.** At the open, the engine looks at every suspect in the slot file, whether its step runs now, waits for a retry or is not due yet. If none is eligible in this life, there is no quiet wait and the marks are over at once: a step whose last crash came late is started at once and not counted. A wait that cannot lead to a mark protects nothing, and held a healthy step of 30 s that last died 12 s in for the wait of a job of 35 s, which then stopped before the step could end. If any suspect is eligible, the wait stays for all of them, and health names a late one with the age of its last death while it waits.
 
@@ -437,7 +438,7 @@ Each rule of this section and of the file's handling was taken out in turn, in a
 - **Everywhere:** a healthy step is very rarely worse off than on 0.7.1, and then it can be replayed. The 0.7.2 notes give the model's numbers (12.9).
 - **A kill from outside counts** if it lands while a step holds the mark: a deploy, the OOM killer, SIGKILL. A free life follows.
 - **A power cut or a system crash while a step holds the mark** can count it once on Windows and macOS. Only Linux and Android record the boot.
-- **The cost** is two positioned writes per local step (one before the handler or condition, one after) and a header write about once a second while local work runs, none of them flushed. A return or progress of a step in the table adds one more. There is one flush per open, and one per clean stop. Durable runs of very short local steps at full load are about 4 to 5% slower for it (section 13).
+- **The cost** is two positioned writes per local step (one before the handler or condition, one after; an at-most-once step adds two around its effect record's wait) and a header write about once a second while local work runs, none of them flushed. A return or progress of a step in the table adds one more. There is one flush per open, and one per clean stop. Durable runs of very short local steps at full load are about 4 to 5% slower for it (section 13).
 - **A clean life longer than the application's unclean lives** (a check, a migration, or the application stopping cleanly, 2 s longer) waives the next wait, and a death of the application on its own within a healthy suspect's window then counts (12.3).
 - **A crasher in an application that never outlives the quiet wait** is not counted, as on 0.7.1 (12.3).
 - **A suspect whose step never comes due** (a run whose pipeline is no longer defined) keeps the quiet wait in every life that marks, so in jobs shorter than the wait a suspect too late for the window beside it starts only in a free life; cancelling that run lets it start at once from the next open (12.3, item 7).

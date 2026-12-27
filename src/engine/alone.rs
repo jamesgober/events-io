@@ -342,6 +342,20 @@ impl Hold {
         write(marked);
     }
 
+    /// An at-most-once suspect's effect record is being flushed: `clear`
+    /// zeroes the slot under the lock. The hold lasts, but its window
+    /// stands still until [`starting`](Self::starting) writes the slot
+    /// again before the handler, and an end of the hold in the meantime
+    /// writes nothing to the slot.
+    pub(crate) fn pause(&self, token: u64, clear: impl FnOnce()) {
+        let mut h = lock(&self.held);
+        if let Some(x) = h.as_mut().filter(|x| x.token == token) {
+            x.start = 0;
+            self.since.store(0, Ordering::Release);
+        }
+        clear();
+    }
+
     /// The handler returned: `clear` zeroes the slot under the lock. True
     /// if this ended the hold, so the suspect returned while marked.
     pub(crate) fn returned(&self, token: u64, clear: impl FnOnce()) -> bool {
@@ -909,6 +923,25 @@ impl Inner {
         self.alone.clear_suspect(task.run, task.step);
         if ended {
             self.mon.wake.poke();
+        }
+    }
+
+    /// Zeroes the worker's slot while at-most-once `task`'s effect record
+    /// is flushed, between its condition and its handler: a death in that
+    /// wait gives no suspicion and counts nothing. The step keeps its
+    /// suspicions, and a marked suspect its mark, with its window standing
+    /// still; [`slot_set`](Self::slot_set) writes the slot again before the
+    /// handler, and the window starts then.
+    pub(crate) fn slot_pause(&self, task: &Task, worker: &WorkerSlot) {
+        let Some(f) = &self.alone.file else {
+            return;
+        };
+        if task.alone {
+            self.alone
+                .hold
+                .pause(task.token.get(), || f.clear(worker.place));
+        } else {
+            f.clear(worker.place);
         }
     }
 
@@ -1602,6 +1635,52 @@ mod tests {
         hold.starting(7, 900, |alone| wrote = Some(alone));
         assert_eq!(wrote, Some(true));
         assert_eq!(hold.held(), (7, 900));
+    }
+
+    /// While an at-most-once suspect's effect record is flushed its slot is
+    /// cleared and its window stands still, the hold kept: the window
+    /// starts again with its handler, and an end of the hold in the wait
+    /// finds no start, so it writes nothing to the slot.
+    #[test]
+    fn test_the_effect_records_wait_keeps_the_hold_and_stops_the_window() {
+        let held = |hold: &Hold| {
+            hold.begin(Held {
+                token: 7,
+                place: 0,
+                run: RunId::from_bytes([1; 16]),
+                step: 0,
+                start: 0,
+            });
+            hold.starting(7, 500, |_| {});
+        };
+        let hold = Hold::new();
+        held(&hold);
+        let mut cleared = false;
+        hold.pause(7, || cleared = true);
+        assert!(cleared);
+        assert_eq!(hold.held(), (7, 0));
+        let mut wrote = None;
+        hold.starting(7, 900, |alone| wrote = Some(alone));
+        assert_eq!(wrote, Some(true));
+        assert_eq!(hold.held(), (7, 900));
+
+        let hold = Hold::new();
+        held(&hold);
+        hold.pause(7, || {});
+        let mut start = None;
+        assert!(hold.cut(7, |h| start = Some(h.start)));
+        assert_eq!(start, Some(0));
+        hold.starting(7, 900, |alone| wrote = Some(alone));
+        assert_eq!(wrote, Some(false));
+        assert_eq!(hold.held(), (0, 0));
+
+        // Another task's wait leaves the hold as it was.
+        let hold = Hold::new();
+        held(&hold);
+        cleared = false;
+        hold.pause(8, || cleared = true);
+        assert!(cleared);
+        assert_eq!(hold.held(), (7, 500));
     }
 
     /// Health names a suspect too late for the window only while its step
