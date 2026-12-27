@@ -733,6 +733,12 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
     if engine.inner().ledger.failure().is_some() {
         tally(kind, 2, 1);
     }
+    // A sweep of the tasks out on links that named a time already passed
+    // as the next due would have woken the monitor at once.
+    if engine.inner().monitor_wakes().1 > 0 {
+        *bad.entry("a sweep named a time already passed as the next due")
+            .or_default() += 1;
+    }
     // The tests' own check panics when the engine is dropped.
     let gone = std::panic::AssertUnwindSafe(|| engine.shutdown(Duration::from_millis(200)));
     if std::panic::catch_unwind(gone).is_err() {

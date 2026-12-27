@@ -358,6 +358,9 @@ pub(crate) struct Probed {
     pub(crate) judged: bool,
     /// A task taken away has ended: its room is free for a waiting task.
     pub(crate) freed: bool,
+    /// Tasks taken away are still listed, and the time to ask about them
+    /// again has passed while the probe was out: the monitor asks now.
+    pub(crate) ask: bool,
 }
 
 /// What a sweep found and did.
@@ -1077,9 +1080,12 @@ impl Serving {
             });
         }
         // Tasks this sweep took away are asked about too: the monitor must
-        // wake for them, though nothing else is due.
+        // wake for them, though nothing else is due. A time already passed
+        // is not taken: a probe is out then (an answer that clears it, or
+        // its deadline, wakes the monitor), and a wake in the past would
+        // keep it from sleeping until then.
         for s in t.servers.values() {
-            if s.open && !s.stopping.is_empty() && s.ask_at > 0 {
+            if s.open && !s.stopping.is_empty() && s.ask_at > now {
                 earliest(&mut out.next, s.ask_at);
             }
         }
@@ -1199,6 +1205,8 @@ impl Serving {
         }
         if s.stopping.is_empty() {
             s.ask_at = 0;
+        } else if s.open && s.ask_at <= now {
+            out.ask = true;
         }
         for token in ended {
             t.gone.remove(&token);
@@ -1370,10 +1378,6 @@ impl Table {
         }
     }
 
-    /// The task `token`, taken away from the connection `id` at `now`, may
-    /// still run there: it keeps its room until a probe's answer no longer
-    /// lists it, asked `window` from now, at most `ASK_MS`. A closed
-    /// connection's room is freed instead.
     /// Remembers the run and step of `token`, taken away from `l`'s
     /// worker, if the worker asked to hold it: its handler may still run.
     fn note_gone(&mut self, token: u64, l: &Lease) {
@@ -1390,6 +1394,10 @@ impl Table {
         }
     }
 
+    /// The task `token`, taken away from the connection `id` at `now`, may
+    /// still run there: it keeps its room until a probe's answer no longer
+    /// lists it, asked `window` from now, at most `ASK_MS`. A closed
+    /// connection's room is freed instead.
     fn stopping(&mut self, id: ServerId, token: u64, window: u64, now: u64) {
         match self.servers.get_mut(&id) {
             Some(s) if s.open => {
@@ -1796,6 +1804,45 @@ mod tests {
         let nonce = nonce_of(&s.sweep(61_001))?;
         assert!(s.probed(a, nonce, &[], 61_002).freed);
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 61_002).is_some());
+        Ok(())
+    }
+
+    /// A task taken away whose worker does not answer the question about
+    /// it within a second: the time to ask again passes while the probe is
+    /// out. Each sweep then names a time still ahead as the next one due,
+    /// the probe's deadline, and never one already passed, which would wake
+    /// the monitor at once, again and again, until the deadline. An answer
+    /// that comes after the time to ask again says to ask at once.
+    #[test]
+    fn test_a_probe_out_past_the_time_to_ask_again_is_waited_for_not_spun_on() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 2_000,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(10_000, 600_000), 0);
+        assert!(s.started(1, 11));
+        assert!(matches!(s.release(1, 0), Some(Some(_))));
+        // Asked at 1000: unanswered at 3000, asked again from 2000.
+        let sw = s.sweep(1_000);
+        nonce_of(&sw)?;
+        assert_eq!(sw.next, Some(2_000));
+        for now in [1_500, 2_000, 2_001, 2_500, 2_999] {
+            let sw = s.sweep(now);
+            assert!(sw.probes.is_empty(), "at {now}: asked twice at once");
+            let due = if now < 2_000 { 2_000 } else { 3_000 };
+            assert_eq!(sw.next, Some(due), "at {now}");
+        }
+        // Unanswered: asked again at once.
+        let sw = s.sweep(3_000);
+        let nonce = nonce_of(&sw)?;
+        assert!(sw.next.is_some_and(|n| n > 3_000), "{:?}", sw.next);
+        // Answered after the time to ask again, still running.
+        let p = s.probed(a, nonce, &[1], 4_500);
+        assert!(p.ask && !p.freed && !p.judged, "{p:?}");
+        let sw = s.sweep(4_500);
+        nonce_of(&sw)?;
+        assert!(sw.next.is_some_and(|n| n > 4_500), "{:?}", sw.next);
         Ok(())
     }
 

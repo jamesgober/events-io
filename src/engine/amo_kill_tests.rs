@@ -384,6 +384,18 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             died += 1;
             case.note(format!("life {life}: its ledger died"));
         }
+        // A sweep of the tasks out on links that named a time already
+        // passed as the next due would have woken the monitor at once.
+        let past = engine.inner().monitor_wakes().1;
+        if past > 0 {
+            case.note(format!(
+                "life {life}: {past} sweeps named a time already passed"
+            ));
+            lk(bad)
+                .entry("a sweep named a time already passed as the next due".to_owned())
+                .or_insert((0, seed))
+                .0 += 1;
+        }
         // The process ends: what it still runs makes no effect.
         here.dies();
         let _ = std::mem::take(&mut *lock(&engine.inner().early));

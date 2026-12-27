@@ -103,6 +103,11 @@ pub(crate) struct Faults {
     pub(crate) lose: AtomicBool,
     /// The monitor panics at its next wake-up.
     pub(crate) monitor: AtomicBool,
+    /// How many times the monitor woke.
+    pub(crate) wakes: AtomicU64,
+    /// How many sweeps of the tasks out on links named a time already
+    /// passed as the next one due: each would wake the monitor at once.
+    pub(crate) past_next: AtomicU64,
     /// The next fence, once its entries are applied and the shard is
     /// unlocked, says so on the first channel and waits on the second.
     pub(crate) fence_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -592,6 +597,8 @@ impl Inner {
             if self.mon.faults.monitor.swap(false, Ordering::AcqRel) {
                 panic!("events-io test: the monitor failed");
             }
+            #[cfg(test)]
+            self.mon.faults.wakes.fetch_add(1, Ordering::Relaxed);
             let mut next = self.scan(now);
             // Tasks out on links are judged from their leases (D-073).
             #[cfg(feature = "remote")]
@@ -1355,6 +1362,17 @@ impl Inner {
             });
         }
         None
+    }
+
+    /// How many times the monitor has woken, and how many sweeps of the
+    /// tasks out on links named a time already passed as the next due.
+    #[cfg(test)]
+    pub(crate) fn monitor_wakes(&self) -> (u64, u64) {
+        let f = &self.mon.faults;
+        (
+            f.wakes.load(Ordering::Relaxed),
+            f.past_next.load(Ordering::Relaxed),
+        )
     }
 
     /// Whether dead run `run` has an at-most-once attempt that may still

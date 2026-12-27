@@ -4218,3 +4218,48 @@ fn test_a_remote_worker_cut_off_inside_an_effect_can_make_it_after_a_replay() ->
     assert_eq!(keys[0], keys[1], "the attempts' keys differ");
     Ok(())
 }
+
+/// A remote task times out while its handler runs, and the network splits
+/// before the worker is asked whether it still runs it: the question goes
+/// unanswered for the whole probe timeout, 2 s, past the time to ask again,
+/// a second on. The monitor sleeps until the deadline; it does not wake
+/// again and again, as it did when the time already passed was taken as
+/// the next one due.
+#[test]
+fn test_the_monitor_sleeps_while_a_question_about_a_task_taken_away_goes_unanswered() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(2))?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .timeout(Duration::from_millis(150))
+                .heartbeat_timeout(Duration::from_secs(20)),
+        ),
+    )?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
+    let w = sim_worker(&sim)?;
+    let pay = Pay::default();
+    pay.serve(&w)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    wait("the call", || {
+        pay.calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    // Timed out at 150 ms; asked a second later, into the split.
+    std::thread::sleep(Duration::from_millis(400));
+    sim.split(true);
+    let before = owner.inner().monitor_wakes();
+    std::thread::sleep(Duration::from_millis(2_600));
+    let after = owner.inner().monitor_wakes();
+    let (wakes, past) = (after.0 - before.0, after.1 - before.1);
+    println!("in 2.6 s of an unanswered question: {wakes} wake-ups, {past} sweeps due in the past");
+    sim.split(false);
+    pay.open();
+    let _ = ended(&owner, run);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(past, 0, "a sweep named a time already passed");
+    // The health check runs every 20 ms while work is in flight.
+    assert!(wakes < 400, "{wakes} wake-ups");
+    Ok(())
+}

@@ -682,6 +682,13 @@ impl Inner {
     /// Returns when it is next due.
     pub(crate) fn remote_sweep(self: &Arc<Self>, now: u64) -> Option<u64> {
         let sweep = self.serving.sweep(now);
+        #[cfg(test)]
+        if sweep.next.is_some_and(|n| n <= now) {
+            self.mon
+                .faults
+                .past_next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for (sink, nonce) in &sweep.probes {
             let mut frame = Vec::new();
             if (Msg::Probe { nonce: *nonce }).encode(&mut frame).is_ok() {
@@ -768,7 +775,7 @@ impl Inner {
     pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
         let tokens: Vec<u64> = tokens.iter().map(|t| t.get()).collect();
         let p = self.serving.probed(from, nonce, &tokens, self.mono());
-        if p.judged {
+        if p.judged || p.ask {
             self.mon.wake.poke();
         }
         if p.freed {
