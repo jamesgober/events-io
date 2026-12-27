@@ -288,6 +288,41 @@ pub(crate) fn record_format(entries: &[Entry<'_>]) -> u8 {
 }
 
 const ANCHOR_AT_ZERO: &str = "a position at number 0 with an anchor";
+const ZERO_ANCHOR: &str = "a position past number 0 with the zero anchor";
+const SKIP_BACKWARDS: &str = "a skip range that does not end after it begins";
+const SKIP_PAST_64_BITS: &str = "a skip whose numbers pass 64 bits";
+const BOUND_IN_ANOTHER_TERM: &str = "a bound whose end is in another term";
+const ERASED_NOTHING: &str = "an erasure with no digests";
+
+/// Why a format 3 entry whose fields are each within their limits still
+/// has no meaning, if it has none. Nothing the engine writes needs one of
+/// these, so the encoder refuses to write them and the decoder to read
+/// them, and later steps can use the numbers unchecked.
+const fn senseless(e: &Entry<'_>) -> Option<&'static str> {
+    match e {
+        Entry::EventsSkipped {
+            from,
+            to,
+            first,
+            count,
+            ..
+        } => {
+            if from.term > to.term || (from.term == to.term && from.position >= to.position) {
+                Some(SKIP_BACKWARDS)
+            } else if first.checked_add(*count).is_none() {
+                Some(SKIP_PAST_64_BITS)
+            } else {
+                None
+            }
+        }
+        Entry::EventsBound {
+            term,
+            end: Some(BoundEnd { next, ledger }),
+        } if next.term != *term || ledger.term != *term => Some(BOUND_IN_ANOTHER_TERM),
+        Entry::EventsErased { digests, .. } if digests.is_empty() => Some(ERASED_NOTHING),
+        _ => None,
+    }
+}
 
 fn over(reason: &'static str) -> EncodeError {
     EncodeError {
@@ -301,10 +336,14 @@ fn put_ledger_pos(out: &mut Vec<u8>, p: &LedgerPos) {
     put_varint(out, p.position);
 }
 
-/// A position has one form: number 0 has the all-zero anchor.
+/// A position has one form: number 0 has the all-zero anchor, and only
+/// number 0 has it.
 fn put_event_pos(out: &mut Vec<u8>, p: &EventPos) -> Result<(), EncodeError> {
     if p.number == 0 && p.anchor != [0; 16] {
         return Err(over(ANCHOR_AT_ZERO));
+    }
+    if p.number != 0 && p.anchor == [0; 16] {
+        return Err(over(ZERO_ANCHOR));
     }
     put_varint(out, p.term);
     put_varint(out, p.number);
@@ -351,6 +390,9 @@ pub(crate) fn encode(
     out: &mut Vec<u8>,
     sealing: Sealing<'_>,
 ) -> Result<(), EncodeError> {
+    if let Some(reason) = senseless(entry) {
+        return Err(over(reason));
+    }
     let tag = |t: u8, sealed: bool| if sealed { t | SEALED } else { t };
     match entry {
         Entry::Epoch { epoch } => {
@@ -701,7 +743,7 @@ pub(crate) fn encode(
         } => {
             out.push(TAG_SNAPSHOT_END_EVENTS);
             put_varint(out, *begin);
-            put_varint(out, *next);
+            put_event_pos(out, next)?;
             put_kept(out, kept)?;
         }
         Entry::EventsKept(kept) => {
@@ -749,6 +791,8 @@ pub(crate) fn encode(
             count,
             reason,
             note,
+            actor,
+            at_ms,
         } => {
             if !reason.is_canonical() {
                 return Err(over("a skip reason written as other with a known code"));
@@ -760,11 +804,15 @@ pub(crate) fn encode(
             put_varint(out, *count);
             out.push(reason.code());
             put_bytes(out, note.as_bytes(), REASON_MAX, "skip note too long")?;
+            put_bytes(out, actor.as_bytes(), NAME_MAX, "actor name too long")?;
+            put_varint(out, *at_ms);
         }
         Entry::EventsErased {
             header,
             digests,
             upto,
+            actor,
+            at_ms,
         } => {
             out.push(TAG_EVENTS_ERASED);
             put_bytes(
@@ -781,6 +829,8 @@ pub(crate) fn encode(
                 out.extend_from_slice(d);
             }
             put_ledger_pos(out, upto);
+            put_bytes(out, actor.as_bytes(), NAME_MAX, "actor name too long")?;
+            put_varint(out, *at_ms);
         }
         Entry::DedupeKept {
             key,
@@ -974,6 +1024,12 @@ impl<'a> Reader<'a> {
                 reason: ANCHOR_AT_ZERO,
             });
         }
+        if number != 0 && anchor == [0; 16] {
+            return Err(DecodeError::Malformed {
+                at,
+                reason: ZERO_ANCHOR,
+            });
+        }
         Ok(EventPos {
             term,
             number,
@@ -1125,7 +1181,8 @@ impl<'a> Decoder<'a> {
         if self.version != FORMAT_3 && (TAG_EVENTS_KEPT..=TAG_SNAPSHOT_END_EVENTS).contains(&tag) {
             return r.err("a format 3 entry in a record of an older format");
         }
-        Ok(match tag {
+        let start = r.at - 1;
+        let entry = match tag {
             TAG_EPOCH => Entry::Epoch { epoch: r.u32()? },
             TAG_PIPELINE_DEFINED => Entry::PipelineDefined {
                 name: r.str(NAME_MAX, "pipeline name too long")?,
@@ -1306,7 +1363,7 @@ impl<'a> Decoder<'a> {
             TAG_SNAPSHOT_END_EVENTS => Entry::SnapshotEnd {
                 begin: r.varint()?,
                 events: Some(SnapshotEvents {
-                    next: r.varint()?,
+                    next: r.event_pos()?,
                     kept: r.kept()?,
                 }),
             },
@@ -1344,11 +1401,15 @@ impl<'a> Decoder<'a> {
                 count: r.varint()?,
                 reason: SkipReason::from_code(r.u8()?),
                 note: r.str(REASON_MAX, "skip note too long")?,
+                actor: r.str(NAME_MAX, "actor name too long")?,
+                at_ms: r.varint()?,
             },
             TAG_EVENTS_ERASED => Entry::EventsErased {
                 header: r.str(NAME_MAX, "erased header name too long")?,
                 digests: r.digests()?,
                 upto: r.ledger_pos()?,
+                actor: r.str(NAME_MAX, "actor name too long")?,
+                at_ms: r.varint()?,
             },
             TAG_DEDUPE_KEPT => {
                 let key = r.bytes(KEY_MAX + grow, "dedupe key over its limit")?;
@@ -1368,7 +1429,12 @@ impl<'a> Decoder<'a> {
                 }
             }
             _ => return r.err("unknown entry tag"),
-        })
+        };
+        // Refused at the entry's tag: no single field is wrong.
+        if let Some(reason) = senseless(&entry) {
+            return Err(DecodeError::Malformed { at: start, reason });
+        }
+        Ok(entry)
     }
 }
 
@@ -1686,17 +1752,24 @@ pub(crate) mod tests {
     }
 
     /// Any position, number 0 often, with the all-zero anchor that number
-    /// 0 must have.
+    /// 0 must have and no other number may have.
     fn event_pos() -> impl Strategy<Value = EventPos> {
         (
             any::<u64>(),
             prop_oneof![Just(0u64), any::<u64>()],
             any::<[u8; 16]>(),
         )
-            .prop_map(|(term, number, anchor)| EventPos {
-                term,
-                number,
-                anchor: if number == 0 { [0; 16] } else { anchor },
+            .prop_map(|(term, number, mut anchor)| {
+                if number == 0 {
+                    anchor = [0; 16];
+                } else if anchor == [0; 16] {
+                    anchor[15] = 1;
+                }
+                EventPos {
+                    term,
+                    number,
+                    anchor,
+                }
             })
     }
 
@@ -1719,8 +1792,9 @@ pub(crate) mod tests {
             })
     }
 
+    /// At least one digest: an erasure with none is refused.
     fn digests(max: usize) -> impl Strategy<Value = &'static [[u8; 32]]> {
-        prop::collection::vec(any::<[u8; 32]>(), 0..max)
+        prop::collection::vec(any::<[u8; 32]>(), 1..max)
             .prop_map(|v| &*Box::leak(v.into_boxed_slice()))
     }
 
@@ -1899,7 +1973,7 @@ pub(crate) mod tests {
             (run(), run()).prop_map(|(run, new_run)| Entry::DeadLetterReplayed { run, new_run }),
             (run(), name()).prop_map(|(run, actor)| Entry::DeadLetterDiscarded { run, actor }),
             any::<u32>().prop_map(|epoch| Entry::SnapshotBegin { epoch }),
-            (any::<u64>(), prop::option::of((any::<u64>(), kept()))).prop_map(|(begin, events)| {
+            (any::<u64>(), prop::option::of((event_pos(), kept()))).prop_map(|(begin, events)| {
                 Entry::SnapshotEnd {
                     begin,
                     events: events.map(|(next, kept)| SnapshotEvents { next, kept }),
@@ -1910,10 +1984,14 @@ pub(crate) mod tests {
                 id,
                 secret: LogSecret(s),
             }),
-            (any::<u64>(), prop::option::of((event_pos(), ledger_pos()))).prop_map(
+            // Both positions of an end in the bound's own term.
+            (any::<u64>(), prop::option::of((event_pos(), any::<u64>()))).prop_map(
                 |(term, end)| Entry::EventsBound {
                     term,
-                    end: end.map(|(next, ledger)| BoundEnd { next, ledger }),
+                    end: end.map(|(next, position)| BoundEnd {
+                        next: EventPos { term, ..next },
+                        ledger: LedgerPos { term, position },
+                    }),
                 }
             ),
             (scope(), name(), any::<u16>(), event_pos()).prop_map(
@@ -1925,31 +2003,44 @@ pub(crate) mod tests {
                 }
             ),
             (scope(), name()).prop_map(|(scope, name)| Entry::SubscriberRemoved { scope, name }),
+            // A range that ends after it begins, and numbers within 64 bits.
             (
                 ledger_pos(),
                 ledger_pos(),
                 any::<u64>(),
                 any::<u64>(),
                 any::<u8>(),
-                name()
+                name(),
+                name(),
+                any::<u64>()
             )
-                .prop_map(|(from, to, first, count, code, note)| {
+                .prop_filter("an empty range", |(a, b, ..)| a != b)
+                .prop_map(|(a, b, first, count, code, note, actor, at_ms)| {
+                    let (from, to) = if (a.term, a.position) < (b.term, b.position) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
                     Entry::EventsSkipped {
                         from,
                         to,
                         first,
-                        count,
+                        count: count.min(u64::MAX - first),
                         reason: SkipReason::from_code(code),
                         note,
+                        actor,
+                        at_ms,
                     }
                 }),
-            (name(), digests(4), ledger_pos()).prop_map(|(header, digests, upto)| {
-                Entry::EventsErased {
+            (name(), digests(4), ledger_pos(), name(), any::<u64>()).prop_map(
+                |(header, digests, upto, actor, at_ms)| Entry::EventsErased {
                     header,
                     digests,
                     upto,
+                    actor,
+                    at_ms,
                 }
-            }),
+            ),
             (
                 bytes(16),
                 any::<[u8; 16]>(),
@@ -2561,6 +2652,8 @@ pub(crate) mod tests {
                 count: 5,
                 reason: SkipReason::SkipEvents,
                 note: "disk lost",
+                actor: "operator",
+                at_ms: 1_700_000_100_000,
             },
             Entry::EventsSkipped {
                 from: LedgerPos {
@@ -2575,6 +2668,8 @@ pub(crate) mod tests {
                 count: 0,
                 reason: SkipReason::Other(200),
                 note: "",
+                actor: "",
+                at_ms: 1_700_000_200_000,
             },
             Entry::EventsErased {
                 header: "subject",
@@ -2583,6 +2678,8 @@ pub(crate) mod tests {
                     term: 3,
                     position: 65_536,
                 },
+                actor: "ops",
+                at_ms: 1_700_000_300_000,
             },
             Entry::EventAccepted {
                 id: EventId::from_bytes(seq(0xc0)),
@@ -2610,7 +2707,11 @@ pub(crate) mod tests {
             Entry::SnapshotEnd {
                 begin: 8192,
                 events: Some(SnapshotEvents {
-                    next: 306,
+                    next: EventPos {
+                        term: 3,
+                        number: 306,
+                        anchor: seq(0x70),
+                    },
                     kept: Kept {
                         patterns: vec!["orders.*"],
                         max_age_ms: 3_600_000,
@@ -2883,6 +2984,8 @@ pub(crate) mod tests {
                     term: u64::MAX,
                     position: u64::MAX,
                 },
+                actor: "operator",
+                at_ms: u64::MAX,
             });
         }
     }
@@ -2957,10 +3060,11 @@ pub(crate) mod tests {
             }),
         };
         encode_refused(&bound, ANCHOR_AT_ZERO);
-        // Number 0 with the zero anchor, and any number with any anchor.
+        // Number 0 with the zero anchor, and any other number with any
+        // other anchor.
         round_trips(&at(0, [0; 16]));
-        round_trips(&at(1, [0; 16]));
         round_trips(&at(1, anchor));
+        round_trips(&at(u64::MAX, [0xff; 16]));
         // The same bytes by hand: refused at the anchor.
         let mut record = enc(&[at(0, [0; 16])]);
         let last = record.len() - 1;
@@ -2985,6 +3089,152 @@ pub(crate) mod tests {
         refused_with(&record, ANCHOR_AT_ZERO);
     }
 
+    /// Only number 0 has the all-zero anchor: the engine never makes the
+    /// all-zero id, so an anchor of zeros past number 0 names no event.
+    #[test]
+    fn test_a_zero_anchor_past_number_0_is_refused() {
+        let pos = |number| EventPos {
+            term: 1,
+            number,
+            anchor: [0; 16],
+        };
+        encode_refused(
+            &Entry::SubscriberAt {
+                scope: Scope::Local,
+                name: "s",
+                reader: 0,
+                position: pos(1),
+            },
+            ZERO_ANCHOR,
+        );
+        encode_refused(
+            &Entry::EventsBound {
+                term: 1,
+                end: Some(BoundEnd {
+                    next: pos(u64::MAX),
+                    ledger: LedgerPos {
+                        term: 1,
+                        position: 0,
+                    },
+                }),
+            },
+            ZERO_ANCHOR,
+        );
+        let snap = |next| Entry::SnapshotEnd {
+            begin: 9,
+            events: Some(SnapshotEvents {
+                next,
+                kept: kept_with(vec![], None),
+            }),
+        };
+        encode_refused(&snap(pos(2)), ZERO_ANCHOR);
+        round_trips(&snap(pos(0)));
+        // The decoder's side: format, tag, begin, term, number, anchor.
+        let mut record = enc(&[snap(EventPos {
+            term: 1,
+            number: 2,
+            anchor: [1; 16],
+        })]);
+        assert_eq!(&record[..5], &[FORMAT_3, TAG_SNAPSHOT_END_EVENTS, 9, 1, 2]);
+        record[5..21].fill(0);
+        refused_with(&record, ZERO_ANCHOR);
+        assert_eq!(fuzz_check(&record), Ok(()));
+    }
+
+    /// A refusal at the entry's tag, byte 1 of a record of one entry.
+    fn refused_at_tag(record: &[u8], reason: &str) {
+        match decode_all(record) {
+            Err(DecodeError::Malformed { at, reason: r }) => assert_eq!((at, r), (1, reason)),
+            other => panic!("expected {reason:?}, got {other:?}"),
+        }
+        assert_eq!(fuzz_check(record), Ok(()));
+    }
+
+    /// Entries whose fields are each within their limits but mean nothing:
+    /// a skip range that does not end after it begins, skip numbers past 64
+    /// bits, a bound whose end is in another term, an erasure with no
+    /// digests. Refused both ways, so later steps can use the numbers
+    /// unchecked.
+    #[test]
+    fn test_entries_that_mean_nothing_are_refused_both_ways() {
+        let lp = |term, position| LedgerPos { term, position };
+        let skipped = |from, to, first, count| Entry::EventsSkipped {
+            from,
+            to,
+            first,
+            count,
+            reason: SkipReason::SkipEvents,
+            note: "",
+            actor: "",
+            at_ms: 0,
+        };
+        // The range, within a term and across terms.
+        for (from, to) in [
+            (lp(1, 5), lp(1, 5)),
+            (lp(1, 6), lp(1, 5)),
+            (lp(2, 0), lp(1, 9)),
+        ] {
+            encode_refused(&skipped(from, to, 0, 0), SKIP_BACKWARDS);
+        }
+        round_trips(&skipped(lp(1, 5), lp(1, 6), 0, 0));
+        round_trips(&skipped(lp(1, 9), lp(2, 0), 0, 0));
+        // The numbers: the next after the range is `first + count`.
+        encode_refused(&skipped(lp(1, 0), lp(1, 1), u64::MAX, 1), SKIP_PAST_64_BITS);
+        encode_refused(&skipped(lp(1, 0), lp(1, 1), 1, u64::MAX), SKIP_PAST_64_BITS);
+        round_trips(&skipped(lp(1, 0), lp(1, 1), u64::MAX - 1, 1));
+        round_trips(&skipped(lp(1, 0), lp(1, 1), u64::MAX, 0));
+        // A bound's end, in its event position and in its ledger position.
+        let bound = |term, next_term, ledger_term| Entry::EventsBound {
+            term,
+            end: Some(BoundEnd {
+                next: EventPos {
+                    term: next_term,
+                    number: 0,
+                    anchor: [0; 16],
+                },
+                ledger: lp(ledger_term, 0),
+            }),
+        };
+        encode_refused(&bound(1, 2, 1), BOUND_IN_ANOTHER_TERM);
+        encode_refused(&bound(1, 1, 0), BOUND_IN_ANOTHER_TERM);
+        round_trips(&bound(1, 1, 1));
+        // An erasure needs a digest.
+        encode_refused(
+            &Entry::EventsErased {
+                header: "subject",
+                digests: &[],
+                upto: lp(1, 1),
+                actor: "",
+                at_ms: 0,
+            },
+            ERASED_NOTHING,
+        );
+        // The decoder's side, from bytes by hand: refused at the tag.
+        let skip = |fields: &[u8]| {
+            let mut r = vec![FORMAT_3, TAG_EVENTS_SKIPPED];
+            r.extend(fields);
+            // The code, an empty note and actor, and the time.
+            r.extend([1, 0, 0, 0]);
+            r
+        };
+        refused_at_tag(&skip(&[1, 5, 1, 5, 0, 0]), SKIP_BACKWARDS);
+        refused_at_tag(&skip(&[2, 0, 1, 9, 0, 0]), SKIP_BACKWARDS);
+        let mut past = vec![1, 0, 1, 1];
+        put_varint(&mut past, u64::MAX);
+        past.push(1);
+        refused_at_tag(&skip(&past), SKIP_PAST_64_BITS);
+        for (next_term, ledger_term) in [(2, 1), (1, 2)] {
+            let mut r = vec![FORMAT_3, TAG_EVENTS_BOUND, 1, 1, next_term, 0];
+            r.extend([0; 16]);
+            r.extend([ledger_term, 0]);
+            refused_at_tag(&r, BOUND_IN_ANOTHER_TERM);
+        }
+        refused_at_tag(
+            &[FORMAT_3, TAG_EVENTS_ERASED, 1, b'h', 0, 1, 1, 0, 0],
+            ERASED_NOTHING,
+        );
+    }
+
     #[test]
     fn test_an_unknown_skip_reason_reads_as_other_and_writes_back_the_same_byte() {
         let skipped = |reason| Entry::EventsSkipped {
@@ -3000,6 +3250,8 @@ pub(crate) mod tests {
             count: 5,
             reason,
             note: "n",
+            actor: "operator",
+            at_ms: 6,
         };
         // Format, tag, four positions' varints, first and count: the code.
         let at = 1 + 1 + 4 + 2;
@@ -3048,7 +3300,11 @@ pub(crate) mod tests {
         let snap = |kept| Entry::SnapshotEnd {
             begin: u64::MAX,
             events: Some(SnapshotEvents {
-                next: u64::MAX,
+                next: EventPos {
+                    term: u64::MAX,
+                    number: u64::MAX,
+                    anchor: [0xff; 16],
+                },
                 kept,
             }),
         };
@@ -3087,35 +3343,44 @@ pub(crate) mod tests {
         round_trips(&removed(name));
         encode_refused(&at(long), "subscriber name too long");
         encode_refused(&removed(long), "subscriber name too long");
-        // The skip note.
-        let skipped = |note| Entry::EventsSkipped {
+        // The skip note and actor.
+        let skipped = |note, actor| Entry::EventsSkipped {
             from: LedgerPos {
                 term: u64::MAX,
-                position: u64::MAX,
+                position: u64::MAX - 1,
             },
             to: LedgerPos {
                 term: u64::MAX,
                 position: u64::MAX,
             },
-            first: u64::MAX,
-            count: u64::MAX,
+            first: u64::MAX - 1,
+            count: 1,
             reason: SkipReason::Other(u8::MAX),
             note,
+            actor,
+            at_ms: u64::MAX,
         };
-        round_trips(&skipped(leak_n('r', REASON_MAX)));
-        encode_refused(&skipped(leak_n('r', REASON_MAX + 1)), "skip note too long");
-        // Erasure: the header and the digests.
-        let erased = |header, n: usize| Entry::EventsErased {
+        round_trips(&skipped(leak_n('r', REASON_MAX), name));
+        encode_refused(
+            &skipped(leak_n('r', REASON_MAX + 1), name),
+            "skip note too long",
+        );
+        encode_refused(&skipped("", long), "actor name too long");
+        // Erasure: the header, the digests and the actor.
+        let erased = |header, n: usize, actor| Entry::EventsErased {
             header,
             digests: Box::leak(vec![[7u8; 32]; n].into_boxed_slice()),
             upto: LedgerPos {
                 term: u64::MAX,
                 position: u64::MAX,
             },
+            actor,
+            at_ms: u64::MAX,
         };
-        round_trips(&erased(name, DIGESTS_MAX));
-        encode_refused(&erased(name, DIGESTS_MAX + 1), "too many digests");
-        encode_refused(&erased(long, 1), "erased header name too long");
+        round_trips(&erased(name, DIGESTS_MAX, name));
+        encode_refused(&erased(name, DIGESTS_MAX + 1, name), "too many digests");
+        encode_refused(&erased(long, 1, name), "erased header name too long");
+        encode_refused(&erased(name, 1, long), "actor name too long");
     }
 
     /// The decoder's side of every limit, from bytes the encoder would not
@@ -3142,10 +3407,13 @@ pub(crate) mod tests {
         };
         let byte = |b: u8| move |r: &mut Vec<u8>| r.push(b);
         for tag in [TAG_EVENTS_KEPT, TAG_SNAPSHOT_END_EVENTS] {
+            // `SnapshotEnd`'s begin, then its next position: number 0.
             let pre: Vec<u8> = if tag == TAG_EVENTS_KEPT {
                 vec![FORMAT_3, tag]
             } else {
-                vec![FORMAT_3, tag, 1, 2]
+                let mut pre = vec![FORMAT_3, tag, 1, 2, 0];
+                pre.extend([0; 16]);
+                pre
             };
             let with = |f: &dyn Fn(&mut Vec<u8>)| {
                 let mut r = pre.clone();
@@ -3219,6 +3487,38 @@ pub(crate) mod tests {
                 ],
             ),
             "skip note too long",
+        );
+        // The actors, after a note and after an erasure's position.
+        refused_with(
+            &rec(
+                TAG_EVENTS_SKIPPED,
+                &[
+                    &v(0),
+                    &v(0),
+                    &v(0),
+                    &v(1),
+                    &v(0),
+                    &v(0),
+                    &byte(1),
+                    &text(0),
+                    &text(NAME_MAX + 1),
+                ],
+            ),
+            "actor name too long",
+        );
+        refused_with(
+            &rec(
+                TAG_EVENTS_ERASED,
+                &[
+                    &text(1),
+                    &v(1),
+                    &|r: &mut Vec<u8>| r.extend([5u8; 32]),
+                    &v(0),
+                    &v(0),
+                    &text(NAME_MAX + 1),
+                ],
+            ),
+            "actor name too long",
         );
         // Erasure: the header, then the count of digests.
         refused_with(

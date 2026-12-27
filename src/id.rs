@@ -355,8 +355,14 @@ impl IdSource {
         Ok(Self::with_prefix(prefix))
     }
 
-    /// A source with a given prefix, for tests and deterministic runs.
-    pub(crate) const fn with_prefix(prefix: [u8; 8]) -> Self {
+    /// A source with a given prefix, for tests and deterministic runs. An
+    /// all-zero prefix gets a 1 in its last byte, so the source never makes
+    /// the all-zero id: in the event log an anchor of zeros means that no
+    /// event comes before (EVENT-LOG.md section 10).
+    pub(crate) const fn with_prefix(mut prefix: [u8; 8]) -> Self {
+        if u64::from_ne_bytes(prefix) == 0 {
+            prefix[7] = 1;
+        }
         Self {
             prefix,
             counter: AtomicU64::new(0),
@@ -453,6 +459,13 @@ mod tests {
         let source = IdSource::with_prefix([9; 8]);
         let ids: HashSet<RunId> = (0..10_000).map(|_| source.run()).collect();
         assert_eq!(ids.len(), 10_000);
+    }
+
+    #[test]
+    fn test_id_source_never_makes_the_all_zero_id() {
+        let source = IdSource::with_prefix([0; 8]);
+        assert_ne!(source.event(), EventId::from_bytes([0; 16]));
+        assert_ne!(source.run(), RunId::from_bytes([0; 16]));
     }
 
     #[test]

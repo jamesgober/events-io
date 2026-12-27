@@ -146,9 +146,9 @@ pub(crate) enum Entry<'a> {
     /// A snapshot starts here (written as its own record).
     SnapshotBegin { epoch: u32 },
     /// The snapshot that began at log position `begin` is complete. With
-    /// `events`, the event log's next number and kept set at `begin` (format
-    /// 3, tag 32); without, tag 21 as before, which is all a ledger with no
-    /// `EventsStarted` ever holds.
+    /// `events`, the event log's next position and kept set at `begin`
+    /// (format 3, tag 32); without, tag 21 as before, which is all a ledger
+    /// with no `EventsStarted` ever holds.
     SnapshotEnd {
         begin: u64,
         events: Option<SnapshotEvents<'a>>,
@@ -173,7 +173,8 @@ pub(crate) enum Entry<'a> {
     EventsStarted { id: [u8; 16], secret: LogSecret },
     /// The bound of an earlier term's event log, recorded by the engine that
     /// took over: where that term's next event would have been, or `None`
-    /// when the term wrote no event log.
+    /// when the term wrote no event log. Both positions in `end` are in
+    /// `term`: the codec refuses a bound whose end names another.
     EventsBound { term: u64, end: Option<BoundEnd> },
     /// A subscriber's committed position.
     SubscriberAt {
@@ -186,7 +187,9 @@ pub(crate) enum Entry<'a> {
     /// A subscriber was removed.
     SubscriberRemoved { scope: Scope, name: &'a str },
     /// Events from ledger position `from` up to `to` (not included) were
-    /// given up: `count` kept events, numbered from `first`.
+    /// given up: `count` kept events, numbered from `first`. The codec
+    /// refuses a range that does not end after it begins, and numbers that
+    /// pass 64 bits (`first + count`).
     EventsSkipped {
         from: LedgerPos,
         to: LedgerPos,
@@ -196,13 +199,24 @@ pub(crate) enum Entry<'a> {
         /// The operator's reason for `SkipEvents`; empty for the engine's
         /// own codes.
         note: &'a str,
+        /// Who gave the events up: `operator` for a local call, the key's
+        /// name for a remote one, empty for the engine's own codes.
+        actor: &'a str,
+        /// When, on the wall clock.
+        at_ms: u64,
     },
     /// Events whose `header` digests to one of `digests` (one per key that
-    /// may have digested it), at or before `upto`, are erased.
+    /// may have digested it), at or before `upto`, are erased. At least one
+    /// digest: the codec refuses an erasure with none.
     EventsErased {
         header: &'a str,
         digests: &'a [[u8; 32]],
         upto: LedgerPos,
+        /// Who asked: `operator` for a local call, the key's name for a
+        /// remote one.
+        actor: &'a str,
+        /// When, on the wall clock.
+        at_ms: u64,
     },
 }
 
@@ -217,7 +231,9 @@ pub(crate) struct LedgerPos {
 /// A position in the event log as the ledger records it: the term that
 /// wrote it, the event's number, and the anchor, the id of the event just
 /// before that number. Number 0 has no event before it, and its anchor is
-/// all zeros. The log id is not repeated: the ledger names it once, in
+/// all zeros; every other number has an anchor that is not, since the
+/// engine never makes the all-zero id. The codec refuses either mismatch.
+/// The log id is not repeated: the ledger names it once, in
 /// `EventsStarted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EventPos {
@@ -248,8 +264,11 @@ pub(crate) struct Kept<'a> {
 /// What a `SnapshotEnd` says of the event log at its snapshot's beginning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotEvents<'a> {
-    /// The number the event log had reached.
-    pub(crate) next: u64,
+    /// The position the event log's next event takes: its term, its number
+    /// and the anchor, so the next chunk's header and a reader at this
+    /// position can be checked from the ledger alone, also when the event
+    /// log ends before it or is gone.
+    pub(crate) next: EventPos,
     /// The kept set in force.
     pub(crate) kept: Kept<'a>,
 }

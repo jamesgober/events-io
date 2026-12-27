@@ -1431,7 +1431,11 @@ fn test_a_snapshot_end_with_the_event_log_ends_a_snapshot() -> Result<(), Box<dy
         l.commit(&[Entry::SnapshotEnd {
             begin,
             events: Some(entry::SnapshotEvents {
-                next: 7,
+                next: entry::EventPos {
+                    term: 1,
+                    number: 7,
+                    anchor: [7; 16],
+                },
                 kept: entry::Kept {
                     patterns: vec!["a"],
                     max_age_ms: 1,
