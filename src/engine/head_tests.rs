@@ -2,10 +2,14 @@
 //! where the log starts once a compaction has cut its front away.
 //!
 //! - With the log's first segment still there, the open reads the log from
-//!   its very start, the records before the last snapshot included, and
-//!   must come to the state it had: every run as it stood, the dead
-//!   letters, an at-most-once step that a replay ran once, and the newest
-//!   version of each pipeline.
+//!   its first segment, finds the last complete snapshot, and replays from
+//!   it, as the open with the marker does: the records before it are read
+//!   and passed over, never applied. Both opens start at the same snapshot
+//!   and apply the same entries, and the engine comes to the state it had:
+//!   every run as it stood, the dead letters, an at-most-once step that a
+//!   replay ran once, and the newest version of each pipeline. There is no
+//!   log with a marker and no complete snapshot after its start: the head
+//!   is cut only at the start of a complete snapshot.
 //! - With the first segments gone, where the log starts is lost: the open
 //!   refuses the directory, says why, and changes nothing in it. A standby
 //!   open records the term it took, as any standby open does first.
@@ -105,6 +109,54 @@ fn markers(dir: &Path) -> Res<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The name of the first segment file in the log directory of head marker
+/// `head`.
+fn first_segment(head: &Path) -> Res<String> {
+    let log = head.parent().ok_or("no log directory")?;
+    Ok(std::fs::read_dir(log)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('0'))
+        .min()
+        .ok_or("no segment")?)
+}
+
+/// Copies directory `from` to `to`.
+fn copy_dir(from: &Path, to: &Path) -> Res<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dest = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &dest)?;
+        } else {
+            std::fs::copy(e.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the replay of an open of a copy of `dir` started, and how many
+/// entries it applied.
+fn replayed(dir: &Path, copy: &Path, standby: bool) -> Res<(Option<u64>, u64)> {
+    copy_dir(dir, copy)?;
+    let cfg = crate::ledger::LedgerConfig::default();
+    let mut apply = |_: &Entry<'_>| Ok(());
+    let (ledger, found) = if standby {
+        crate::ledger::Ledger::open_dir_standby(
+            copy,
+            cfg,
+            None,
+            crate::ledger::FailureHook::default(),
+            &mut apply,
+        )?
+    } else {
+        crate::ledger::Ledger::open_dir(copy, cfg, &mut apply)?
+    };
+    drop(ledger);
+    Ok((found.snapshot, found.entries))
+}
+
 /// Every file under `dir`, with its bytes.
 fn files(dir: &Path) -> Res<BTreeMap<PathBuf, Vec<u8>>> {
     let mut out = BTreeMap::new();
@@ -121,7 +173,8 @@ fn files(dir: &Path) -> Res<BTreeMap<PathBuf, Vec<u8>>> {
 
 /// A life with runs of every kind, a pipeline defined twice, an
 /// at-most-once step replayed, and compactions between them, then the
-/// state it left, and the open after its head markers are gone.
+/// state it left; where an open's replay starts with the head markers and
+/// without them; and the open after they are gone.
 fn reads_from_the_start(standby: bool) -> Res<()> {
     let dir = TempDir::new(if standby {
         "no-head-standby"
@@ -190,9 +243,28 @@ fn reads_from_the_start(standby: bool) -> Res<()> {
     };
     let heads = markers(dir.path())?;
     assert!(!heads.is_empty(), "the compactions wrote no head marker");
+    let kept = TempDir::new("no-head-kept");
+    let with = replayed(dir.path(), &kept.path().join("with"), standby)?;
     for h in &heads {
+        let first = first_segment(h)?;
+        assert!(
+            !first
+                .trim_start_matches('0')
+                .starts_with(|c: char| c.is_ascii_digit()),
+            "the first segment is gone: {first}"
+        );
         std::fs::remove_file(h)?;
     }
+    let without = replayed(dir.path(), &kept.path().join("without"), standby)?;
+    println!("with the marker {with:?}, without it {without:?}");
+    assert!(
+        with.0.is_some(),
+        "the open with the marker started at no snapshot"
+    );
+    assert_eq!(
+        without, with,
+        "where the replay started, and the entries it applied"
+    );
     let engine = open(dir.path(), standby)?;
     let paid = handlers(&engine)?;
     let after = state(&engine, &runs)?;
@@ -214,13 +286,13 @@ fn reads_from_the_start(standby: bool) -> Res<()> {
 }
 
 #[test]
-fn test_an_open_with_no_head_marker_and_the_first_segment_kept_comes_to_the_same_state() -> Res<()>
-{
+fn test_an_open_with_no_head_marker_and_the_first_segment_kept_replays_from_the_same_snapshot()
+-> Res<()> {
     reads_from_the_start(false)
 }
 
 #[test]
-fn test_a_standby_open_with_no_head_marker_and_the_first_segment_kept_comes_to_the_same_state()
+fn test_a_standby_open_with_no_head_marker_and_the_first_segment_kept_replays_from_the_same_snapshot()
 -> Res<()> {
     reads_from_the_start(true)
 }
@@ -257,13 +329,7 @@ fn start_lost(standby: bool) -> Res<()> {
     let heads = markers(dir.path())?;
     assert!(!heads.is_empty(), "the compactions wrote no head marker");
     for h in &heads {
-        let log = h.parent().ok_or("no log directory")?;
-        let first = std::fs::read_dir(log)?
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with('0'))
-            .min()
-            .ok_or("no segment")?;
+        let first = first_segment(h)?;
         assert!(
             first
                 .trim_start_matches('0')
