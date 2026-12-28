@@ -15,6 +15,6 @@ name = "poison-v071"
 path = "../poison.rs"
 
 [dependencies]
-events-io = "=0.7.1"
+events-io = { version = "=0.7.1", features = ["remote"] }
 
 [workspace]

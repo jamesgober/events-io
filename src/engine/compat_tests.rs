@@ -1,15 +1,18 @@
-//! Directories this version writes with records 0.7.0 and 0.7.1 never
-//! wrote, opened by those versions: whether they ignore the records, or
-//! refuse the directory. They are the checks before a letter for an
-//! at-most-once effect left unsettled by a cancel or a compensation, which
-//! would write such records.
+//! This version beside 0.7.0 and 0.7.1, for the letter of an at-most-once
+//! effect left unsettled by a cancel or a compensation:
 //!
-//! Each check builds a directory with ended runs, keeps a copy as it was,
-//! and writes the new records into the other. Then `compat look` (see
-//! tests/compat/compat.rs) of 0.7.0 and of 0.7.1 opens a copy of each:
-//! every run must be found as it was, with no dead letter and nothing
-//! live. This version, opening the copy after them, must find what it
-//! finds in a copy no older version opened.
+//! - Directories this version writes with records 0.7.0 and 0.7.1 never
+//!   wrote, opened by those versions: whether they ignore the records, or
+//!   refuse the directory. Each check builds a directory with ended runs,
+//!   keeps a copy as it was, and writes the new records into the other.
+//!   Then `compat look` (see tests/compat/compat.rs) of 0.7.0 and of 0.7.1
+//!   opens a copy of each: every run must be found as it was, with no dead
+//!   letter and nothing live. This version, opening the copy after them,
+//!   must find what it finds in a copy no older version opened.
+//! - Going back: a directory with such letters compacted by an older
+//!   version, then opened by this one.
+//! - Over a link: an older connected process lists such letters and is
+//!   refused their replay.
 //!
 //! Ignored unless asked for: the CI job `compat` runs them with
 //! `EVENTS_IO_COMPAT_BIN` naming the directory of the `compat-v070`,
@@ -20,7 +23,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -278,4 +281,185 @@ fn compat_older_versions_ignore_a_step_result_after_its_runs_end() -> Res<()> {
             out
         },
     )
+}
+
+/// Three runs cancelled while their payment ran, in `dir`: one whose
+/// payment then went on and was made (its letter says it ran), one the
+/// same whose letter was discarded, and one whose payment then failed
+/// cleanly (no letter).
+fn unsettled_runs(dir: &Path) -> Res<[RunId; 3]> {
+    let engine = Engine::open(dir)?;
+    let (entered, released) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let fails = Arc::new(AtomicBool::new(false));
+    {
+        let (entered, released, fails) = (
+            Arc::clone(&entered),
+            Arc::clone(&released),
+            Arc::clone(&fails),
+        );
+        engine.handler("pay", move |_| {
+            let n = entered.fetch_add(1, SeqCst);
+            while released.load(SeqCst) <= n {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if fails.load(SeqCst) {
+                Err(StepError::permanent("compat-declined"))
+            } else {
+                Ok(())
+            }
+        })?;
+    }
+    engine.pipeline(
+        Pipeline::new("c")
+            .on("c.go")
+            .step(Step::new("pay").effect(Effect::AtMostOnce)),
+    )?;
+    let letter = |run: RunId| -> Res<bool> {
+        Ok(engine.dead_letters().list()?.iter().any(|l| l.run == run))
+    };
+    let mut runs = [RunId::from_bytes([0; 16]); 3];
+    for i in 0..3 {
+        if i == 2 {
+            fails.store(true, SeqCst);
+        }
+        let run = engine.emit("c.go", b"")?.runs[0];
+        let n = u32::try_from(i + 1)?;
+        wait("the payment", || Ok(entered.load(SeqCst) == n))?;
+        engine.cancel(run)?;
+        released.store(n, SeqCst);
+        if i == 2 {
+            wait("the failure", || {
+                Ok(engine
+                    .monitor()
+                    .run(run)?
+                    .is_some_and(|d| d.unsettled.is_empty()))
+            })?;
+        } else {
+            wait("the letter", || letter(run))?;
+        }
+        if i == 1 {
+            engine.dead_letters().discard(run)?;
+        }
+        runs[i] = run;
+    }
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(runs)
+}
+
+/// Letters of runs that ended by intent, after a compaction by 0.7.0 or
+/// 0.7.1. Those versions keep such a run only in their history, and drop
+/// what this version recorded after its end: the late success, the clean
+/// failure and the discard. Back on this version, each run's letter says
+/// its step may have run.
+#[test]
+#[ignore = "needs the compat binaries: see the module doc"]
+fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_run() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let root = TempDir::new("compat-back");
+    let built = root.path().join("built");
+    let runs = unsettled_runs(&built)?;
+    let named: Vec<(RunId, RunStatus)> = runs.iter().map(|r| (*r, RunStatus::Cancelled)).collect();
+    let statuses: String = runs.iter().map(|r| format!("{r} Cancelled\n")).collect();
+    // As this version left it: one letter, which says the step ran.
+    let ours = look(&bins, "new", &built, &named)?;
+    assert!(
+        ours.starts_with(&format!(
+            "{statuses}letters 1\nletter {} EffectUnsettled step \"pay\" ran, and was not undone",
+            runs[0]
+        )),
+        "{ours}"
+    );
+    for version in ["v070", "v071"] {
+        let dir = root.path().join(version);
+        copy_dir(&built, &dir)?;
+        let exe = bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
+        let out = Command::new(&exe).arg("compact").arg(&dir).output()?;
+        assert!(
+            out.status.success(),
+            "{version} compact: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = look(&bins, "new", &dir, &named)?;
+        println!("this version after a compaction by {version}:\n{said}");
+        // A file cut away can stay on the disk for a while: the letters
+        // show the compaction (without one, it would still be one letter).
+        assert!(
+            said.starts_with(&format!("{statuses}letters 3\n")),
+            "{said}"
+        );
+        for run in runs {
+            assert!(
+                said.contains(&format!(
+                    "letter {run} EffectUnsettled step \"pay\" runs at most once and may have run \
+                     before its run was cancelled"
+                )),
+                "{run}: {said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A connected 0.7.0 or 0.7.1 process lists the letters of an engine of
+/// this version, and replays them: an `EffectUnsettled` letter comes as
+/// `EffectUnknown`, and the refusals, codes it does not know, come back as
+/// `Remote` with their text. The connection goes on serving.
+#[test]
+#[ignore = "needs the compat binaries: see the module doc"]
+fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let root = TempDir::new("compat-link");
+    let file = root.path().join("addr");
+    let exe = |v: &str| bins.join(format!("compat-{v}{}", std::env::consts::EXE_SUFFIX));
+    let mut server = Command::new(exe("new"))
+        .arg("serve")
+        .arg(root.path().join("dir"))
+        .arg(&file)
+        .spawn()?;
+    let asked = (|| -> Res<()> {
+        wait("the serving engine", || Ok(file.exists()))?;
+        let text = std::fs::read_to_string(&file)?;
+        let [addr, cancelled, running] = text.split(' ').collect::<Vec<_>>()[..] else {
+            return Err(format!("{text:?}").into());
+        };
+        for v in ["v070", "v071", "new"] {
+            let out = Command::new(exe(v))
+                .args(["ask", addr, cancelled, running])
+                .output()?;
+            let said = String::from_utf8(out.stdout)?;
+            println!("{v}:\n{said}{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "{v}");
+            assert!(said.starts_with("letters 2\n"), "{v}: {said}");
+            assert!(said.ends_with("letters again 2\n"), "{v}: {said}");
+            assert!(
+                said.contains(&format!("letter {cancelled} EffectUnknown")),
+                "{v}: {said}"
+            );
+            let (ended, still) = if v == "new" {
+                (
+                    format!("replay {cancelled} EndedByIntent {{"),
+                    format!("replay {running} StillRunning {{"),
+                )
+            } else {
+                (
+                    format!(
+                        "replay {cancelled} Remote {{ code: 19, reason: \"run {cancelled} ended by intent"
+                    ),
+                    format!("replay {running} Remote {{ code: 18, reason: \"worker "),
+                )
+            };
+            assert!(said.contains(&ended), "{v}: {said}");
+            assert!(said.contains(&still), "{v}: {said}");
+        }
+        Ok(())
+    })();
+    std::fs::write(root.path().join("addr.done"), b"")?;
+    let ended = server.wait()?;
+    asked?;
+    assert!(ended.success());
+    Ok(())
 }
