@@ -52,6 +52,7 @@ To be released as 0.7.3.
 - The dead letter of an at-most-once step that may have run says so, and what to do: `step "pay" runs at most once and may have run: the engine stopped or its worker was replaced before its result was recorded. Its attempt may still be running and could make the effect later: once its worker has stopped, check whether it happened, then replay to run it again, or discard.` Before, it said the step had started, which is not true when the process died after the effect record reached the disk and before the handler.
 - The docs of `Effect::AtMostOnce`, `DeadLetterKind::EffectUnknown` and `Ctx::idempotency_key` say that an attempt taken away can still make the effect after its letter, when the engine refuses a replay for it and when it cannot know, that a restart frees a handler that hangs for good, and that giving the outside service the step's idempotency key is what closes it.
 - The docs say what happens to an at-most-once step in a run that is cancelled or compensates while its handler runs (an `EffectUnsettled` letter), and that a restored backup older than a step's effect record runs it again.
+- The dead letter of a poison task that timed out gives the step's timeout: `(timed out, timed out, with a timeout of 30 s)`. The docs of `Policy::timeout` say that a step's timeout counts its own writes to the disk (the wait for what it rests on, an at-most-once step's effect record, its checkpoints), and must be longer than those take on that disk.
 
 ## [0.7.2] - 2026-12-27
 

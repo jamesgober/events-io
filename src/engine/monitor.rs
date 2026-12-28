@@ -1479,8 +1479,17 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
         .map(ToString::to_string)
         .collect();
     all.push(verdict.to_string());
+    // The timeout the attempts ran under, which their own writes to the
+    // disk count against.
+    let timed_out =
+        verdict == Verdict::TimedOut || st.fences[st.fence_series..].contains(&Verdict::TimedOut);
+    let timeout = if timed_out {
+        format!(", with a timeout of {}", millis(spec.watch.timeout_ms))
+    } else {
+        String::new()
+    };
     Some(format!(
-        "{} {:?} is a poison task: its worker was replaced {} time{} ({})",
+        "{} {:?} is a poison task: its worker was replaced {} time{} ({}{timeout})",
         if r.is_compensation(step) {
             "the compensation of step"
         } else {
@@ -1491,6 +1500,15 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
         if fences == 1 { "" } else { "s" },
         all.join(", ")
     ))
+}
+
+/// `ms` as a letter gives it: whole seconds as seconds.
+fn millis(ms: u64) -> String {
+    if ms >= 1000 && ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
 }
 
 /// What the dead letter of an at-most-once step that may have run tells the

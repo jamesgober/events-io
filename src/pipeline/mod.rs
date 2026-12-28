@@ -331,6 +331,12 @@ impl Policy {
     /// `TimedOut`, retires the worker, and starts the step again from its
     /// last checkpoint. Up to 365 days.
     ///
+    /// The attempt's own writes to the disk count against it: waiting until
+    /// what it rests on is durable, an at-most-once step's effect record,
+    /// its checkpoints. Make it longer than those take on that disk at its
+    /// slowest, or a slow disk turns every attempt into a timeout and the
+    /// step into a poison task.
+    ///
     /// # Examples
     ///
     /// ```

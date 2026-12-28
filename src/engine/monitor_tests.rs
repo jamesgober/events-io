@@ -413,6 +413,42 @@ fn test_a_worker_whose_failures_succeed_elsewhere_is_retired_as_misbehaving() ->
 }
 
 #[test]
+fn test_a_poison_task_that_timed_out_gives_its_timeout() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |ctx| {
+        while !g.load(Ordering::Acquire) {
+            let _ = ctx.heartbeat();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .timeout(Duration::from_millis(150))
+            .max_replacements(1),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to be dead-lettered", || {
+        status(&engine, run) == Some(RunStatus::DeadLettered)
+    })?;
+    let dead = engine.dead_letters().list()?;
+    assert_eq!(dead.len(), 1);
+    assert!(
+        dead[0]
+            .reason
+            .contains("(timed out, timed out, with a timeout of 150 ms)"),
+        "{}",
+        dead[0].reason
+    );
+    gate.store(true, Ordering::Release);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
 fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
     let engine = fast(2).build()?;
     let gate = Arc::new(AtomicBool::new(false));
