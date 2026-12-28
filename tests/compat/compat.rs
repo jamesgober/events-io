@@ -22,12 +22,14 @@
 //! - `ask ADDR RUN...`: a connected engine that lists the letters, replays
 //!   each run named and prints what came back, then lists them again.
 //! - `trip DIR [compact]`: a run that reserves a seat, then pays (at most
-//!   once); it is cancelled while it pays, the payment succeeds while the
-//!   seat is being released, and the process ends there, the release still
-//!   running. With `compact`, a compaction comes first. Prints the run.
+//!   once, with the output `charge 42`); it is cancelled while it pays, the
+//!   payment succeeds while the seat is being released, and the process
+//!   ends there, the release still running. With `compact`, a compaction
+//!   comes first. Prints the run.
 //! - `untrip DIR RUN`: opens `DIR` with the handlers of `trip`, the release
 //!   now ending at once, waits for the run to end, and prints its status,
-//!   how often the payment and the refund ran, and the letters.
+//!   how often the payment and the refund ran, what each refund was given,
+//!   and the letters.
 
 use std::{
     env,
@@ -151,12 +153,12 @@ fn trip(engine: &Engine, compact: bool) -> Result<(), Box<dyn std::error::Error>
     engine.handler("reserve", |_| Ok(()))?;
     {
         let (entered, go) = (Arc::clone(&entered), Arc::clone(&go));
-        engine.handler("pay", move |_| {
+        engine.handler("pay", move |ctx| {
             entered.store(true, SeqCst);
             while !go.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Ok(())
+            ctx.set_output(b"charge 42").map_err(StepError::retry)
         })?;
     }
     {
@@ -194,7 +196,7 @@ fn trip(engine: &Engine, compact: bool) -> Result<(), Box<dyn std::error::Error>
 
 fn untrip(engine: Engine, run: RunId) -> Result<(), Box<dyn std::error::Error>> {
     let paid = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let refunds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let refunds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     engine.handler("reserve", |_| Ok(()))?;
     {
         let paid = Arc::clone(&paid);
@@ -206,8 +208,11 @@ fn untrip(engine: Engine, run: RunId) -> Result<(), Box<dyn std::error::Error>> 
     engine.handler("release", |_| Ok(()))?;
     {
         let refunds = Arc::clone(&refunds);
-        engine.handler("refund", move |_| {
-            refunds.fetch_add(1, SeqCst);
+        engine.handler("refund", move |ctx| {
+            refunds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(String::from_utf8_lossy(ctx.input()).into_owned());
             Ok(())
         })?;
     }
@@ -223,7 +228,14 @@ fn untrip(engine: Engine, run: RunId) -> Result<(), Box<dyn std::error::Error>> 
     std::thread::sleep(Duration::from_millis(300));
     println!("{run} {}", status()?);
     println!("paid {}", paid.load(SeqCst));
-    println!("refunds {}", refunds.load(SeqCst));
+    let given = refunds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!("refunds {}", given.len());
+    for g in &given {
+        println!("refund of {g:?}");
+    }
     let letters = engine.dead_letters().list()?;
     println!("letters {}", letters.len());
     for l in &letters {
