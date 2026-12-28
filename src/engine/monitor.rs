@@ -804,6 +804,7 @@ impl Inner {
                 detail: why,
             },
         });
+        out.push(self.unsettled_health());
         if self.inline {
             out.push(self.alone_health());
             return out;
@@ -844,6 +845,36 @@ impl Inner {
         #[cfg(feature = "remote")]
         out.push(self.rooms_health());
         out
+    }
+
+    /// The letters of at-most-once effects left unsettled by a run's end by
+    /// intent, and how many the open found. Always healthy: the letters
+    /// are for an operator, as other dead letters are.
+    fn unsettled_health(&self) -> ComponentHealth {
+        let mut letters = 0usize;
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            letters += sh
+                .unsettled
+                .values()
+                .filter(|r| r.unsettled().any(|(_, l)| l.lettered()))
+                .count();
+        }
+        let mut detail =
+            format!("{letters} runs ended by intent with an at-most-once effect left unsettled");
+        if self.unsettled_at_open > 0 {
+            detail.push_str(&format!(", {} found at the open", self.unsettled_at_open));
+        }
+        if letters > 0 {
+            detail.push_str(
+                ": check each letter's effect, undo it if needed, then discard the letter",
+            );
+        }
+        ComponentHealth {
+            component: "unsettled effects",
+            health: Health::Ok,
+            detail,
+        }
     }
 
     /// The rooms on links: slow while tasks wait and a connection serving
@@ -966,6 +997,31 @@ impl Inner {
         let token = Token::from_u64(lease.token);
         let (ticket, dead, pipeline, step, ready) = {
             let mut sh = self.shard(&lease.run);
+            // The attempt in flight when its run ended by intent: taken
+            // away, its effect may have happened, and its letter says so.
+            let late = |r: &crate::core::Run| {
+                r.steps
+                    .get(usize::from(lease.step))
+                    .is_some_and(|s| s.late == crate::core::Late::Running(token))
+            };
+            let unsettled = sh.unsettled.get(&lease.run);
+            if unsettled.is_some() || sh.live.get(&lease.run).is_some_and(late) {
+                if !unsettled.is_none_or(late) || slot.is_some_and(|s| !s.fence(lease.token)) {
+                    return None;
+                }
+                if abandon && let Some(s) = slot {
+                    s.left_inside.store(true, Ordering::Release);
+                }
+                let entry = Entry::TaskFenced {
+                    run: lease.run,
+                    step: lease.step,
+                    token,
+                    verdict,
+                };
+                let ticket = self.ledger.submit(std::slice::from_ref(&entry)).ok()?;
+                sh.apply(&entry);
+                return Some(ticket);
+            }
             let r = sh.live.get(&lease.run)?;
             let st = r.steps.get(usize::from(lease.step))?;
             if st.state != (StepState::Running { token }) {
@@ -2035,6 +2091,11 @@ impl Monitor {
                 .or_else(|| r.ending.as_ref().map(|e| e.reason.to_string()))
                 .filter(|s| !s.is_empty()),
             steps,
+            unsettled: r
+                .unsettled()
+                .filter(|(_, l)| *l != crate::core::Late::Failed)
+                .map(|(i, _)| r.spec.steps[usize::from(i)].name.to_string())
+                .collect(),
         })
     }
 
@@ -2521,8 +2582,8 @@ pub enum Health {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ComponentHealth {
-    /// `ledger`, `workers`, `acknowledger`, `monitor`, `local alone` or
-    /// `remote rooms`.
+    /// `ledger`, `workers`, `acknowledger`, `monitor`, `local alone`,
+    /// `remote rooms` or `unsettled effects` (since 0.7.3).
     pub component: &'static str,
     /// Its health.
     pub health: Health,
@@ -2987,6 +3048,15 @@ pub struct RunDetail {
     /// Its steps, in definition order, then the compensations of those
     /// that have one ([`StepDetail::compensation`]).
     pub steps: Vec<StepDetail>,
+    /// For a run that ended by intent (cancelled, or compensated): its
+    /// [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) steps whose effect
+    /// record was written and whose result was not, while it stays so.
+    /// Each is still running, or has a letter
+    /// ([`DeadLetterKind::EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled))
+    /// until it is discarded. Empty for any other run. A connected engine
+    /// (feature `remote`) does not receive it, and lists none: read the
+    /// dead letters there. Since 0.7.3.
+    pub unsettled: Vec<String>,
 }
 
 /// One step of a run in detail.

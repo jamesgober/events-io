@@ -6,9 +6,10 @@
 //!
 //! Each check builds a directory with ended runs, keeps a copy as it was,
 //! and writes the new records into the other. Then `compat look` (see
-//! tests/compat/compat.rs) of 0.7.0, of 0.7.1 and of this version opens a
-//! copy of each, the first two each followed by this version: every run
-//! must be found as it was, with no dead letter and nothing live.
+//! tests/compat/compat.rs) of 0.7.0 and of 0.7.1 opens a copy of each:
+//! every run must be found as it was, with no dead letter and nothing
+//! live. This version, opening the copy after them, must find what it
+//! finds in a copy no older version opened.
 //!
 //! Ignored unless asked for: the CI job `compat` runs them with
 //! `EVENTS_IO_COMPAT_BIN` naming the directory of the `compat-v070`,
@@ -192,22 +193,26 @@ fn check(
             String::from_utf8_lossy(m)
         );
     }
+    // The older versions know no letter of a run that ended by intent.
     let mut want: String = runs.iter().map(|(r, s)| format!("{r} {s:?}\n")).collect();
     want.push_str("letters 0\nlive 0\n");
-    for version in ["v070", "v071", "new"] {
-        for (name, from) in [("before", &before), ("with", &built)] {
+    for (name, from) in [("before", &before), ("with", &built)] {
+        let dir = root.path().join(format!("new-{name}"));
+        copy_dir(from, &dir)?;
+        let ours = look(&bins, "new", &dir, &runs)?;
+        println!("this version, {name} the records:\n{ours}");
+        for version in ["v070", "v071"] {
             let dir = root.path().join(format!("{version}-{name}"));
             copy_dir(from, &dir)?;
             let said = look(&bins, version, &dir, &runs)?;
             println!("{version}, {name} the records:\n{said}");
             assert_eq!(said, want, "{version}, {name} the records");
-            if version != "new" {
-                let again = look(&bins, "new", &dir, &runs)?;
-                assert_eq!(
-                    again, want,
-                    "this version after {version}, {name} the records"
-                );
-            }
+            // And it leaves this version's records as they were.
+            let again = look(&bins, "new", &dir, &runs)?;
+            assert_eq!(
+                again, ours,
+                "this version after {version}, {name} the records"
+            );
         }
     }
     Ok(())

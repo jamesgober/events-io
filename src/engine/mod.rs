@@ -106,6 +106,55 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The letter of run `r`, ended by intent with at-most-once steps left
+/// unsettled, once one of them settled with a letter: each such step, what
+/// happened to it, and what to do. `None` while none has.
+fn unsettled_letter(r: &core::Run) -> Option<DeadLetter> {
+    use crate::core::Late;
+    let end = r.end.as_ref()?;
+    let how = match end.kind {
+        RunEnd::Cancelled => "cancelled".to_owned(),
+        _ if end.reason.is_empty() => "compensated".to_owned(),
+        _ => format!("compensated ({})", end.reason),
+    };
+    let mut first = None;
+    let mut said = Vec::new();
+    for (i, late) in r.unsettled() {
+        let spec = &r.spec.steps[usize::from(i)];
+        let name = &*spec.name;
+        let line = match late {
+            Late::Ran => format!("step {name:?} ran, and was not undone, after its run was {how}"),
+            Late::Unknown => format!(
+                "step {name:?} runs at most once and may have run before its run was {how}{}",
+                if spec.undo.is_some() {
+                    "; its compensation did not run"
+                } else {
+                    ""
+                }
+            ),
+            _ => continue,
+        };
+        first.get_or_insert(i);
+        said.push(line);
+    }
+    let step = first?;
+    Some(DeadLetter {
+        run: r.id,
+        event: r.event.id,
+        pipeline: r.spec.name.to_string(),
+        version: r.version,
+        step: r.spec.steps[usize::from(step)].name.to_string(),
+        reason: format!(
+            "{}. Check whether the effect happened and undo it if needed, then discard this \
+             letter: a replay would undo the run's end.",
+            said.join("; ")
+        ),
+        attempts: r.steps[usize::from(step)].attempt().saturating_sub(1),
+        at_ms: end.at_ms,
+        kind: DeadLetterKind::EffectUnsettled,
+    })
+}
+
 /// What tells one dead letter of a run from the next: when the run ended,
 /// and how many failures and verdicts its steps had. A run replayed that
 /// dies again gets a later end, and one more failure or verdict at least.
@@ -278,6 +327,26 @@ pub enum DeadLetterKind {
     /// restart. The letter names this step even when another step's failure
     /// ended the run.
     EffectUnknown,
+    /// An [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) step's effect
+    /// record was written, and its run ended by intent before a result was
+    /// recorded: it was cancelled, or compensated for another step's
+    /// failure. The run keeps its end, `Cancelled` or `Compensated`, and
+    /// this letter is listed beside it. It is written once the step
+    /// settles: its attempt succeeded after the end (the effect happened,
+    /// and was not undone), or it was taken away, its handler said it does
+    /// not know, or the process ended (the effect may have happened). An
+    /// attempt that failed cleanly leaves no letter. The step's
+    /// compensation, if it has one, did not run. Check whether the effect
+    /// happened and undo it if needed, then discard the letter; a replay
+    /// is refused with [`DeadLetterError::EndedByIntent`], since running
+    /// the step again would undo the run's end. The letter names each such
+    /// step of the run; [`RunDetail::unsettled`](crate::RunDetail::unsettled)
+    /// lists them as well. Its run is kept, with its steps' records, until
+    /// the letter is discarded. A connected engine (feature `remote`) sees
+    /// such a letter as `EffectUnknown`, which older connected processes
+    /// can read; its reason and the refused replay say which it is. Since
+    /// 0.7.3.
+    EffectUnsettled,
 }
 
 /// What shutdown left behind.
@@ -1739,6 +1808,9 @@ pub(crate) struct Inner {
     state: AtomicU8,
     /// Ledger size after the last compaction.
     compacted_size: AtomicU64,
+    /// The letters of at-most-once effects left unsettled by a run's end
+    /// by intent that the open found ([`DeadLetterKind::EffectUnsettled`]).
+    unsettled_at_open: usize,
     /// How many runs were live when a compaction was last put off because
     /// the ledger was mostly their state; `usize::MAX` for none. Once half
     /// of them have ended, the threshold goes back to `compact_after`.
@@ -2981,6 +3053,11 @@ impl Inner {
             s.after_recovery();
             s.trim_history(now_ms());
         }
+        let unsettled_at_open = shards
+            .iter()
+            .flat_map(|s| s.unsettled.values())
+            .filter(|r| unsettled_letter(r).is_some())
+            .count();
         // Tenant counts are rebuilt from the live runs.
         if let Some(q) = &quotas {
             for r in shards.iter().flat_map(|s| s.live.values()) {
@@ -3027,6 +3104,7 @@ impl Inner {
             dead: AtomicUsize::new(dead),
             state: AtomicU8::new(RUNNING),
             compacted_size: AtomicU64::new(stats.end.saturating_sub(stats.head)),
+            unsettled_at_open,
             deferred_live: AtomicUsize::new(usize::MAX),
             // A standby takeover leaves the fenced logs until a compaction
             // (D-076): ask for one now, so the next takeover replays less.
@@ -4217,7 +4295,88 @@ impl Inner {
         };
         // Fenced while the record was on its way: its run may be settled by
         // now, so the handler must not start.
-        self.ledger.wait(ticket).is_ok() && self.current(task).0
+        if self.ledger.wait(ticket).is_err() {
+            return false;
+        }
+        if self.current(task).0 {
+            return true;
+        }
+        // Its run ended by intent meanwhile: the handler never starts, so
+        // nothing happened, and the step settles with no letter.
+        let _ = self.late_result(
+            task,
+            self.wall(),
+            Some(&StepError::permanent(
+                "not run: its run ended before the handler started",
+            )),
+        );
+        false
+    }
+
+    /// The result of an at-most-once step's attempt that was in flight
+    /// when its run ended by intent (`err` for a failure): recorded, as the
+    /// letter of the run says what happened. `None` if the task's run is
+    /// not such a run; `Some(None)` if it is and the task is not that
+    /// attempt, or the ledger failed.
+    fn late_result(
+        &self,
+        task: &Task,
+        now: u64,
+        err: Option<&StepError>,
+    ) -> Option<Option<Ticket>> {
+        let mut sh = self.shard(&task.run);
+        let late = crate::core::Late::Running(task.token);
+        let r = match sh.unsettled.get(&task.run) {
+            Some(r) => r,
+            // A cancelled run still compensating, whose step was in flight.
+            None => sh.live.get(&task.run).filter(|r| {
+                r.steps
+                    .get(usize::from(task.step))
+                    .is_some_and(|s| s.late == late)
+            })?,
+        };
+        if r.steps
+            .get(usize::from(task.step))
+            .is_none_or(|s| s.late != late)
+        {
+            return Some(None);
+        }
+        let sealed = self.sealed_now(&r.spec.name);
+        let mut entries = vec![match err {
+            None => Entry::StepCompleted {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+                // Its follow-ups are not sent: the run has ended.
+                output: &[],
+                outbox: Vec::new(),
+                sealed,
+            },
+            Some(e) => Entry::StepFailed {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+                at_ms: now,
+                reason: e.reason(),
+                retry_at_ms: None,
+            },
+        }];
+        if err.is_some_and(|e| e.kind == ErrorKind::Unknown) {
+            entries.push(Entry::EffectStarted {
+                run: task.run,
+                step: task.step,
+                token: task.token,
+            });
+        }
+        let Ok(ticket) = self.ledger.submit(&entries) else {
+            return Some(None);
+        };
+        for e in &entries {
+            sh.apply(e);
+        }
+        sh.settle_late(task.run);
+        Some(Some(ticket))
     }
 
     /// Records a completion, if the task still holds its step.
@@ -4230,6 +4389,9 @@ impl Inner {
         micros: u64,
     ) -> Option<Ticket> {
         let now = self.wall();
+        if let Some(ticket) = self.late_result(task, now, None) {
+            return ticket;
+        }
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
             let r = sh.run(&task.run)?;
@@ -4455,6 +4617,9 @@ impl Inner {
             Dead(RunEnd),
         }
         let now = self.wall();
+        if let Some(ticket) = self.late_result(task, now, Some(err)) {
+            return ticket;
+        }
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
             let r = sh.run(&task.run)?;
@@ -4966,6 +5131,7 @@ impl Inner {
                     },
                 });
             }
+            out.extend(sh.unsettled.values().filter_map(unsettled_letter));
         }
         out.sort_by_key(|d| (d.at_ms, d.run));
         out
@@ -4984,6 +5150,11 @@ impl Inner {
         let (ticket, ready) = loop {
             let (letter, effect) = {
                 let sh = self.shard(&run);
+                if let Some(r) = sh.unsettled.get(&run)
+                    && let Some(l) = unsettled_letter(r)
+                {
+                    return Err(DeadLetterError::EndedByIntent { run, step: l.step });
+                }
                 let r = sh
                     .dead
                     .get(&run)
@@ -5049,7 +5220,13 @@ impl Inner {
         }
         let ticket = {
             let mut sh = self.shard(&run);
-            if !sh.dead.contains_key(&run) {
+            // A run ended by intent has a letter only once a step of it
+            // settled with one.
+            let lettered = sh
+                .unsettled
+                .get(&run)
+                .is_some_and(|r| r.unsettled().any(|(_, l)| l.lettered()));
+            if !sh.dead.contains_key(&run) && !lettered {
                 return Err(DeadLetterError::UnknownRun { run });
             }
             let entry = Entry::DeadLetterDiscarded {
@@ -5194,6 +5371,7 @@ impl Inner {
                 .live
                 .values()
                 .chain(sh.dead.values())
+                .chain(sh.unsettled.values())
                 .chain(sh.history.iter())
                 .map(crate::core::Run::weight)
                 .sum::<u64>();
@@ -5336,6 +5514,7 @@ impl Inner {
                 .iter()
                 .chain(sh.live.values())
                 .chain(sh.dead.values())
+                .chain(sh.unsettled.values())
             {
                 // One unit per run. `RunStarted` resets a known run, so a
                 // restatement cut short by a crash (in a snapshot that never
@@ -5720,3 +5899,5 @@ mod process_tests;
 mod standby_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod unsettled_tests;

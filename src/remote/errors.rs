@@ -60,6 +60,9 @@ pub(crate) mod code {
     /// An effect letter's attempt may still run; the subject is the step,
     /// the reason where it runs.
     pub(crate) const STILL_RUNNING: u16 = 18;
+    /// A replay of a letter whose run ended by intent; the subject is the
+    /// step it names.
+    pub(crate) const ENDED_BY_INTENT: u16 = 19;
 }
 
 /// A ledger failure's kind, as `code::LEDGER` carries it.
@@ -338,6 +341,9 @@ pub(crate) fn of_dead(e: &DeadLetterError) -> WireError {
         DeadLetterError::StillRunning { step, worker, .. } => {
             WireError::new(code::STILL_RUNNING, worker.clone()).with(0, step)
         }
+        DeadLetterError::EndedByIntent { step, .. } => {
+            WireError::new(code::ENDED_BY_INTENT, e.to_string()).with(0, step)
+        }
         DeadLetterError::Remote { code, reason } => WireError::new(*code, reason.clone()),
         _ => w,
     }
@@ -355,6 +361,10 @@ pub(crate) fn dead(w: &WireError, run: RunId) -> DeadLetterError {
         code::LEDGER => DeadLetterError::Ledger(ledger_of(w)),
         code::NOT_ALLOWED => DeadLetterError::NotAllowed {
             reason: w.reason.clone(),
+        },
+        code::ENDED_BY_INTENT => DeadLetterError::EndedByIntent {
+            run,
+            step: w.subject.clone(),
         },
         code::STILL_RUNNING => DeadLetterError::StillRunning {
             run,
@@ -457,6 +467,10 @@ mod tests {
                 run: run(),
                 step: "pay".into(),
                 worker: "remote worker w-1".into(),
+            },
+            DeadLetterError::EndedByIntent {
+                run: run(),
+                step: "pay".into(),
             },
             DeadLetterError::Ledger(LedgerError::Failed),
         ];

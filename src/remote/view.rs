@@ -33,13 +33,14 @@ const TEXT_MAX: usize = 64 * 1024;
 const LIST_MAX: usize = 1 << 20;
 
 /// The health checks' components, as the engine names them.
-const COMPONENTS: [&str; 6] = [
+const COMPONENTS: [&str; 7] = [
     "monitor",
     "ledger",
     "workers",
     "acknowledger",
     "remote rooms",
     "local alone",
+    "unsettled effects",
 ];
 
 /// The link refusals' signal paths.
@@ -374,7 +375,11 @@ const fn dead_kind(k: DeadLetterKind) -> u8 {
     match k {
         DeadLetterKind::StepFailed => 1,
         DeadLetterKind::CompensationFailed => 2,
-        DeadLetterKind::EffectUnknown => 3,
+        // Sent as `EffectUnknown`, which a connected process of 0.7.2 or
+        // older can read: a link carries no version to tell it from one
+        // that reads 4. Its reason says what happened. 4 is for when a
+        // link can tell.
+        DeadLetterKind::EffectUnknown | DeadLetterKind::EffectUnsettled => 3,
     }
 }
 
@@ -383,6 +388,7 @@ fn dead_kind_of(r: &mut Reader<'_>) -> Result<DeadLetterKind, DecodeError> {
         1 => DeadLetterKind::StepFailed,
         2 => DeadLetterKind::CompensationFailed,
         3 => DeadLetterKind::EffectUnknown,
+        4 => DeadLetterKind::EffectUnsettled,
         _ => return r.err("unknown dead-letter kind"),
     })
 }
@@ -602,6 +608,7 @@ pub(crate) fn decode_run(body: &[u8]) -> Result<Option<RunDetail>, DecodeError> 
         ended_ms,
         reason,
         steps,
+        unsettled: Vec::new(),
     };
     finish(&r, Some(d))
 }
@@ -1414,6 +1421,7 @@ pub(crate) mod tests {
                 subtasks: vec!["label".into()],
                 done_ms: None,
             }],
+            unsettled: Vec::new(),
         }
     }
 
@@ -1474,6 +1482,17 @@ pub(crate) mod tests {
             format!("{:?}", vec![dead()])
         );
         check(&b)?;
+        // A letter of a run that ended by intent goes as one an older
+        // connected process can read, with its reason.
+        let unsettled = DeadLetter {
+            kind: DeadLetterKind::EffectUnsettled,
+            ..dead()
+        };
+        let b = encode_dead_letters(std::slice::from_ref(&unsettled)).map_err(|e| e.reason)?;
+        assert_eq!(
+            format!("{:?}", decode_dead_letters(&b).map_err(d)?),
+            format!("{:?}", vec![dead()])
+        );
         Ok(())
     }
 

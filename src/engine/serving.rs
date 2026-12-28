@@ -762,7 +762,14 @@ impl Serving {
     /// waiting for room (the run was cancelled). Each keeps its room while
     /// its worker may still run it. Returns where to send the `Cancel` of
     /// each task out on an open connection.
+    #[cfg(test)]
     pub(crate) fn release_run(&self, run: RunId, now: u64) -> Vec<Cancel> {
+        self.release_run_tokens(run, now).0
+    }
+
+    /// [`release_run`](Self::release_run), with the tokens of the tasks
+    /// it took away.
+    pub(crate) fn release_run_tokens(&self, run: RunId, now: u64) -> (Vec<Cancel>, Vec<u64>) {
         let mut t = lock(&self.table);
         for q in t.waiting.values_mut() {
             q.retain(|task| task.run != run);
@@ -776,14 +783,14 @@ impl Serving {
             .map(|(k, _)| *k)
             .collect();
         let mut out = Vec::new();
-        for token in tokens {
-            if let Some(l) = t.leases.remove(&token) {
-                t.stopping(l.server, token, l.silence_ms, now);
-                t.note_gone(token, &l);
+        for token in &tokens {
+            if let Some(l) = t.leases.remove(token) {
+                t.stopping(l.server, *token, l.silence_ms, now);
+                t.note_gone(*token, &l);
                 out.extend(t.cancel_of(&l));
             }
         }
-        out
+        (out, tokens)
     }
 
     /// The tasks waiting for a room, and the connections that keep them

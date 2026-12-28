@@ -779,13 +779,20 @@ pub enum Effect {
     /// every attempt of the step in its run, replays included, so the
     /// service refuses a second request with it.
     ///
-    /// Two cases need an operator's care. A dead letter written by 0.7.2 or
-    /// earlier stays as it was recorded: a poison-task letter of a started
-    /// at-most-once step runs it again when replayed. And a run that is
-    /// cancelled, or compensates for another step's failure, while this
-    /// step's handler runs ends with no dead letter if that handler's
-    /// outcome is lost: nothing runs it again, but nothing says it may have
-    /// run.
+    /// A dead letter written by 0.7.2 or earlier stays as it was recorded:
+    /// a poison-task letter of a started at-most-once step runs it again
+    /// when replayed. Check its effect first.
+    ///
+    /// A run that is cancelled, or compensates for another step's failure,
+    /// after this step's effect record and before its result keeps its
+    /// end, and gets a letter of kind
+    /// [`DeadLetterKind::EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled)
+    /// once the step settles: its handler succeeded after the end (the
+    /// effect happened, and was not undone), or its outcome is lost (it
+    /// was taken away, said it does not know, or the engine stopped). A
+    /// handler that fails cleanly leaves no letter. A step that succeeds
+    /// while its run compensates for another step is compensated, as any
+    /// completed step is.
     AtMostOnce,
 }
 

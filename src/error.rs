@@ -833,6 +833,18 @@ pub enum DeadLetterError {
         /// Where it runs: a worker of this process, or a remote worker.
         worker: String,
     },
+    /// A replay of an
+    /// [`EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled) letter,
+    /// refused: its run ended by intent (cancelled, or compensated), and
+    /// running the step again would undo that end. Check whether the
+    /// effect happened and undo it if needed, then discard the letter.
+    /// Since 0.7.3.
+    EndedByIntent {
+        /// The run.
+        run: crate::RunId,
+        /// The first step the letter names.
+        step: String,
+    },
     /// The operation could not be recorded.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
@@ -875,6 +887,12 @@ impl fmt::Display for DeadLetterError {
                  still make its effect: wait until it ends, or stop that worker or the \
                  application, then check whether the effect happened before you replay \
                  or discard"
+            ),
+            Self::EndedByIntent { run, step } => write!(
+                f,
+                "run {run} ended by intent, and its letter says step {step:?} may have made \
+                 its effect: a replay would run the step again and undo that end; check \
+                 whether the effect happened, undo it if needed, then discard the letter"
             ),
             Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
             Self::Unavailable { after } => write!(

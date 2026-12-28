@@ -801,7 +801,22 @@ impl Inner {
     /// The run `run` was cancelled and has ended: its tasks out on links are
     /// told to stop, and those waiting for room are forgotten.
     pub(crate) fn remote_cancelled(&self, run: RunId) {
-        let cancels = self.serving.release_run(run, self.mono());
+        let (cancels, tokens) = self.serving.release_run_tokens(run, self.mono());
+        // An at-most-once attempt in flight on a link when its run ended by
+        // intent: its result is refused from now on, so its effect may have
+        // happened, as a replay of the ledger finds too.
+        if !tokens.is_empty() {
+            let mut sh = self.shard(&run);
+            if let Some(r) = sh.unsettled.get_mut(&run) {
+                for s in r.steps.iter_mut() {
+                    if let crate::core::Late::Running(t) = s.late
+                        && tokens.contains(&t.get())
+                    {
+                        s.late = crate::core::Late::Unknown;
+                    }
+                }
+            }
+        }
         for c in &cancels {
             send_cancel(c);
         }
