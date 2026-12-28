@@ -9,7 +9,14 @@
 //!
 //! Runs are also cancelled while their steps run, some with a compaction
 //! right after, half of them with a first step whose compensation takes a
-//! while, and some `EffectUnsettled` letters are discarded. The two lives
+//! while, and some `EffectUnsettled` letters are discarded. In three cases
+//! in five the payment has a compensation, `refund`, which needs the
+//! payment's output, and some lives die at a refund's start or result, or
+//! at a payment's result. A payment done in a run that compensated must
+//! have been refunded, and a payment refunded must be in no letter. Every
+//! choice of a compensation is checked against the one made before 0.7.3
+//! where no late payment was taken as done, and no run may have two
+//! compensations in flight. The two lives
 //! at the end do not die. At the end of each, every effect that may have
 //! been made, in a run that did not count it done, must be named by its
 //! run's letter (or by a letter discarded), no letter may say a step ran
@@ -41,7 +48,12 @@ struct Effect {
     replayed: Option<(DeadLetterKind, String)>,
     /// A letter that named it was discarded.
     discarded: bool,
+    /// For a payment: the refunds that ran in a live process.
+    refunds: u32,
 }
+
+/// What a payment gives, which its refund needs.
+const CHARGE: &[u8] = b"charge";
 
 type Bad = Arc<Mutex<BTreeMap<String, (u32, u64)>>>;
 
@@ -162,7 +174,66 @@ fn effect(ctx: &mut Ctx<'_>, case: &Case, by: &Process, life: u64) -> Result<(),
         5 => panic!("the handler panicked"),
         _ => std::thread::sleep(Duration::from_millis(mix(r) % 8)),
     }
+    ctx.set_output(CHARGE).map_err(StepError::retry)?;
     Ok(())
+}
+
+/// Whether the payment of case `seed` has a compensation.
+fn refunds(seed: u64) -> bool {
+    seed % 5 >= 2
+}
+
+/// Whether the pipeline of case `seed` compensates on cancel.
+fn on_cancel(seed: u64) -> bool {
+    seed % 3 != 0
+}
+
+// Where a life dies, by the entry first written, for the two shapes of the
+// pipeline: `pay` first, or after `base`, with the compensations after the
+// five or four steps.
+fn pay_done_0(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(
+        e,
+        crate::ledger::entry::Entry::StepCompleted { step: 0, .. }
+    )
+}
+fn pay_done_1(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(
+        e,
+        crate::ledger::entry::Entry::StepCompleted { step: 1, .. }
+    )
+}
+fn refund_starts_4(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::TaskStarted { step: 4, .. })
+}
+fn refund_starts_6(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::TaskStarted { step: 6, .. })
+}
+fn refund_done_4(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(
+        e,
+        crate::ledger::entry::Entry::CompensationDone { step: 4, .. }
+    )
+}
+fn refund_done_6(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(
+        e,
+        crate::ledger::entry::Entry::CompensationDone { step: 6, .. }
+    )
+}
+
+/// A death aimed at a payment's result, a refund's start or a refund's
+/// result, by `r`, for case `seed`.
+fn aimed(seed: u64, r: u64) -> (&'static str, fn(&crate::ledger::entry::Entry<'_>) -> bool) {
+    let base = seed % 4 >= 2;
+    match (r % 3, base) {
+        (0, false) => ("a payment's result", pay_done_0),
+        (0, true) => ("a payment's result", pay_done_1),
+        (1, false) => ("a refund's start", refund_starts_4),
+        (1, true) => ("a refund's start", refund_starts_6),
+        (_, false) => ("a refund's result", refund_done_4),
+        (_, true) => ("a refund's result", refund_done_6),
+    }
 }
 
 fn amo_handlers(
@@ -180,6 +251,37 @@ fn amo_handlers(
         e.handler(name, move |ctx| effect(ctx, &case, &by, life))?;
     }
     e.handler("base", |_| Ok(()))?;
+    {
+        // The payment's compensation: slow, and failing now and then to be
+        // tried again. A refund counts once it ran in a live process.
+        let (case, by) = (Arc::clone(case), by.clone());
+        e.handler("refund", move |ctx| {
+            let run = ctx.run_id();
+            if !by.alive.load(Sc) {
+                return Err(StepError::retry("the process is gone"));
+            }
+            let r = mix(h_of(run, "refund") ^ (life << 9) ^ u64::from(ctx.attempt()));
+            std::thread::sleep(Duration::from_millis(r % 30));
+            if r % 5 == 0 {
+                return Err(StepError::retry("busy"));
+            }
+            if ctx.input() != CHARGE {
+                lk(&case.bad)
+                    .entry("a refund without the payment's output".to_owned())
+                    .or_insert((0, case.seed))
+                    .0 += 1;
+                lk(&case.twice).push(run);
+            }
+            let n = {
+                let mut w = lk(&case.world);
+                let e = w.entry((run, "pay".to_owned())).or_default();
+                e.refunds += 1;
+                e.refunds
+            };
+            case.note(format!("{}: refund {n} of {run:?}", by.name));
+            Ok(())
+        })?;
+    }
     // The compensation of `base`, which keeps a cancelled run compensating
     // for up to 40 ms.
     e.handler("undo", move |ctx| {
@@ -212,8 +314,13 @@ fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
     if seed % 4 >= 2 {
         p = p.step(Step::new("base").compensate("undo"));
     }
+    let pay = if refunds(seed) {
+        once("pay").after([]).compensate("refund")
+    } else {
+        once("pay").after([])
+    };
     let p = p
-        .step(once("pay").after([]))
+        .step(pay)
         .step(
             once("mail")
                 .after([])
@@ -221,11 +328,8 @@ fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
         )
         .step(Step::new("other").after([]))
         .step(Step::new("last").run("other").after(["pay", "other"]));
-    if seed % 3 == 0 {
-        p.compensate_on_cancel(false)
-    } else {
-        p
-    }
+    // Off unless asked for: two cases in three ask.
+    p.compensate_on_cancel(on_cancel(seed))
 }
 
 fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> {
@@ -293,6 +397,11 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             }
         };
         let extra = extra_ms(&engine, kind)?;
+        if refunds(seed) && life < 3 && mix(r ^ 0x51) % 2 == 0 {
+            let (what, when) = aimed(seed, mix(r ^ 0x52));
+            case.note(format!("life {life} is to die at {what}"));
+            engine.inner().ledger.hold().die_at_entry(when);
+        }
         let ready = amo_handlers(&engine, &case, &here, life, !remote)
             .and_then(|()| engine.pipeline(amo_pipeline(seed, extra)).map(drop));
         #[cfg(feature = "remote")]
@@ -433,6 +542,12 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                             ));
                             if got.is_ok() {
                                 replays += 1;
+                            } else if matches!(got, Err(crate::DeadLetterError::Ledger(_))) {
+                                // The ledger ended or died while the replay
+                                // was being written: it may be on the disk
+                                // all the same, and the next life replays
+                                // it. Taken as made, so the step may run
+                                // again; the rest of the model holds.
                             } else {
                                 let mut w = lk(&case.world);
                                 for (n, before) in was {
@@ -516,6 +631,14 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             case.note(format!("{} ends with its life", by.name));
         }
     }
+    for (run, why) in crate::core::walk_faults_of(&runs) {
+        case.note(why);
+        fault(
+            &case,
+            run,
+            "a compensation chosen otherwise than before, or two in flight",
+        );
+    }
     let made = lk(&case.world).values().map(|e| u64::from(e.made)).sum();
     let twice = lk(&case.twice).clone();
     if !twice.is_empty() {
@@ -591,6 +714,10 @@ fn said_checked(engine: &Engine, case: &Case, runs: &[RunId], life: u64) -> Vec<
         let letter = dead.iter().find(|l| l.run == *run);
         let ended = matches!(d.status, RunStatus::Cancelled | RunStatus::Compensated);
         let dead_lettered = d.status == RunStatus::DeadLettered;
+        // A payment done in a run that compensated was in its walk.
+        let walked = refunds(case.seed)
+            && (d.status == RunStatus::Compensated
+                || (d.status == RunStatus::Cancelled && on_cancel(case.seed)));
         for n in ["pay", "mail"] {
             let e = lk(&case.world)
                 .get(&(*run, n.to_owned()))
@@ -614,6 +741,17 @@ fn said_checked(engine: &Engine, case: &Case, runs: &[RunId], life: u64) -> Vec<
                 Some("a letter discarded came back".to_owned())
             } else if ended && done && named {
                 Some("a step done is in a letter".to_owned())
+            } else if n == "pay" && walked && done && e.refunds == 0 {
+                Some(format!(
+                    "a payment done in a {:?} run was not refunded",
+                    d.status
+                ))
+            } else if e.refunds > 0 && e.made == 0 {
+                Some("a refund of a payment never made".to_owned())
+            } else if e.refunds > 0
+                && letter.is_some_and(|l| l.reason.contains(&format!("{n:?} ran")))
+            {
+                Some("a payment refunded is in a letter".to_owned())
             } else {
                 None
             };

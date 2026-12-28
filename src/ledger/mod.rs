@@ -1756,6 +1756,9 @@ pub(crate) mod hold {
         /// Records still to go before the committer dies
         /// ([`Hold::die_at_record`]).
         die_in: Option<u64>,
+        /// The committer dies at the first record holding an entry this
+        /// accepts ([`Hold::die_at_entry`]).
+        die_at: Option<fn(&super::Entry<'_>) -> bool>,
         /// The committer died there.
         died: bool,
         armed: Option<Point>,
@@ -1916,6 +1919,18 @@ pub(crate) mod hold {
             };
         }
 
+        /// [`die_at_record`](Self::die_at_record), at the first record that
+        /// holds an entry `when` accepts: the records before it reach the
+        /// log, that one and every later one never do. It does not block.
+        /// For the random lives, which the loom build leaves out.
+        #[cfg(not(events_io_loom))]
+        pub(crate) fn die_at_entry(&self, when: fn(&super::Entry<'_>) -> bool) {
+            *self.lock() = State {
+                die_at: Some(when),
+                ..State::default()
+            };
+        }
+
         /// The records still to go before the committer dies, if it is to.
         pub(crate) fn left(&self) -> Option<u64> {
             self.lock().die_in
@@ -1943,6 +1958,20 @@ pub(crate) mod hold {
                         return Stop::Die(usize::try_from(n).unwrap_or(0));
                     }
                     st.die_in = Some(n - units);
+                }
+                if p == Point::BeforeWrite
+                    && let Some(when) = st.die_at
+                {
+                    for (i, start) in bounds.iter().enumerate() {
+                        let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
+                        let mut record = vec![super::codec::FORMAT];
+                        record.extend_from_slice(&buf[*start..end]);
+                        if super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when)) {
+                            st.die_at = None;
+                            st.died = true;
+                            return Stop::Die(i);
+                        }
+                    }
                 }
                 if st.armed != Some(p) {
                     return Stop::Go;

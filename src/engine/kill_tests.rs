@@ -804,6 +804,13 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
         *bad.entry("dispatched before what it rests on was durable, restarted")
             .or_default() += 1;
     }
+    // No run has a late success here: its compensations start as they did
+    // before 0.7.3, one at a time.
+    for (_, why) in crate::core::walk_faults_of(&acked) {
+        println!("{kind:?} {seed}: {why}");
+        *bad.entry("a compensation chosen otherwise than before, or two in flight")
+            .or_default() += 1;
+    }
     if !kept && !bad.is_empty() {
         println!("{kind:?} {seed}: {bad:?}");
         keep(&disk, kind, seed, &events_of(&saws, &acked));
