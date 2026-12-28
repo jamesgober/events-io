@@ -7,6 +7,15 @@
 //! failure, or its run was replayed while the dead letter named it as an
 //! unknown outcome.
 //!
+//! Runs are also cancelled while their steps run, some with a compaction
+//! right after, half of them with a first step whose compensation takes a
+//! while, and some `EffectUnsettled` letters are discarded. The two lives
+//! at the end do not die. At the end of each, every effect that may have
+//! been made, in a run that did not count it done, must be named by its
+//! run's letter (or by a letter discarded), no letter may say a step ran
+//! that did not, and the last life must list the letters the one before
+//! it listed.
+//!
 //! A handler that starts in a process that has died (its life ended, or
 //! its remote worker was killed) makes no effect, as a real death ends its
 //! threads. An attempt that outlives the engine that letters it is a limit
@@ -30,6 +39,8 @@ struct Effect {
     open: bool,
     /// What the last replay of its run was for.
     replayed: Option<(DeadLetterKind, String)>,
+    /// A letter that named it was discarded.
+    discarded: bool,
 }
 
 type Bad = Arc<Mutex<BTreeMap<String, (u32, u64)>>>;
@@ -163,6 +174,14 @@ fn amo_handlers(
         let (case, by) = (Arc::clone(case), by.clone());
         e.handler(name, move |ctx| effect(ctx, &case, &by, life))?;
     }
+    e.handler("base", |_| Ok(()))?;
+    // The compensation of `base`, which keeps a cancelled run compensating
+    // for up to 40 ms.
+    e.handler("undo", move |ctx| {
+        let r = mix(h_of(ctx.run_id(), "undo") ^ (life << 9));
+        std::thread::sleep(Duration::from_millis(r % 40));
+        Ok(())
+    })?;
     e.handler("other", move |ctx| {
         let r = mix(h_of(ctx.run_id(), ctx.step()) ^ (life << 9) ^ u64::from(ctx.attempt()));
         std::thread::sleep(Duration::from_millis(mix(r) % 10));
@@ -184,9 +203,12 @@ fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
             .timeout(t)
             .max_replacements(max)
     };
-    let p = Pipeline::new("m")
-        .on("go")
-        .step(once("pay"))
+    let mut p = Pipeline::new("m").on("go");
+    if seed % 4 >= 2 {
+        p = p.step(Step::new("base").compensate("undo"));
+    }
+    let p = p
+        .step(once("pay").after([]))
         .step(
             once("mail")
                 .after([])
@@ -209,7 +231,9 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
     let (mut died, mut replays) = (0, 0);
     #[cfg(feature = "remote")]
     let mut workers = 0u32;
-    for life in 0..4u64 {
+    // The letters at the end of the first life that does not die.
+    let mut listed: Option<Vec<(RunId, String)>> = None;
+    for life in 0..5u64 {
         let r = mix(seed.wrapping_mul(31) + life);
         case.note(format!("life {life} begins"));
         let here = Process::new(format!("life {life}"));
@@ -233,7 +257,7 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                 .map_err(|e| format!("open: {e}"))?
         } else {
             store = Slow {
-                kill: if life == 3 { 0 } else { 6 + mix(r) % 120 },
+                kill: if life >= 3 { 0 } else { 6 + mix(r) % 120 },
                 stall: 1 + mix(r ^ 9) % 25,
                 ..store.left()
             };
@@ -289,7 +313,8 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
         };
         #[cfg(feature = "remote")]
         let mut worker = if remote { Some(connect()?) } else { None };
-        if ready.is_ok() {
+        // The last life only opens and looks.
+        if ready.is_ok() && life < 4 {
             for i in 0..40u64 {
                 let r = mix(r ^ (i << 20));
                 if kind == Kind::Standby && life < 3 && i == 10 + mix(r) % 25 {
@@ -314,13 +339,37 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                     0..=2 => match engine.emit("go", b"x") {
                         Ok(e) => {
                             case.note(format!("life {life}: run {:?} starts", e.runs));
+                            if let Some(&run) = e.runs.first()
+                                && mix(r ^ 0x21) % 2 == 0
+                            {
+                                // Cancelled while its steps run, and
+                                // compacted right after, half the time.
+                                std::thread::sleep(Duration::from_millis(1 + mix(r ^ 0x22) % 6));
+                                let c = engine.cancel(run);
+                                case.note(format!(
+                                    "life {life}: cancel {run:?} as it runs: {:?}",
+                                    c.map(drop)
+                                ));
+                                if mix(r ^ 0x23) % 2 == 0 {
+                                    let c = engine.inner().compact();
+                                    case.note(format!("life {life}: compacted: {:?}", c.map(drop)));
+                                }
+                            }
                             runs.extend(e.runs);
                         }
                         Err(_) => break,
                     },
                     3 if !runs.is_empty() => {
-                        let k = runs[usize::try_from(r >> 8).unwrap_or(0) % runs.len()];
-                        if mix(r) % 4 == 0 {
+                        // One of the last three runs half the time: their
+                        // steps may still run.
+                        let from = if mix(r ^ 5) % 2 == 0 {
+                            0
+                        } else {
+                            runs.len().saturating_sub(3)
+                        };
+                        let k =
+                            runs[from + usize::try_from(r >> 8).unwrap_or(0) % (runs.len() - from)];
+                        if mix(r) % 4 != 0 {
                             let c = engine.cancel(k);
                             case.note(format!("life {life}: cancel {k:?}: {:?}", c.map(drop)));
                         }
@@ -330,6 +379,27 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                         let dead = engine.inner().dead_list();
                         if !dead.is_empty() {
                             let d = &dead[usize::try_from(r >> 9).unwrap_or(0) % dead.len()];
+                            if d.kind == DeadLetterKind::EffectUnsettled && mix(r ^ 0x31) % 3 == 0 {
+                                // The operator checks what the letter names
+                                // and discards it.
+                                let got = engine.dead_letters().discard(d.run);
+                                case.note(format!(
+                                    "life {life}: discard of {:?}: {:?} ({})",
+                                    d.run,
+                                    got.as_ref().map(|()| "taken").map_err(ToString::to_string),
+                                    d.reason
+                                ));
+                                if got.is_ok() {
+                                    let mut w = lk(&case.world);
+                                    for n in ["pay", "mail"] {
+                                        if d.reason.contains(&format!("{n:?}")) {
+                                            w.entry((d.run, n.to_owned())).or_default().discarded =
+                                                true;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             // The operator settles what the letter names,
                             // before the replay, so an attempt it starts
                             // is not taken for the old one. A replay the
@@ -373,12 +443,42 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                 std::thread::sleep(Duration::from_millis(mix(r ^ 3) % 12));
             }
         }
-        if life == 3
+        if life >= 3
             && let Some(why) = settle(&engine, &Saws::default(), &runs).stuck
         {
             println!("at most once, {kind:?} {seed}: stuck\n{why}");
             lk(bad).entry("stuck".to_owned()).or_insert((0, seed)).0 += 1;
             lk(&case.twice).extend(runs.iter().copied());
+        }
+        if life >= 3 && ready.is_ok() {
+            let now = said_checked(&engine, &case, &runs, life);
+            match &listed {
+                None => listed = Some(now),
+                Some(before) => {
+                    // A step still running in a run dead-lettered for
+                    // another (its remote worker gone, say) may have run,
+                    // the next life says.
+                    let moving: Vec<RunId> = before
+                        .iter()
+                        .filter(|(_, s)| s.contains("is still running"))
+                        .map(|(r, _)| *r)
+                        .collect();
+                    for (run, reason) in before {
+                        if !moving.contains(run)
+                            && !now.iter().any(|(r, s)| r == run && s == reason)
+                        {
+                            case.note(format!("{run:?}: its letter is gone or changed: {reason}"));
+                            fault(&case, *run, "a letter gone or changed in the next life");
+                        }
+                    }
+                    for (run, reason) in &now {
+                        if !moving.contains(run) && !before.iter().any(|(r, _)| r == run) {
+                            case.note(format!("{run:?}: a new letter: {reason}"));
+                            fault(&case, *run, "a letter new in the next life");
+                        }
+                    }
+                }
+            }
         }
         if engine.inner().ledger.failure().is_some() {
             died += 1;
@@ -437,6 +537,90 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
         }
     }
     Ok((made, died, replays))
+}
+
+/// Counts fault `what` for run `run` of `case`.
+fn fault(case: &Case, run: RunId, what: &str) {
+    lk(&case.bad)
+        .entry(what.to_owned())
+        .or_insert((0, case.seed))
+        .0 += 1;
+    lk(&case.twice).push(run);
+}
+
+/// Checks that the letters say what is known of each effect, once the
+/// results still to come have come, and gives the letters.
+fn said_checked(engine: &Engine, case: &Case, runs: &[RunId], life: u64) -> Vec<(RunId, String)> {
+    use crate::core::Late;
+    let in_flight = |dead: bool| {
+        engine.inner().shards.iter().any(|sh| {
+            let sh = lock(sh);
+            let runs: Vec<&crate::core::Run> = if dead {
+                sh.dead.values().collect()
+            } else {
+                sh.unsettled.values().collect()
+            };
+            runs.iter()
+                .any(|r| r.marks().any(|(_, l)| matches!(l, Late::Running(_))))
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while (in_flight(false) || in_flight(true)) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if in_flight(false) {
+        case.note(format!(
+            "life {life}: a step of a run ended by intent is still in flight"
+        ));
+        fault(
+            case,
+            RunId::from_bytes([0; 16]),
+            "a step left in flight never settled",
+        );
+    }
+    let dead = engine.inner().dead_list();
+    for run in runs {
+        let Ok(Some(d)) = engine.monitor().run(*run) else {
+            continue;
+        };
+        let letter = dead.iter().find(|l| l.run == *run);
+        let ended = matches!(d.status, RunStatus::Cancelled | RunStatus::Compensated);
+        let dead_lettered = d.status == RunStatus::DeadLettered;
+        for n in ["pay", "mail"] {
+            let e = lk(&case.world)
+                .get(&(*run, n.to_owned()))
+                .cloned()
+                .unwrap_or_default();
+            let done = d
+                .steps
+                .iter()
+                .any(|s| s.name == n && !s.compensation && s.state == crate::StepStatus::Done);
+            let named = letter.is_some_and(|l| l.reason.contains(&format!("{n:?}")));
+            let what = if (ended || dead_lettered) && e.open && !done && !named && !e.discarded {
+                Some(format!(
+                    "an open effect of a {:?} run is in no letter",
+                    d.status
+                ))
+            } else if e.made == 0
+                && letter.is_some_and(|l| l.reason.contains(&format!("{n:?} ran")))
+            {
+                Some("a letter says a step ran that did not".to_owned())
+            } else if ended && named && e.discarded {
+                Some("a letter discarded came back".to_owned())
+            } else if ended && done && named {
+                Some("a step done is in a letter".to_owned())
+            } else {
+                None
+            };
+            if let Some(w) = what {
+                case.note(format!("life {life}: {run:?} {n}: {w}; {letter:?}; {d:?}"));
+                fault(case, *run, &w);
+            }
+        }
+    }
+    let mut out: Vec<(RunId, String)> = dead.iter().map(|l| (l.run, l.reason.clone())).collect();
+    out.sort();
+    out
 }
 
 fn amo_search(kind: Kind, from: u64) {
