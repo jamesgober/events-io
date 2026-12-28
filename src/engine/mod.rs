@@ -1083,7 +1083,7 @@ impl Builder {
 
     /// Segments of `bytes` for a directory ledger, so a test reaches
     /// segment boundaries and drops whole segments at compaction.
-    #[cfg(all(test, outage))]
+    #[cfg(all(test, any(outage, not(events_io_loom))))]
     pub(crate) fn segment_size(mut self, bytes: u64) -> Self {
         self.owned.push("segment_size");
         self.ledger.segment_size = bytes;
@@ -5883,6 +5883,8 @@ mod clock_tests;
 mod compat_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod head_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod kill_tests;
 #[cfg(all(test, not(events_io_loom)))]
