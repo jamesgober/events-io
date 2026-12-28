@@ -149,6 +149,11 @@ fn effect(ctx: &mut Ctx<'_>, case: &Case, by: &Process, life: u64) -> Result<(),
         }
         Err(e)
     };
+    // An answer that is not a success comes after a while too, so it can
+    // meet a cancel, a compaction or a death.
+    if matches!(r % 10, 0..=2 | 5) {
+        std::thread::sleep(Duration::from_millis(mix(r ^ 0x41) % 20));
+    }
     match r % 10 {
         0 => return Err(StepError::unknown("no answer")),
         1 => return failed(StepError::retry("busy")),
