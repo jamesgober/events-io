@@ -1365,3 +1365,32 @@ fn test_kill_around_an_at_most_once_effect_never_repeats_it_and_counts_the_handl
 
 #[path = "amo_kill_tests.rs"]
 mod amo_kill_tests;
+
+/// One at-most-once case run again and again: the seed
+/// `EVENTS_IO_KILL_SEED` names (9 if none), `EVENTS_IO_KILL_CASES` times,
+/// so a case that goes wrong only now and then can be seen to.
+#[test]
+#[ignore = "one case, many times over"]
+fn test_kill_one_at_most_once_case_again_and_again() {
+    let seed = std::env::var("EVENTS_IO_KILL_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9);
+    let n = n_cases();
+    let mut wrong = 0;
+    for _ in 0..n {
+        match amo_case(seed) {
+            Ok((_, bad)) if bad.is_empty() => {}
+            Ok((_, bad)) => {
+                wrong += 1;
+                println!("{bad:?}");
+            }
+            Err(e) => {
+                wrong += 1;
+                println!("could not run: {e}");
+            }
+        }
+    }
+    println!("seed {seed}: {wrong} of {n} went wrong");
+    assert_eq!(wrong, 0);
+}
