@@ -318,7 +318,7 @@ fn unsettled_runs(dir: &Path) -> Res<[RunId; 3]> {
         Ok(engine.dead_letters().list()?.iter().any(|l| l.run == run))
     };
     let mut runs = [RunId::from_bytes([0; 16]); 3];
-    for i in 0..3 {
+    for (i, slot) in runs.iter_mut().enumerate() {
         if i == 2 {
             fails.store(true, SeqCst);
         }
@@ -340,7 +340,7 @@ fn unsettled_runs(dir: &Path) -> Res<[RunId; 3]> {
         if i == 1 {
             engine.dead_letters().discard(run)?;
         }
-        runs[i] = run;
+        *slot = run;
     }
     engine.shutdown(Duration::from_secs(5))?;
     Ok(runs)
