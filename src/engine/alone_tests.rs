@@ -3191,7 +3191,7 @@ fn test_a_death_while_the_effect_record_is_flushed_is_not_counted() -> R {
             .shard(&k)
             .run(&k)
             .and_then(|r| r.steps.first())
-            .is_some_and(|s| s.effect_started))
+            .is_some_and(crate::core::StepRun::effect_started))
     };
     wait_for("the effect record", effect_waits)?;
     let held = engine.inner().alone.hold.held().0;

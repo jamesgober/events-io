@@ -155,6 +155,33 @@ fn unsettled_letter(r: &core::Run) -> Option<DeadLetter> {
     })
 }
 
+/// The reason of the dead letter of run `r`, for its step `failed`, with
+/// each other at-most-once step whose effect is unsettled: a discard would
+/// drop it, and a replay brings it back as one that may have run.
+fn with_marks(r: &core::Run, failed: usize, reason: &str) -> String {
+    use crate::core::Late;
+    let how = if r.cancelled() { "cancelled" } else { "ended" };
+    let mut out = reason.to_owned();
+    for (i, late) in r.marks() {
+        if usize::from(i) == failed {
+            continue;
+        }
+        let name = &*r.spec.steps[usize::from(i)].name;
+        let line = match late {
+            Late::Running(_) => format!(
+                "step {name:?} runs at most once and is still running: its effect may still happen"
+            ),
+            Late::Unknown => format!("step {name:?} runs at most once and may have run"),
+            Late::Ran => format!("step {name:?} ran, and was not undone, after its run was {how}"),
+        };
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
 /// What tells one dead letter of a run from the next: when the run ended,
 /// and how many failures and verdicts its steps had. A run replayed that
 /// dies again gets a later end, and one more failure or verdict at least.
@@ -4005,7 +4032,7 @@ impl Inner {
                     !late.contains(&i)
                         && r.steps
                             .get(usize::from(i))
-                            .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
+                            .is_some_and(|s| s.state == StepState::Ready && s.effect_started())
                 })
             });
             if let Some(step) = marked {
@@ -4300,14 +4327,21 @@ impl Inner {
         if self.ledger.wait(ticket).is_err() {
             return false;
         }
-        if self.current(task).0 {
+        let now = self.wall();
+        let mut sh = self.shard(&task.run);
+        let holds = sh
+            .run(&task.run)
+            .and_then(|r| r.steps.get(usize::from(task.step)))
+            .is_some_and(|s| s.state == StepState::Running { token: task.token });
+        if holds {
             return true;
         }
-        // Its run ended by intent meanwhile: the handler never starts, so
+        // Its run was cancelled meanwhile: the handler never starts, so
         // nothing happened, and the step settles with no letter.
         let _ = self.late_result(
+            &mut sh,
             task,
-            self.wall(),
+            now,
             Some(&StepError::permanent(
                 "not run: its run ended before the handler started",
             )),
@@ -4316,33 +4350,24 @@ impl Inner {
     }
 
     /// The result of an at-most-once step's attempt that was in flight
-    /// when its run ended by intent (`err` for a failure): recorded, as the
-    /// letter of the run says what happened. `None` if the task's run is
-    /// not such a run; `Some(None)` if it is and the task is not that
-    /// attempt, or the ledger failed.
+    /// when its run was cancelled or ended by intent (`err` for a
+    /// failure): recorded beside the run's end, as its letter says what
+    /// happened. Asked under the same hold of the shard lock as the
+    /// ordinary result, so a cancel cannot come between the two looks.
+    /// `None` if the task's step is not such a step; `Some(None)` if it is
+    /// and the task is not the attempt in flight, or the ledger failed.
     fn late_result(
         &self,
+        sh: &mut core::Shard,
         task: &Task,
         now: u64,
         err: Option<&StepError>,
     ) -> Option<Option<Ticket>> {
-        let mut sh = self.shard(&task.run);
-        let late = crate::core::Late::Running(task.token);
-        let r = match sh.unsettled.get(&task.run) {
-            Some(r) => r,
-            // A cancelled run still compensating, whose step was in flight.
-            None => sh.live.get(&task.run).filter(|r| {
-                r.steps
-                    .get(usize::from(task.step))
-                    .is_some_and(|s| s.late == late)
-            })?,
-        };
-        if r.steps
-            .get(usize::from(task.step))
-            .is_none_or(|s| s.late != late)
-        {
+        let s = sh.late_step(&task.run, task.step)?;
+        if s.mark != core::Mark::Started(task.token) {
             return Some(None);
         }
+        let r = sh.late_run(&task.run)?;
         let sealed = self.sealed_now(&r.spec.name);
         let mut entries = vec![match err {
             None => Entry::StepCompleted {
@@ -4377,6 +4402,7 @@ impl Inner {
         for e in &entries {
             sh.apply(e);
         }
+        // The whole unit is applied: a clean failure settles the run.
         sh.settle_late(task.run);
         Some(Some(ticket))
     }
@@ -4391,11 +4417,11 @@ impl Inner {
         micros: u64,
     ) -> Option<Ticket> {
         let now = self.wall();
-        if let Some(ticket) = self.late_result(task, now, None) {
-            return ticket;
-        }
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
+            if let Some(ticket) = self.late_result(&mut sh, task, now, None) {
+                return ticket;
+            }
             let r = sh.run(&task.run)?;
             let current = r
                 .steps
@@ -4619,11 +4645,11 @@ impl Inner {
             Dead(RunEnd),
         }
         let now = self.wall();
-        if let Some(ticket) = self.late_result(task, now, Some(err)) {
-            return ticket;
-        }
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
+            if let Some(ticket) = self.late_result(&mut sh, task, now, Some(err)) {
+                return ticket;
+            }
             let r = sh.run(&task.run)?;
             let st = r.steps.get(usize::from(task.step))?;
             if st.state != (StepState::Running { token: task.token }) {
@@ -5123,7 +5149,7 @@ impl Inner {
                     pipeline: r.spec.name.to_string(),
                     version: r.version,
                     step: r.spec.steps[failed].name.to_string(),
-                    reason: end.map(|e| e.reason.to_string()).unwrap_or_default(),
+                    reason: with_marks(r, failed, end.map_or("", |e| &e.reason)),
                     attempts: st.attempt().saturating_sub(1),
                     at_ms: end.map_or(0, |e| e.at_ms),
                     kind: match end.map(|e| e.kind) {
@@ -5909,5 +5935,7 @@ mod process_tests;
 mod standby_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod unsettled_order_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod unsettled_tests;

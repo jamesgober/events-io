@@ -806,16 +806,8 @@ impl Inner {
         // intent: its result is refused from now on, so its effect may have
         // happened, as a replay of the ledger finds too.
         if !tokens.is_empty() {
-            let mut sh = self.shard(&run);
-            if let Some(r) = sh.unsettled.get_mut(&run) {
-                for s in r.steps.iter_mut() {
-                    if let crate::core::Late::Running(t) = s.late
-                        && tokens.contains(&t.get())
-                    {
-                        s.late = crate::core::Late::Unknown;
-                    }
-                }
-            }
+            self.shard(&run)
+                .forget_attempts(&run, |t| tokens.contains(&t.get()));
         }
         for c in &cancels {
             send_cancel(c);

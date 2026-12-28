@@ -995,20 +995,20 @@ impl Inner {
             );
         let now = now_ms();
         let token = Token::from_u64(lease.token);
-        let (ticket, dead, pipeline, step, ready) = {
+        let (ticket, dead, pipeline, step, ready) = 'fenced: {
             let mut sh = self.shard(&lease.run);
-            // The attempt in flight when its run ended by intent: taken
-            // away, its effect may have happened, and its letter says so.
-            let late = |r: &crate::core::Run| {
-                r.steps
-                    .get(usize::from(lease.step))
-                    .is_some_and(|s| s.late == crate::core::Late::Running(token))
-            };
-            let unsettled = sh.unsettled.get(&lease.run);
-            if unsettled.is_some() || sh.live.get(&lease.run).is_some_and(late) {
-                if !unsettled.is_none_or(late) || slot.is_some_and(|s| !s.fence(lease.token)) {
+            // The attempt in flight when its run was cancelled or ended by
+            // intent: taken away, its effect may have happened, and its
+            // letter says so. Its worker goes as any other's does.
+            if let Some(s) = sh.late_step(&lease.run, lease.step) {
+                if s.mark != crate::core::Mark::Started(token)
+                    || slot.is_some_and(|s| !s.fence(lease.token))
+                {
                     return None;
                 }
+                let r = sh.late_run(&lease.run)?;
+                let pipeline = Arc::clone(&r.spec.name);
+                let step = r.spec.steps.get(usize::from(lease.step))?.name.to_string();
                 if abandon && let Some(s) = slot {
                     s.left_inside.store(true, Ordering::Release);
                 }
@@ -1020,7 +1020,19 @@ impl Inner {
                 };
                 let ticket = self.ledger.submit(std::slice::from_ref(&entry)).ok()?;
                 sh.apply(&entry);
-                return Some(ticket);
+                push_recent(
+                    &self.mon.stuck,
+                    Stuck {
+                        run: lease.run,
+                        pipeline: pipeline.to_string(),
+                        step: step.clone(),
+                        verdict,
+                        worker: slot.map(|s| s.id),
+                        at_ms: now,
+                        dead_lettered: false,
+                    },
+                );
+                break 'fenced (ticket, false, pipeline, step, Vec::new());
             }
             let r = sh.live.get(&lease.run)?;
             let st = r.steps.get(usize::from(lease.step))?;
@@ -1538,7 +1550,7 @@ pub(crate) fn poison_end(r: &crate::core::Run, step: u16) -> RunEnd {
     } else if r
         .steps
         .get(usize::from(step))
-        .is_some_and(|s| s.effect_started)
+        .is_some_and(crate::core::StepRun::effect_started)
     {
         RunEnd::EffectUnknown
     } else {
@@ -2111,7 +2123,6 @@ impl Monitor {
             steps,
             unsettled: r
                 .unsettled()
-                .filter(|(_, l)| *l != crate::core::Late::Failed)
                 .map(|(i, _)| r.spec.steps[usize::from(i)].name.to_string())
                 .collect(),
         })

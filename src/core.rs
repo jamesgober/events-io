@@ -134,26 +134,59 @@ pub(crate) enum StepState {
     Failed,
 }
 
-/// An at-most-once step whose effect started and had no result when its
-/// run ended by intent (cancelled, or compensated for another step), kept
-/// with its run until it is settled: a result that comes later is
-/// recorded, and a letter says what may have happened.
+/// What is known of an at-most-once step's effect, kept in this one place:
+/// set when an attempt records `EffectStarted`, cleared only by a result
+/// of that attempt recorded or by the discard of a letter that names it,
+/// and restated by a snapshot with the attempt's token. Whether the run
+/// counts the step done, and whether the run has ended, are read beside
+/// it, never copied into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// No effect started since the step's last result.
+    None,
+    /// The effect started under the attempt holding this token, and no
+    /// result of that attempt is recorded. Token 0: the attempt is over
+    /// with none (it was taken away, it said it does not know, its process
+    /// ended), or it is not known (restated by a version that kept no
+    /// token): the effect may have happened.
+    Started(Token),
+    /// The attempt holding this token failed cleanly: nothing happened. An
+    /// `EffectStarted` of the same attempt may follow in the same unit,
+    /// which says its outcome is unknown instead.
+    Failed(Token),
+    /// The attempt succeeded after its run was cancelled, when nothing
+    /// counts the step done: the effect happened and was not undone.
+    Ran,
+}
+
+impl Mark {
+    /// Whether the effect is unsettled: started with no result, or made
+    /// and not undone. The step must not run again (FR-27).
+    pub(crate) fn held(self) -> bool {
+        matches!(self, Self::Started(_) | Self::Ran)
+    }
+
+    /// How a held mark stands, for the letters and the run detail.
+    fn late(self) -> Option<Late> {
+        match self {
+            Self::Started(t) if t.get() == 0 => Some(Late::Unknown),
+            Self::Started(t) => Some(Late::Running(t)),
+            Self::Ran => Some(Late::Ran),
+            Self::None | Self::Failed(_) => None,
+        }
+    }
+}
+
+/// How an at-most-once step whose effect is unsettled stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Late {
-    /// Nothing to settle.
-    No,
-    /// The attempt holding this token was in flight when the run ended:
-    /// its result may still come. No letter yet.
+    /// The attempt holding this token is still in flight: its result may
+    /// still come. No letter yet.
     Running(Token),
-    /// That attempt failed cleanly: nothing happened, no letter. A
-    /// following `EffectStarted` says its outcome is unknown instead.
-    Failed,
-    /// It succeeded after the run ended: the effect happened and was not
-    /// undone. A letter says so.
+    /// It succeeded after its run was cancelled: the effect happened and
+    /// was not undone.
     Ran,
-    /// No result, and none is coming (it was taken away, its handler said
-    /// it does not know, or the process ended): the effect may have
-    /// happened. A letter says so.
+    /// No result, and none is coming: the effect may have happened.
     Unknown,
 }
 
@@ -161,12 +194,6 @@ impl Late {
     /// Whether it gives its run a letter.
     pub(crate) fn lettered(self) -> bool {
         matches!(self, Self::Ran | Self::Unknown)
-    }
-
-    /// Whether it keeps its run beside the letters: a letter, or a result
-    /// still to come.
-    fn keeps(self) -> bool {
-        matches!(self, Self::Running(_) | Self::Ran | Self::Unknown)
     }
 }
 
@@ -247,11 +274,8 @@ pub(crate) struct StepRun {
     /// The ticket of its last checkpoint or sub-task output: what its next
     /// attempt resumes from or reads (0 from a replay).
     pub(crate) progress_ticket: u64,
-    /// An at-most-once step's effect started (`EffectStarted`) and no result
-    /// has been recorded since: it must not run again (FR-27).
-    pub(crate) effect_started: bool,
-    /// Its effect left unsettled by its run's end by intent.
-    pub(crate) late: Late,
+    /// What is known of its effect, if it runs at most once.
+    pub(crate) mark: Mark,
 }
 
 impl StepRun {
@@ -288,9 +312,14 @@ impl StepRun {
             newest: Token::from_u64(0),
             ready_at: 0,
             progress_ticket: 0,
-            effect_started: false,
-            late: Late::No,
+            mark: Mark::None,
         }
+    }
+
+    /// An at-most-once step's effect started (`EffectStarted`) and is not
+    /// settled: it must not run again (FR-27).
+    pub(crate) fn effect_started(&self) -> bool {
+        self.mark.held()
     }
 
     /// Worker replacements in the current attempt series, for the tests.
@@ -722,12 +751,20 @@ impl Run {
             let from = if replayed { s.series } else { 0 };
             failed(&mut out, self.id, i, &s.failures, &s.failures[from..]);
             let step = step_of(i);
-            // After the failures, which clear it.
-            if s.effect_started {
+            // After the failures, which clear it. With the attempt's token,
+            // so a result of an attempt still in flight is known for its
+            // own after a replay; a payment made after a cancel is marked
+            // too, and said to have run after the cancel, below.
+            let marked = match s.mark {
+                Mark::Started(t) => Some(t),
+                Mark::Ran => Some(Token::from_u64(0)),
+                Mark::None | Mark::Failed(_) => None,
+            };
+            if let Some(token) = marked {
                 out.push(Entry::EffectStarted {
                     run: self.id,
                     step,
-                    token: Token::from_u64(0),
+                    token,
                 });
             }
             if let Some((seq, state)) = &s.checkpoint {
@@ -797,6 +834,24 @@ impl Run {
                 }
             }
         }
+        // A step that succeeded after its run was cancelled, restated where
+        // a replay takes it as such: after the cancel, or after the end.
+        let ran = |out: &mut Vec<Entry<'_>>, at_ms: u64| {
+            for (i, s) in self.steps.iter().enumerate() {
+                if s.mark == Mark::Ran {
+                    out.push(Entry::StepCompleted {
+                        run: self.id,
+                        step: step_of(i),
+                        token: Token::from_u64(0),
+                        at_ms,
+                        output: &[],
+                        outbox: Vec::new(),
+                        sealed,
+                    });
+                }
+            }
+        };
+        let cancelled = self.cancelled();
         if let Some(e) = &self.ending {
             out.push(Entry::Compensating {
                 run: self.id,
@@ -804,6 +859,9 @@ impl Run {
                 end: e.end,
                 reason: &e.reason,
             });
+            if cancelled {
+                ran(&mut out, e.at_ms);
+            }
             for c in self.compensations() {
                 let s = &self.steps[usize::from(c)];
                 if matches!(s.state, StepState::Done { .. }) {
@@ -823,33 +881,45 @@ impl Run {
                 end: end.kind,
                 reason: &end.reason,
             });
-            // A step marked when the run ended is unsettled again when the
-            // end is replayed; one that then succeeded says so after it.
-            for (i, s) in self.steps.iter().enumerate() {
-                if s.late == Late::Ran {
-                    out.push(Entry::StepCompleted {
-                        run: self.id,
-                        step: step_of(i),
-                        token: Token::from_u64(0),
-                        at_ms: end.at_ms,
-                        output: &[],
-                        outbox: Vec::new(),
-                        sealed,
-                    });
-                }
+            if !cancelled {
+                ran(&mut out, end.at_ms);
             }
         }
         out
     }
 
-    /// The steps of this run, ended by intent, whose effects are left
-    /// unsettled, with how each stands.
-    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (u16, Late)> + '_ {
-        self.steps
+    /// Whether it was cancelled with something left to do: it compensates
+    /// or sends its follow-ups, or was dead-lettered while it did, or ended
+    /// so. A run cancelled with nothing left has no such stage.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.ending
+            .as_ref()
+            .is_some_and(|e| e.end == RunEnd::Cancelled)
+    }
+
+    /// Whether a late result of one of its at-most-once steps is recorded
+    /// as such, beside its end: it was cancelled, or it ended by intent.
+    pub(crate) fn takes_late(&self) -> bool {
+        self.cancelled()
+            || self
+                .end
+                .as_ref()
+                .is_some_and(|e| matches!(e.kind, RunEnd::Compensated | RunEnd::Cancelled))
+    }
+
+    /// Its steps whose effects are unsettled, with how each stands.
+    pub(crate) fn marks(&self) -> impl Iterator<Item = (u16, Late)> + '_ {
+        self.steps[..self.spec.forward]
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.late != Late::No)
-            .map(|(i, s)| (u16::try_from(i).unwrap_or(u16::MAX), s.late))
+            .filter_map(|(i, s)| Some((u16::try_from(i).unwrap_or(u16::MAX), s.mark.late()?)))
+    }
+
+    /// The steps of this run, cancelled or ended by intent, whose effects
+    /// are left unsettled, with how each stands.
+    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (u16, Late)> + '_ {
+        let on = self.takes_late();
+        self.marks().filter(move |_| on)
     }
 }
 
@@ -884,9 +954,11 @@ pub(crate) struct Shard {
     /// The ids in `history`.
     kept: HashSet<RunId>,
     /// Runs that ended by intent (cancelled, or compensated) with an
-    /// at-most-once step's effect unsettled ([`Late`]): kept whole, beside
-    /// the dead letters, until each such step settles cleanly or its
-    /// letter is discarded. Their end stands: nothing waits for them.
+    /// at-most-once step's effect unsettled (its [`Mark`] held): kept
+    /// whole, beside the dead letters, until each such step settles
+    /// cleanly or a letter naming it is discarded. Where a run is kept is
+    /// read from its end and its steps' marks; the marks say what is
+    /// known. Their end stands: nothing waits for them.
     pub(crate) unsettled: HashMap<RunId, Run>,
     pub(crate) keep: Keep,
     /// What tells an app crash's fence from another (D-088).
@@ -988,6 +1060,9 @@ impl Shard {
         if self.dead.remove(&id).is_some() {
             d.dead -= 1;
         }
+        // Restated again by a snapshot that never completed: its end, if
+        // restated, puts it back.
+        self.unsettled.remove(&id);
         let carried = Arc::clone(&event);
         let run = Run::new(id, spec, version, event, at_ms);
         if self.live.insert(id, run).is_none() {
@@ -1064,7 +1139,7 @@ impl Shard {
                     s.state = StepState::Done { by: *token };
                     s.output = Some((*output).into());
                     s.done_at_ms = *at_ms;
-                    s.effect_started = false;
+                    s.mark = Mark::None;
                     s.checkpoint = None;
                     s.subtasks = Vec::new();
                     s.outbox = outbox
@@ -1129,7 +1204,7 @@ impl Shard {
                         retry_at_ms: *retry_at_ms,
                     });
                     // A failure is a result: the next attempt marks again.
-                    s.effect_started = false;
+                    s.mark = Mark::Failed(*token);
                     // And a return (D-088).
                     s.progressed();
                     s.state = match retry_at_ms {
@@ -1147,12 +1222,20 @@ impl Shard {
             // Written only by the attempt that holds the step, checked under
             // the shard lock, so it is not checked against the step's token
             // here: a compaction may have restated the step as not running
-            // since (its `TaskStarted` is not restated).
-            Entry::EffectStarted { run, step, .. } => {
+            // since (its `TaskStarted` is not restated). Right after the
+            // same attempt's failure, it says that attempt's outcome is
+            // unknown: it is over, with no result.
+            Entry::EffectStarted {
+                run, step, token, ..
+            } => {
                 if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
                     && !s.state.settled()
                 {
-                    s.effect_started = true;
+                    s.mark = Mark::Started(if s.mark == Mark::Failed(*token) {
+                        Token::from_u64(0)
+                    } else {
+                        *token
+                    });
                 }
             }
             Entry::Checkpoint {
@@ -1217,6 +1300,10 @@ impl Shard {
                     if s.state == (StepState::Running { token: *token }) {
                         s.state = StepState::Ready;
                     }
+                    // Taken away: no result of the attempt will come.
+                    if s.mark == Mark::Started(*token) {
+                        s.mark = Mark::Started(Token::from_u64(0));
+                    }
                     r.advance();
                 }
             }
@@ -1246,24 +1333,13 @@ impl Shard {
                         reason: (*reason).into(),
                         at_ms: *at_ms,
                     });
+                    // Ended by intent with an at-most-once effect unsettled:
+                    // its attempt may still be running, or may have made
+                    // the effect. The run stays whole until that settles.
+                    // A run that failed keeps its marks for its letter and
+                    // its replay.
                     let by_intent = matches!(end, RunEnd::Compensated | RunEnd::Cancelled);
-                    for s in r.steps[..r.spec.forward].iter_mut() {
-                        if !by_intent {
-                            // A run that failed is lettered for what ended
-                            // it, and a replay of it settles its steps.
-                            s.late = Late::No;
-                        } else if s.effect_started && !s.state.settled() && s.late == Late::No {
-                            // An at-most-once step marked and not settled:
-                            // its attempt may still be running, or may have
-                            // made the effect. The run stays whole until
-                            // that settles.
-                            s.late = match s.state {
-                                StepState::Running { token } => Late::Running(token),
-                                _ => Late::Unknown,
-                            };
-                        }
-                    }
-                    if r.steps.iter().any(|s| s.late.keeps()) {
+                    if by_intent && r.marks().next().is_some() {
                         self.unsettled.insert(*run, r);
                     } else if matches!(
                         end,
@@ -1284,8 +1360,8 @@ impl Shard {
                         s.series = s.failures.len();
                         s.fence_series = s.fences.len();
                         s.failed_on.clear();
-                        // `effect_started` stays: the failure that settles
-                        // an at-most-once step clears it, so a step still
+                        // The mark stays: the failure that settles an
+                        // at-most-once step clears it, so a step still
                         // marked is one the letter did not name.
                         if matches!(s.state, StepState::Failed | StepState::Retry { .. }) {
                             s.state = StepState::Waiting;
@@ -1321,14 +1397,12 @@ impl Shard {
                     // A cancel fences the steps in flight (FR-12): their
                     // results are refused. A failure lets them finish, so
                     // what they did is compensated too. An at-most-once
-                    // step past its effect record is remembered, so its
-                    // result is recorded when the run has ended.
+                    // step past its effect record keeps its mark, with
+                    // the attempt's token, so its result is recorded
+                    // beside the cancel.
                     if *end == RunEnd::Cancelled {
                         for s in r.steps[..r.spec.forward].iter_mut() {
-                            if let StepState::Running { token } = s.state {
-                                if s.effect_started {
-                                    s.late = Late::Running(token);
-                                }
+                            if let StepState::Running { .. } = s.state {
                                 s.state = StepState::Waiting;
                             }
                         }
@@ -1364,8 +1438,10 @@ impl Shard {
 
     /// After recovery: every step that was running has no worker any more,
     /// so it is ready again (with a fresh token when dispatched, which fences
-    /// the old attempt). An unsettled step whose attempt was in flight gets
-    /// no result now: its effect may have happened.
+    /// the old attempt). An at-most-once attempt that was in flight, in any
+    /// run, gives no result now: its effect may have happened. A run ended
+    /// by intent whose steps all settled during the replay goes to the
+    /// history.
     pub(crate) fn after_recovery(&mut self) {
         for r in self.live.values_mut().chain(self.dead.values_mut()) {
             for s in r.steps.iter_mut() {
@@ -1375,15 +1451,21 @@ impl Shard {
             }
             r.advance();
         }
-        let ids: Vec<RunId> = self.unsettled.keys().copied().collect();
-        for id in ids {
-            if let Some(r) = self.unsettled.get_mut(&id) {
-                for s in r.steps.iter_mut() {
-                    if matches!(s.late, Late::Running(_)) {
-                        s.late = Late::Unknown;
-                    }
+        let zero = Token::from_u64(0);
+        for r in self
+            .live
+            .values_mut()
+            .chain(self.dead.values_mut())
+            .chain(self.unsettled.values_mut())
+        {
+            for s in r.steps.iter_mut() {
+                if matches!(s.mark, Mark::Started(t) if t != zero) {
+                    s.mark = Mark::Started(zero);
                 }
             }
+        }
+        let ids: Vec<RunId> = self.unsettled.keys().copied().collect();
+        for id in ids {
             self.settle_late(id);
         }
     }
@@ -1406,35 +1488,79 @@ impl Shard {
     }
 
     /// Moves run `id`, ended by intent, to the history once none of its
-    /// steps is unsettled any more. Returns whether it did.
+    /// steps' effects is unsettled any more. Returns whether it did. Called
+    /// once a whole unit is applied, never between two of its entries: a
+    /// clean failure may be followed by an `EffectStarted` that says its
+    /// outcome is unknown.
     pub(crate) fn settle_late(&mut self, id: RunId) -> bool {
         let clean = self
             .unsettled
             .get(&id)
-            .is_some_and(|r| !r.steps.iter().any(|s| s.late.keeps()));
+            .is_some_and(|r| r.marks().next().is_none());
         if clean && let Some(r) = self.unsettled.remove(&id) {
-            self.late_to_history(r);
+            self.keep_in_history(r);
         }
         clean
     }
 
-    /// Keeps run `r`, whose unsettled steps are settled or whose letter was
-    /// discarded, in the history: a snapshot restates it with no effect
-    /// mark, so it is not unsettled again at the next open.
-    fn late_to_history(&mut self, mut r: Run) {
-        for s in r.steps.iter_mut() {
-            if s.late != Late::No {
-                s.late = Late::No;
-                s.effect_started = false;
-            }
+    /// The run `run`, if a late result of its at-most-once steps is
+    /// recorded as such: ended by intent with an effect unsettled, or
+    /// cancelled and not ended.
+    pub(crate) fn late_run(&self, run: &RunId) -> Option<&Run> {
+        match self.unsettled.get(run) {
+            Some(r) => Some(r),
+            None => self.run(run).filter(|r| r.cancelled()),
         }
-        self.keep_in_history(r);
     }
 
-    /// An entry about a run ended by intent with an unsettled step, or
-    /// about such a step of a cancelled run still compensating: a late
-    /// result or a fence of the attempt in flight, or the discard of its
-    /// letter. Returns whether the entry was about such a run.
+    /// Step `step` of [`late_run`](Self::late_run) `run`, if it is one of
+    /// its at-most-once steps with a mark: an entry about it is a late
+    /// result, or a fence of the attempt in flight.
+    pub(crate) fn late_step(&self, run: &RunId, step: u16) -> Option<&StepRun> {
+        let r = self.late_run(run)?;
+        if usize::from(step) >= r.spec.forward {
+            return None;
+        }
+        r.steps
+            .get(usize::from(step))
+            .filter(|s| s.mark != Mark::None)
+    }
+
+    fn late_step_mut(&mut self, run: &RunId, step: u16) -> Option<&mut StepRun> {
+        self.late_step(run, step)?;
+        if self.unsettled.contains_key(run) {
+            self.unsettled.get_mut(run)?.step_mut(step)
+        } else {
+            self.run_mut(run)?.step_mut(step)
+        }
+    }
+
+    /// The attempts of run `run` that `gone` names give no result any more
+    /// (their worker was told to stop): their effects may have happened.
+    #[cfg(feature = "remote")]
+    pub(crate) fn forget_attempts(&mut self, run: &RunId, gone: impl Fn(Token) -> bool) {
+        let r = if self.unsettled.contains_key(run) {
+            self.unsettled.get_mut(run)
+        } else {
+            self.run_mut(run).filter(|r| r.cancelled())
+        };
+        let Some(r) = r else {
+            return;
+        };
+        for s in r.steps.iter_mut() {
+            if let Mark::Started(t) = s.mark
+                && t.get() != 0
+                && gone(t)
+            {
+                s.mark = Mark::Started(Token::from_u64(0));
+            }
+        }
+    }
+
+    /// An entry about an at-most-once step of a run cancelled or ended by
+    /// intent (a late result, or a fence of the attempt in flight), or the
+    /// discard of the letter of a run ended by intent. Returns whether it
+    /// was: it changes nothing else then.
     fn apply_late(&mut self, e: &Entry<'_>) -> bool {
         let (run, step) = match e {
             Entry::StepCompleted { run, step, .. }
@@ -1442,49 +1568,42 @@ impl Shard {
             | Entry::EffectStarted { run, step, .. }
             | Entry::TaskFenced { run, step, .. } => (*run, *step),
             Entry::DeadLetterDiscarded { run, .. } => {
-                let Some(r) = self.unsettled.remove(run) else {
+                let Some(r) = self.unsettled.get_mut(run) else {
                     return false;
                 };
-                self.late_to_history(r);
+                // What the letter says is settled. A step still in flight
+                // keeps its mark, and gets a letter of its own.
+                for s in r.steps.iter_mut() {
+                    if s.mark.late().is_some_and(Late::lettered) {
+                        s.mark = Mark::None;
+                    }
+                }
+                self.settle_late(*run);
                 return true;
             }
             _ => return false,
         };
-        // Or a cancelled run still compensating, whose step was in flight
-        // at the cancel.
-        let Some(s) = (match self.unsettled.get_mut(&run) {
-            Some(r) => r.step_mut(step),
-            None => self
-                .live
-                .get_mut(&run)
-                .and_then(|r| r.step_mut(step))
-                .filter(|s| s.late != Late::No),
-        }) else {
+        let Some(s) = self.late_step_mut(&run, step) else {
             return false;
         };
         match e {
-            // The attempt in flight, or (restated) a step marked when the
-            // run ended.
-            Entry::StepCompleted { token, .. }
-                if s.late == Late::Running(*token) || s.late == Late::Unknown =>
-            {
-                s.late = Late::Ran;
+            // The attempt in flight; or, restated, a step that ran after the
+            // cancel, marked with no token.
+            Entry::StepCompleted { token, .. } if s.mark == Mark::Started(*token) => {
+                s.mark = Mark::Ran;
             }
-            Entry::StepFailed { token, .. } if s.late == Late::Running(*token) => {
-                s.late = Late::Failed;
-                s.effect_started = false;
+            Entry::StepFailed { token, .. } if s.mark == Mark::Started(*token) => {
+                s.mark = Mark::Failed(*token);
             }
             // Written after a failure whose outcome is unknown.
-            Entry::EffectStarted { .. } if s.late == Late::Failed => {
-                s.late = Late::Unknown;
-                s.effect_started = true;
+            Entry::EffectStarted { token, .. } if s.mark == Mark::Failed(*token) => {
+                s.mark = Mark::Started(Token::from_u64(0));
             }
-            Entry::TaskFenced { token, .. } if s.late == Late::Running(*token) => {
-                s.late = Late::Unknown;
+            Entry::TaskFenced { token, .. } if s.mark == Mark::Started(*token) => {
+                s.mark = Mark::Started(Token::from_u64(0));
             }
             _ => {}
         }
-        self.settle_late(run);
         true
     }
 }

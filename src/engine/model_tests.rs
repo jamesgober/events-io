@@ -1020,7 +1020,7 @@ fn summary(engine: &Engine, now: u64) -> Summary {
                     };
                     format!(
                         "{state:?}/{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}",
-                        s.effect_started,
+                        s.effect_started(),
                         s.failures.len(),
                         s.attempt(),
                         s.output,

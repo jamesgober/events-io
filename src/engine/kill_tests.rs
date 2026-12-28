@@ -564,7 +564,7 @@ fn dump(engine: &Engine, acked: &[RunId]) -> String {
                 step.state,
                 l.is_durable(rests),
                 step.fences.len(),
-                step.effect_started
+                step.effect_started()
             );
         }
     }
