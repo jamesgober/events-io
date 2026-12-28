@@ -1667,6 +1667,15 @@ impl Registry {
         self.pipelines.get(name).and_then(|v| v.last())
     }
 
+    /// Whether version `version` of `name` is defined with exactly these
+    /// bytes: defining it again would change nothing.
+    pub(crate) fn knows(&self, name: &str, version: u32, encoded: &[u8]) -> bool {
+        self.pipelines
+            .get(name)
+            .and_then(|vs| vs.iter().find(|v| v.version == version))
+            .is_some_and(|v| *v.encoded == *encoded)
+    }
+
     /// The pipelines whose latest version is sealed (D-062).
     pub(crate) fn sealed_names(&self) -> std::collections::HashSet<Arc<str>> {
         self.pipelines
@@ -2276,6 +2285,10 @@ mod tests {
         assert!(reg.get("p", 1).is_some());
         assert!(reg.get("p", 3).is_none());
         // Defining v1 again (a replayed snapshot) keeps v2 as latest.
+        assert!(reg.knows("p", 1, &v1.encode()));
+        assert!(!reg.knows("p", 1, &v2.encode()));
+        assert!(!reg.knows("p", 3, &v1.encode()));
+        assert!(!reg.knows("q", 1, &v1.encode()));
         reg.define(1, Arc::clone(&v1), v1.encode().into());
         assert_eq!(reg.latest("p").map(|v| v.version), Some(2));
         assert_eq!(reg.versions().count(), 2);

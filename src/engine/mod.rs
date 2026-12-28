@@ -5795,6 +5795,12 @@ fn replay_entry(
             version,
             spec,
         } => {
+            // Every definition is applied before the rest of the log, then
+            // met again in it: one already known with these bytes would
+            // change nothing, and is not decoded again.
+            if registry.knows(name, *version, spec) {
+                return Ok(());
+            }
             let s = Spec::decode(name, spec).map_err(|d| {
                 corrupt(&format!(
                     "a pipeline definition does not decode: {}",
