@@ -1869,7 +1869,9 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
-        /// The entries of the batch a filtered stop took, as shown.
+        /// The entries of the batch a filtered stop took, as shown. For the
+        /// kill tests, which the loom build leaves out.
+        #[cfg(not(events_io_loom))]
         pub(crate) fn taken(&self) -> Vec<String> {
             self.lock().taken.clone()
         }
