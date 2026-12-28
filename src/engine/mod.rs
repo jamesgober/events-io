@@ -994,7 +994,9 @@ impl Builder {
     ///
     /// A death while a suspect holds the mark is counted, as a
     /// [`Verdict::Crashed`], against [`Policy::max_replacements`]: an
-    /// abort, and also a kill from outside that lands then. No suspect gets
+    /// abort, and also a kill from outside that lands then. An application
+    /// that dies by itself at every start can get a healthy step
+    /// dead-lettered; a replay after the repair brings it back. No suspect gets
     /// the mark while an abandoned handler still runs, while another
     /// durable engine is open in the same process, on a worker that has no
     /// slot in the file, with counting off, or once `shutdown` has begun;

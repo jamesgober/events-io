@@ -338,8 +338,10 @@ pub(crate) fn of_dead(e: &DeadLetterError) -> WireError {
         }
         .with(ledger_kind(l), &l.to_string()),
         DeadLetterError::NotAllowed { reason } => WireError::new(code::NOT_ALLOWED, reason.clone()),
-        DeadLetterError::StillRunning { step, worker, .. } => {
-            WireError::new(code::STILL_RUNNING, worker.clone()).with(0, step)
+        // The whole sentence, which a connected process that does not know
+        // the code shows as it is; the worker is read back from it.
+        DeadLetterError::StillRunning { step, .. } => {
+            WireError::new(code::STILL_RUNNING, e.to_string()).with(0, step)
         }
         DeadLetterError::EndedByIntent { step, .. } => {
             WireError::new(code::ENDED_BY_INTENT, e.to_string()).with(0, step)
@@ -369,13 +371,24 @@ pub(crate) fn dead(w: &WireError, run: RunId) -> DeadLetterError {
         code::STILL_RUNNING => DeadLetterError::StillRunning {
             run,
             step: w.subject.clone(),
-            worker: w.reason.clone(),
+            worker: still_running_on(&w.reason),
         },
         code => DeadLetterError::Remote {
             code,
             reason: w.reason.clone(),
         },
     }
+}
+
+/// Where a `StillRunning` refusal's attempt runs, read back from its
+/// sentence (`... may still be running on WORKER, and could still make its
+/// effect: ...`), so the error does not say the rest twice. A sentence of
+/// another shape is kept whole.
+fn still_running_on(reason: &str) -> String {
+    reason
+        .split_once(" may still be running on ")
+        .and_then(|(_, rest)| rest.rsplit_once(", and could still make its effect"))
+        .map_or_else(|| reason.to_owned(), |(worker, _)| worker.to_owned())
 }
 
 /// A query's or a watch's error from the engine.
@@ -477,6 +490,18 @@ mod tests {
         for e in &deads {
             assert_eq!(dead(&of_dead(e), run()).to_string(), e.to_string());
         }
+        // A still-running refusal goes with its whole sentence, which an
+        // older process shows as it is, and comes back with its fields.
+        let still = &deads[3];
+        let w = of_dead(still);
+        assert_eq!(w.reason, still.to_string());
+        let DeadLetterError::StillRunning { step, worker, .. } = dead(&w, run()) else {
+            unreachable!("not a still-running refusal")
+        };
+        assert_eq!(
+            (step.as_str(), worker.as_str()),
+            ("pay", "remote worker w-1")
+        );
     }
 
     /// What cannot be rebuilt exactly keeps its code and the engine's

@@ -442,18 +442,26 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
             let (ended, still) = if v == "new" {
                 (
                     format!("replay {cancelled} EndedByIntent {{"),
-                    format!("replay {running} StillRunning {{"),
+                    "step: \"hang\", worker: \"worker ".to_owned(),
                 )
             } else {
                 (
                     format!(
                         "replay {cancelled} Remote {{ code: 19, reason: \"run {cancelled} ended by intent"
                     ),
-                    format!("replay {running} Remote {{ code: 18, reason: \"worker "),
+                    format!(
+                        "replay {running} Remote {{ code: 18, reason: \"step \\\"hang\\\" of run {running} \
+                         may still be running on worker "
+                    ),
                 )
             };
             assert!(said.contains(&ended), "{v}: {said}");
             assert!(said.contains(&still), "{v}: {said}");
+            // This version reads the worker back from the sentence, and
+            // keeps nothing of the rest.
+            if v == "new" {
+                assert!(!said.contains("may still be running"), "{said}");
+            }
         }
         Ok(())
     })();

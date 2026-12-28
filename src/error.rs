@@ -147,6 +147,10 @@ impl fmt::Display for OpenError {
                 f,
                 "opening the ledger failed while trying to {context}: {source}"
             ),
+            // Its reason says it all, and what to do.
+            Self::Corrupt { reason, .. } if reason.starts_with(START_LOST) => {
+                write!(f, "the ledger was not opened: {reason}")
+            }
             Self::Corrupt { offset, reason } => write!(
                 f,
                 "the ledger has a damaged record at byte {offset} with intact records after it ({reason}); it was not opened and nothing was cut"
@@ -790,6 +794,25 @@ impl fmt::Display for CtxError {
 }
 
 impl std::error::Error for CtxError {}
+
+/// How the reason of an [`OpenError::Corrupt`] begins when the file that
+/// says where a log starts is gone along with the log's start.
+pub(crate) const START_LOST: &str =
+    "the file `head` in the log directory, which says where the log starts,";
+
+/// That reason in full; `standby` for an open in standby mode.
+pub(crate) fn start_lost(standby: bool) -> String {
+    format!(
+        "{START_LOST} is missing or cannot be read, and the start of the log is gone, so where the \
+         log starts is not known. Nothing was changed{}. Restore that file, or the whole ledger \
+         directory, from a backup, and do not delete the log's files.",
+        if standby {
+            ", except that this open had already taken its term in `owner`"
+        } else {
+            ""
+        }
+    )
+}
 
 /// A dead-letter operation was refused.
 ///

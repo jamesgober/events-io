@@ -289,10 +289,19 @@ fn start_lost(standby: bool) -> Res<()> {
     let said = e.to_string();
     println!("{said}");
     assert!(matches!(e, OpenError::Corrupt { .. }), "{e:?}");
-    assert!(said.contains("head marker is missing"), "{said}");
-    assert!(
-        said.contains("it was not opened and nothing was cut"),
-        "{said}"
+    assert_eq!(
+        said,
+        format!(
+            "the ledger was not opened: the file `head` in the log directory, which says where \
+             the log starts, is missing or cannot be read, and the start of the log is gone, so \
+             where the log starts is not known. Nothing was changed{}. Restore that file, or the \
+             whole ledger directory, from a backup, and do not delete the log's files.",
+            if standby {
+                ", except that this open had already taken its term in `owner`"
+            } else {
+                ""
+            }
+        )
     );
     // A standby open takes the next term before it reads the older logs,
     // so that an engine still writing them stops: the owner file records

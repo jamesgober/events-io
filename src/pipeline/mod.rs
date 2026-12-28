@@ -450,7 +450,9 @@ impl Policy {
     /// twice this many deaths plus 3: 3 deaths for 0, 5 for 1, 9 for the
     /// default 3. With 0, the process dies three times and the fourth start
     /// finds the step in the dead letters. This is the control for a step that causes its own memory
-    /// shortage too, and a dead letter can always be replayed. A memory
+    /// shortage too, and a dead letter can always be replayed. An
+    /// application that dies by itself at every start can get a healthy
+    /// step dead-lettered; a replay after the repair brings it back. A memory
     /// engine and an engine in standby mode count no such death, and
     /// neither does an engine while another durable engine is open in the
     /// same process. A remote worker's process that dies is judged by its

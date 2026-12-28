@@ -314,6 +314,13 @@ fn wal_config(cfg: &LedgerConfig) -> WalConfig {
 
 fn open_error(e: WalError, context: &'static str) -> OpenError {
     match e {
+        // Where the log starts is lost: said plainly, with what to do.
+        WalError::Corruption { offset, reason } if reason.to_string().contains("head marker") => {
+            OpenError::Corrupt {
+                offset,
+                reason: crate::error::start_lost(false),
+            }
+        }
         WalError::Corruption { offset, reason } => OpenError::Corrupt {
             offset,
             reason: reason.to_string(),
@@ -407,7 +414,18 @@ impl Ledger {
         })?;
         #[cfg(not(all(test, outage)))]
         let lock = Some(DirLock::wait(dir)?);
-        Self::take_over(dir, cfg, lock, sealer, hook, apply)
+        Self::take_over(dir, cfg, lock, sealer, hook, apply).map_err(|e| match e {
+            // It took its term before it read the older logs.
+            OpenError::Corrupt { offset, reason }
+                if reason.starts_with(crate::error::START_LOST) =>
+            {
+                OpenError::Corrupt {
+                    offset,
+                    reason: crate::error::start_lost(true),
+                }
+            }
+            other => other,
+        })
     }
 
     /// The takeover itself, by an engine that holds the lock or (in tests)

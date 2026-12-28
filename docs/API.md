@@ -796,7 +796,7 @@ A step that ends the process early in its run, every time, is dead-lettered afte
 | 1 | 5 |
 | 3 (default) | 9 |
 
-With `max_replacements(0)` the process dies three times: the first two deaths make the step a suspect, the third comes while it holds the mark, and the fourth start finds it in the dead letters.
+With `max_replacements(0)` the process dies three times: the first two deaths make the step a suspect, the third comes while it holds the mark, and the fourth start finds it in the dead letters. An application that dies by itself at every start can get a healthy step dead-lettered; a replay after the repair brings it back.
 
 **Compared with 0.7.1.** 0.7.1 counts no such death, so a step that ends the process runs again at every start. 0.7.3 is very rarely worse for a healthy step, and then the step can be replayed from the dead letters. A model of these rules, run through the engine's own decision functions:
 - an application killed at random about every 60 s: healthy steps of 30 s and 120 s all finish, in the same life as on 0.7.1 for 30 s and one life later for 120 s (the median); of steps of 300 s, about 3 in 1,000 are dead-lettered, and the rest finish about 5 to 20 lives later than on 0.7.1;
