@@ -21,6 +21,13 @@
 //!   Writes `ADDR RUN RUN` to `FILE` and runs until `FILE.done` exists.
 //! - `ask ADDR RUN...`: a connected engine that lists the letters, replays
 //!   each run named and prints what came back, then lists them again.
+//! - `trip DIR [compact]`: a run that reserves a seat, then pays (at most
+//!   once); it is cancelled while it pays, the payment succeeds while the
+//!   seat is being released, and the process ends there, the release still
+//!   running. With `compact`, a compaction comes first. Prints the run.
+//! - `untrip DIR RUN`: opens `DIR` with the handlers of `trip`, the release
+//!   now ending at once, waits for the run to end, and prints its status,
+//!   how often the payment and the refund ran, and the letters.
 
 use std::{
     env,
@@ -42,14 +49,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mode, dir) = match args.as_slice() {
         [mode, dir, ..] => (mode.as_str(), PathBuf::from(dir)),
         _ => {
-            return Err("usage: compat abort DIR | finish DIR MARK | look DIR RUN... | compact DIR | serve DIR FILE | ask ADDR RUN...".into());
+            return Err("usage: compat abort DIR | finish DIR MARK | look DIR RUN... | compact DIR | serve DIR FILE | ask ADDR RUN... | trip DIR [compact] | untrip DIR RUN".into());
         }
     };
     if mode == "ask" {
         return ask(dir.to_str().ok_or("not an address")?, &args[2..]);
     }
     let engine = match mode {
-        "compact" => Engine::builder().dir(&dir).compact_after(4096).build()?,
+        "compact" | "trip" => Engine::builder().dir(&dir).compact_after(4096).build()?,
         "serve" => Engine::builder()
             .dir(&dir)
             .workers(2)
@@ -118,8 +125,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "serve" => serve(engine, &PathBuf::from(args.get(2).ok_or("serve needs FILE")?)),
+        "trip" => trip(&engine, args.get(2).is_some_and(|a| a == "compact")),
+        "untrip" => untrip(engine, run_id(args.get(2).ok_or("untrip needs RUN")?)?),
         _ => Err(format!("unknown mode {mode:?}").into()),
     }
+}
+
+/// The pipeline of `trip` and `untrip`.
+fn trip_pipeline() -> Pipeline {
+    Pipeline::new("trip")
+        .on("trip.go")
+        .compensate_on_cancel(true)
+        .step(Step::new("reserve").compensate("release"))
+        .step(
+            Step::new("pay")
+                .effect(Effect::AtMostOnce)
+                .compensate("refund"),
+        )
+}
+
+fn trip(engine: &Engine, compact: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let entered = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let releasing = Arc::new(AtomicBool::new(false));
+    engine.handler("reserve", |_| Ok(()))?;
+    {
+        let (entered, go) = (Arc::clone(&entered), Arc::clone(&go));
+        engine.handler("pay", move |_| {
+            entered.store(true, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    {
+        let releasing = Arc::clone(&releasing);
+        engine.handler("release", move |_| {
+            releasing.store(true, SeqCst);
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })?;
+    }
+    engine.handler("refund", |_| Ok(()))?;
+    engine.handler("compat.fill", |_| Ok(()))?;
+    engine.pipeline(trip_pipeline())?;
+    let run = engine.emit("trip.go", b"")?.runs[0];
+    wait("the payment", || Ok(entered.load(SeqCst)))?;
+    engine.cancel(run)?;
+    wait("the release", || Ok(releasing.load(SeqCst)))?;
+    go.store(true, SeqCst);
+    // The payment's result is recorded, beside the cancel.
+    std::thread::sleep(Duration::from_millis(500));
+    if compact {
+        let payload = [b'f'; 2048];
+        for _ in 0..300 {
+            engine.emit("compat.fill", &payload)?;
+        }
+        wait("the filler runs", || Ok(engine.monitor().snapshot()?.live_runs <= 1))?;
+        // The compaction runs on the engine's timer thread.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    println!("{run}");
+    // The process ends with the release still running.
+    std::process::exit(0)
+}
+
+fn untrip(engine: Engine, run: RunId) -> Result<(), Box<dyn std::error::Error>> {
+    let paid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let refunds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    engine.handler("reserve", |_| Ok(()))?;
+    {
+        let paid = Arc::clone(&paid);
+        engine.handler("pay", move |_| {
+            paid.fetch_add(1, SeqCst);
+            Ok(())
+        })?;
+    }
+    engine.handler("release", |_| Ok(()))?;
+    {
+        let refunds = Arc::clone(&refunds);
+        engine.handler("refund", move |_| {
+            refunds.fetch_add(1, SeqCst);
+            Ok(())
+        })?;
+    }
+    engine.handler("compat.fill", |_| Ok(()))?;
+    engine.pipeline(trip_pipeline())?;
+    let status = || -> Result<String, Box<dyn std::error::Error>> {
+        Ok(engine
+            .monitor()
+            .run(run)?
+            .map_or_else(|| "missing".to_owned(), |d| format!("{:?}", d.status)))
+    };
+    wait("the end of the run", || Ok(status()? != "Compensating"))?;
+    std::thread::sleep(Duration::from_millis(300));
+    println!("{run} {}", status()?);
+    println!("paid {}", paid.load(SeqCst));
+    println!("refunds {}", refunds.load(SeqCst));
+    let letters = engine.dead_letters().list()?;
+    println!("letters {}", letters.len());
+    for l in &letters {
+        println!("letter {} {:?} {}", l.run, l.kind, l.reason);
+    }
+    engine.shutdown(Duration::from_secs(10))?;
+    Ok(())
 }
 
 /// Waits up to 60 s for `cond`.

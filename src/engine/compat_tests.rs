@@ -10,7 +10,9 @@
 //!   letter and nothing live. This version, opening the copy after them,
 //!   must find what it finds in a copy no older version opened.
 //! - Going back: a directory with such letters compacted by an older
-//!   version, then opened by this one.
+//!   version, then opened by this one; and a run cancelled while it pays,
+//!   whose payment succeeded while it compensated, finished by an older
+//!   version.
 //! - Over a link: an older connected process lists such letters and is
 //!   refused their replay.
 //!
@@ -396,6 +398,77 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
                      before its run was cancelled"
                 )),
                 "{run}: {said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A run cancelled while it pays, whose payment succeeds while the seat is
+/// being released, and whose process ends there: `compat trip`, with a
+/// compaction of this version before the end or none. This version, opening
+/// it next, ends the run with the payment's letter, and refunds nothing.
+/// 0.7.0 and 0.7.1 take the payment made after the cancel as the step done,
+/// from the log or from the snapshot alike: they refund it as they release
+/// the seat, and say nothing. Nothing runs the payment again.
+#[test]
+#[ignore = "needs the compat binaries: see the module doc"]
+fn compat_older_versions_refund_a_payment_made_while_a_cancelled_run_compensates() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let exe = |v: &str| bins.join(format!("compat-{v}{}", std::env::consts::EXE_SUFFIX));
+    let root = TempDir::new("compat-trip");
+    for compact in [false, true] {
+        let built = root
+            .path()
+            .join(if compact { "compacted" } else { "plain" });
+        let mut trip = Command::new(exe("new"));
+        trip.arg("trip").arg(&built);
+        if compact {
+            trip.arg("compact");
+        }
+        let out = trip.output()?;
+        assert!(
+            out.status.success(),
+            "trip: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = String::from_utf8(out.stdout)?.trim().to_owned();
+        // A compaction cuts the log's head, and says where it starts now.
+        assert_eq!(
+            built.join("log").join("head").exists(),
+            compact,
+            "the compaction, or none"
+        );
+        for version in ["v070", "v071", "new"] {
+            let dir = root
+                .path()
+                .join(format!("{}-{version}", if compact { "c" } else { "p" }));
+            copy_dir(&built, &dir)?;
+            let out = Command::new(exe(version))
+                .arg("untrip")
+                .arg(&dir)
+                .arg(&run)
+                .output()?;
+            let said = String::from_utf8(out.stdout)?;
+            println!("{version}, compacted {compact}:\n{said}");
+            assert!(
+                out.status.success(),
+                "{version}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let want = if version == "new" {
+                format!(
+                    "{run} Cancelled\npaid 0\nrefunds 0\nletters 1\nletter {run} EffectUnsettled \
+                     step \"pay\" ran, and was not undone, after its run was cancelled."
+                )
+            } else {
+                format!("{run} Cancelled\npaid 0\nrefunds 1\nletters 0\n")
+            };
+            assert!(
+                said.starts_with(&want),
+                "{version}, compacted {compact}: {said}"
             );
         }
     }

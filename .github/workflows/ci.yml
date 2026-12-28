@@ -177,8 +177,9 @@ jobs:
       # discard of a run that ended without a letter, a step's result after
       # its run ended), in a directory each older version must open and
       # find every run as it was; such a directory compacted by an older
-      # version; and an older connected process refused a replay
-      # (src/engine/compat_tests.rs).
+      # version; a payment made while a cancelled run compensates, its run
+      # finished by an older version; and an older connected process
+      # refused a replay (src/engine/compat_tests.rs).
       - name: Older versions open a directory with records they never wrote
         env:
           EVENTS_IO_COMPAT_BIN: target/release
