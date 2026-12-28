@@ -806,8 +806,8 @@ impl Inner {
         // intent: its result is refused from now on, so its effect may have
         // happened, as a replay of the ledger finds too.
         if !tokens.is_empty() {
-            self.shard(&run)
-                .forget_attempts(&run, |t| tokens.contains(&t.get()));
+            let mut sh = self.shard(&run);
+            self.forget_attempts(&mut sh, run, |t| tokens.contains(&t.get()));
         }
         for c in &cancels {
             send_cancel(c);

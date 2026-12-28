@@ -18,6 +18,9 @@ use super::{
 };
 use crate::{ledger::tests::TempDir, pipeline::Step};
 
+/// The output of a payment, which its refund needs.
+const CHARGE: &[u8] = b"charge 7";
+
 /// How a held handler returns once it is let go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
@@ -43,11 +46,11 @@ impl Held {
             calls: Arc::new(AtomicU32::new(0)),
         };
         let h = held.clone();
-        engine.handler(name, move |_| {
+        engine.handler(name, move |ctx| {
             h.calls.fetch_add(1, SeqCst);
             h.hang.wait();
             match *h.answer.lock().unwrap_or_else(PoisonError::into_inner) {
-                Answer::Paid => Ok(()),
+                Answer::Paid => ctx.set_output(CHARGE).map_err(StepError::retry),
                 Answer::Declined => Err(StepError::permanent("declined")),
                 Answer::DoesNotKnow => Err(StepError::unknown("the bank did not answer")),
                 Answer::Panics => panic!("the handler fell over"),
@@ -188,18 +191,27 @@ struct Trip {
     engine: Engine,
     pay: Held,
     release: Held,
-    refunds: Arc<AtomicU32>,
+    refunds: Refunds,
     run: RunId,
 }
 
-fn trip_pipeline(engine: &Engine) -> Res<(Held, Held, Arc<AtomicU32>)> {
+/// What the refunds were given, one entry each.
+type Refunds = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn refunds_of(r: &Refunds) -> Vec<Vec<u8>> {
+    r.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn trip_pipeline(engine: &Engine) -> Res<(Held, Held, Refunds)> {
     let pay = Held::on(engine, "pay")?;
     let release = Held::on(engine, "release")?;
     engine.handler("reserve", |_| Ok(()))?;
-    let refunds = Arc::new(AtomicU32::new(0));
+    let refunds = Refunds::default();
     let r = Arc::clone(&refunds);
-    engine.handler("refund", move |_| {
-        r.fetch_add(1, SeqCst);
+    engine.handler("refund", move |ctx| {
+        r.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ctx.input().to_vec());
         Ok(())
     })?;
     engine.pipeline(
@@ -232,7 +244,8 @@ fn cancelled_trip() -> Res<Trip> {
 }
 
 /// The payment answers while the seat is released; a compaction before
-/// the answer, after it, or neither.
+/// the answer, after it, or neither. A payment is refunded once the seat
+/// is released, with its charge, and leaves no letter.
 fn answer_while_compensating(answer: Answer, before: bool, after: bool, n: usize) -> R {
     let t = cancelled_trip()?;
     if before {
@@ -243,36 +256,36 @@ fn answer_while_compensating(answer: Answer, before: bool, after: bool, n: usize
     if after {
         t.engine.inner().compact()?;
     }
+    // Nothing starts while the release runs.
+    assert!(refunds_of(&t.refunds).is_empty());
     t.release.answer(Answer::Paid);
     wait_for("the cancel", || {
         Ok(status(&t.engine, t.run)? == RunStatus::Cancelled)
     })?;
     settle_a_little();
-    // A payment that ran after the cancel is not undone.
-    assert_eq!(t.refunds.load(SeqCst), 0);
-    let said = same_in_the_next_life(t.engine, &t.dir, n)?;
-    if answer == Answer::Paid {
-        assert!(
-            said[0].1.contains("\"pay\" ran, and was not undone"),
-            "{said:?}"
-        );
-    }
+    let want = if answer == Answer::Paid {
+        vec![CHARGE.to_vec()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(refunds_of(&t.refunds), want);
+    same_in_the_next_life(t.engine, &t.dir, n)?;
     Ok(())
 }
 
 #[test]
-fn test_order_a_payment_while_compensating_says_it_ran() -> R {
-    answer_while_compensating(Answer::Paid, false, false, 1)
+fn test_order_a_payment_while_compensating_is_refunded() -> R {
+    answer_while_compensating(Answer::Paid, false, false, 0)
 }
 
 #[test]
-fn test_order_a_compaction_then_a_payment_while_compensating_says_it_ran() -> R {
-    answer_while_compensating(Answer::Paid, true, false, 1)
+fn test_order_a_compaction_then_a_payment_while_compensating_is_refunded() -> R {
+    answer_while_compensating(Answer::Paid, true, false, 0)
 }
 
 #[test]
-fn test_order_a_payment_then_a_compaction_while_compensating_says_it_ran() -> R {
-    answer_while_compensating(Answer::Paid, false, true, 1)
+fn test_order_a_payment_then_a_compaction_while_compensating_is_refunded() -> R {
+    answer_while_compensating(Answer::Paid, false, true, 0)
 }
 
 #[test]
@@ -327,11 +340,12 @@ fn test_order_a_compaction_then_a_death_while_compensating_gets_a_letter_in_the_
 }
 
 /// The payment succeeds while the seat is released, and the release then
-/// fails: the run's letter names the payment as made, and when the release
-/// is fixed and the letter replayed, the run ends with the payment still
-/// said to have run.
+/// fails: the letter is for the release, and the refund waits in the run.
+/// When the release is fixed and the letter replayed in the next life, the
+/// payment is refunded with its charge, the seat released, and the run
+/// ends with no letter.
 #[test]
-fn test_order_a_payment_while_compensating_is_kept_through_a_failed_compensation() -> R {
+fn test_order_a_payment_while_compensating_is_refunded_when_a_failed_release_is_replayed() -> R {
     let t = cancelled_trip()?;
     t.pay.answer(Answer::Paid);
     settle_a_little();
@@ -340,8 +354,19 @@ fn test_order_a_payment_while_compensating_is_kept_through_a_failed_compensation
     let first = letters(&t.engine)?;
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(first[0].0, DeadLetterKind::CompensationFailed);
-    assert!(first[0].1.contains("\"pay\" ran"), "{first:?}");
-    // The same in the next life.
+    assert!(
+        first[0].1.contains("compensation of step \"reserve\""),
+        "{first:?}"
+    );
+    // The refund still to come is named, so a discard is not blind.
+    assert!(
+        first[0].1.contains(
+            "step \"pay\" succeeded after its run was cancelled, and its compensation has not \
+             run: a replay runs it"
+        ),
+        "{first:?}"
+    );
+    assert!(refunds_of(&t.refunds).is_empty());
     t.engine.shutdown(Duration::from_secs(5))?;
     let engine = durable(&t.dir)?;
     let (_, release, refunds) = trip_pipeline(&engine)?;
@@ -352,13 +377,184 @@ fn test_order_a_payment_while_compensating_is_kept_through_a_failed_compensation
         Ok(status(&engine, t.run)? == RunStatus::Cancelled)
     })?;
     settle_a_little();
-    assert_eq!(refunds.load(SeqCst), 0);
-    let said = same_in_the_next_life(engine, &t.dir, 1)?;
-    assert_eq!(said[0].0, DeadLetterKind::EffectUnsettled);
+    assert_eq!(refunds_of(&refunds), vec![CHARGE.to_vec()]);
+    assert_eq!(release.calls.load(SeqCst), 1);
+    same_in_the_next_life(engine, &t.dir, 0)?;
+    Ok(())
+}
+
+/// The release fails while the payment still runs: the run's letter names
+/// the payment as still running. The payment then succeeds in the
+/// dead-lettered run: the letter says it ran and was not undone, and keeps
+/// its charge through a compaction and a restart. The replay puts the run
+/// back in its walk and the seat is released, but the payment is not
+/// refunded: the letter told a person it was not undone, and they may have
+/// undone it by hand. The run ends with that letter again.
+#[test]
+fn test_order_a_payment_after_its_cancelled_run_was_dead_lettered_is_not_refunded_by_the_replay()
+-> R {
+    let t = cancelled_trip()?;
+    t.release.answer(Answer::Declined);
+    wait_for("the letter", || Ok(!letters(&t.engine)?.is_empty()))?;
+    let running = letters(&t.engine)?;
+    assert_eq!(running[0].0, DeadLetterKind::CompensationFailed);
     assert!(
-        said[0].1.contains("\"pay\" ran, and was not undone"),
+        running[0]
+            .1
+            .contains("\"pay\" runs at most once and is still running"),
+        "{running:?}"
+    );
+    t.pay.answer(Answer::Paid);
+    wait_for("the payment in the letter", || {
+        Ok(letters(&t.engine)?
+            .first()
+            .is_some_and(|l| l.1.contains("\"pay\" ran, and was not undone")))
+    })?;
+    let first = letters(&t.engine)?;
+    t.engine.inner().compact()?;
+    t.engine.shutdown(Duration::from_secs(5))?;
+    let engine = durable(&t.dir)?;
+    let (pay, release, refunds) = trip_pipeline(&engine)?;
+    assert_eq!(letters(&engine)?, first);
+    release.answer(Answer::Paid);
+    engine.dead_letters().replay(t.run)?;
+    wait_for("the cancel", || {
+        Ok(status(&engine, t.run)? == RunStatus::Cancelled)
+    })?;
+    settle_a_little();
+    assert_eq!(pay.calls.load(SeqCst), 0, "the payment ran again");
+    assert_eq!(refunds_of(&refunds), Vec::<Vec<u8>>::new());
+    assert_eq!(release.calls.load(SeqCst), 1);
+    let after = same_in_the_next_life(engine, &t.dir, 1)?;
+    assert_eq!(after[0].0, DeadLetterKind::EffectUnsettled);
+    assert!(
+        after[0]
+            .1
+            .starts_with("step \"pay\" ran, and was not undone, after its run was cancelled."),
+        "{after:?}"
+    );
+    Ok(())
+}
+
+/// The payment succeeds while the seat is released, and the process dies
+/// with the release still running. The next life runs the release again,
+/// and the refund waits for it there too: it comes once, with its charge,
+/// after the release.
+#[test]
+fn test_order_a_payment_while_compensating_then_a_death_is_refunded_after_the_release() -> R {
+    let t = cancelled_trip()?;
+    t.pay.answer(Answer::Paid);
+    settle_a_little();
+    kill(t.engine, &[&t.release.hang])?;
+    let engine = durable(&t.dir)?;
+    let (pay, release, refunds) = trip_pipeline(&engine)?;
+    release.inside()?;
+    settle_a_little();
+    assert!(
+        refunds_of(&refunds).is_empty(),
+        "a refund during the release"
+    );
+    release.answer(Answer::Paid);
+    wait_for("the cancel", || {
+        Ok(status(&engine, t.run)? == RunStatus::Cancelled)
+    })?;
+    settle_a_little();
+    assert_eq!(pay.calls.load(SeqCst), 0, "the payment ran again");
+    assert_eq!(refunds_of(&refunds), vec![CHARGE.to_vec()]);
+    same_in_the_next_life(engine, &t.dir, 0)?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ discards
+
+/// A payment in flight when its run is cancelled, and the process dies; the
+/// next life's letter says it may have run. A person checks and discards
+/// it (after a compaction, if `compact`): no later life gives it again.
+fn discarded_after_a_death(compact: bool, compensates: bool) -> R {
+    let dir = TempDir::new("order-discard");
+    let engine = durable(&dir)?;
+    if compensates {
+        let (pay, release, _) = trip_pipeline(&engine)?;
+        let run = engine.emit("go", b"")?.runs[0];
+        pay.inside()?;
+        engine.cancel(run)?;
+        release.answer(Answer::Paid);
+        wait_for("the cancel", || {
+            Ok(status(&engine, run)? == RunStatus::Cancelled)
+        })?;
+        kill(engine, &[&pay.hang])?;
+    } else {
+        let pay = Held::on(&engine, "pay")?;
+        engine.pipeline(Pipeline::new("buy").on("go").step(once("pay")))?;
+        let run = engine.emit("go", b"")?.runs[0];
+        pay.inside()?;
+        engine.cancel(run)?;
+        kill(engine, &[&pay.hang])?;
+    }
+    let engine = durable(&dir)?;
+    let said = engine.dead_letters().list()?;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].reason.contains("may have run"), "{said:?}");
+    if compact {
+        engine.inner().compact()?;
+    }
+    engine.dead_letters().discard(said[0].run)?;
+    assert!(letters(&engine)?.is_empty());
+    let then = next_life(engine, &dir)?;
+    assert!(then.is_empty(), "the letter came back: {then:?}");
+    let then = next_life(durable(&dir)?, &dir)?;
+    assert!(then.is_empty(), "the letter came back later: {then:?}");
+    Ok(())
+}
+
+#[test]
+fn test_order_a_letter_discarded_after_a_death_stays_discarded() -> R {
+    discarded_after_a_death(false, false)
+}
+
+#[test]
+fn test_order_a_letter_discarded_after_a_death_and_a_compaction_stays_discarded() -> R {
+    discarded_after_a_death(true, false)
+}
+
+#[test]
+fn test_order_a_letter_of_a_compensated_cancel_discarded_after_a_death_stays_discarded() -> R {
+    discarded_after_a_death(false, true)
+}
+
+/// Two payments in flight at a cancel. The first pays, and its letter is
+/// discarded; the process dies while the second runs. The next life's
+/// letter names the second only, and once it is discarded too, nothing
+/// comes back.
+#[test]
+fn test_order_a_discard_then_a_death_leaves_the_other_payment_alone_in_the_letter() -> R {
+    let dir = TempDir::new("order-two-dies");
+    let engine = durable(&dir)?;
+    let (a, b) = (Held::on(&engine, "a")?, Held::on(&engine, "b")?);
+    engine.pipeline(
+        Pipeline::new("two")
+            .on("go")
+            .step(once("a"))
+            .step(once("b").after([]))
+            .step(Step::new("then").run("a").after(["a", "b"])),
+    )?;
+    let run = engine.emit("go", b"")?.runs[0];
+    a.inside()?;
+    b.inside()?;
+    engine.cancel(run)?;
+    a.answer(Answer::Paid);
+    wait_for("the first letter", || Ok(letters(&engine)?.len() == 1))?;
+    engine.dead_letters().discard(run)?;
+    kill(engine, &[&b.hang])?;
+    let engine = durable(&dir)?;
+    let said = letters(&engine)?;
+    assert!(
+        said.len() == 1 && said[0].1.contains("\"b\"") && !said[0].1.contains("\"a\""),
         "{said:?}"
     );
+    engine.dead_letters().discard(run)?;
+    let then = next_life(engine, &dir)?;
+    assert!(then.is_empty(), "came back: {then:?}");
     Ok(())
 }
 
@@ -465,6 +661,46 @@ fn test_order_an_unknown_answer_while_compensating_a_failure_gets_a_letter() -> 
     })?;
     settle_a_little();
     same_in_the_next_life(engine, &dir, 1)?;
+    Ok(())
+}
+
+/// A run dead-lettered for another step while its payment runs, and the
+/// process dies. In the next life no worker runs the payment any more: the
+/// letter says it may have run, not that it is still running, and says so
+/// again in the life after.
+#[test]
+fn test_order_a_dead_runs_payment_is_not_running_after_a_death() -> R {
+    let dir = TempDir::new("order-dead-dies");
+    let engine = durable(&dir)?;
+    let (pay, check) = (Held::on(&engine, "pay")?, Held::on(&engine, "check")?);
+    engine.pipeline(
+        Pipeline::new("d")
+            .on("go")
+            .step(once("pay"))
+            .step(Step::new("check").after([]))
+            .step(Step::new("last").run("check").after(["pay", "check"])),
+    )?;
+    engine.emit("go", b"")?;
+    pay.inside()?;
+    check.answer(Answer::Declined);
+    wait_for("the letter", || Ok(letters(&engine)?.len() == 1))?;
+    assert!(
+        letters(&engine)?[0]
+            .1
+            .contains("\"pay\" runs at most once and is still running")
+    );
+    kill(engine, &[&pay.hang])?;
+    let engine = durable(&dir)?;
+    let (pay, _) = (Held::on(&engine, "pay")?, Held::on(&engine, "check")?);
+    let said = same_in_the_next_life(engine, &dir, 1)?;
+    assert!(
+        said[0]
+            .1
+            .contains("step \"pay\" runs at most once and may have run")
+            && !said[0].1.contains("still running"),
+        "{said:?}"
+    );
+    assert_eq!(pay.calls.load(SeqCst), 0);
     Ok(())
 }
 

@@ -157,11 +157,34 @@ fn unsettled_letter(r: &core::Run) -> Option<DeadLetter> {
 
 /// The reason of the dead letter of run `r`, for its step `failed`, with
 /// each other at-most-once step whose effect is unsettled: a discard would
-/// drop it, and a replay brings it back as one that may have run.
+/// drop it, and a replay brings it back as one that may have run. Also
+/// each step that succeeded after its run began to end, and whose
+/// compensation has not run: a replay runs it, a discard drops it.
 fn with_marks(r: &core::Run, failed: usize, reason: &str) -> String {
     use crate::core::Late;
     let how = if r.cancelled() { "cancelled" } else { "ended" };
     let mut out = reason.to_owned();
+    if let Some(ending) = &r.ending {
+        for c in r.compensations() {
+            let Some(f) = r.spec.steps[usize::from(c)].undoes else {
+                continue;
+            };
+            if usize::from(c) == failed
+                || matches!(r.steps[usize::from(c)].state, StepState::Done { .. })
+                || r.steps[usize::from(f)].done_at_ms < ending.at_ms
+            {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&format!(
+                "step {:?} succeeded after its run was {how}, and its compensation has not run: \
+                 a replay runs it",
+                &*r.spec.steps[usize::from(f)].name
+            ));
+        }
+    }
     for (i, late) in r.marks() {
         if usize::from(i) == failed {
             continue;
@@ -363,14 +386,28 @@ pub enum DeadLetterKind {
     /// and was not undone), or it was taken away, its handler said it does
     /// not know, or the process ended (the effect may have happened). An
     /// attempt that failed cleanly leaves no letter. The step's
-    /// compensation, if it has one, did not run. Check whether the effect
+    /// compensation, if it has one, did not run.
+    ///
+    /// One case gets no letter: a success while the cancelled run still
+    /// runs its compensations, when the pipeline compensates on cancel
+    /// ([`Pipeline::compensate_on_cancel`](crate::Pipeline::compensate_on_cancel))
+    /// and gives the step a compensation. The success is recorded with the
+    /// step's output, wherever the step ran; the step counts as done, and
+    /// its compensation runs once the compensation in flight has ended,
+    /// given that output. The walk does not wait for the step: if its last
+    /// compensation ends first, the step gets this letter, so the outcome
+    /// depends on which comes first. A run already in the dead letters
+    /// keeps its letter, and a replay of it never compensates the step.
+    ///
+    /// Check whether the effect
     /// happened and undo it if needed, then discard the letter; a replay
     /// is refused with [`DeadLetterError::EndedByIntent`], since running
     /// the step again would undo the run's end. The letter names each such
     /// step of the run that has settled;
     /// [`RunDetail::unsettled`](crate::RunDetail::unsettled) lists those and
     /// the ones still in flight. A discard settles the steps the letter
-    /// names, and one still in flight gets a letter of its own. Its run is
+    /// names, for good, and one still in flight gets a letter of its own.
+    /// Its run is
     /// kept, with its steps' records, until every such step is settled. A
     /// remote step in flight when a cancel ends its run at once is told to
     /// stop and its result is refused from then on: its letter says it may
@@ -2337,10 +2374,13 @@ impl Engine {
     /// the attempts in flight are refused (a checkpoint or sub-task in one
     /// returns [`CtxError::Fenced`](crate::CtxError::Fenced)). If its pipeline compensates on cancel
     /// ([`Pipeline::compensate_on_cancel`](crate::Pipeline::compensate_on_cancel)),
-    /// its completed steps' compensations run first. The run ends
-    /// [`RunStatus::Cancelled`] once they have run and its follow-ups are
-    /// sent. Cancelling a run that is already ending (compensating) changes
-    /// nothing.
+    /// its completed steps' compensations run first, one at a time. An
+    /// at-most-once step past its effect record that succeeds while they
+    /// run is taken as done, and its compensation runs too, after the one
+    /// in flight ([`DeadLetterKind::EffectUnsettled`] says when it is not).
+    /// The run ends [`RunStatus::Cancelled`] once they have run and its
+    /// follow-ups are sent. Cancelling a run that is already ending
+    /// (compensating) changes nothing.
     ///
     /// # Errors
     ///
@@ -4358,7 +4398,7 @@ impl Inner {
             &mut sh,
             task,
             now,
-            Some(&StepError::permanent(
+            Err(&StepError::permanent(
                 "not run: its run ended before the handler started",
             )),
         );
@@ -4366,37 +4406,46 @@ impl Inner {
     }
 
     /// The result of an at-most-once step's attempt that was in flight
-    /// when its run was cancelled or ended by intent (`err` for a
-    /// failure): recorded beside the run's end, as its letter says what
-    /// happened. Asked under the same hold of the shard lock as the
-    /// ordinary result, so a cancel cannot come between the two looks.
-    /// `None` if the task's step is not such a step; `Some(None)` if it is
-    /// and the task is not the attempt in flight, or the ledger failed.
+    /// when its run was cancelled or ended by intent (`Ok` with its output
+    /// for a success): recorded beside the run's end. A success in a run
+    /// still compensating that compensates the step makes it done, and its
+    /// compensation joins the walk; any other is kept for the step's
+    /// letter, with its output. Where the step ran does not matter: what is
+    /// recorded decides, live and in a replay alike. A step on a link is
+    /// told to stop at the cancel, its attempt recorded as fenced, so its
+    /// result from then on is refused (the effect may have happened). Asked
+    /// under the same hold of the shard
+    /// lock as the ordinary result, so a cancel cannot come between the two
+    /// looks. `None` if the task's step is not such a step; `Some(None)` if
+    /// it is and the task is not the attempt in flight, the result is
+    /// refused, or the ledger failed; else the record's ticket and the
+    /// steps of the run it made ready.
     fn late_result(
         &self,
         sh: &mut core::Shard,
         task: &Task,
         now: u64,
-        err: Option<&StepError>,
-    ) -> Option<Option<Ticket>> {
+        result: Result<Option<&[u8]>, &StepError>,
+    ) -> Option<Option<(Ticket, Vec<u16>)>> {
         let s = sh.late_step(&task.run, task.step)?;
         if s.mark != core::Mark::Started(task.token) {
             return Some(None);
         }
         let r = sh.late_run(&task.run)?;
         let sealed = self.sealed_now(&r.spec.name);
-        let mut entries = vec![match err {
-            None => Entry::StepCompleted {
+        let mut entries = vec![match result {
+            Ok(output) => Entry::StepCompleted {
                 run: task.run,
                 step: task.step,
                 token: task.token,
                 at_ms: now,
-                // Its follow-ups are not sent: the run has ended.
-                output: &[],
+                // Kept, for the compensation or the letter. Its follow-ups
+                // are not sent: the run is ending.
+                output: output.unwrap_or(&[]),
                 outbox: Vec::new(),
                 sealed,
             },
-            Some(e) => Entry::StepFailed {
+            Err(e) => Entry::StepFailed {
                 run: task.run,
                 step: task.step,
                 token: task.token,
@@ -4405,7 +4454,7 @@ impl Inner {
                 retry_at_ms: None,
             },
         }];
-        if err.is_some_and(|e| e.kind == ErrorKind::Unknown) {
+        if result.is_err_and(|e| e.kind == ErrorKind::Unknown) {
             entries.push(Entry::EffectStarted {
                 run: task.run,
                 step: task.step,
@@ -4420,7 +4469,61 @@ impl Inner {
         }
         // The whole unit is applied: a clean failure settles the run.
         sh.settle_late(task.run);
-        Some(Some(ticket))
+        // A compensation the success let start, if none was in flight.
+        let ready: Vec<u16> = sh
+            .live
+            .get(&task.run)
+            .map(|r| r.ready().collect())
+            .unwrap_or_default();
+        Some(Some((ticket, ready)))
+    }
+
+    /// Records the at-most-once attempts of run `run` that `gone` names as
+    /// fenced: their result is refused from now on, so their effects may
+    /// have happened. A record, not only the state in memory, so a discard
+    /// of the letter that names them settles them in a replay too.
+    #[cfg(feature = "remote")]
+    pub(crate) fn forget_attempts(
+        &self,
+        sh: &mut core::Shard,
+        run: RunId,
+        gone: impl Fn(crate::id::Token) -> bool,
+    ) {
+        let entries: Vec<Entry<'_>> = sh
+            .attempts_to_forget(&run, gone)
+            .into_iter()
+            .map(|(step, token)| Entry::TaskFenced {
+                run,
+                step,
+                token,
+                verdict: Verdict::Lost,
+            })
+            .collect();
+        if entries.is_empty() || self.ledger.submit(&entries).is_err() {
+            return;
+        }
+        for e in &entries {
+            sh.apply(e);
+        }
+    }
+
+    /// Acts on a late result (see [`late_result`](Self::late_result)) once
+    /// the shard lock is let go: the compensation it made ready starts once
+    /// the result is durable.
+    fn after_late(&self, run: RunId, late: Option<(Ticket, Vec<u16>)>) -> Option<Ticket> {
+        let (ticket, ready) = late?;
+        if !ready.is_empty() {
+            self.after(Act {
+                ticket,
+                run,
+                ready,
+                outbox: false,
+                retry: None,
+                compact: false,
+                finished: None,
+            });
+        }
+        Some(ticket)
     }
 
     /// Records a completion, if the task still holds its step.
@@ -4435,8 +4538,9 @@ impl Inner {
         let now = self.wall();
         let (ticket, ready, finished, failed_on) = {
             let mut sh = self.shard(&task.run);
-            if let Some(ticket) = self.late_result(&mut sh, task, now, None) {
-                return ticket;
+            if let Some(late) = self.late_result(&mut sh, task, now, Ok(output)) {
+                drop(sh);
+                return self.after_late(task.run, late);
             }
             let r = sh.run(&task.run)?;
             let current = r
@@ -4663,8 +4767,9 @@ impl Inner {
         let now = self.wall();
         let (ticket, retry_at, then, attempt, ready) = {
             let mut sh = self.shard(&task.run);
-            if let Some(ticket) = self.late_result(&mut sh, task, now, Some(err)) {
-                return ticket;
+            if let Some(late) = self.late_result(&mut sh, task, now, Err(err)) {
+                drop(sh);
+                return self.after_late(task.run, late);
             }
             let r = sh.run(&task.run)?;
             let st = r.steps.get(usize::from(task.step))?;
@@ -5082,8 +5187,8 @@ impl Inner {
         if finished {
             // Its suspects held aside run nothing now (D-088).
             self.alone_run_ended(run);
-            // A run that compensates lets its running steps finish; one
-            // that ended tells its remote workers to stop.
+            // A run that compensates lets its running steps finish, on
+            // links too; one that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
             self.remote_cancelled(run);
             // Told through the acknowledger, as every other end is, so an
@@ -5273,16 +5378,30 @@ impl Inner {
             if !sh.dead.contains_key(&run) && !lettered {
                 return Err(DeadLetterError::UnknownRun { run });
             }
-            let entry = Entry::DeadLetterDiscarded {
+            // Each attempt the letter names as over records its fence first,
+            // so a replay settles what this discard settles.
+            let mut entries: Vec<Entry<'_>> = sh
+                .discard_fences(&run)
+                .into_iter()
+                .map(|(step, token)| Entry::TaskFenced {
+                    run,
+                    step,
+                    token,
+                    verdict: Verdict::Lost,
+                })
+                .collect();
+            entries.push(Entry::DeadLetterDiscarded {
                 run,
                 actor: "operator",
-            };
+            });
             let ticket = self
                 .ledger
-                .submit(std::slice::from_ref(&entry))
+                .submit(&entries)
                 .map_err(DeadLetterError::Ledger)?;
-            let d = sh.apply(&entry);
-            self.count(d);
+            for e in &entries {
+                let d = sh.apply(e);
+                self.count(d);
+            }
             ticket
         };
         self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
@@ -5822,6 +5941,8 @@ fn replay_entry(
     last: &mut Option<Arc<Event>>,
     fences: FenceCtx,
 ) -> Result<(), OpenError> {
+    #[cfg(test)]
+    let _replaying = core::Replaying::enter();
     let corrupt = |reason: &str| OpenError::Corrupt {
         offset: 0,
         reason: reason.to_owned(),
@@ -5937,6 +6058,8 @@ mod crash_tests;
 mod head_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod kill_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod late_refund_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]

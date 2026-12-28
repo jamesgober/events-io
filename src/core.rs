@@ -155,7 +155,8 @@ pub(crate) enum Mark {
     /// which says its outcome is unknown instead.
     Failed(Token),
     /// The attempt succeeded after its run was cancelled, when nothing
-    /// counts the step done: the effect happened and was not undone.
+    /// counts the step done: the effect happened and was not undone. Its
+    /// output is kept with the step, for its letter's run and a replay.
     Ran,
 }
 
@@ -276,6 +277,11 @@ pub(crate) struct StepRun {
     pub(crate) progress_ticket: u64,
     /// What is known of its effect, if it runs at most once.
     pub(crate) mark: Mark,
+    /// The attempt a mark of token 0 was set under, when this life knows
+    /// it: an open that found it in flight, or a fence. A discard records
+    /// that attempt's fence beside it, so a replay, where the mark still
+    /// holds the token at that point, settles the same steps.
+    pub(crate) was: Token,
 }
 
 impl StepRun {
@@ -313,6 +319,7 @@ impl StepRun {
             ready_at: 0,
             progress_ticket: 0,
             mark: Mark::None,
+            was: Token::from_u64(0),
         }
     }
 
@@ -538,6 +545,12 @@ impl Run {
     /// Moves an ending run on: no step of the pipeline is ready or waits
     /// for a retry any more, and once none runs, the next compensation is
     /// made ready (one at a time, D-049).
+    ///
+    /// Nothing starts while a compensation is in flight (ready, running,
+    /// waiting for its retry, or failed for good). A step that succeeded
+    /// late while its cancelled run compensated is done last, so its
+    /// compensation comes first in the order, ahead of the one in flight:
+    /// it waits for that one, and starts next.
     fn advance(&mut self) {
         if self.ending.is_none() {
             return;
@@ -555,20 +568,46 @@ impl Run {
         if self.forward_running() {
             return;
         }
-        let next = self.compensations().find_map(|c| {
-            match self.steps[usize::from(c)].state {
-                StepState::Done { .. } => None,
-                // The current one (waiting to start, ready, running, waiting
-                // for a retry, or failed for good): nothing to start.
-                StepState::Waiting => Some(Some(c)),
-                _ => Some(None),
-            }
-        });
-        if let Some(Some(c)) = next {
+        let next = self.next_compensation();
+        #[cfg(test)]
+        walk_check(self, next);
+        if let Some(c) = next {
             let s = &mut self.steps[usize::from(c)];
             s.state = StepState::Ready;
             s.ready_at = here();
         }
+    }
+
+    /// The compensation to start now: the first in the order that waits,
+    /// if none is in flight.
+    fn next_compensation(&self) -> Option<u16> {
+        let mut next = None;
+        for c in self.compensations() {
+            match self.steps[usize::from(c)].state {
+                StepState::Done { .. } => {}
+                StepState::Waiting => {
+                    next = next.or(Some(c));
+                }
+                _ => return None,
+            }
+        }
+        next
+    }
+
+    /// Whether a success of its at-most-once step `step`, come after the
+    /// run was cancelled, is taken as the step done, so its compensation
+    /// runs: the run is still compensating (it has not ended), and the
+    /// pipeline compensates on cancel and gives the step a compensation.
+    /// Otherwise the step is marked as having run, for a letter.
+    pub(crate) fn late_compensates(&self, step: u16) -> bool {
+        self.cancelled()
+            && self.end.is_none()
+            && self.spec.compensate_on_cancel
+            && self
+                .spec
+                .steps
+                .get(usize::from(step))
+                .is_some_and(|s| usize::from(step) < self.spec.forward && s.undo.is_some())
     }
 
     /// Every step done and every follow-up acknowledged.
@@ -834,24 +873,6 @@ impl Run {
                 }
             }
         }
-        // A step that succeeded after its run was cancelled, restated where
-        // a replay takes it as such: after the cancel, or after the end.
-        let ran = |out: &mut Vec<Entry<'_>>, at_ms: u64| {
-            for (i, s) in self.steps.iter().enumerate() {
-                if s.mark == Mark::Ran {
-                    out.push(Entry::StepCompleted {
-                        run: self.id,
-                        step: step_of(i),
-                        token: Token::from_u64(0),
-                        at_ms,
-                        output: &[],
-                        outbox: Vec::new(),
-                        sealed,
-                    });
-                }
-            }
-        };
-        let cancelled = self.cancelled();
         if let Some(e) = &self.ending {
             out.push(Entry::Compensating {
                 run: self.id,
@@ -859,8 +880,8 @@ impl Run {
                 end: e.end,
                 reason: &e.reason,
             });
-            if cancelled {
-                ran(&mut out, e.at_ms);
+            if self.end.is_none() {
+                out.extend(self.ran_entries(e.at_ms, sealed));
             }
             for c in self.compensations() {
                 let s = &self.steps[usize::from(c)];
@@ -881,11 +902,29 @@ impl Run {
                 end: end.kind,
                 reason: &end.reason,
             });
-            if !cancelled {
-                ran(&mut out, end.at_ms);
-            }
+            out.extend(self.ran_entries(end.at_ms, sealed));
         }
         out
+    }
+
+    /// Each step that succeeded after its run was cancelled, with its
+    /// output, restated where a replay takes it as such: after the cancel
+    /// while the run has not ended, else after the end, where the log has
+    /// it too.
+    fn ran_entries(&self, at_ms: u64, sealed: bool) -> impl Iterator<Item = Entry<'_>> + '_ {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.mark == Mark::Ran)
+            .map(move |(i, s)| Entry::StepCompleted {
+                run: self.id,
+                step: u16::try_from(i).unwrap_or(u16::MAX),
+                token: Token::from_u64(0),
+                at_ms,
+                output: s.output.as_deref().unwrap_or(&[]),
+                outbox: Vec::new(),
+                sealed,
+            })
     }
 
     /// Whether it was cancelled with something left to do: it compensates
@@ -1303,6 +1342,7 @@ impl Shard {
                     // Taken away: no result of the attempt will come.
                     if s.mark == Mark::Started(*token) {
                         s.mark = Mark::Started(Token::from_u64(0));
+                        s.was = *token;
                     }
                     r.advance();
                 }
@@ -1459,8 +1499,11 @@ impl Shard {
             .chain(self.unsettled.values_mut())
         {
             for s in r.steps.iter_mut() {
-                if matches!(s.mark, Mark::Started(t) if t != zero) {
+                if let Mark::Started(t) = s.mark
+                    && t != zero
+                {
                     s.mark = Mark::Started(zero);
+                    s.was = t;
                 }
             }
         }
@@ -1535,26 +1578,48 @@ impl Shard {
         }
     }
 
-    /// The attempts of run `run` that `gone` names give no result any more
-    /// (their worker was told to stop): their effects may have happened.
+    /// The fences a discard of the letter of run `run`, ended by intent,
+    /// records beside it: one for each step it settles whose mark this life
+    /// set to token 0 from a known attempt. A replay finds those marks with
+    /// their tokens still, as the open or the fence that cleared them is not
+    /// recorded, or comes later: with the fences, the discard settles the
+    /// same steps there.
+    pub(crate) fn discard_fences(&self, run: &RunId) -> Vec<(u16, Token)> {
+        let Some(r) = self.unsettled.get(run) else {
+            return Vec::new();
+        };
+        r.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.mark == Mark::Started(Token::from_u64(0)) && s.was.get() != 0)
+            .map(|(i, s)| (u16::try_from(i).unwrap_or(u16::MAX), s.was))
+            .collect()
+    }
+
+    /// The at-most-once attempts of run `run`, cancelled or ended by
+    /// intent, that are in flight and that `gone` names, as step and token.
+    /// Their worker is told to stop, or their result is refused: each is
+    /// recorded as fenced, so its effect may have happened, in this life
+    /// and in a replay alike.
     #[cfg(feature = "remote")]
-    pub(crate) fn forget_attempts(&mut self, run: &RunId, gone: impl Fn(Token) -> bool) {
-        let r = if self.unsettled.contains_key(run) {
-            self.unsettled.get_mut(run)
-        } else {
-            self.run_mut(run).filter(|r| r.cancelled())
+    pub(crate) fn attempts_to_forget(
+        &self,
+        run: &RunId,
+        gone: impl Fn(Token) -> bool,
+    ) -> Vec<(u16, Token)> {
+        let Some(r) = self.late_run(run) else {
+            return Vec::new();
         };
-        let Some(r) = r else {
-            return;
-        };
-        for s in r.steps.iter_mut() {
-            if let Mark::Started(t) = s.mark
-                && t.get() != 0
-                && gone(t)
-            {
-                s.mark = Mark::Started(Token::from_u64(0));
-            }
-        }
+        r.steps[..r.spec.forward]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.mark {
+                Mark::Started(t) if t.get() != 0 && gone(t) => {
+                    Some((u16::try_from(i).unwrap_or(u16::MAX), t))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// An entry about an at-most-once step of a run cancelled or ended by
@@ -1583,14 +1648,34 @@ impl Shard {
             }
             _ => return false,
         };
+        // A success of the attempt in flight, in a run still compensating
+        // that compensates the step: the step is done, as any success is,
+        // and its compensation joins the walk.
+        if let Entry::StepCompleted { token, .. } = e
+            && self
+                .late_step(&run, step)
+                .is_some_and(|s| s.mark == Mark::Started(*token))
+            && self
+                .late_run(&run)
+                .is_some_and(|r| r.late_compensates(step))
+        {
+            return false;
+        }
         let Some(s) = self.late_step_mut(&run, step) else {
             return false;
         };
         match e {
             // The attempt in flight; or, restated, a step that ran after the
-            // cancel, marked with no token.
-            Entry::StepCompleted { token, .. } if s.mark == Mark::Started(*token) => {
+            // cancel, marked with no token. Its output is kept.
+            Entry::StepCompleted {
+                token,
+                at_ms,
+                output,
+                ..
+            } if s.mark == Mark::Started(*token) => {
                 s.mark = Mark::Ran;
+                s.output = Some((*output).into());
+                s.done_at_ms = *at_ms;
             }
             Entry::StepFailed { token, .. } if s.mark == Mark::Started(*token) => {
                 s.mark = Mark::Failed(*token);
@@ -1601,10 +1686,107 @@ impl Shard {
             }
             Entry::TaskFenced { token, .. } if s.mark == Mark::Started(*token) => {
                 s.mark = Mark::Started(Token::from_u64(0));
+                s.was = *token;
             }
             _ => {}
         }
         true
+    }
+}
+
+/// Faults the tests' check of the walk found, by run: a compensation
+/// chosen other than as before 0.7.3 where no step done after the run
+/// began to end explains it, or more than one compensation of a run in
+/// flight.
+#[cfg(test)]
+static WALK_FAULTS: std::sync::Mutex<Vec<(RunId, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The faults of the walk check (see [`WALK_FAULTS`]) in runs `runs`. The
+/// loom build leaves out the tests that read them.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn walk_faults_of(runs: &[RunId]) -> Vec<(RunId, String)> {
+    WALK_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(r, _)| runs.contains(r))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread applies replayed entries now.
+    static REPLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, the walk check passes over this thread's entries: they are
+/// replayed. A snapshot restates a compensation's failure ahead of the
+/// compensations done before it, so for a moment the replay sees an order
+/// no live run has. The state the replay ends in is checked.
+#[cfg(test)]
+pub(crate) struct Replaying(bool);
+
+#[cfg(test)]
+impl Replaying {
+    pub(crate) fn enter() -> Self {
+        Self(REPLAYING.with(|r| r.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        REPLAYING.with(|r| r.set(self.0));
+    }
+}
+
+/// The tests' check of the walk, as `advance` chooses `next`, in a run
+/// still ending (a dead run starts nothing until it is replayed), outside
+/// a replay.
+#[cfg(test)]
+fn walk_check(r: &Run, next: Option<u16>) {
+    if r.end.is_some() || REPLAYING.with(std::cell::Cell::get) {
+        return;
+    }
+    // As chosen before 0.7.3: the first compensation not done, if it waits.
+    let before = r
+        .compensations()
+        .find_map(|c| match r.steps[usize::from(c)].state {
+            StepState::Done { .. } => None,
+            StepState::Waiting => Some(Some(c)),
+            _ => Some(None),
+        })
+        .flatten();
+    let in_flight = r
+        .compensations()
+        .filter(|c| {
+            matches!(
+                r.steps[usize::from(*c)].state,
+                StepState::Ready | StepState::Running { .. } | StepState::Retry { .. }
+            )
+        })
+        .count();
+    // Only a step done after the run began to end (a late success taken as
+    // done) puts a compensation that waits ahead of one in flight. A step
+    // done in the same millisecond as the end began is taken as one too.
+    let late = before.is_some_and(|c| {
+        let ending = r.ending.as_ref().map_or(u64::MAX, |e| e.at_ms);
+        r.spec.steps[usize::from(c)]
+            .undoes
+            .is_some_and(|f| r.steps[usize::from(f)].done_at_ms >= ending)
+    });
+    if (before != next && !late) || in_flight > 1 {
+        let why = format!(
+            "the walk of {:?} ({}): chose {next:?}, before 0.7.3 {before:?}, {in_flight} in \
+             flight",
+            r.id, r.spec.name
+        );
+        eprintln!("{why}");
+        WALK_FAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((r.id, why));
     }
 }
 
