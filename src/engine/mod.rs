@@ -367,12 +367,17 @@ pub enum DeadLetterKind {
     /// happened and undo it if needed, then discard the letter; a replay
     /// is refused with [`DeadLetterError::EndedByIntent`], since running
     /// the step again would undo the run's end. The letter names each such
-    /// step of the run; [`RunDetail::unsettled`](crate::RunDetail::unsettled)
-    /// lists them as well. Its run is kept, with its steps' records, until
-    /// the letter is discarded. A connected engine (feature `remote`) sees
-    /// such a letter as `EffectUnknown`, which older connected processes
-    /// can read; its reason and the refused replay say which it is. Since
-    /// 0.7.3.
+    /// step of the run that has settled;
+    /// [`RunDetail::unsettled`](crate::RunDetail::unsettled) lists those and
+    /// the ones still in flight. A discard settles the steps the letter
+    /// names, and one still in flight gets a letter of its own. Its run is
+    /// kept, with its steps' records, until every such step is settled. A
+    /// remote step in flight when a cancel ends its run at once is told to
+    /// stop and its result is refused from then on: its letter says it may
+    /// have run, even if its handler then fails cleanly or had not started.
+    /// A connected engine (feature `remote`) sees such a letter as
+    /// `EffectUnknown`, which older connected processes can read; its
+    /// reason and the refused replay say which it is. Since 0.7.3.
     EffectUnsettled,
 }
 
@@ -2803,6 +2808,17 @@ impl DeadLetters<'_> {
     }
 
     /// Removes a dead-lettered run for good; the removal is recorded.
+    ///
+    /// A letter names, beside the step it is for, each other at-most-once
+    /// step of its run whose effect is unsettled (still running, may have
+    /// run, or ran after a cancel): the discard drops them with the run.
+    ///
+    /// An [`EffectUnsettled`](DeadLetterKind::EffectUnsettled) letter is
+    /// discarded for the steps it names: a step of the run still in flight
+    /// is kept, and gets a letter of its own once it settles. One that
+    /// settles between the list that showed the letter and the discard is
+    /// discarded with it, unread: list the letters again right before a
+    /// discard.
     ///
     /// # Errors
     ///
