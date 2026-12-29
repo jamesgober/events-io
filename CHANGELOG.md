@@ -68,6 +68,11 @@
 - The dead letter of a poison task that timed out gives the step's timeout: `(timed out, timed out, with a timeout of 30 s)`. The docs of `Policy::timeout` say that a step's timeout counts its own writes to the disk (the wait for what it rests on, an at-most-once step's effect record, its checkpoints), and must be longer than those take on that disk.
 - `EmitError::Ledger`, `DefineError::Ledger`, `CancelError::Ledger` and `DeadLetterError::Ledger` say that the request "may not have been recorded" instead of "could not be recorded", and `CtxError::Ledger` says the same of a checkpoint or sub-task. A write cut off by a failing or closing ledger, such as a replay or discard made as the engine shuts down, can still be on the disk at the next open.
 
+### Known limits
+
+- **A handler that hangs past its timeout in a run already in the dead letters keeps its worker.** When one step of a run fails for good while another still runs, the engine lets that one finish but no longer takes it away at its timeout. If it never returns, its worker stays busy until a restart, so each such case costs one worker. Health does not show it. `Monitor::tasks` does: with `TaskFilter::new().older_than(..)` it gives the run, the step and the worker, and `Monitor::run` says that run is `DeadLettered`. The worker is free again as soon as the handler returns, so give each call a handler makes a time limit of its own. Older versions have this too.
+- **The letter of such a run does not notice that a remote worker is gone.** If the worker running an at-most-once step of a run already in the dead letters is lost, the letter goes on saying `step "pay" runs at most once and is still running: its effect may still happen` until the next start, which then says that it may have run. If you replay the run and cancel it before that, no `EffectUnsettled` letter comes until the next start; `RunDetail::unsettled` names the step. Check whether the effect happened before you replay or discard the letter. 0.7.2 and older name the step in neither place.
+
 ## [0.7.2] - 2026-12-29
 
 ### Fixed
