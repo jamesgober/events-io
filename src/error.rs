@@ -343,7 +343,9 @@ pub enum DefineError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The definition could not be recorded.
+    /// The definition may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// A pipeline file could not be read or is not valid
     /// ([`Engine::load`](crate::Engine::load)).
@@ -447,7 +449,7 @@ impl fmt::Display for DefineError {
                 write!(f, "the policy of step {step:?} is out of range: {reason}")
             }
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the definition may not have been recorded: {e}"),
             Self::File(e) => write!(f, "{e}"),
             Self::Unavailable { after } => write!(
                 f,
@@ -647,7 +649,9 @@ pub enum EmitError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The event could not be recorded.
+    /// The event may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -701,7 +705,7 @@ impl fmt::Display for EmitError {
                 "tenant {tenant:?} has {limit} runs in flight; retry later or raise its quota"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the event could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the event may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
@@ -868,7 +872,9 @@ pub enum DeadLetterError {
         /// The first step the letter names.
         step: String,
     },
-    /// The operation could not be recorded.
+    /// The operation may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -917,7 +923,7 @@ impl fmt::Display for DeadLetterError {
                  its effect: a replay would run the step again and undo that end; check \
                  whether the effect happened, undo it if needed, then discard the letter"
             ),
-            Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the operation may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
@@ -965,7 +971,9 @@ pub enum CancelError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The cancel could not be recorded.
+    /// The cancel may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -999,7 +1007,7 @@ impl fmt::Display for CancelError {
                 "run {run} has finished or is in the dead-letter queue; it cannot be cancelled"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the cancel could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the cancel may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",

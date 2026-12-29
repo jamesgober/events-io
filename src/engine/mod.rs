@@ -2060,7 +2060,8 @@ impl Engine {
     /// # Errors
     ///
     /// [`DefineError`]: the pattern is not valid, `on` was already called
-    /// for it in this process, or the definition could not be recorded.
+    /// for it in this process, or the definition may not have been
+    /// recorded.
     ///
     /// # Examples
     ///
