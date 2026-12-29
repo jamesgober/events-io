@@ -132,6 +132,7 @@ impl W {
             return Err(EncodeError {
                 reason: "list over its limit",
                 sealing: false,
+                invalid: false,
             });
         }
         self.n(n);

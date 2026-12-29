@@ -434,6 +434,7 @@ pub(crate) fn frame(body: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
         return Err(EncodeError {
             reason: "frame is empty or over the limit",
             sealing: false,
+            invalid: false,
         });
     };
     out.extend_from_slice(&len.to_be_bytes());
@@ -573,6 +574,7 @@ fn put_count(
         return Err(EncodeError {
             reason: what,
             sealing: false,
+            invalid: false,
         });
     }
     put_varint(out, n as u64);
@@ -824,6 +826,7 @@ impl Msg<'_> {
                     return Err(EncodeError {
                         reason: "sub-task outputs over their limit",
                         sealing: false,
+                        invalid: false,
                     });
                 }
                 put_pairs(
@@ -904,6 +907,7 @@ impl Msg<'_> {
                     return Err(EncodeError {
                         reason: "follow-ups over their limit",
                         sealing: false,
+                        invalid: false,
                     });
                 }
                 put_pairs(

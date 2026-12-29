@@ -1,4 +1,20 @@
-# events-io - API Reference
+<h1 align="center">
+    <img width="99" alt="Rust logo" src="https://raw.githubusercontent.com/jamesgober/rust-collection/72baabd71f00e14aa9184efcb16fa3deddda3a0a/assets/rust-logo.svg">
+    <br><b>events-io</b><br>
+    <sub><sup>API REFERENCE</sup></sub>
+</h1>
+<div align="center">
+    <sup>
+        <a href="../README.md" title="Project Home"><b>HOME</b></a>
+        <span>&nbsp;│&nbsp;</span>
+        <a href="./README.md" title="Documentation"><b>DOCS</b></a>
+        <span>&nbsp;│&nbsp;</span>
+        <span>API</span>
+        <span>&nbsp;│&nbsp;</span>
+        <a href="./ARCHITECTURE.md" title="Architecture"><b>ARCHITECTURE</b></a>
+    </sup>
+</div>
+<br>
 
 > Reference for every public item in `events-io`, with examples.
 > **Status: approved at the `0.2.0` design lock (2026-12-12).** Items marked with a version later than the current release are the agreed API, not yet built; [What each version adds](#what-each-version-adds) says which version delivers each one. The design and the reasons behind it are in [`../dev/PLAN.md`](../dev/PLAN.md) (sections 6 and 7).

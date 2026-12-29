@@ -66,6 +66,7 @@ mod ledger {
     pub(super) const TOO_LARGE: u64 = 3;
     pub(super) const EPOCHS_EXHAUSTED: u64 = 4;
     pub(super) const CLOSED: u64 = 5;
+    pub(super) const INVALID: u64 = 6;
 }
 
 /// An error as the wire carries it.
@@ -108,6 +109,7 @@ fn ledger_kind(e: &LedgerError) -> u64 {
         LedgerError::Failed => ledger::FAILED,
         LedgerError::TooLarge { .. } => ledger::TOO_LARGE,
         LedgerError::EpochsExhausted => ledger::EPOCHS_EXHAUSTED,
+        LedgerError::Invalid { .. } => ledger::INVALID,
         _ => ledger::CLOSED,
     }
 }

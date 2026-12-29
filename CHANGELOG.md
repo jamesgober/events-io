@@ -11,7 +11,17 @@
 
 ## [Unreleased]
 
-To be released as 0.7.3.
+To be released as 0.8.0.
+
+### Added
+
+- `LedgerError::Invalid`: an entry breaks a rule of the ledger's format whatever its size, such as a range that ends before it begins. Nothing is written. It means a fault in events-io.
+
+### Upgrading
+
+- **Keeping a topic in the event log is for good.** Once an engine keeps a topic (`keep_events`, not public yet), its ledger holds format 3 records, and every later snapshot is written in format 3, also after keeping stops. From then on 0.7 never opens that directory again: it refuses it with `OpenError::Unsupported { version: 3 }` and changes nothing. Move every engine and standby to 0.8 before keeping a topic, and keep a stopped copy of the directory if you may need to go back.
+
+## [0.7.3] - to be released
 
 ### Added
 

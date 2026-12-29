@@ -3540,6 +3540,7 @@ impl Inner {
             payload: a.payload,
             sealed: specs.iter().any(|(_, s)| s.sealed)
                 || source.as_ref().is_some_and(|s| s.sealed),
+            restated: false,
         });
         if let Some((name, tick)) = a.cron {
             entries.push(Entry::CronTick {
@@ -5526,6 +5527,15 @@ fn replay_entry(
     };
     if matches!(e, Entry::Epoch { .. } | Entry::SnapshotBegin { .. }) {
         return Ok(());
+    }
+    // This version reads the event log's entries but does not keep them: its
+    // next compaction would drop them, erasures included, and erased events
+    // could be served again. So it refuses the ledger as an older version
+    // does, until the engine keeps every one of them and restates it.
+    if crate::ledger::codec::needs_format_3(e) {
+        return Err(OpenError::Unsupported {
+            version: crate::ledger::codec::FORMAT_3,
+        });
     }
     // What tells an app crash's fence from another (D-088).
     if let Some(run) = run_of(e) {

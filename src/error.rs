@@ -44,6 +44,13 @@ pub enum LedgerError {
     EpochsExhausted,
     /// The ledger was closed. Nothing more can be written through it.
     Closed,
+    /// An entry breaks a rule of the ledger's format whatever its size, such
+    /// as a range that ends before it begins. Nothing was written. It means
+    /// a fault in events-io: report it.
+    Invalid {
+        /// The rule the entry breaks.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for LedgerError {
@@ -58,6 +65,7 @@ impl fmt::Display for LedgerError {
             }
             Self::EpochsExhausted => f.write_str("the ledger has used every token epoch; move the engine to a fresh ledger directory"),
             Self::Closed => f.write_str("the ledger is closed"),
+            Self::Invalid { reason } => write!(f, "events-io tried to write a ledger entry the format refuses ({reason}); nothing was written"),
         }
     }
 }

@@ -4228,6 +4228,7 @@ fn test_a_run_of_a_version_defined_nowhere_is_still_refused() -> R {
                 headers: Vec::new(),
                 payload: b"x",
                 sealed: false,
+                restated: false,
             },
             Entry::RunStarted {
                 run: RunId::from_bytes([2; 16]),
