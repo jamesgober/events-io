@@ -409,6 +409,114 @@ fn status(r: Result<Reply, super::client::ClientError>) -> Result<Status, String
     }
 }
 
+/// Reports `task` failed for good, as a worker before 0.7.3 does for one it
+/// is told holds its step in a run that is dead.
+fn failed(c: &Client, task: TaskRef) -> Result<Reply, super::client::ClientError> {
+    c.task_request(|req, out| {
+        Msg::Fail {
+            req,
+            task,
+            kind: FailKind::Permanent,
+            reason: "not run",
+        }
+        .encode(out)
+    })
+}
+
+/// A run goes to the dead letters while `h` of it is out on a link, before
+/// its worker asks to hold it, or, for an at-most-once step, to mark its
+/// effect: the engine records it as not run with its answer, once, and frees
+/// its room. A replay runs the step again, and nothing the worker sends
+/// about the old task ends the replayed run.
+#[test]
+fn test_a_replay_is_not_ended_by_a_remote_step_that_was_waiting_when_the_run_died() -> R {
+    for once in [false, true] {
+        let log = Arc::new(SecurityLog::new());
+        let owner = owner(&log, worker_key)?;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let go = Mutex::new(Some(rx));
+        owner.handler("b", move |_| {
+            let first = go
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match first {
+                Some(rx) => {
+                    let _ = rx.recv();
+                    Err(StepError::permanent("broken"))
+                }
+                None => Ok(()),
+            }
+        })?;
+        let h = Step::new("h").after(["z"]).max_replacements(0);
+        owner.handler("z", |_| Ok(()))?;
+        owner.pipeline(
+            Pipeline::new("p")
+                .on("p.in")
+                .step(Step::new("z"))
+                .step(Step::new("b").after(["z"]))
+                .step(if once {
+                    h.effect(Effect::AtMostOnce)
+                } else {
+                    h
+                }),
+        )?;
+        let c = raw(&owner, 1)?;
+        let catch = Arc::new(Catch::default());
+        c.serve(1, vec!["h".to_owned()], catch.clone());
+        let run = owner.emit("p.in", b"")?.runs[0];
+        wait("the task", || !catch.got().is_empty())?;
+        let old = catch.got()[0];
+        if once {
+            assert!(hold(&c, old)?);
+        }
+        tx.send(())?;
+        assert_eq!(ended(&owner, run)?, RunStatus::DeadLettered);
+
+        // Asked twice, as after a lost answer: recorded once.
+        for _ in 0..2 {
+            if once {
+                let r =
+                    c.task_request(|req, out| Msg::EffectStarted { req, task: old }.encode(out));
+                assert_eq!(status(r)?, Status::Refused);
+            } else {
+                assert!(!hold(&c, old)?);
+            }
+        }
+        let step = || -> Result<crate::StepDetail, Box<dyn std::error::Error>> {
+            let d = owner.monitor().run(run)?.ok_or("no run")?;
+            Ok(d.steps
+                .into_iter()
+                .find(|s| s.name == "h")
+                .ok_or("no step")?)
+        };
+        let s = step()?;
+        assert_eq!(s.failures.len(), 1, "{s:?}");
+        assert!(s.failures[0].reason.contains("not run"), "{s:?}");
+
+        owner.dead_letters().replay(run)?;
+        // An old worker's own report of it comes after the replay.
+        let _ = failed(&c, old);
+        // The connection has room for one task: the old one gave it up.
+        wait("the step again", || catch.got().len() == 2)?;
+        let new = catch.got()[1];
+        assert_ne!(new.token, old.token);
+        assert!(hold(&c, new)?);
+        if once {
+            let r = c.task_request(|req, out| Msg::EffectStarted { req, task: new }.encode(out));
+            assert_eq!(status(r)?, Status::Recorded);
+        }
+        assert_eq!(status(complete(&c, new))?, Status::Recorded);
+        assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+        let s = step()?;
+        assert_eq!(s.failures.len(), 1, "{s:?}");
+        assert_eq!(s.verdicts, []);
+        c.close();
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn test_a_result_with_another_secret_is_refused_and_reported() -> R {
     let log = Arc::new(SecurityLog::new());

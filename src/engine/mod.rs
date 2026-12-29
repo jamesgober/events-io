@@ -241,6 +241,51 @@ fn update(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> bool {
     }
 }
 
+/// Whether `task` still holds its step: it was not fenced, and its run,
+/// live or in the dead-letter queue, was not discarded.
+fn task_holds(sh: &core::Shard, task: &Task) -> bool {
+    sh.run(&task.run)
+        .and_then(|r| r.steps.get(usize::from(task.step)))
+        .is_some_and(|s| s.state == StepState::Running { token: task.token })
+}
+
+/// What the engine answers a task that asks to go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// It holds its step, in a live run.
+    Yes,
+    /// It does not: it is dropped, with nothing recorded.
+    No,
+    /// It held its step in a run that went to the dead-letter queue: this
+    /// look recorded it as not run, and it is dropped.
+    NotRun,
+}
+
+/// What a failure for good does to its run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Nothing,
+    Compensate,
+    Dead(RunEnd),
+}
+
+/// A failure recorded under the shard lock, for what follows once the lock
+/// is let go.
+enum Failure {
+    /// Of an at-most-once attempt that was in flight when its run was
+    /// cancelled or ended by intent.
+    Late { ticket: Ticket, ready: Vec<u16> },
+    Recorded {
+        ticket: Ticket,
+        /// When the step is tried again, if it is.
+        retry_at: Option<u64>,
+        then: Then,
+        attempt: u32,
+        /// The steps it made ready.
+        ready: Vec<u16>,
+    },
+}
+
 fn shard_of(run: &RunId) -> usize {
     let b = run.to_bytes();
     usize::from(b[15] ^ b[7]) % SHARDS
@@ -4355,31 +4400,60 @@ impl Inner {
         }
     }
 
-    /// Whether the task still holds its step (it was not fenced, and its run
-    /// was not discarded), and whether its run is still live.
-    fn current(&self, task: &Task) -> (bool, bool) {
+    /// Whether the task may go on: it still holds its step (it was not
+    /// fenced, and its run was not discarded) and its run is live. A task
+    /// whose run went to the dead-letter queue while it waited is recorded
+    /// here as a failed attempt that did not run, under the same hold of the
+    /// shard lock as the look: a replay of the run comes before both, and
+    /// the step runs, or after both, and it finds the step failed and gives
+    /// it a new attempt. It never comes between them, where the failure
+    /// would end the replayed run.
+    fn holds(&self, task: &Task, slot: &WorkerSlot) -> Holds {
         let sh = self.shard(&task.run);
-        let holds = sh
-            .run(&task.run)
-            .and_then(|r| r.steps.get(usize::from(task.step)))
-            .is_some_and(|s| s.state == StepState::Running { token: task.token });
-        (holds, sh.live.contains_key(&task.run))
+        if !task_holds(&sh, task) {
+            return Holds::No;
+        }
+        if sh.live.contains_key(&task.run) {
+            return Holds::Yes;
+        }
+        self.not_run(sh, task, slot)
+    }
+
+    /// Records the task, which holds its step, as not run: its run went to
+    /// the dead-letter queue before its handler could start. `No` if the
+    /// ledger refused the record; the handler must not run either way.
+    fn not_run(
+        &self,
+        mut sh: MutexGuard<'_, core::Shard>,
+        task: &Task,
+        slot: &WorkerSlot,
+    ) -> Holds {
+        let err = StepError::permanent(
+            "not run: the run went to the dead-letter queue while this step waited",
+        );
+        let now = self.wall();
+        let Some(done) = self.record_failure(&mut sh, task, slot, now, &err) else {
+            return Holds::No;
+        };
+        drop(sh);
+        self.after_failure(task, slot, now, &err, done);
+        Holds::NotRun
     }
 
     /// Records that an at-most-once step's effect is starting, and waits
     /// until the record is durable, so a restart or a replacement can never
-    /// run the step again without knowing (FR-27). False if the task no
-    /// longer holds its step or the ledger failed: the handler must not run.
-    fn mark_effect(&self, task: &Task) -> bool {
+    /// run the step again without knowing (FR-27). Unless the answer is
+    /// `Yes`, the handler must not run: the task no longer holds its step,
+    /// the ledger failed, or its run went to the dead-letter queue since it
+    /// asked to hold it, and it is recorded as not run.
+    fn mark_effect(&self, task: &Task, slot: &WorkerSlot) -> Holds {
         let ticket = {
             let mut sh = self.shard(&task.run);
-            let holds = sh
-                .live
-                .get(&task.run)
-                .and_then(|r| r.steps.get(usize::from(task.step)))
-                .is_some_and(|s| s.state == StepState::Running { token: task.token });
-            if !holds {
-                return false;
+            if !task_holds(&sh, task) {
+                return Holds::No;
+            }
+            if !sh.live.contains_key(&task.run) {
+                return self.not_run(sh, task, slot);
             }
             let entry = Entry::EffectStarted {
                 run: task.run,
@@ -4387,24 +4461,22 @@ impl Inner {
                 token: task.token,
             };
             let Ok(ticket) = self.ledger.submit(std::slice::from_ref(&entry)) else {
-                return false;
+                return Holds::No;
             };
             sh.apply(&entry);
             ticket
         };
         // Fenced while the record was on its way: its run may be settled by
-        // now, so the handler must not start.
+        // now, so the handler must not start. In a run that only went to the
+        // dead-letter queue meanwhile it starts, as a handler in flight then
+        // goes on: the mark is recorded.
         if self.ledger.wait(ticket).is_err() {
-            return false;
+            return Holds::No;
         }
         let now = self.wall();
         let mut sh = self.shard(&task.run);
-        let holds = sh
-            .run(&task.run)
-            .and_then(|r| r.steps.get(usize::from(task.step)))
-            .is_some_and(|s| s.state == StepState::Running { token: task.token });
-        if holds {
-            return true;
+        if task_holds(&sh, task) {
+            return Holds::Yes;
         }
         // Its run was cancelled meanwhile: the handler never starts, so
         // nothing happened, and the step settles with no letter.
@@ -4416,7 +4488,14 @@ impl Inner {
                 "not run: its run ended before the handler started",
             )),
         );
-        false
+        Holds::No
+    }
+
+    /// [`mark_effect`](Self::mark_effect) by a worker with no slot, for the
+    /// tests: whether the handler may run.
+    #[cfg(test)]
+    pub(crate) fn marks_effect(&self, task: &Task) -> bool {
+        self.mark_effect(task, &WorkerSlot::new(0)) == Holds::Yes
     }
 
     /// The result of an at-most-once step's attempt that was in flight
@@ -4719,20 +4798,20 @@ impl Inner {
     }
 
     /// Records that a step's condition was false, if the task still holds
-    /// its step. A skipped step satisfies the steps after it.
+    /// its step. A skipped step satisfies the steps after it. In a run that
+    /// went to the dead-letter queue meanwhile it is recorded too, as a
+    /// completion is: a replay then finds the step settled.
     fn skip(&self, task: &Task) -> Option<Ticket> {
         let now = self.wall();
         let (ticket, ready, finished) = {
             let mut sh = self.shard(&task.run);
-            let r = sh.live.get(&task.run)?;
-            let holds = r
-                .steps
-                .get(usize::from(task.step))
-                .is_some_and(|s| s.state == StepState::Running { token: task.token });
-            if !holds {
+            if !task_holds(&sh, task) {
                 return None;
             }
-            let finished = r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0;
+            let finished = sh
+                .live
+                .get(&task.run)
+                .is_some_and(|r| r.ending.is_none() && r.remaining == 1 && r.outbox_pending == 0);
             let mut entries = vec![Entry::StepSkipped {
                 run: task.run,
                 step: task.step,
@@ -4780,136 +4859,176 @@ impl Inner {
     /// compensation (when a completed step has one), its dead letter, or,
     /// in a run already ending, nothing more.
     fn fail(&self, task: &Task, slot: &WorkerSlot, err: &StepError) -> Option<Ticket> {
-        /// What a failure for good does to its run.
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Then {
-            Nothing,
-            Compensate,
-            Dead(RunEnd),
-        }
         let now = self.wall();
-        let (ticket, retry_at, then, attempt, ready) = {
+        let done = {
             let mut sh = self.shard(&task.run);
-            if let Some(late) = self.late_result(&mut sh, task, now, Err(err)) {
-                drop(sh);
-                return self.after_late(task.run, late);
-            }
-            let r = sh.run(&task.run)?;
-            let st = r.steps.get(usize::from(task.step))?;
-            if st.state != (StepState::Running { token: task.token }) {
-                return None;
-            }
-            let live = sh.live.contains_key(&task.run);
-            let compensation = r.is_compensation(task.step);
-            // A step of an ending run is not tried again (its compensations
-            // are waiting for it); a compensation is, under its policy.
-            let ending = r.ending.is_some() && !compensation;
-            let spec = &r.spec.steps[usize::from(task.step)];
-            let attempt = st.attempt();
-            // An at-most-once step whose outcome is unknown is never tried
-            // again (FR-27).
-            let unknown = err.kind == ErrorKind::Unknown && spec.effect == Effect::AtMostOnce;
-            let permanent = err.kind == ErrorKind::Permanent
-                || unknown
-                || attempt >= spec.retry.attempts
-                || !live
-                || ending;
-            let retry_at = if permanent {
-                None
-            } else {
-                let wait = match err.kind {
-                    ErrorKind::RetryAfter(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-                    _ => {
-                        let random = lock(&self.rng).next_u64();
-                        spec.retry.backoff_ms(attempt, random)
-                    }
-                };
-                Some(now.saturating_add(wait))
+            self.record_failure(&mut sh, task, slot, now, err)?
+        };
+        Some(self.after_failure(task, slot, now, err, done))
+    }
+
+    /// The part of [`fail`](Self::fail) under the shard lock: decides what
+    /// the failure does to the step and its run, and records it. `None` if
+    /// the task no longer holds its step or the ledger refused the record.
+    /// What it returns goes to [`after_failure`](Self::after_failure) once
+    /// the lock is let go.
+    fn record_failure(
+        &self,
+        sh: &mut core::Shard,
+        task: &Task,
+        slot: &WorkerSlot,
+        now: u64,
+        err: &StepError,
+    ) -> Option<Failure> {
+        if let Some(late) = self.late_result(sh, task, now, Err(err)) {
+            return late.map(|(ticket, ready)| Failure::Late { ticket, ready });
+        }
+        let r = sh.run(&task.run)?;
+        let st = r.steps.get(usize::from(task.step))?;
+        if st.state != (StepState::Running { token: task.token }) {
+            return None;
+        }
+        let live = sh.live.contains_key(&task.run);
+        let compensation = r.is_compensation(task.step);
+        // A step of an ending run is not tried again (its compensations
+        // are waiting for it); a compensation is, under its policy.
+        let ending = r.ending.is_some() && !compensation;
+        let spec = &r.spec.steps[usize::from(task.step)];
+        let attempt = st.attempt();
+        // An at-most-once step whose outcome is unknown is never tried
+        // again (FR-27).
+        let unknown = err.kind == ErrorKind::Unknown && spec.effect == Effect::AtMostOnce;
+        let permanent = err.kind == ErrorKind::Permanent
+            || unknown
+            || attempt >= spec.retry.attempts
+            || !live
+            || ending;
+        let retry_at = if permanent {
+            None
+        } else {
+            let wait = match err.kind {
+                ErrorKind::RetryAfter(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+                _ => {
+                    let random = lock(&self.rng).next_u64();
+                    spec.retry.backoff_ms(attempt, random)
+                }
             };
-            let then = if !permanent || !live || ending {
-                Then::Nothing
-            } else if unknown {
-                Then::Dead(RunEnd::EffectUnknown)
-            } else if compensation {
-                Then::Dead(RunEnd::CompensationFailed)
-            } else if r.has_compensations() {
-                Then::Compensate
-            } else {
-                Then::Dead(RunEnd::DeadLettered)
-            };
-            let why = if unknown {
-                format!(
-                    "step {:?} runs at most once and may have run: {}. {SETTLE}",
-                    &*spec.name,
-                    err.reason()
-                )
-            } else {
-                format!(
-                    "{} {:?} failed after {attempt} attempt{}: {}",
-                    if compensation {
-                        "the compensation of step"
-                    } else {
-                        "step"
-                    },
-                    &*spec.name,
-                    if attempt == 1 { "" } else { "s" },
-                    err.reason()
-                )
-            };
-            let mut entries = vec![Entry::StepFailed {
+            Some(now.saturating_add(wait))
+        };
+        let then = if !permanent || !live || ending {
+            Then::Nothing
+        } else if unknown {
+            Then::Dead(RunEnd::EffectUnknown)
+        } else if compensation {
+            Then::Dead(RunEnd::CompensationFailed)
+        } else if r.has_compensations() {
+            Then::Compensate
+        } else {
+            Then::Dead(RunEnd::DeadLettered)
+        };
+        let why = if unknown {
+            format!(
+                "step {:?} runs at most once and may have run: {}. {SETTLE}",
+                &*spec.name,
+                err.reason()
+            )
+        } else {
+            format!(
+                "{} {:?} failed after {attempt} attempt{}: {}",
+                if compensation {
+                    "the compensation of step"
+                } else {
+                    "step"
+                },
+                &*spec.name,
+                if attempt == 1 { "" } else { "s" },
+                err.reason()
+            )
+        };
+        let mut entries = vec![Entry::StepFailed {
+            run: task.run,
+            step: task.step,
+            token: task.token,
+            at_ms: now,
+            reason: err.reason(),
+            retry_at_ms: retry_at,
+        }];
+        // In a run already dead-lettered or ending, no letter says the
+        // outcome is unknown: the step stays marked, so a replay
+        // dead-letters it as such and never runs it.
+        if unknown && then == Then::Nothing {
+            entries.push(Entry::EffectStarted {
                 run: task.run,
                 step: task.step,
                 token: task.token,
+            });
+        }
+        match then {
+            Then::Nothing => {}
+            Then::Compensate => entries.push(Entry::Compensating {
+                run: task.run,
                 at_ms: now,
-                reason: err.reason(),
-                retry_at_ms: retry_at,
-            }];
-            // In a run already dead-lettered or ending, no letter says the
-            // outcome is unknown: the step stays marked, so a replay
-            // dead-letters it as such and never runs it.
-            if unknown && then == Then::Nothing {
-                entries.push(Entry::EffectStarted {
-                    run: task.run,
-                    step: task.step,
-                    token: task.token,
-                });
+                end: RunEnd::Compensated,
+                reason: &why,
+            }),
+            Then::Dead(end) => entries.push(Entry::RunFinished {
+                run: task.run,
+                at_ms: now,
+                end,
+                reason: &why,
+            }),
+        }
+        let Ok(ticket) = self.ledger.submit(&entries) else {
+            return None;
+        };
+        for e in &entries {
+            let d = sh.apply(e);
+            self.count(d);
+        }
+        if slot.id != 0
+            && let Some(s) = sh.run_mut(&task.run).and_then(|r| r.step_mut(task.step))
+        {
+            s.failed_on.push(slot.id);
+        }
+        // In an ending run, the failure may let the next compensation
+        // start.
+        let ready: Vec<u16> = sh
+            .live
+            .get(&task.run)
+            .filter(|r| r.ending.is_some())
+            .map(|r| r.ready().collect())
+            .unwrap_or_default();
+        Some(Failure::Recorded {
+            ticket,
+            retry_at,
+            then,
+            attempt,
+            ready,
+        })
+    }
+
+    /// The part of [`fail`](Self::fail) after the shard lock is let go:
+    /// counts and tells the failure, and acts on it once it is durable.
+    fn after_failure(
+        &self,
+        task: &Task,
+        slot: &WorkerSlot,
+        now: u64,
+        err: &StepError,
+        done: Failure,
+    ) -> Ticket {
+        let (ticket, retry_at, then, attempt, ready) = match done {
+            Failure::Late { ticket, ready } => {
+                let _ = self.after_late(task.run, Some((ticket, ready)));
+                return ticket;
             }
-            match then {
-                Then::Nothing => {}
-                Then::Compensate => entries.push(Entry::Compensating {
-                    run: task.run,
-                    at_ms: now,
-                    end: RunEnd::Compensated,
-                    reason: &why,
-                }),
-                Then::Dead(end) => entries.push(Entry::RunFinished {
-                    run: task.run,
-                    at_ms: now,
-                    end,
-                    reason: &why,
-                }),
-            }
-            let Ok(ticket) = self.ledger.submit(&entries) else {
-                return None;
-            };
-            for e in &entries {
-                let d = sh.apply(e);
-                self.count(d);
-            }
-            if slot.id != 0
-                && let Some(s) = sh.run_mut(&task.run).and_then(|r| r.step_mut(task.step))
-            {
-                s.failed_on.push(slot.id);
-            }
-            // In an ending run, the failure may let the next compensation
-            // start.
-            let ready: Vec<u16> = sh
-                .live
-                .get(&task.run)
-                .filter(|r| r.ending.is_some())
-                .map(|r| r.ready().collect())
-                .unwrap_or_default();
-            (ticket, retry_at, then, attempt, ready)
+            Failure::Recorded {
+                ticket,
+                retry_at,
+                then,
+                attempt,
+                ready,
+            } => (ticket, retry_at, then, attempt, ready),
         };
         slot.failed.fetch_add(1, Ordering::Relaxed);
         self.publish(|| MonitorEvent::StepFailed {
@@ -4946,7 +5065,7 @@ impl Inner {
                 _ => None,
             },
         });
-        Some(ticket)
+        ticket
     }
 
     /// Acts on a recorded completion or failure once it is durable. With
@@ -6088,6 +6207,8 @@ pub(crate) mod compaction_check;
 mod compat_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod dead_run_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod head_tests;
 #[cfg(all(test, not(events_io_loom)))]

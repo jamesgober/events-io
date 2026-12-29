@@ -16,7 +16,7 @@ use std::{
 };
 
 use super::{
-    Accept, Inner, MonitorEvent,
+    Accept, Holds, Inner, MonitorEvent,
     ctx::{self, Ctx, FollowUp, Task, panic_message},
     monitor::WorkerSlot,
     queue::Queue,
@@ -38,12 +38,15 @@ pub(super) trait ToCore: Send + Sync {
     fn emit(&self, a: &Accept<'_>) -> Result<Emitted, EmitError>;
 
     /// Whether the task still holds its step, and whether its run is live.
-    fn hold(&self, task: &Task) -> (bool, bool);
+    /// A task whose run went to the dead-letter queue while it waited is
+    /// recorded by the core as not run, and no longer holds its step.
+    fn hold(&self, task: &Task, worker: &WorkerSlot) -> (bool, bool);
 
     /// Records, durably, that an at-most-once step's effect is starting.
-    /// False if the task no longer holds its step or nothing could be
-    /// recorded: the handler must not run.
-    fn effect_started(&self, task: &Task) -> bool;
+    /// False if the task no longer holds its step, its run went to the
+    /// dead-letter queue meanwhile (it is recorded as not run), or nothing
+    /// could be recorded: the handler must not run.
+    fn effect_started(&self, task: &Task, worker: &WorkerSlot) -> bool;
 
     /// Records a checkpoint, durably; its sequence number.
     fn checkpoint(&self, task: &Task, worker: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError>;
@@ -119,12 +122,13 @@ impl ToCore for Inner {
         self.accept(a, None)
     }
 
-    fn hold(&self, task: &Task) -> (bool, bool) {
-        self.current(task)
+    fn hold(&self, task: &Task, worker: &WorkerSlot) -> (bool, bool) {
+        let holds = self.holds(task, worker) == Holds::Yes;
+        (holds, holds)
     }
 
-    fn effect_started(&self, task: &Task) -> bool {
-        self.mark_effect(task)
+    fn effect_started(&self, task: &Task, worker: &WorkerSlot) -> bool {
+        self.mark_effect(task, worker) == Holds::Yes
     }
 
     fn checkpoint(&self, task: &Task, worker: &WorkerSlot, state: &[u8]) -> Result<u64, CtxError> {
@@ -189,12 +193,16 @@ impl ToCore for Inner {
 }
 
 /// Runs one task on a peer and reports its result to the core. A task that
-/// no longer holds its step is dropped without running its handler; one
-/// whose run went to the dead-letter queue while it waited records a
-/// failure instead.
+/// no longer holds its step is dropped without running its handler. So is
+/// one whose run went to the dead-letter queue while it waited: the core
+/// records it as not run when it asks to hold its step.
 pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
-    match asking(core, slot, || core.hold(task)) {
+    match asking(core, slot, || core.hold(task, slot)) {
         (true, true) => {}
+        // Only an engine before 0.7.3 on the other end of a link answers so:
+        // it leaves the record to its worker, and a replay that comes before
+        // this failure does is ended by it. Without the failure the step
+        // would stay started, with nobody running it.
         (true, false) => {
             asking(core, slot, || {
                 core.fail(
@@ -237,7 +245,7 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         // slot is empty while the effect record is flushed, and written
         // again before the handler.
         core.effect_waits(task, slot);
-        if !asking(core, slot, || core.effect_started(task)) {
+        if !asking(core, slot, || core.effect_started(task, slot)) {
             core.handler_ended(task, slot);
             return;
         }
@@ -312,7 +320,7 @@ pub(super) fn asking<T>(core: &dyn ToCore, slot: &WorkerSlot, f: impl FnOnce() -
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
 
     use super::*;
@@ -321,23 +329,53 @@ mod tests {
     type R = Result<(), Box<dyn std::error::Error>>;
 
     /// The in-process link, with every message a peer sends written down.
-    struct Recorder<'a> {
+    pub(in crate::engine) struct Recorder<'a> {
         core: &'a Inner,
         said: Mutex<Vec<&'static str>>,
         /// A slot fenced once the effect mark is answered: a cancel, or a
         /// lease that lapsed, while the answer came back.
         cut: Option<&'a WorkerSlot>,
+        /// Done once, just before the message it names reaches the core.
+        before: Mutex<Option<Before<'a>>>,
     }
 
-    impl Recorder<'_> {
+    type Before<'a> = (&'static str, Box<dyn FnOnce() + Send + 'a>);
+
+    impl<'a> Recorder<'a> {
+        pub(in crate::engine) fn new(core: &'a Inner) -> Self {
+            Self {
+                core,
+                said: Mutex::default(),
+                cut: None,
+                before: Mutex::default(),
+            }
+        }
+
         fn say(&self, what: &'static str) {
             self.said
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(what);
+            let f = self
+                .before
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_if(|(at, _)| *at == what);
+            if let Some((_, f)) = f {
+                f();
+            }
         }
 
-        fn said(&self) -> Vec<&'static str> {
+        /// Does `f` once, just before the next message `at` reaches the core:
+        /// something that comes between two of the peer's messages.
+        pub(in crate::engine) fn before(&self, at: &'static str, f: impl FnOnce() + Send + 'a) {
+            *self
+                .before
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((at, Box::new(f)));
+        }
+
+        pub(in crate::engine) fn said(&self) -> Vec<&'static str> {
             self.said
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -350,13 +388,13 @@ mod tests {
             self.say("emit");
             self.core.emit(a)
         }
-        fn hold(&self, task: &Task) -> (bool, bool) {
+        fn hold(&self, task: &Task, worker: &WorkerSlot) -> (bool, bool) {
             self.say("hold");
-            self.core.hold(task)
+            self.core.hold(task, worker)
         }
-        fn effect_started(&self, task: &Task) -> bool {
+        fn effect_started(&self, task: &Task, worker: &WorkerSlot) -> bool {
             self.say("effect_started");
-            let marked = ToCore::effect_started(self.core, task);
+            let marked = ToCore::effect_started(self.core, task, worker);
             if let Some(s) = self.cut {
                 s.fence(task.token.get());
             }
@@ -424,11 +462,7 @@ mod tests {
         topic: &str,
     ) -> Result<Vec<&'static str>, Box<dyn std::error::Error>> {
         let inner = engine.inner();
-        let rec = Recorder {
-            core: inner,
-            said: Mutex::new(Vec::new()),
-            cut: None,
-        };
+        let rec = Recorder::new(inner);
         rec.emit(&Accept {
             topic,
             payload: b"in",
@@ -517,11 +551,7 @@ mod tests {
         let task = inner.queue.try_pop().ok_or("no task")?;
         // Run it once through the core; the copy is now stale.
         inner.run_inline(&task);
-        let rec = Recorder {
-            core: inner,
-            said: Mutex::new(Vec::new()),
-            cut: None,
-        };
+        let rec = Recorder::new(inner);
         execute(&rec, &task, &WorkerSlot::new(0));
         assert_eq!(rec.said(), ["hold"]);
         Ok(())
@@ -536,9 +566,8 @@ mod tests {
         let inner = engine.inner();
         let slot = WorkerSlot::new(0);
         let rec = Recorder {
-            core: inner,
-            said: Mutex::new(Vec::new()),
             cut: Some(&slot),
+            ..Recorder::new(inner)
         };
         rec.emit(&Accept {
             topic: "t.once",

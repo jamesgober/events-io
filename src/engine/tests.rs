@@ -1954,7 +1954,7 @@ fn test_an_effect_started_before_a_restart_is_never_run_again() -> R {
             let run = engine.emit("send", b"")?.runs[0];
             let task = engine.inner().queue.try_pop().ok_or("no task")?;
             // The effect starts, and the engine stops before its result.
-            assert!(engine.inner().mark_effect(&task));
+            assert!(engine.inner().marks_effect(&task));
             if compact {
                 engine.inner().compact()?;
             }
@@ -1999,7 +1999,7 @@ fn test_an_effect_started_then_fenced_is_never_run_again() -> R {
     let run = engine.emit("send", b"")?.runs[0];
     let inner = engine.inner();
     let task = inner.queue.try_pop().ok_or("no task")?;
-    assert!(inner.mark_effect(&task));
+    assert!(inner.marks_effect(&task));
     // The worker is replaced before the result: the step is not dispatched
     // again, and the stale task changes nothing.
     let lease = inner.lease_of(&task);
@@ -2015,7 +2015,7 @@ fn test_an_effect_started_then_fenced_is_never_run_again() -> R {
     );
     assert_eq!(status(&engine, run), Some(RunStatus::DeadLettered));
     // A stale task cannot mark a step it no longer holds.
-    assert!(!inner.mark_effect(&task));
+    assert!(!inner.marks_effect(&task));
     Ok(())
 }
 

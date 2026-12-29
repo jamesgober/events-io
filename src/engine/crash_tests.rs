@@ -531,7 +531,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     let mail = engine.emit("mail.send", &[7]).map_err(e)?.runs[0];
     acks.push(Ack::Mail(mail));
     if let Some(task) = engine.inner().queue.try_pop()
-        && engine.inner().mark_effect(&task)
+        && engine.inner().marks_effect(&task)
     {
         acks.push(Ack::Marked(mail));
     }

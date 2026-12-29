@@ -717,7 +717,7 @@ impl ToCore for OnLink<'_> {
         })
     }
 
-    fn hold(&self, _: &Task) -> (bool, bool) {
+    fn hold(&self, _: &Task, _: &WorkerSlot) -> (bool, bool) {
         match self.ask(|req, task| Msg::Hold { req, task }) {
             Ok(Reply::Held { holds, live }) => {
                 if holds {
@@ -729,7 +729,7 @@ impl ToCore for OnLink<'_> {
         }
     }
 
-    fn effect_started(&self, _: &Task) -> bool {
+    fn effect_started(&self, _: &Task, _: &WorkerSlot) -> bool {
         let marked = matches!(
             self.ask(|req, task| Msg::EffectStarted { req, task }),
             Ok(Reply::Ack {
