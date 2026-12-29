@@ -44,6 +44,8 @@ struct Effect {
     made: u32,
     /// Made, and nobody has said it was not, nor settled it.
     open: bool,
+    /// How often its handler said it was not made.
+    denied: u32,
     /// What the last replay of its run was for.
     replayed: Option<(DeadLetterKind, String)>,
     /// A letter that named it was discarded.
@@ -158,6 +160,7 @@ fn effect(ctx: &mut Ctx<'_>, case: &Case, by: &Process, life: u64) -> Result<(),
     let failed = |e: StepError| {
         if let Some(x) = lk(&case.world).get_mut(&at) {
             x.open = false;
+            x.denied += 1;
         }
         Err(e)
     };
@@ -556,7 +559,11 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                                 let mut w = lk(&case.world);
                                 for (n, before) in was {
                                     if let Some(e) = w.get_mut(&(d.run, n.to_owned())) {
-                                        e.open |= before.open;
+                                        // Not if its handler said meanwhile
+                                        // that it was not made.
+                                        if e.denied == before.denied {
+                                            e.open |= before.open;
+                                        }
                                         e.replayed = before.replayed;
                                     }
                                 }
