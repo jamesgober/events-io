@@ -368,6 +368,7 @@ pub(super) mod tests {
 
         /// Does `f` once, just before the next message `at` reaches the core:
         /// something that comes between two of the peer's messages.
+        #[cfg(not(events_io_loom))]
         pub(in crate::engine) fn before(&self, at: &'static str, f: impl FnOnce() + Send + 'a) {
             *self
                 .before
