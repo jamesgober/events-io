@@ -3675,14 +3675,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// Writes the fuzz target's seeds, `fuzz/seeds/ledger_decode/`, when
+    /// Writes the fuzz target's seeds, `tests/seeds/ledger_decode/`, when
     /// `EVENTS_IO_WRITE_SEEDS` is set: one format 3 record per new entry,
     /// the pinned format 3 record and the format 2 one. Otherwise checks that
     /// every committed seed passes the fuzz check, and that together they
     /// reach every format 3 tag's decoder.
     #[test]
     fn test_ledger_decode_seeds_decode() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/ledger_decode");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/seeds/ledger_decode");
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&dir)?;
             let names = [

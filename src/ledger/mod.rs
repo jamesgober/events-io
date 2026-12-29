@@ -26,8 +26,9 @@
 //!
 //! # Compaction
 //!
-//! A snapshot is written into the log itself: `SnapshotBegin` as its own
-//! record, then the caller restates its live state as ordinary entries, then
+//! A snapshot is written into the log itself: `SnapshotBegin` first in its
+//! own record, with the entries the caller wants there (the pipeline
+//! definitions), then the caller restates its live state as ordinary entries, then
 //! `SnapshotEnd { begin }`, then the head of the log is cut at `begin`. On
 //! open, the last complete snapshot is found and replay starts at its
 //! `SnapshotBegin`; an incomplete snapshot is replayed like any other entries,
@@ -125,8 +126,15 @@ pub(crate) struct LedgerStats {
 pub(crate) struct Ticket(u64);
 
 enum Command {
-    SnapshotBegin { epoch: u32 },
-    Truncate { at: u64 },
+    /// `SnapshotBegin`, then the entries of the unit `with` (see
+    /// [`encode_unit`]), in one record.
+    SnapshotBegin {
+        epoch: u32,
+        with: Vec<u8>,
+    },
+    Truncate {
+        at: u64,
+    },
 }
 
 struct State {
@@ -508,11 +516,20 @@ impl Ledger {
             Some((at, begin)) if at == i => Lsn::new(begin),
             _ => Lsn::new(0),
         };
+        let here = standby.as_ref().map_or(0, |s| s.old.len());
+        // The pipeline definitions first. Before 0.7.2 a snapshot restated
+        // them as units after its `SnapshotBegin`, and a run started on
+        // another thread could land between the two; the head cut then took
+        // the older definition away, so such a run names a version defined
+        // only after it. Applying a definition twice changes nothing.
+        for (i, w) in &chain {
+            replay_definitions(w, from(*i), apply)?;
+        }
+        replay_definitions(&wal, from(here), apply)?;
         for (i, w) in &chain {
             replay(w, from(*i), sealer.as_deref(), apply, &mut recovered)?;
         }
         drop(chain);
-        let here = standby.as_ref().map_or(0, |s| s.old.len());
         replay(&wal, from(here), sealer.as_deref(), apply, &mut recovered)?;
 
         let epoch = max_epoch
@@ -598,13 +615,17 @@ impl Ledger {
         // destroyed, as when a thread-local's destructor emits what it held:
         // a panic there would abort the process, so such a submit encodes
         // into a buffer of its own. So does one that finds the buffer in use.
-        match UNIT.try_with(|cell| {
+        let out = match UNIT.try_with(|cell| {
             cell.try_borrow_mut()
                 .map(|mut unit| self.encode_and_append(entries, &mut unit))
         }) {
             Ok(Ok(out)) => out,
             Ok(Err(_)) | Err(_) => self.submit_unbuffered(entries),
+        };
+        if let Ok(t) = &out {
+            submitted::set(t.0);
         }
+        out
     }
 
     /// A submit without this thread's buffer. Out of line: it happens only
@@ -694,6 +715,19 @@ impl Ledger {
         }
     }
 
+    /// Whether everything up to `ticket` (a [`submitted::here`] stamp) is
+    /// on stable storage: what a step rests on, before it is dispatched
+    /// (D-089).
+    pub(crate) fn is_durable(&self, ticket: u64) -> bool {
+        self.shared.durable.is_durable(ticket)
+    }
+
+    /// Waits until everything up to `ticket` (a [`submitted::here`] stamp)
+    /// is on stable storage.
+    pub(crate) fn wait_stamp(&self, ticket: u64) -> Result<(), LedgerError> {
+        self.wait(Ticket(ticket))
+    }
+
     /// How many times the committer waited after a record.
     #[cfg(test)]
     pub(crate) fn lingers(&self) -> u64 {
@@ -757,13 +791,38 @@ impl Ledger {
     /// Starts a snapshot: writes `SnapshotBegin` as its own durable record
     /// and returns a guard that knows its position. The caller then submits
     /// its live state and calls [`Snapshot::finish`].
+    #[cfg(test)]
     pub(crate) fn begin_snapshot(&self) -> Result<Snapshot<'_>, LedgerError> {
+        self.begin_snapshot_with(&[])
+    }
+
+    /// [`begin_snapshot`](Self::begin_snapshot), with `with` in the same
+    /// record after `SnapshotBegin`, so no unit another thread submits can
+    /// come between them, and replay meets them before anything else. Every
+    /// version since 0.2.0 reads such a record: a snapshot begins at a
+    /// record whose first entry is `SnapshotBegin`, and the rest of it is
+    /// replayed. Nothing is written if `with` does not fit in one record.
+    pub(crate) fn begin_snapshot_with(
+        &self,
+        with: &[Entry<'_>],
+    ) -> Result<Snapshot<'_>, LedgerError> {
+        let mut unit = Vec::new();
+        encode_unit(&self.shared, with, &mut unit)?;
+        // The format byte and `SnapshotBegin`, at most 6 bytes.
+        if unit.len() + 16 > self.shared.max_record {
+            return Err(LedgerError::TooLarge {
+                // The entries alone, without the format byte.
+                size: unit.len().saturating_sub(1),
+                limit: self.shared.max_record,
+            });
+        }
         let guard = self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let begin = self.run_command(Command::SnapshotBegin {
             epoch: self.epoch(),
+            with: unit,
         })?;
         Ok(Snapshot {
             ledger: self,
@@ -982,6 +1041,55 @@ fn scan<S: WalStore>(wal: &Wal<S>) -> Result<Scan, OpenError> {
     })
 }
 
+/// The ticket of this thread's last submit, for what a step rests on
+/// (D-089): the engine applies the entries it submits on the thread that
+/// submitted them, right after, so a step that an entry makes ready, or
+/// whose progress it records, is stamped with that entry's ticket. A replay
+/// sets it to 0: what it applies is on the disk.
+pub(crate) mod submitted {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LAST: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The ticket of this thread's last submit, 0 during a replay.
+    pub(crate) fn here() -> u64 {
+        LAST.with(Cell::get)
+    }
+
+    pub(super) fn set(ticket: u64) {
+        LAST.with(|c| c.set(ticket));
+    }
+}
+
+/// Passes the pipeline definitions from `from` on to `apply`, and nothing
+/// else. A definition is never sealed, so nothing is opened.
+fn replay_definitions<S: WalStore>(
+    wal: &Wal<S>,
+    from: Lsn,
+    apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
+    submitted::set(0);
+    for record in wal
+        .iter_from(from)
+        .map_err(|e| open_error(e, "read the log"))?
+    {
+        let record = record.map_err(|e| open_error(e, "read the log"))?;
+        let lsn = record.lsn().get();
+        for item in decoder(&record, lsn)? {
+            let entry = item?;
+            if matches!(
+                entry,
+                Entry::PipelineDefined { .. } | Entry::PipelineDefinedBy { .. }
+            ) {
+                apply(&entry)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pass 2 over one log: every entry from `from` on, into `apply`.
 fn replay<S: WalStore>(
     wal: &Wal<S>,
@@ -990,6 +1098,7 @@ fn replay<S: WalStore>(
     apply: &mut dyn FnMut(&Entry<'_>) -> Result<(), OpenError>,
     recovered: &mut Recovered,
 ) -> Result<(), OpenError> {
+    submitted::set(0);
     // The plaintext of one sealed entry at a time.
     let mut opened = Vec::new();
     for record in wal
@@ -1343,7 +1452,47 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
 
         #[cfg(test)]
         if !buf.is_empty() {
-            shared.hold.at(hold::Point::BeforeWrite);
+            match shared.hold.at_batch(hold::Point::BeforeWrite, buf, bounds) {
+                hold::Stop::Go => {}
+                hold::Stop::Kill => {
+                    // The process died before this write: nothing of it,
+                    // and nothing after it, reaches the log.
+                    failed_with(
+                        shared,
+                        shared.lock(),
+                        "killed before a write".to_owned(),
+                        &mut mode,
+                    );
+                    return;
+                }
+                hold::Stop::Die(k) => {
+                    // The process dies at this batch's unit `k`: the units
+                    // before it reach the log and nobody hears of them.
+                    if let Some(end) = bounds.get(k).copied().filter(|_| k > 0) {
+                        let mut written = (0u64, 0u64);
+                        let mut synced = 0usize;
+                        let _ = write_batch(
+                            &wal,
+                            &buf[..end],
+                            &bounds[..k],
+                            shared.max_record,
+                            &mut record,
+                            &mut written,
+                            &mut synced,
+                        );
+                    }
+                    died(shared);
+                    return;
+                }
+            }
+        }
+        // Each write comes late, as on a slow disk, so a handler that ends
+        // the process at once does so before its `TaskStarted` is written
+        // (the CI job "A step dead-lettered for aborting"). Never set in a
+        // published build.
+        #[cfg(events_io_slow_writes)]
+        if !buf.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut written = (0u64, 0u64);
         // Units of this cut on stable storage, from its first.
@@ -1368,7 +1517,7 @@ fn committer<S: WalStore, M: Mode>(wal: Wal<S>, shared: &Shared, mut mode: M) {
             let truncated = matches!(cmd, Command::Truncate { .. });
             #[cfg(test)]
             if truncated {
-                shared.hold.at(hold::Point::BeforeTruncate);
+                let _ = shared.hold.at(hold::Point::BeforeTruncate);
             }
             match run(&wal, cmd, &mut record) {
                 Ok(v) => command_result = Some((v, truncated)),
@@ -1474,9 +1623,32 @@ impl Mode for Standby {
 /// while the ledger works.
 #[cold]
 #[inline(never)]
-fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+fn failed<M: Mode>(shared: &Shared, st: MutexGuard<'_, State>, e: &WalError, mode: &mut M) {
+    failed_with(shared, st, e.to_string(), mode);
+}
+
+/// The committer of a process that died ([`hold::Hold::die_at_record`]):
+/// nothing more reaches the log and every wait fails, while appends still
+/// succeed, as the rest of a dying process goes on for a moment without
+/// knowing. Whatever it does without waiting for the log shows.
+#[cfg(test)]
+fn died(shared: &Shared) {
+    shared.lock().closed = true;
+    shared.durable.end();
+    shared.done.notify_all();
+}
+
+/// [`failed`], with the cause as text.
+#[cold]
+#[inline(never)]
+fn failed_with<M: Mode>(
+    shared: &Shared,
+    mut st: MutexGuard<'_, State>,
+    cause: String,
+    mode: &mut M,
+) {
     st.failed = true;
-    st.cause = Some(e.to_string());
+    st.cause = Some(cause);
     st.closed = true;
     // Under the state lock, before any caller learns of the failure; the
     // engine checks `failure` (under the same lock) after filling the slot.
@@ -1494,7 +1666,7 @@ fn failed<M: Mode>(shared: &Shared, mut st: MutexGuard<'_, State>, e: &WalError,
 #[inline(never)]
 fn fenced(s: &mut Standby, truncated: bool, shared: &Shared) -> Result<(), WalError> {
     #[cfg(test)]
-    shared.hold.at(hold::Point::AfterDurable);
+    let _ = shared.hold.at(hold::Point::AfterDurable);
     #[cfg(not(test))]
     let _ = shared;
     s.fence.check()?;
@@ -1507,11 +1679,19 @@ fn fenced(s: &mut Standby, truncated: bool, shared: &Shared) -> Result<(), WalEr
 
 fn run<S: WalStore>(wal: &Wal<S>, command: Command, record: &mut Vec<u8>) -> Result<u64, WalError> {
     match command {
-        Command::SnapshotBegin { epoch } => {
+        Command::SnapshotBegin { epoch, with } => {
             record.clear();
-            record.push(codec::FORMAT);
-            // A two-field entry cannot exceed any limit.
+            // `with` is a unit: it starts with the format its entries need,
+            // which is the record's, or it is empty.
+            let (format, entries) = match with.split_first() {
+                Some((format, entries)) => (*format, entries),
+                None => (codec::FORMAT, &[][..]),
+            };
+            record.push(format);
+            // A two-field entry cannot exceed any limit, and `with` was
+            // checked to fit beside it.
             let _ = codec::encode(&Entry::SnapshotBegin { epoch }, record, codec::Sealing::Off);
+            record.extend_from_slice(entries);
             wal.append_and_sync(record).map(Lsn::get)
         }
         Command::Truncate { at } => wal.truncate_before(Lsn::new(at)).map(Lsn::get),
@@ -1584,11 +1764,32 @@ pub(crate) mod hold {
         BeforeTruncate,
     }
 
+    /// What the committer does with a batch at a stop.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stop {
+        /// Writes it.
+        Go,
+        /// Drops it and fails, as after a failed write.
+        Kill,
+        /// Writes its first units, this many, and dies (see
+        /// [`Hold::die_at_record`]).
+        Die(usize),
+    }
+
     #[derive(Debug, Default)]
     struct State {
+        /// Records still to go before the committer dies
+        /// ([`Hold::die_at_record`]).
+        die_in: Option<u64>,
+        /// The committer died there.
+        died: bool,
         armed: Option<Point>,
         held: bool,
         released: bool,
+        /// Released by [`Hold::kill`]: the committer drops what it holds.
+        killed: bool,
+        /// Stop only at a batch holding an entry this accepts.
+        when: Option<fn(&super::Entry<'_>) -> bool>,
     }
 
     /// One stop, armed by a test, taken once by the committer.
@@ -1607,6 +1808,15 @@ pub(crate) mod hold {
         }
     }
 
+    /// Kills its stop when dropped (see [`Hold::armed_to_kill`]).
+    pub(crate) struct ToKill<'a>(&'a Hold);
+
+    impl Drop for ToKill<'_> {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+
     impl Hold {
         fn lock(&self) -> MutexGuard<'_, State> {
             self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1617,9 +1827,26 @@ pub(crate) mod hold {
             let mut st = self.lock();
             *st = State {
                 armed: Some(p),
-                held: false,
-                released: false,
+                ..State::default()
             };
+        }
+
+        /// [`arm`](Self::arm), stopping only at a batch that holds an entry
+        /// `when` accepts; the batches before it go through.
+        pub(crate) fn arm_when(&self, p: Point, when: fn(&super::Entry<'_>) -> bool) {
+            self.arm(p);
+            self.lock().when = Some(when);
+        }
+
+        /// [`armed_to_kill`](Self::armed_to_kill), at the first batch that
+        /// holds an entry `when` accepts.
+        pub(crate) fn armed_to_kill_when(
+            &self,
+            p: Point,
+            when: fn(&super::Entry<'_>) -> bool,
+        ) -> ToKill<'_> {
+            self.arm_when(p, when);
+            ToKill(self)
         }
 
         /// Waits until the committer is stopped. A committer that never
@@ -1647,6 +1874,37 @@ pub(crate) mod hold {
             Armed(self)
         }
 
+        /// Arms `p` and returns a guard that kills the stop when dropped:
+        /// the batch held there never reaches the log, as when the process
+        /// dies before the write, and a test that fails ends too. Only the
+        /// counting tests use it, which loom's build leaves out.
+        #[cfg_attr(events_io_loom, allow(dead_code))]
+        pub(crate) fn armed_to_kill(&self, p: Point) -> ToKill<'_> {
+            self.arm(p);
+            ToKill(self)
+        }
+
+        /// [`armed`](Self::armed), at the first batch that holds an entry
+        /// `when` accepts.
+        pub(crate) fn armed_when(
+            &self,
+            p: Point,
+            when: fn(&super::Entry<'_>) -> bool,
+        ) -> Armed<'_> {
+            self.arm_when(p, when);
+            Armed(self)
+        }
+
+        /// Lets the committer go on without writing what it holds: it fails
+        /// as after a failed write, and the ledger takes nothing more.
+        pub(crate) fn kill(&self) {
+            let mut st = self.lock();
+            st.killed = true;
+            st.released = true;
+            drop(st);
+            self.cv.notify_all();
+        }
+
         /// Lets the committer go on.
         pub(crate) fn release(&self) {
             let mut st = self.lock();
@@ -1655,10 +1913,71 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
-        pub(super) fn at(&self, p: Point) {
+        /// The committer dies when it reaches record `n` (0 is the next one
+        /// it writes; records count units, one per submit): the records
+        /// before it reach the log, that one and every later one never do,
+        /// every wait fails from then on, and appends still succeed, so
+        /// whatever the engine does without waiting for the log goes on.
+        /// It does not block, and a process that writes fewer records lives
+        /// on.
+        pub(crate) fn die_at_record(&self, n: u64) {
+            *self.lock() = State {
+                die_in: Some(n),
+                ..State::default()
+            };
+        }
+
+        /// The records still to go before the committer dies, if it is to.
+        pub(crate) fn left(&self) -> Option<u64> {
+            self.lock().die_in
+        }
+
+        /// Whether the committer died at the record
+        /// [`die_at_record`](Self::die_at_record) named.
+        pub(crate) fn died(&self) -> bool {
+            self.lock().died
+        }
+
+        /// [`at`](Self::at) for a batch of units (`buf` split at `bounds`,
+        /// each starting with the format it needs), which an armed filter
+        /// looks into.
+        pub(super) fn at_batch(&self, p: Point, buf: &[u8], bounds: &[usize]) -> Stop {
+            let when = {
+                let mut st = self.lock();
+                if p == Point::BeforeWrite
+                    && let Some(n) = st.die_in
+                {
+                    let units = bounds.len() as u64;
+                    if n < units {
+                        st.die_in = None;
+                        st.died = true;
+                        return Stop::Die(usize::try_from(n).unwrap_or(0));
+                    }
+                    st.die_in = Some(n - units);
+                }
+                if st.armed != Some(p) {
+                    return Stop::Go;
+                }
+                st.when
+            };
+            if let Some(when) = when {
+                let wanted = bounds.iter().enumerate().any(|(i, start)| {
+                    let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
+                    super::codec::decode_all(&buf[*start..end]).is_ok_and(|es| es.iter().any(when))
+                });
+                if !wanted {
+                    return Stop::Go;
+                }
+            }
+            if self.at(p) { Stop::Kill } else { Stop::Go }
+        }
+
+        /// Stops here if armed for `p`, until released. True if the stop
+        /// was killed: the committer must not write what it holds.
+        pub(super) fn at(&self, p: Point) -> bool {
             let mut st = self.lock();
             if st.armed != Some(p) {
-                return;
+                return false;
             }
             st.held = true;
             self.cv.notify_all();
@@ -1666,6 +1985,7 @@ pub(crate) mod hold {
                 st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
             }
             st.armed = None;
+            st.killed
         }
     }
 }

@@ -426,9 +426,7 @@ impl Inner {
             }
             out
         };
-        for (run, step) in parked {
-            self.dispatch(run, &[step]);
-        }
+        self.dispatch_parked(parked);
         self.pump_remote();
         id
     }
@@ -554,11 +552,9 @@ impl Inner {
                 },
                 Err(e) => ctx_answer(&e),
             },
+            // An output found in memory is answered once it is durable:
+            // `subtask_recorded` waits for it.
             OwnedAsk::SubtaskRecorded(name) => match Inner::subtask_recorded(self, &task, name) {
-                // An output found in memory is answered once it is durable.
-                Ok(Some(_)) if self.barrier().is_err() => {
-                    TaskAnswer::Failed("the ledger failed".to_owned())
-                }
                 Ok(value) => TaskAnswer::Ack {
                     status: Status::Recorded,
                     seq: None,
@@ -733,7 +729,14 @@ impl Inner {
             let _ = me.subtask_done(&t, &n, b"aside".to_vec());
         });
         let start = std::time::Instant::now();
-        while !matches!(self.subtask_recorded(&task, name), Ok(Some(_))) {
+        // In memory, without waiting for the disk as a lookup does.
+        let seen = || {
+            self.shard(&task.run)
+                .run(&task.run)
+                .and_then(|r| r.steps.get(usize::from(task.step)))
+                .is_some_and(|s| s.subtask(name).is_some())
+        };
+        while !seen() {
             if start.elapsed() > Duration::from_secs(5) {
                 return Err("the sub-task was not recorded".to_owned());
             }

@@ -196,6 +196,56 @@ pub(crate) fn death_age(lived_ms: u64, start_ms: u64) -> u64 {
     lived_ms.saturating_sub(start_ms)
 }
 
+/// What the replayed ledger holds for the step a slot names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// Its run is live: not finished, not in the dead letters.
+    pub(crate) live: bool,
+    /// The step can run again: its run is not ending (cancelled, or
+    /// another step failed for good), or it is a compensation. A step that
+    /// cannot is never counted: a count would put its run in the dead
+    /// letters, and its compensations would wait for a replay.
+    pub(crate) again: bool,
+    /// The step is done, skipped or failed for good.
+    pub(crate) settled: bool,
+    /// The token the ledger has it running under, if any.
+    pub(crate) running: Option<u64>,
+    /// The newest token of any entry for the step; 0 if none.
+    pub(crate) newest: u64,
+}
+
+/// Whether a slot written under `token` shows an attempt that ran and has
+/// no recorded end, at an open of epoch `epoch` (PROCESS-CRASHES.md section
+/// 5.1). The slot is the evidence that the attempt ran: its `TaskStarted`
+/// need not have reached the disk, since `dispatch` does not wait for it
+/// and a handler can end the process first. The ledger says only whether
+/// the attempt ended: a result, a failure or a fence under its token, or a
+/// newer attempt. A token whose epoch is not older than the open's comes
+/// from a ledger since rolled back, or from another one.
+///
+/// "Newer than every token" holds only for the life just before this
+/// open: a snapshot forgets the tokens of starts, fences, checkpoints and
+/// sub-tasks, so an older slot could pass it after the step moved on (a
+/// life on 0.7.1, which keeps no slot file, then a snapshot). For a slot of
+/// an older epoch the ledger must have the step running under its token,
+/// as in the first draft of 0.7.3.
+pub(crate) fn ran_unended(token: u64, epoch: u32, s: &Seen) -> bool {
+    let of = u32::try_from(token >> 32).unwrap_or(u32::MAX);
+    s.live
+        && s.again
+        && !s.settled
+        && of != 0
+        && of < epoch
+        && (s.running == Some(token) || (token > s.newest && last_life(of, epoch)))
+}
+
+/// Whether epoch `of` is the life just before an open of epoch `epoch`:
+/// the only life whose slots are evidence without the step running under
+/// their token ([`ran_unended`]).
+fn last_life(of: u32, epoch: u32) -> bool {
+    of.saturating_add(1) == epoch
+}
+
 /// Whether a death is counted against a step: its slot was marked `alone`
 /// when the process died, and it was a suspect then.
 pub(crate) fn counted(alone: bool, had: u16) -> bool {
@@ -399,6 +449,93 @@ mod tests {
         assert!(!counted(false, 5));
         assert_eq!(death_age(10_000, 4_000), 6_000);
         assert_eq!(death_age(1_000, 4_000), 0);
+    }
+
+    /// Every field of what the ledger holds, and the token against it.
+    #[test]
+    fn test_a_slot_shows_an_attempt_that_ran_and_has_no_recorded_end() {
+        let t = |epoch: u64, n: u64| (epoch << 32) | n;
+        let seen = |running: Option<u64>, newest: u64| Seen {
+            live: true,
+            again: true,
+            settled: false,
+            running,
+            newest,
+        };
+        let token = t(2, 7);
+        // (token, open's epoch, what the ledger holds, counts)
+        let cases = [
+            // Its start on the disk, nothing after it: as before.
+            (token, 3, seen(Some(token), token), true),
+            // Its start never landed: the step is ready, or retrying,
+            // with an older token, or has no token at all.
+            (token, 3, seen(None, t(2, 6)), true),
+            (token, 3, seen(None, 0), true),
+            // A step restated by a snapshot: not running, older tokens.
+            (token, 3, seen(None, t(1, 9)), true),
+            // The fence of an earlier attempt never landed; this attempt
+            // replaced it.
+            (token, 3, seen(Some(t(2, 6)), t(2, 6)), true),
+            // The attempt ended: a failure or a fence under its token.
+            (token, 3, seen(None, token), false),
+            // A newer attempt: this one was fenced.
+            (token, 3, seen(Some(t(2, 8)), t(2, 8)), false),
+            (token, 3, seen(None, t(2, 8)), false),
+            // The run finished, or is in the dead letters; the step is
+            // settled.
+            (
+                token,
+                3,
+                Seen {
+                    live: false,
+                    ..seen(Some(token), token)
+                },
+                false,
+            ),
+            (
+                token,
+                3,
+                Seen {
+                    settled: true,
+                    ..seen(None, 0)
+                },
+                false,
+            ),
+            // The token's epoch: older than the open's, never the open's or
+            // newer (a ledger restored from an earlier life), never 0.
+            (token, 2, seen(None, 0), false),
+            (token, 1, seen(Some(token), token), false),
+            (t(0, 7), 3, seen(None, 0), false),
+            // A slot of an older life than the one just before the open:
+            // counted only if the ledger has the step running under its
+            // token. Its later tokens may be gone with a snapshot.
+            (t(1, 1), 3, seen(None, 0), false),
+            (t(1, 1), 3, seen(None, t(1, 0)), false),
+            (t(1, 1), 3, seen(Some(t(1, 1)), t(1, 1)), true),
+            // A step that cannot run again: its run is ending, and it is
+            // not a compensation. Running under the token or not.
+            (
+                token,
+                3,
+                Seen {
+                    again: false,
+                    ..seen(Some(token), token)
+                },
+                false,
+            ),
+            (
+                token,
+                3,
+                Seen {
+                    again: false,
+                    ..seen(None, 0)
+                },
+                false,
+            ),
+        ];
+        for (i, (token, epoch, s, want)) in cases.iter().enumerate() {
+            assert_eq!(ran_unended(*token, *epoch, s), *want, "case {i}: {s:?}");
+        }
     }
 
     #[test]

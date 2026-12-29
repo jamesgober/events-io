@@ -432,7 +432,7 @@ impl Policy {
     /// with a `crashed` verdict, once it is sure enough. Each step running
     /// when the process ends without
     /// [`Engine::shutdown`](crate::Engine::shutdown) or a drop gains a
-    /// suspicion; a step with two is a suspect, and a return or progress
+    /// suspicion, however soon after its start the process ended; a step with two is a suspect, and a return or progress
     /// takes its suspicions away. Suspects get the alone mark one at a
     /// time, in a life that marks, after the new process has lived longer
     /// than the last unclean ones did (10 s to 10 minutes, or at once after
@@ -442,7 +442,8 @@ impl Policy {
     /// then included, and a life without marks follows. So a step that ends
     /// the process early in its run, every time, is dead-lettered after
     /// twice this many deaths plus 3: 3 deaths for 0, 5 for 1, 9 for the
-    /// default 3. This is the control for a step that causes its own memory
+    /// default 3. With 0, the process dies three times and the fourth start
+    /// finds the step in the dead letters. This is the control for a step that causes its own memory
     /// shortage too, and a dead letter can always be replayed. A memory
     /// engine and an engine in standby mode count no such death, and
     /// neither does an engine while another durable engine is open in the
@@ -752,14 +753,19 @@ pub enum Effect {
     /// the idempotency key.
     #[default]
     AtLeastOnce,
-    /// Never runs twice. The engine records, durably, that the step's effect
-    /// started before its handler runs. A step that started and has no
-    /// result, because the engine stopped or its worker was replaced, is
-    /// not run again: its run goes to the dead-letter queue as
+    /// Never run again by the engine on its own. The engine records,
+    /// durably, that the step's effect started before its handler runs. A
+    /// step that started and has no result, because the engine stopped or
+    /// its worker was replaced, is not run again: its run goes to the
+    /// dead-letter queue as
     /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown)
     /// for an operator to settle, by replaying or discarding it. So does a
     /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
     /// Costs one ledger flush before the handler runs.
+    ///
+    /// Before you replay a dead letter of a run with an at-most-once step,
+    /// check whether that step's effect happened: the replay can run it
+    /// again, even when the letter names another step of the run.
     AtMostOnce,
 }
 
@@ -2639,12 +2645,12 @@ mod tests {
         Ok(())
     }
 
-    /// Writes the fuzz target's seed corpus, `fuzz/seeds/spec_decode/`,
+    /// Writes the fuzz target's seed corpus, `tests/seeds/spec_decode/`,
     /// when `EVENTS_IO_WRITE_SEEDS` is set; otherwise checks that every
     /// committed seed still decodes.
     #[test]
     fn test_spec_decode_seeds_decode() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/spec_decode");
+        let dir = crate::test_files::path("tests/seeds/spec_decode");
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&dir)?;
             for (i, spec) in seed_specs()?.iter().enumerate() {
@@ -2655,8 +2661,8 @@ mod tests {
             std::fs::write(dir.join("format4-sealed"), sealed_spec()?.encode())?;
         }
         let mut seen = 0;
-        for entry in std::fs::read_dir(&dir)? {
-            let bytes = std::fs::read(entry?.path())?;
+        for path in crate::test_files::list("tests/seeds/spec_decode")? {
+            let bytes = std::fs::read(path)?;
             assert!(Spec::decode("p", &bytes).is_ok());
             assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
             seen += 1;

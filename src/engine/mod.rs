@@ -333,6 +333,10 @@ pub struct Builder {
     /// that drive the marks by hand.
     #[cfg(test)]
     inline_marks: bool,
+    /// The open stops after the ledger wrote its epoch and before the
+    /// slot file is read, as when the process dies there.
+    #[cfg(test)]
+    dies_before_slots: bool,
     retention: Duration,
     history: usize,
     database: Option<Arc<dyn crate::Database>>,
@@ -428,6 +432,8 @@ impl Default for Builder {
             crash_window: Duration::from_secs(10),
             #[cfg(test)]
             inline_marks: false,
+            #[cfg(test)]
+            dies_before_slots: false,
             retention: Duration::from_secs(7 * 24 * 3600),
             history: 10_000,
             database: None,
@@ -834,6 +840,10 @@ impl Builder {
     /// How long a suspect step holds the alone mark at most, from its
     /// handler's start (default 10 seconds; at least 1 second).
     ///
+    /// An at-most-once step that is being watched is also watched while it
+    /// waits for its effect record to reach the disk, before its handler
+    /// starts. A death then counts against it.
+    ///
     /// **A crash later in a step's run than this less 2 seconds is not
     /// counted.** With the default, a step that ends the process after
     /// about 8 s, such as one whose memory runs out after 30 s, runs again
@@ -845,12 +855,14 @@ impl Builder {
     /// [`max_replacements`](Self::max_replacements) is the control for that.
     ///
     /// A durable engine notes the step each local worker runs in a small
-    /// file in its ledger directory, with how long the process had lived
-    /// when the step started. When the process ends without
+    /// file in its ledger directory, `slots`, with how long the process had
+    /// lived when the step started. When the process ends without
     /// [`Engine::shutdown`] or a drop, each step that was running gains a
-    /// suspicion; a step with two is a suspect. A return, or progress (a
-    /// checkpoint with new data, or a sub-task recorded for the first
-    /// time), takes all its suspicions away.
+    /// suspicion, however soon after its start the process ended; a step
+    /// with two is a suspect. A return, or progress (a checkpoint with new
+    /// data, or a sub-task recorded for the first time), takes all its
+    /// suspicions away. Back up and restore `slots` together with the
+    /// ledger's `log/`, or delete it, which only forgets suspicions.
     ///
     /// An engine built with [`inline`](Self::inline) marks no suspect: it
     /// has no monitor to end a window, so its suspects run at once and its
@@ -962,6 +974,14 @@ impl Builder {
     pub(crate) fn inline_marks(mut self) -> Self {
         self.owned.push("inline_marks");
         self.inline_marks = true;
+        self
+    }
+
+    /// The open fails after the ledger wrote its epoch and before the slot
+    /// file is read or rewritten, as when the process dies there.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn dies_before_slots(mut self) -> Self {
+        self.dies_before_slots = true;
         self
     }
 
@@ -1701,6 +1721,10 @@ pub(crate) struct Inner {
     /// How many times compaction was considered, for the tests.
     #[cfg(test)]
     compact_passes: AtomicU64,
+    /// How many compactions held emits off, and how long each waits with
+    /// them held off after its definitions, for the tests.
+    #[cfg(test)]
+    held_off: (AtomicU64, AtomicU64),
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The start of the monotonic clock the monitor and the timers use.
     epoch: Instant,
@@ -1716,6 +1740,10 @@ pub(crate) struct Inner {
     /// Added to the wall clock, so a test can set it back or forward.
     #[cfg(test)]
     wall_skew: std::sync::atomic::AtomicI64,
+    /// Steps dispatched before the entry that made them ready was durable,
+    /// for the tests: dropping the engine fails the test that did it.
+    #[cfg(test)]
+    pub(crate) early: Mutex<Vec<String>>,
     /// The seal keys, when any are configured (D-062).
     sealer: Option<Arc<crate::seal::Sealer>>,
     /// Per-tenant limits and counts, when any limit is set (D-065).
@@ -2376,6 +2404,14 @@ impl Drop for Engine {
         match &self.side {
             Side::Local(inner) => {
                 let _ = inner.shutdown(Duration::ZERO);
+                #[cfg(test)]
+                {
+                    let early = std::mem::take(&mut *lock(&inner.early));
+                    assert!(
+                        early.is_empty() || std::thread::panicking(),
+                        "dispatched before what it rests on was durable: {early:#?}"
+                    );
+                }
             }
             #[cfg(feature = "remote")]
             Side::Connected(c) => c.close(),
@@ -2710,6 +2746,10 @@ struct Act {
     retry: Option<Arm>,
     /// The run left the live set: a compaction may be due.
     compact: bool,
+    /// The run ended: its pipeline and how, for the watchers, told once
+    /// the end is durable. A program that exits on `RunFinished` then
+    /// finds the run ended at its next start.
+    finished: Option<(Arc<str>, RunStatus)>,
 }
 
 /// An event to accept.
@@ -2856,6 +2896,13 @@ impl Inner {
         let hold_ms = u64::try_from(b.crash_window.as_millis()).unwrap_or(u64::MAX);
         // After the replay and before `after_recovery`, which readies the
         // steps a dead process was running.
+        #[cfg(test)]
+        if b.dies_before_slots {
+            return Err(OpenError::InvalidConfig {
+                what: "test",
+                reason: "the process died before the slot file was read".to_owned(),
+            });
+        }
         let (alone, counted) = match &slots_dir {
             Some(dir) => {
                 let places = if b.inline {
@@ -2956,6 +3003,8 @@ impl Inner {
             compact_wanted: AtomicBool::new(recovered.fenced_logs > 0),
             #[cfg(test)]
             compact_passes: AtomicU64::new(0),
+            #[cfg(test)]
+            held_off: (AtomicU64::new(0), AtomicU64::new(0)),
             compacting: Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             epoch: Instant::now(),
@@ -2970,6 +3019,8 @@ impl Inner {
             suspended: clock::Suspended::new(1),
             #[cfg(test)]
             wall_skew: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            early: Mutex::new(Vec::new()),
             quotas,
             any_sealed: AtomicBool::new(!sealed.is_empty()),
             sealed: Mutex::new(sealed),
@@ -3129,9 +3180,7 @@ impl Inner {
             h.conds.insert(Arc::clone(&key), f);
             h.parked.remove(&key).unwrap_or_default()
         };
-        for (run, step) in parked {
-            self.dispatch(run, &[step]);
-        }
+        self.dispatch_parked(parked);
         Ok(())
     }
 
@@ -3152,10 +3201,19 @@ impl Inner {
             h.map.insert(Arc::clone(&key), f);
             h.parked.remove(&key).unwrap_or_default()
         };
+        self.dispatch_parked(parked);
+        Ok(())
+    }
+
+    /// Dispatches steps that waited for a handler or a condition just
+    /// registered, one at a time, in time linear in their number. A step
+    /// ready from a record still on its way to the disk, such as a
+    /// dead-letter replay being written, waits for it in `dispatch`
+    /// (D-089), on the acknowledger: the caller does not wait.
+    pub(crate) fn dispatch_parked(&self, parked: impl IntoIterator<Item = (RunId, u16)>) {
         for (run, step) in parked {
             self.dispatch(run, &[step]);
         }
-        Ok(())
     }
 
     /// Reads a pipeline file, checks every pipeline in it, then defines them
@@ -3785,21 +3843,65 @@ impl Inner {
         // relative wait the wall clock when it began. Armed once the shard
         // lock is released, so the wait clock is not read under it.
         let mut timers: Vec<(Ticket, u64, u16, Option<u64>)> = Vec::new();
+        // Steps whose stamp is not durable yet: they go through `after`.
+        let mut late: Vec<u16> = Vec::new();
         {
             let mut sh = self.shard(&run);
+            // Nothing is dispatched before what it rests on is durable
+            // (D-024, D-089): the entry that made it ready (a result it
+            // reads, the failure that started a compensation, the replay
+            // that brought its run back, the retry it waits for) and its own
+            // last checkpoint or sub-task output. Whoever asks, and however
+            // old the act that names it, a step that is not there yet waits
+            // for the disk. A fence's own step goes at once when its
+            // progress is durable (D-044): the fence did not move its stamp.
+            if let Some(r) = sh.live.get(&run) {
+                for &step in steps {
+                    if let Some(st) = r.steps.get(usize::from(step))
+                        && st.state == StepState::Ready
+                        && !self.ledger.is_durable(st.rests_on())
+                        && !late.contains(&step)
+                    {
+                        late.push(step);
+                    }
+                }
+            }
+            // The check of the gate above, kept apart in the tests.
+            #[cfg(test)]
+            if let Some(r) = sh.live.get(&run) {
+                for &step in steps.iter().filter(|s| !late.contains(s)) {
+                    if let Some(st) = r.steps.get(usize::from(step))
+                        && st.state == StepState::Ready
+                        && !self.ledger.is_durable(st.rests_on())
+                    {
+                        lock(&self.early).push(format!(
+                            "run {run} step {step} ({}{:?}) dispatched before ticket {} was \
+                             durable",
+                            if r.is_compensation(step) {
+                                "the compensation of "
+                            } else {
+                                ""
+                            },
+                            &*r.spec.steps[usize::from(step)].name,
+                            st.rests_on()
+                        ));
+                    }
+                }
+            }
             // An at-most-once step that started and has no result, after a
             // restart or a replacement, is never run again: its run goes to
             // the dead-letter queue instead (FR-27).
             let marked = sh.live.get(&run).and_then(|r| {
                 steps.iter().copied().find(|&i| {
-                    r.steps
-                        .get(usize::from(i))
-                        .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
+                    !late.contains(&i)
+                        && r.steps
+                            .get(usize::from(i))
+                            .is_some_and(|s| s.state == StepState::Ready && s.effect_started)
                 })
             });
             if let Some(step) = marked {
                 let Some(r) = sh.live.get(&run) else { return };
-                let pipeline = r.spec.name.to_string();
+                let pipeline = Arc::clone(&r.spec.name);
                 let why = format!(
                     "step {:?} runs at most once and its outcome is unknown: it started, and \
                      the engine stopped or its worker was replaced before its result was \
@@ -3831,11 +3933,6 @@ impl Inner {
                     self.count(d);
                 }
                 drop(sh);
-                self.publish(|| MonitorEvent::RunFinished {
-                    run,
-                    pipeline,
-                    status: RunStatus::DeadLettered,
-                });
                 self.after(Act {
                     ticket,
                     run,
@@ -3843,6 +3940,7 @@ impl Inner {
                     outbox: false,
                     retry: None,
                     compact: true,
+                    finished: Some((pipeline, RunStatus::DeadLettered)),
                 });
                 return;
             }
@@ -3851,7 +3949,7 @@ impl Inner {
                 let Some(st) = r.steps.get(usize::from(step)) else {
                     continue;
                 };
-                if st.state != StepState::Ready {
+                if st.state != StepState::Ready || late.contains(&step) {
                     continue;
                 }
                 let spec = Arc::clone(&r.spec);
@@ -3988,6 +4086,22 @@ impl Inner {
                 tasks.push(task);
             }
         }
+        // The steps not there yet go once everything submitted so far is
+        // durable; a ledger that failed or closed takes nothing more, and
+        // they go at the next open.
+        if !late.is_empty()
+            && let Ok(ticket) = self.ledger.submit(&[])
+        {
+            self.after(Act {
+                ticket,
+                run,
+                ready: late,
+                outbox: false,
+                retry: None,
+                compact: false,
+                finished: None,
+            });
+        }
         // To the runner, through the link (D-066), or to the connections
         // that serve the task's handler (D-072).
         for t in tasks {
@@ -4031,6 +4145,7 @@ impl Inner {
                 outbox: false,
                 retry: Some(arm),
                 compact: false,
+                finished: None,
             });
         }
     }
@@ -4158,13 +4273,6 @@ impl Inner {
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
             micros,
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4172,6 +4280,7 @@ impl Inner {
             outbox: !emits.is_empty(),
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&task.spec.name), RunStatus::Completed)),
         });
         Some(ticket)
     }
@@ -4234,13 +4343,6 @@ impl Inner {
             pipeline: task.spec.name.to_string(),
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
         });
-        if let Some(end) = finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::of(end),
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4248,6 +4350,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished.is_some(),
+            finished: finished.map(|end| (Arc::clone(&task.spec.name), RunStatus::of(end))),
         });
         Some(ticket)
     }
@@ -4298,13 +4401,6 @@ impl Inner {
             pipeline: task.spec.name.to_string(),
             step: task.spec.steps[usize::from(task.step)].name.to_string(),
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run: task.run,
@@ -4312,6 +4408,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&task.spec.name), RunStatus::Completed)),
         });
         Some(ticket)
     }
@@ -4457,11 +4554,8 @@ impl Inner {
                     err.reason()
                 ),
             }),
-            Then::Dead(end) => self.publish(|| MonitorEvent::RunFinished {
-                run: task.run,
-                pipeline: task.spec.name.to_string(),
-                status: RunStatus::of(end),
-            }),
+            // Told once the end is durable.
+            Then::Dead(_) => {}
         }
         self.after(Act {
             ticket,
@@ -4470,6 +4564,10 @@ impl Inner {
             outbox: false,
             retry: retry_at.map(|at| Arm::relative(at, task.step, now, self.wait_clock())),
             compact: matches!(then, Then::Dead(_)),
+            finished: match then {
+                Then::Dead(end) => Some((Arc::clone(&task.spec.name), RunStatus::of(end))),
+                _ => None,
+            },
         });
         Some(ticket)
     }
@@ -4491,6 +4589,13 @@ impl Inner {
     }
 
     fn act(&self, a: Act) {
+        if let Some((pipeline, status)) = a.finished {
+            self.publish(|| MonitorEvent::RunFinished {
+                run: a.run,
+                pipeline: pipeline.to_string(),
+                status,
+            });
+        }
         if !a.ready.is_empty() {
             self.dispatch(a.run, &a.ready);
         }
@@ -4657,13 +4762,6 @@ impl Inner {
             step: spec.steps[usize::from(step)].name.to_string(),
             micros: 0,
         });
-        if finished {
-            self.publish(|| MonitorEvent::RunFinished {
-                run,
-                pipeline: spec.name.to_string(),
-                status: RunStatus::Completed,
-            });
-        }
         self.after(Act {
             ticket,
             run,
@@ -4671,6 +4769,7 @@ impl Inner {
             outbox: false,
             retry: None,
             compact: finished,
+            finished: finished.then(|| (Arc::clone(&spec.name), RunStatus::Completed)),
         });
     }
 
@@ -4738,12 +4837,17 @@ impl Inner {
             // that ended tells its remote workers to stop.
             #[cfg(feature = "remote")]
             self.remote_cancelled(run);
-            self.publish(|| MonitorEvent::RunFinished {
+            // Told through the acknowledger, as every other end is, so an
+            // older end of the run still waiting there is told first.
+            self.after(Act {
+                ticket,
                 run,
-                pipeline: pipeline.clone(),
-                status: RunStatus::Cancelled,
+                ready: Vec::new(),
+                outbox: false,
+                retry: None,
+                compact: true,
+                finished: Some((Arc::from(pipeline.as_str()), RunStatus::Cancelled)),
             });
-            self.maybe_compact();
         } else {
             self.publish(|| MonitorEvent::Compensating {
                 run,
@@ -4756,6 +4860,12 @@ impl Inner {
     }
 
     // ------------------------------------------------------------ dead letters
+
+    /// The ledger's test hold, for tests outside this module.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn ledger_hold(&self) -> &crate::ledger::hold::Hold {
+        self.ledger.hold()
+    }
 
     /// Waits until everything submitted so far is durable: the state a
     /// caller just saw is then on stable storage.
@@ -5052,25 +5162,73 @@ impl Inner {
     /// The snapshot and the cut, for [`Inner::compact`], which holds the
     /// compaction lock.
     fn write_snapshot(&self) -> Result<(), LedgerError> {
-        let snap = self.ledger.begin_snapshot()?;
-        {
-            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+        // Every pipeline version, as the entries that define it.
+        fn defined(reg: &Registry) -> Vec<Entry<'_>> {
+            let mut out = Vec::new();
             for v in reg.versions() {
-                let mut unit = vec![Entry::PipelineDefined {
+                out.push(Entry::PipelineDefined {
                     name: &v.spec.name,
                     version: v.version,
                     spec: &v.encoded,
-                }];
+                });
                 if let Some((key_id, key_name)) = &v.by {
-                    unit.push(Entry::PipelineDefinedBy {
+                    out.push(Entry::PipelineDefinedBy {
                         name: &v.spec.name,
                         version: v.version,
                         key_id: *key_id,
                         key_name,
                     });
                 }
-                self.ledger.submit(&unit)?;
             }
+            out
+        }
+        let snap;
+        {
+            // The definitions go in `SnapshotBegin`'s own record. Written as
+            // units after it, a run an emit started on another thread could
+            // land between them, ahead of the restated definition of its
+            // pipeline version, and the head cut would take the older one
+            // away: the next open would find a run whose version is defined
+            // only later. The registry is read before the record and held
+            // until it is written, so a version defined meanwhile is either
+            // in it or recorded after it.
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
+            let begun = self.ledger.begin_snapshot_with(&defined(&reg));
+            drop(reg);
+            snap = match begun {
+                Ok(snap) => snap,
+                Err(LedgerError::TooLarge { .. }) => {
+                    // More definitions than one record holds: emits are
+                    // held off instead, from before `SnapshotBegin` until
+                    // the last definition is submitted. An emit holds the
+                    // registry until its run is submitted.
+                    let reg = self
+                        .registry
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let snap = self.ledger.begin_snapshot_with(&[])?;
+                    let defined = defined(&reg);
+                    let mut rest = defined.as_slice();
+                    while !rest.is_empty() {
+                        // A definition and the key that wrote it, together.
+                        let n = match rest.get(1) {
+                            Some(Entry::PipelineDefinedBy { .. }) => 2,
+                            _ => 1,
+                        };
+                        let (unit, after) = rest.split_at(n.min(rest.len()));
+                        self.ledger.submit(unit)?;
+                        rest = after;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.held_off.0.fetch_add(1, Ordering::Relaxed);
+                        let ms = self.held_off.1.load(Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    snap
+                }
+                Err(e) => return Err(e),
+            };
             for (name, slot) in lock(&self.crons).iter() {
                 self.ledger.submit(&[Entry::CronTick {
                     pipeline: name,
@@ -5266,6 +5424,9 @@ impl Inner {
         self.acts
             .wait_empty(until.saturating_duration_since(std::time::Instant::now()));
         self.acts.stop();
+        // The watchers last: the acts drained just now tell of runs that
+        // ended.
+        self.stop_watchers();
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();
@@ -5472,6 +5633,8 @@ mod alone_tests;
 mod clock_tests;
 #[cfg(all(test, outage))]
 mod crash_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod kill_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]

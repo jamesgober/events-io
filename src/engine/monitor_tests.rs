@@ -19,6 +19,7 @@ use crate::{
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -1045,5 +1046,731 @@ fn test_a_local_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
     let (end, v) = held_locally(Ask::Mark, 300, Duration::from_secs(2))?;
     assert_eq!(end, RunStatus::DeadLettered, "{v:?}");
     assert_eq!(v.first(), Some(&Verdict::Frozen), "{v:?}");
+    Ok(())
+}
+
+// ------------------------------------- nothing runs before its cause is written
+
+/// A durable engine with four workers and a fast monitor.
+fn durable(dir: &TempDir) -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(reopened(|| fast(4).dir(dir.path()).build())?)
+}
+
+/// Sends `name` when handler `name` starts, then waits for `gate`.
+fn says(
+    engine: &Engine,
+    name: &'static str,
+    tx: &mpsc::Sender<&'static str>,
+    gate: Option<Arc<AtomicBool>>,
+    then: Result<(), StepError>,
+) -> R {
+    let tx = Mutex::new(tx.clone());
+    engine.handler(name, move |_| {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(name);
+        if let Some(g) = &gate {
+            freeze(g);
+        }
+        then.clone()
+    })?;
+    Ok(())
+}
+
+/// Whether `name` starts within 3 s.
+fn starts(rx: &mpsc::Receiver<&'static str>, name: &str) -> bool {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if rx.recv_timeout(50 * MS).is_ok_and(|n| n == name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The process dies with the committer held: nothing held or queued
+/// reaches the log. Returns the steps the engine dispatched before what
+/// they rest on was durable, taken so that dropping it does not fail.
+fn die_held(
+    engine: Engine,
+    held: crate::ledger::hold::ToKill<'_>,
+    gates: &[&AtomicBool],
+) -> Vec<String> {
+    let early = std::mem::take(&mut *lock(&engine.inner().early));
+    drop(held);
+    let _ = engine.shutdown(Duration::ZERO);
+    for g in gates {
+        g.store(true, Ordering::Release);
+    }
+    early
+}
+
+fn completes(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::StepCompleted { .. })
+}
+
+fn fails(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::StepFailed { .. })
+}
+
+/// `a` and `b` run side by side, and `c` follows `a`. `a` returns, and
+/// while its result waits for the disk, `b` is fenced for its timeout. The
+/// fence sends `b` out again at once (D-044), and nothing else: `c` waits
+/// for `a`'s result to be durable. Through 0.7.1 the fence started `c` as
+/// well, which then ran on an output that a crash could lose, and `a` ran
+/// again.
+#[test]
+fn test_a_fence_starts_no_other_step_before_its_cause_is_durable() -> R {
+    let dir = TempDir::new("fence-sibling");
+    let engine = durable(&dir)?;
+    let (gate_a, gate_b) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, Some(Arc::clone(&gate_a)), Ok(()))?;
+    says(&engine, "b", &tx, Some(Arc::clone(&gate_b)), Ok(()))?;
+    says(&engine, "c", &tx, None, Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("b").after([]).timeout(800 * MS))
+            .step(Step::new("c").after(["a"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    let mut two = [
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+    ];
+    two.sort_unstable();
+    assert_eq!(two, ["a", "b"]);
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, completes);
+    gate_a.store(true, Ordering::Release);
+    hold.wait_held();
+    // `b` is fenced while `a`'s result is held.
+    wait_for("b's fence", || {
+        verdicts(&engine, k) == vec![Verdict::TimedOut]
+    })?;
+    let c = starts(&rx, "c");
+    let early = die_held(engine, held, &[&gate_b]);
+    drop(inner);
+
+    let engine = durable(&dir)?;
+    let a = engine.monitor().run(k)?.ok_or("no run")?.steps[0].state;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_ne!(a, StepStatus::Done, "a's result reached the disk after all");
+    assert!(!c, "c ran on a result that was never recorded: {early:#?}");
+    assert!(early.is_empty(), "{early:#?}");
+    Ok(())
+}
+
+/// `pay` is done, `q` fails for good, and `r`, still running, is fenced
+/// for its timeout while the failure waits for the disk. The compensation
+/// of `pay` waits for the failure to be durable. Through 0.7.1 the fence
+/// started it at once: after a crash the ledger knew nothing of the
+/// failure, `q` ran again and succeeded, and the run completed with its
+/// payment refunded.
+#[test]
+fn test_a_fence_starts_no_compensation_before_its_failure_is_durable() -> R {
+    let dir = TempDir::new("fence-undo");
+    let p = || {
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("pay").compensate("refund"))
+            .step(Step::new("q").after(["pay"]))
+            .step(Step::new("r").after(["pay"]).timeout(800 * MS))
+    };
+    let engine = durable(&dir)?;
+    let (gate_q, gate_r) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "pay", &tx, None, Ok(()))?;
+    says(
+        &engine,
+        "q",
+        &tx,
+        Some(Arc::clone(&gate_q)),
+        Err(StepError::permanent("no")),
+    )?;
+    says(&engine, "r", &tx, Some(Arc::clone(&gate_r)), Ok(()))?;
+    says(&engine, "refund", &tx, None, Ok(()))?;
+    engine.pipeline(p())?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    assert_eq!(rx.recv_timeout(10 * Duration::from_secs(1))?, "pay");
+    let mut two = [
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+        rx.recv_timeout(10 * Duration::from_secs(1))?,
+    ];
+    two.sort_unstable();
+    assert_eq!(two, ["q", "r"]);
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, fails);
+    gate_q.store(true, Ordering::Release);
+    hold.wait_held();
+    wait_for("r's fence", || {
+        verdicts(&engine, k) == vec![Verdict::TimedOut]
+    })?;
+    let refunded = starts(&rx, "refund");
+    let early = die_held(engine, held, &[&gate_r]);
+    drop(inner);
+
+    // After the death the failure is not in the ledger: the run goes on.
+    let engine = durable(&dir)?;
+    let (tx, _rx) = mpsc::channel();
+    for n in ["pay", "q", "r", "refund"] {
+        says(&engine, n, &tx, None, Ok(()))?;
+    }
+    engine.pipeline(p())?;
+    wait_for("the run to end", || {
+        status(&engine, k) != Some(RunStatus::Running)
+    })?;
+    let end = status(&engine, k);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(end, Some(RunStatus::Completed));
+    assert!(
+        !refunded,
+        "the run completed after its payment was refunded: {early:#?}"
+    );
+    assert!(early.is_empty(), "{early:#?}");
+    Ok(())
+}
+
+fn replays(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::DeadLetterReplayed { .. })
+}
+
+/// A step waits for its handler (it is parked), and its run goes to the
+/// dead letters for another step's failure. A replay is recorded, and the
+/// handler is registered while the replay waits for the disk: the parked
+/// step waits for the replay to be durable, as the replay's own dispatch
+/// does.
+#[test]
+fn test_a_handler_registered_during_a_replay_waits_for_the_replay() -> R {
+    let dir = TempDir::new("parked-replay");
+    // Life 1: both steps run, and the process ends.
+    let engine = durable(&dir)?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+    says(&engine, "h", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+    says(&engine, "z", &tx, None, Ok(()))?;
+    // A DAG: `a` and `h` start together, and `z` follows `a`.
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("h"))
+            .step(Step::new("z").after(["a"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    for _ in 0..2 {
+        rx.recv_timeout(10 * Duration::from_secs(1))?;
+    }
+    engine.inner().settle()?;
+    let _ = engine.shutdown(Duration::ZERO);
+    gate.store(true, Ordering::Release);
+    // Life 2: `a` fails for good, and `h`, with no handler, is parked.
+    let engine = durable(&dir)?;
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, None, Err(StepError::permanent("no")))?;
+    wait_for("the dead letter", || {
+        status(&engine, k) == Some(RunStatus::DeadLettered)
+    })?;
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, replays);
+    let ran = std::thread::scope(|s| -> Result<bool, Box<dyn std::error::Error>> {
+        let replay = s.spawn(|| engine.dead_letters().replay(k));
+        hold.wait_held();
+        // Registering waits for the disk, as the replay does.
+        let register = s.spawn(|| says(&engine, "h", &tx, None, Ok(())).map_err(|e| e.to_string()));
+        let ran = starts(&rx, "h");
+        let early = std::mem::take(&mut *lock(&engine.inner().early));
+        drop(held);
+        let replayed = replay.join().map_err(|_| "the replay panicked")?;
+        assert!(
+            replayed.is_err(),
+            "the replay was acknowledged: {replayed:?}"
+        );
+        register.join().map_err(|_| "the registration panicked")??;
+        assert!(
+            !ran,
+            "h ran in a replay that was never recorded: {early:#?}"
+        );
+        assert!(early.is_empty(), "{early:#?}");
+        Ok(ran)
+    })?;
+    let _ = engine.shutdown(Duration::ZERO);
+    drop(inner);
+    assert!(!ran);
+    Ok(())
+}
+
+/// Watchers hear that a run finished once its end is on the disk: a
+/// program that exits on `RunFinished` finds the run ended at its next
+/// start. The step's own event, and the monitor's status, come first.
+#[test]
+fn test_run_finished_is_told_once_the_end_is_durable() -> R {
+    let dir = TempDir::new("finished-durable");
+    let engine = durable(&dir)?;
+    engine.handler("h", |_| Ok(()))?;
+    one_step(&engine, Step::new("h"))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    engine.inner().settle()?;
+    let hold = engine.inner().ledger.hold();
+    let held = hold.armed_when(crate::ledger::hold::Point::BeforeWrite, completes);
+    let k = run_of(&engine.emit("job.run", b"")?)?;
+    hold.wait_held();
+    // The step's event comes while its record is held.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now()))? {
+            MonitorEvent::StepCompleted { .. } => break,
+            MonitorEvent::RunFinished { .. } => {
+                return Err("RunFinished came before the end was durable".into());
+            }
+            _ => {}
+        }
+    }
+    let early = rx
+        .recv_timeout(300 * MS)
+        .ok()
+        .filter(|e| matches!(e, MonitorEvent::RunFinished { .. }));
+    drop(held);
+    let mut told = early.is_some();
+    while !told {
+        told = matches!(
+            rx.recv_timeout(10 * Duration::from_secs(1))?,
+            MonitorEvent::RunFinished {
+                status: RunStatus::Completed,
+                ..
+            }
+        );
+    }
+    assert_eq!(status(&engine, k), Some(RunStatus::Completed));
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(
+        early.is_none(),
+        "RunFinished came before the end was durable: {early:?}"
+    );
+    Ok(())
+}
+
+fn held_point() -> crate::ledger::hold::Point {
+    crate::ledger::hold::Point::BeforeWrite
+}
+
+fn subtasked(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::SubtaskDone { .. })
+}
+
+fn checkpointed(e: &crate::ledger::entry::Entry<'_>) -> bool {
+    matches!(e, crate::ledger::entry::Entry::Checkpoint { .. })
+}
+
+/// The fenced step itself goes at once, with the sub-task outputs and the
+/// checkpoint in memory, which may still be on their way to the disk. The
+/// next attempt acts on them, and a crash loses them.
+fn progress_then_fence(sub: bool) -> Res<(Vec<u8>, Option<Vec<u8>>)> {
+    let dir = TempDir::new(if sub { "fence-sub" } else { "fence-cp" });
+    let engine = durable(&dir)?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let charges = Arc::new(AtomicU32::new(0));
+    let handler = |tx: mpsc::Sender<Vec<u8>>, charges: Arc<AtomicU32>| {
+        let tx = Mutex::new(tx);
+        move |ctx: &mut Ctx<'_>| {
+            let got = if sub {
+                ctx.subtask("charge", |_| {
+                    let n = charges.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(format!("receipt {n}").into_bytes())
+                })?
+            } else if let Some(r) = ctx.resume() {
+                r.to_vec()
+            } else {
+                let n = charges.fetch_add(1, Ordering::SeqCst) + 1;
+                let v = format!("receipt {n}").into_bytes();
+                ctx.checkpoint(&v)?;
+                v
+            };
+            // The effect that uses it.
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(got);
+            Ok(())
+        }
+    };
+    engine.handler("h", handler(tx, Arc::clone(&charges)))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("h").timeout(500 * MS)),
+    )?;
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(held_point(), if sub { subtasked } else { checkpointed });
+    engine.emit("go", b"")?;
+    hold.wait_held();
+    // The attempt waits for the disk, is judged, and the next one starts.
+    let used = rx.recv_timeout(Duration::from_secs(5)).ok();
+    let early = die_held(engine, held, &[]);
+    assert!(early.is_empty(), "{early:#?}");
+    drop(inner);
+    let engine = durable(&dir)?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    engine.handler("h", handler(tx, charges))?;
+    let after = rx.recv_timeout(Duration::from_secs(10))?;
+    engine.shutdown(Duration::from_secs(5))?;
+    println!(
+        "acted on {:?} before the crash, on {:?} after it",
+        used.as_deref().map(String::from_utf8_lossy),
+        String::from_utf8_lossy(&after)
+    );
+    Ok((after, used))
+}
+
+#[test]
+fn test_a_replacement_uses_no_subtask_output_not_on_the_disk() -> R {
+    let (after, used) = progress_then_fence(true)?;
+    assert!(used.is_none_or(|u| u == after), "acted on a lost output");
+    Ok(())
+}
+
+#[test]
+fn test_a_replacement_resumes_from_no_checkpoint_not_on_the_disk() -> R {
+    let (after, used) = progress_then_fence(false)?;
+    assert!(
+        used.is_none_or(|u| u == after),
+        "acted on a lost checkpoint"
+    );
+    Ok(())
+}
+
+/// A run on another shard than `k`, so that its shard lock stops the
+/// acknowledger without stopping `k`.
+fn elsewhere(engine: &Engine, topic: &str, k: RunId) -> Result<RunId, Box<dyn std::error::Error>> {
+    for _ in 0..64 {
+        let r = run_of(&engine.emit(topic, b"")?)?;
+        if shard_of(&r) != shard_of(&k) {
+            return Ok(r);
+        }
+    }
+    Err("no other shard".into())
+}
+
+/// The acknowledger is behind. `a`'s result is durable and its act (start
+/// `c`) waits its turn; the run dies of `q`, and an operator replays it.
+/// The old act then starts `c` before the replay is on the disk.
+#[test]
+fn test_an_old_act_starts_no_step_of_a_replay_not_on_the_disk() -> R {
+    let dir = TempDir::new("old-act");
+    let engine = durable(&dir)?;
+    let (ga, gq, gx) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "a", &tx, Some(Arc::clone(&ga)), Ok(()))?;
+    says(
+        &engine,
+        "q",
+        &tx,
+        Some(Arc::clone(&gq)),
+        Err(StepError::permanent("no")),
+    )?;
+    says(&engine, "c", &tx, None, Ok(()))?;
+    says(&engine, "x", &tx, Some(Arc::clone(&gx)), Ok(()))?;
+    says(&engine, "y", &tx, None, Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("q").after([]))
+            .step(Step::new("c").after(["a"])),
+    )?;
+    engine.pipeline(
+        Pipeline::new("other")
+            .on("other")
+            .step(Step::new("x"))
+            .step(Step::new("y").after(["x"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    let o = elsewhere(&engine, "none", k).or_else(|_| {
+        // One worker each is enough: the first on another shard is kept.
+        let r = run_of(&engine.emit("other", b"").map_err(|e| e.to_string())?)?;
+        if shard_of(&r) == shard_of(&k) {
+            return Err(Box::<dyn std::error::Error>::from("same shard: run again"));
+        }
+        Ok(r)
+    })?;
+    for _ in 0..3 {
+        rx.recv_timeout(Duration::from_secs(10))?;
+    }
+    engine.inner().settle()?;
+    // `x` ends, and the acknowledger stops at the other run's shard.
+    gx.store(true, Ordering::Release);
+    wait_for("x", || {
+        engine
+            .monitor()
+            .run(o)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.steps[0].state == StepStatus::Done)
+    })?;
+    // It may have started `y` already; a second hold on the lock is what
+    // matters: every act for `o`'s shard waits.
+    let inner = Arc::clone(engine.inner());
+    let stop = inner.shard(&o);
+    // An act for that shard, ahead of `a`'s.
+    inner.acts.push(Act {
+        ticket: inner.ledger.submit(&[])?,
+        run: o,
+        ready: vec![1],
+        outbox: false,
+        retry: None,
+        compact: false,
+        finished: None,
+    });
+    ga.store(true, Ordering::Release);
+    let state = |i: usize| inner.shard(&k).run(&k).map(|r| r.steps[i].state);
+    wait_for("a's result", || {
+        matches!(state(0), Some(StepState::Done { .. }))
+    })?;
+    gq.store(true, Ordering::Release);
+    wait_for("the dead letter", || inner.shard(&k).dead.contains_key(&k))?;
+    inner.settle()?;
+    let hold = inner.ledger.hold();
+    let held = hold.armed_to_kill_when(held_point(), replays);
+    let ran = std::thread::scope(|s| {
+        let replay = s.spawn(|| engine.dead_letters().replay(k));
+        hold.wait_held();
+        drop(stop);
+        let ran = starts(&rx, "c");
+        let early = std::mem::take(&mut *lock(&inner.early));
+        println!("c started: {ran}; the branch's check said: {early:?}");
+        drop(held);
+        let _ = replay.join();
+        ran
+    });
+    drop(inner);
+    let _ = engine.shutdown(Duration::ZERO);
+    let engine = durable(&dir)?;
+    println!("after the crash: {:?}", status(&engine, k));
+    drop(engine);
+    assert!(!ran, "c ran in a replay that was never recorded");
+    Ok(())
+}
+
+/// The run dies, is replayed and cancelled while the acknowledger is
+/// behind: the watcher hears of the cancel first and of the old death last.
+#[test]
+fn test_run_finished_events_of_one_run_come_in_order() -> R {
+    let dir = TempDir::new("finished-order");
+    let engine = durable(&dir)?;
+    let (go, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(true));
+    let g = Arc::clone(&go);
+    engine.handler("h", move |_| {
+        freeze(&g);
+        if first.swap(false, Ordering::SeqCst) {
+            return Err(StepError::permanent("no"));
+        }
+        std::thread::sleep(100 * MS);
+        Ok(())
+    })?;
+    engine.pipeline(Pipeline::new("p").on("go").step(Step::new("h")))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    let k = run_of(&engine.emit("go", b"")?)?;
+    let inner = Arc::clone(engine.inner());
+    // The acknowledger is busy with a run on another shard.
+    let o = loop {
+        let r = inner.ids.run();
+        if shard_of(&r) != shard_of(&k) {
+            break r;
+        }
+    };
+    let stop = inner.shard(&o);
+    inner.after(Act {
+        ticket: inner.ledger.submit(&[])?,
+        run: o,
+        ready: vec![0],
+        outbox: false,
+        retry: None,
+        compact: false,
+        finished: None,
+    });
+    go.store(true, Ordering::Release);
+    wait_for("the dead letter", || inner.shard(&k).dead.contains_key(&k))?;
+    engine.dead_letters().replay(k)?;
+    engine.cancel(k)?;
+    drop(stop);
+    drop(inner);
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        if let MonitorEvent::RunFinished { status, .. } =
+            rx.recv_timeout(Duration::from_secs(10))?
+        {
+            ends.push(status);
+        }
+    }
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(ends, [RunStatus::DeadLettered, RunStatus::Cancelled]);
+    Ok(())
+}
+
+/// A run ends, and the engine is shut down with time to spare while the end
+/// is on its way to the disk: the run is recorded, and its watcher should
+/// hear that it finished.
+#[test]
+fn test_a_shutdown_still_tells_a_run_that_finished() -> R {
+    let dir = TempDir::new("finished-shutdown");
+    let engine = reopened(|| fast(4).dir(dir.path()).build())?;
+    let go = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&go);
+    engine.handler("h", move |_| {
+        freeze(&g);
+        Ok(())
+    })?;
+    one_step(&engine, Step::new("h"))?;
+    let (tx, rx) = mpsc::channel();
+    let _watch = engine.monitor().watch(tx);
+    let k = run_of(&engine.emit("job.run", b"")?)?;
+    engine.inner().settle()?;
+    let inner = Arc::clone(engine.inner());
+    let held = inner
+        .ledger
+        .hold()
+        .armed(crate::ledger::hold::Point::BeforeWrite);
+    go.store(true, Ordering::Release);
+    inner.ledger.hold().wait_held();
+    wait_for("the end in memory", || {
+        status(&engine, k) == Some(RunStatus::Completed)
+    })?;
+    let t = std::thread::spawn(move || {
+        engine
+            .shutdown(Duration::from_secs(10))
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(300 * MS);
+    drop(held);
+    t.join().map_err(|_| "shutdown panicked")??;
+    drop(inner);
+    let told = rx
+        .try_iter()
+        .any(|e| matches!(e, MonitorEvent::RunFinished { .. }));
+    let engine = reopened(|| fast(4).dir(dir.path()).build())?;
+    println!("recorded: {:?}, told: {told}", status(&engine, k));
+    drop(engine);
+    assert!(told, "the run is recorded as finished and nobody was told");
+    Ok(())
+}
+
+/// Registering a handler after a restart releases the steps that waited for
+/// it. How long that takes, by their number.
+#[test]
+#[ignore = "a timing to read by eye: run with --ignored --nocapture"]
+fn test_registering_after_a_restart_takes_time_in_line_with_the_waiting_runs() -> R {
+    let engine = Engine::builder().workers(2).build()?;
+    engine.on("nothing", |_| Ok(()))?;
+    for n in [12_500usize, 25_000, 50_000, 100_000] {
+        let parked: Vec<(RunId, u16)> = (0..n).map(|_| (engine.inner().ids.run(), 0)).collect();
+        let t = Instant::now();
+        engine.inner().dispatch_parked(parked);
+        println!("{n} steps: {:?}", t.elapsed());
+    }
+    Ok(())
+}
+
+/// A run of 100 steps: 24 checkpoint in a loop, and steps 60 and 90 come
+/// after one that returns 400 ms after the emit, so both are made ready by
+/// the same entry. Each entry of the run stamped the steps past the 64th
+/// again, so each time step 90 was dispatched another checkpoint had moved
+/// its stamp, and it could wait for as long as the others kept recording:
+/// here 0.1 to 3.6 s after step 60, in every run. Both rest on the same
+/// record, so they start together, however slow the disk: within 0.2 ms
+/// here.
+#[test]
+fn test_a_step_past_the_first_64_starts_while_others_of_its_run_record() -> R {
+    let busy = 24usize;
+    for _ in 0..4 {
+        let dir = TempDir::new("wide-busy");
+        let engine = Engine::builder()
+            .dir(dir.path())
+            .workers(busy + 5)
+            .build()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<(usize, Instant)>();
+        let s = Arc::clone(&stop);
+        engine.handler("busy", move |ctx| {
+            let t = Instant::now();
+            let mut n = 0u64;
+            while !s.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(4) {
+                n += 1;
+                ctx.checkpoint(&n.to_be_bytes())?;
+            }
+            Ok(())
+        })?;
+        engine.handler("first", |_| {
+            std::thread::sleep(400 * MS);
+            Ok(())
+        })?;
+        engine.handler("quick", |_| Ok(()))?;
+        for (name, at) in [("sixty", 60usize), ("ninety", 90)] {
+            let (s, tx) = (Arc::clone(&stop), Mutex::new(tx.clone()));
+            engine.handler(name, move |_| {
+                let now = Instant::now();
+                // The others stop once the step past the 64th has started.
+                if at == 90 {
+                    s.store(true, Ordering::Release);
+                }
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send((at, now));
+                Ok(())
+            })?;
+        }
+        let mut p = Pipeline::new("p").on("go");
+        for i in 0..100usize {
+            let n = format!("s{i}");
+            p = p.step(if i < 4 || (i > 4 && i <= busy) {
+                Step::new(&n)
+                    .run("busy")
+                    .after([])
+                    .timeout(Duration::from_secs(60))
+            } else if i == 4 {
+                Step::new(&n).run("first").after([])
+            } else if i == 60 {
+                Step::new(&n).run("sixty").after(["s4"])
+            } else if i == 90 {
+                Step::new(&n).run("ninety").after(["s4"])
+            } else {
+                Step::new(&n).run("quick").after([])
+            });
+        }
+        engine.pipeline(p)?;
+        engine.emit("go", b"")?;
+        let mut at = [None, None];
+        for _ in 0..2 {
+            let (step, t) = rx.recv_timeout(Duration::from_secs(20))?;
+            at[usize::from(step == 90)] = Some(t);
+        }
+        engine.shutdown(Duration::from_secs(5))?;
+        let (Some(sixty), Some(ninety)) = (at[0], at[1]) else {
+            return Err("a step did not start".into());
+        };
+        let late = ninety.saturating_duration_since(sixty);
+        assert!(
+            late < 50 * MS,
+            "step 90 started {late:?} after step 60, both ready from the same record"
+        );
+    }
     Ok(())
 }

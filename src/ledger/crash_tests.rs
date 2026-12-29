@@ -10,7 +10,11 @@
 //! - a snapshot interrupted anywhere recovers to a state that holds every
 //!   acknowledged entry.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use outage::{
     Acks, Budget, Model, Outage,
@@ -232,6 +236,125 @@ fn test_crash_ledger_small_workload_every_state_exhaustively() {
         .run(small, check);
     if let Err(e) = report {
         panic!("{e}");
+    }
+}
+
+/// A snapshot whose first record holds the pipeline definitions too, as an
+/// engine writes it: large enough that the model's 16-byte blocks tear it
+/// at many places. Besides [`check`]: a `SnapshotBegin` replayed comes with
+/// every definition of its record, and the head is never cut before the
+/// snapshot is complete, so no acknowledged run is lost.
+#[test]
+fn test_crash_ledger_a_snapshot_begun_with_definitions_is_whole_or_absent() {
+    let _serial = serial();
+    const SPEC: &[u8] = &[b'd'; 200];
+    fn defs() -> Vec<Entry<'static>> {
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|name| Entry::PipelineDefined {
+                name,
+                version: 7,
+                spec: SPEC,
+            })
+            .collect()
+    }
+    fn begun(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
+        let (ledger, rec, _) = open(dir)?;
+        acks.push(Ack::Epoch(rec.epoch));
+        for n in 0..3 {
+            ledger
+                .commit(&[run_started(n)])
+                .map_err(|e| e.to_string())?;
+            acks.push(Ack::Run(n));
+        }
+        let snap = ledger
+            .begin_snapshot_with(&defs())
+            .map_err(|e| e.to_string())?;
+        let live: Vec<Entry<'_>> = (0..3).map(run_started).collect();
+        ledger.commit(&live).map_err(|e| e.to_string())?;
+        snap.finish().map_err(|e| e.to_string())?;
+        ledger
+            .commit(&[run_started(3)])
+            .map_err(|e| e.to_string())?;
+        acks.push(Ack::Run(3));
+        ledger.close().map_err(|e| e.to_string())
+    }
+    fn whole(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+        CHECKS.fetch_add(1, Ordering::Relaxed);
+        // The bytes of the definitions on the disk: some but not all of
+        // them is a record torn inside. Other bytes can match by chance,
+        // a few at most.
+        let mut ds = 0;
+        for e in outage::fs::read_dir(dir.join("log")).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let bytes = outage::fs::read(e.path()).map_err(|e| e.to_string())?;
+            ds += bytes.iter().filter(|b| **b == b'd').count();
+        }
+        if (32..3 * SPEC.len() - 32).contains(&ds) {
+            TORN.fetch_add(1, Ordering::Relaxed);
+        }
+        // After a `SnapshotBegin`, the definitions of version 7 that follow
+        // it before any other entry.
+        let mut after: Option<usize> = None;
+        let mut seen = Vec::new();
+        let mut runs = BTreeSet::new();
+        let (ledger, _) = Ledger::open_dir(dir, cfg(), &mut |e| {
+            match e {
+                Entry::SnapshotBegin { .. } => after = Some(0),
+                Entry::PipelineDefined { version: 7, .. } => {
+                    if let Some(n) = after.as_mut() {
+                        *n += 1;
+                    }
+                }
+                Entry::RunStarted { run, .. } => {
+                    runs.insert(run.to_bytes()[0]);
+                    if let Some(n) = after.take() {
+                        seen.push(n);
+                    }
+                }
+                _ => {
+                    if let Some(n) = after.take() {
+                        seen.push(n);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("open: {e}"))?;
+        if let Some(n) = after.take() {
+            seen.push(n);
+        }
+        // The pass that applies definitions first sees them before any
+        // `SnapshotBegin`; each `SnapshotBegin` must then bring all three.
+        if let Some(n) = seen.iter().find(|n| **n != 3) {
+            return Err(format!("a snapshot began with {n} of its 3 definitions"));
+        }
+        for a in acked {
+            if let Ack::Run(n) = a
+                && !runs.contains(n)
+            {
+                return Err(format!("run {n} was acknowledged and is gone"));
+            }
+        }
+        ledger.close().map_err(|e| e.to_string())
+    }
+    // Runs of the check: on each crash state, on each state of a second
+    // crash inside recovery, and once on the final disk with no crash. And
+    // those that found the first record torn.
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    static TORN: AtomicUsize = AtomicUsize::new(0);
+    let report = Outage::new().model(model().block(16)).run(begun, whole);
+    match report {
+        Ok(r) => {
+            let (checks, torn) = (CHECKS.load(Ordering::Relaxed), TORN.load(Ordering::Relaxed));
+            println!(
+                "{r}; the check ran {checks} times (on those states, and once on the final disk \
+                 with no crash), {torn} of them on a disk with the first record torn inside"
+            );
+            assert!(r.states_checked > 50, "{r}");
+            assert!(torn > 0, "no check found the first record torn: {r}");
+        }
+        Err(e) => panic!("{e}"),
     }
 }
 
