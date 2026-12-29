@@ -106,6 +106,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(all(test, not(events_io_loom)))]
+thread_local! {
+    /// What the letter said that this thread discarded last, read under the
+    /// lock the discard took.
+    static DISCARDED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The reason of the letter this thread's last discard was for, as it stood
+/// then; empty if there was none.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn last_discarded() -> String {
+    DISCARDED.take()
+}
+
 /// The letter of run `r`, ended by intent with at-most-once steps left
 /// unsettled, once one of them settled with a letter: each such step, what
 /// happened to it, and what to do. `None` while none has.
@@ -5387,6 +5401,13 @@ impl Inner {
             if !sh.dead.contains_key(&run) && !lettered {
                 return Err(DeadLetterError::UnknownRun { run });
             }
+            #[cfg(all(test, not(events_io_loom)))]
+            DISCARDED.set(
+                sh.unsettled
+                    .get(&run)
+                    .and_then(unsettled_letter)
+                    .map_or_else(String::new, |l| l.reason),
+            );
             // Each attempt the letter names as over records its fence first,
             // so a replay settles what this discard settles.
             let mut entries: Vec<Entry<'_>> = sh

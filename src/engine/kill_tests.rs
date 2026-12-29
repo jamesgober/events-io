@@ -1042,20 +1042,24 @@ fn amo_pipe() -> Pipeline {
     )
 }
 
-/// A life whose condition passes and whose handler counts its effects in
-/// `effects`, stopping where `at` says.
-fn amo_life(
-    dir: &TempDir,
-    effects: &Arc<AtomicU64>,
-    at: Option<At>,
-) -> super::alone_tests::Res<Life> {
-    let life = Life {
+/// A life opened, with nothing registered: no step starts before
+/// [`amo_begin`].
+fn amo_life(dir: &TempDir) -> super::alone_tests::Res<Life> {
+    Ok(Life {
         engine: super::alone_tests::open(dir, |b| b)?,
         alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         gate: super::alone_tests::Hang::default(),
         stage: Arc::default(),
         marked: Arc::default(),
-    };
+    })
+}
+
+/// Lets the life's steps start: its condition passes, and its handler
+/// counts its effects in `effects`, stopping where `at` says. A run of an
+/// earlier life can start its step as soon as both are registered, so what
+/// must come before that step (the counts read, a stop armed, the quiet
+/// wait passed) comes before this call.
+fn amo_begin(life: &Life, effects: &Arc<AtomicU64>, at: Option<At>) -> super::alone_tests::Res<()> {
     life.engine.condition("c", |_| true)?;
     let (alive, gate, stage, marked) = (
         Arc::clone(&life.alive),
@@ -1082,7 +1086,8 @@ fn amo_life(
         }
         Ok(())
     })?;
-    Ok(life)
+    life.engine.pipeline(amo_pipe())?;
+    Ok(())
 }
 
 /// What one at-most-once case saw: each kill point it ended a life at,
@@ -1140,7 +1145,7 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
                 i => Some(AT[usize::try_from(i)?]),
             },
         };
-        let l = amo_life(&dir, &effects, at)?;
+        let l = amo_life(&dir)?;
         let opened = |run| {
             detail(&l.engine, run).map_or_else(
                 |e| format!("no detail: {e}"),
@@ -1195,13 +1200,14 @@ fn amo_case(seed: u64) -> Result<AmoSeen, Box<dyn std::error::Error>> {
             _ => None,
         };
         let freer = (at == Some(At::Flushed)).then(|| hold.armed_when(BeforeWrite, effect));
-        l.engine.pipeline(amo_pipe())?;
+        // Before the step starts, so a death in it comes at its start.
+        past_quiet(&l.engine);
+        amo_begin(&l, &effects, at)?;
         let run = match k {
             Some(k) => k,
             None => l.engine.emit("go", b"")?.runs[0],
         };
         k = Some(run);
-        past_quiet(&l.engine);
         let Some(at) = at else {
             // The last life: the step runs, or its run is dead-lettered.
             let end = if durable {

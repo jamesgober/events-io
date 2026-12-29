@@ -50,6 +50,9 @@ struct Effect {
     replayed: Option<(DeadLetterKind, String)>,
     /// A letter that named it was discarded.
     discarded: bool,
+    /// Such a discard failed as the ledger ended, and its record is in the
+    /// log all the same: the next open may take it.
+    may_be_discarded: bool,
     /// For a payment: the refunds that ran in a live process.
     refunds: u32,
 }
@@ -349,7 +352,35 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
     let mut workers = 0u32;
     // The letters at the end of the first life that does not die.
     let mut listed: Option<Vec<(RunId, String)>> = None;
+    // Discards the ledger ended on, with the steps their letters named.
+    let mut cut_off: Vec<(RunId, &'static str)> = Vec::new();
     for life in 0..5u64 {
+        if !cut_off.is_empty() {
+            let records = if kind == Kind::Standby {
+                crate::ledger::records_of_dir(dir.path())
+            } else {
+                crate::ledger::records_of(store.left())
+            }
+            .map_err(|e| format!("read the log a discard was cut off in: {e}"))?;
+            for (run, n) in std::mem::take(&mut cut_off) {
+                let landed = records.iter().any(|r| {
+                    crate::ledger::codec::decode_all(r).is_ok_and(|es| {
+                        es.iter().any(|e| {
+                            matches!(e, crate::ledger::entry::Entry::DeadLetterDiscarded { run: r, .. } if *r == run)
+                        })
+                    })
+                });
+                case.note(format!(
+                    "the discard of {run:?} that failed is in the log: {landed}"
+                ));
+                if landed {
+                    lk(&case.world)
+                        .entry((run, n.to_owned()))
+                        .or_default()
+                        .may_be_discarded = true;
+                }
+            }
+        }
         let r = mix(seed.wrapping_mul(31) + life);
         case.note(format!("life {life} begins"));
         let here = Process::new(format!("life {life}"));
@@ -504,19 +535,28 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
                                 // The operator checks what the letter names
                                 // and discards it.
                                 let got = engine.dead_letters().discard(d.run);
+                                // What the letter said as it went: a step
+                                // that settled since it was listed goes
+                                // with it, unread (see `discard`).
+                                let said = crate::engine::last_discarded();
                                 case.note(format!(
-                                    "life {life}: discard of {:?}: {:?} ({})",
+                                    "life {life}: discard of {:?}: {:?} (listed: {}; discarded: {said})",
                                     d.run,
                                     got.as_ref().map(|()| "taken").map_err(ToString::to_string),
                                     d.reason
                                 ));
-                                if got.is_ok() {
-                                    let mut w = lk(&case.world);
-                                    for n in ["pay", "mail"] {
-                                        if d.reason.contains(&format!("{n:?}")) {
-                                            w.entry((d.run, n.to_owned())).or_default().discarded =
-                                                true;
-                                        }
+                                let failed = matches!(got, Err(crate::DeadLetterError::Ledger(_)));
+                                for n in ["pay", "mail"] {
+                                    if !said.contains(&format!("{n:?}")) {
+                                        continue;
+                                    }
+                                    if got.is_ok() {
+                                        lk(&case.world)
+                                            .entry((d.run, n.to_owned()))
+                                            .or_default()
+                                            .discarded = true;
+                                    } else if failed {
+                                        cut_off.push((d.run, n));
                                     }
                                 }
                                 continue;
@@ -756,7 +796,8 @@ fn said_checked(engine: &Engine, case: &Case, runs: &[RunId], life: u64) -> Vec<
                 .iter()
                 .any(|s| s.name == n && !s.compensation && s.state == crate::StepStatus::Done);
             let named = letter.is_some_and(|l| l.reason.contains(&format!("{n:?}")));
-            let what = if (ended || dead_lettered) && e.open && !done && !named && !e.discarded {
+            let discarded = e.discarded || e.may_be_discarded;
+            let what = if (ended || dead_lettered) && e.open && !done && !named && !discarded {
                 Some(format!(
                     "an open effect of a {:?} run is in no letter",
                     d.status

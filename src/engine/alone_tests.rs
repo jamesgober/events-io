@@ -85,7 +85,9 @@ pub(super) fn kill(engine: Engine, hangs: &[&Hang]) -> R {
 }
 
 /// Passes the quiet wait at once: the clock it runs on jumps past its
-/// longest.
+/// longest. A step that runs meanwhile is 700 s into its run after it, and
+/// a death then comes too late in it to count: call this before a step
+/// whose death the test counts can start.
 pub(super) fn past_quiet(engine: &Engine) {
     let inner = engine.inner();
     inner.jump(700_000);
@@ -2936,8 +2938,9 @@ fn unseen_lives(name: &str, gap: Option<usize>) -> Res<(usize, Vec<Verdict>)> {
         settled(&engine)?;
         let hold = engine.inner().ledger.hold();
         let held = hold.armed_to_kill_when(crate::ledger::hold::Point::BeforeWrite, starts);
-        let rx = handlers(&engine, &hang, &hang)?;
+        // Before the step starts, so its death comes at its start.
         past_quiet(&engine);
+        let rx = handlers(&engine, &hang, &hang)?;
         assert_eq!(started(&rx)?, (1, k));
         hold.wait_held();
         engine.inner().die();

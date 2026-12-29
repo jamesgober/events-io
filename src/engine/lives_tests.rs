@@ -466,6 +466,9 @@ struct Lives {
 struct Seen {
     status: RunStatus,
     verdicts: Vec<Verdict>,
+    /// All the monitor says of the run, for a test that fails.
+    #[allow(dead_code)]
+    detail: String,
 }
 
 impl Lives {
@@ -563,6 +566,7 @@ impl Lives {
             out.push(Seen {
                 status: d.status,
                 verdicts: d.steps.iter().flat_map(|s| s.verdicts.clone()).collect(),
+                detail: format!("{d:?}"),
             });
         }
         drop(e);
