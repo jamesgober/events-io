@@ -34,7 +34,11 @@
 //!   every acknowledged one is applied (C-2, with a key-honouring target);
 //! - a notification sent to a topic is delivered once for every
 //!   acknowledged notify run, and never twice;
-//! - recovery leaves no run stuck.
+//! - recovery leaves no run stuck;
+//! - in a sample of the crash states chosen by their number, a compaction
+//!   at each of a sample of the cuts of the log the crash and the recovery
+//!   left replays as the whole log does, run by run (`compaction_check`),
+//!   in this suite and in each one below.
 
 use std::{
     collections::BTreeMap,
@@ -818,10 +822,40 @@ fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     if live != 0 {
         return Err(format!("{live} runs are stuck after recovery"));
     }
+    let sealer = engine.inner().sealer.clone();
     engine
         .shutdown(Duration::from_secs(1))
         .map_err(|x| x.to_string())?;
-    Ok(())
+    compacted_alike(dir, sealer.as_deref())
+}
+
+/// The crash states checked so far, which seed the cuts each checks.
+static STATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Checks, in a sample of the crash states, that a compaction at a sample
+/// of the cuts of the log the crash and the recovery left in `dir` replays as the whole log does
+/// ([`super::compaction_check::crash_cuts`]). The engine is shut down: the
+/// log is read through the simulated disk, as wal-db reads it under
+/// `--cfg outage`, and its sealed entries opened with `sealer`.
+fn compacted_alike(dir: &Path, sealer: Option<&crate::seal::Sealer>) -> Result<(), String> {
+    use super::compaction_check::{crash_cuts, opened, same_compacted_at};
+    let every = match std::env::var("EVENTS_IO_CRASH_CUTS").as_deref() {
+        Ok("none") => return Ok(()),
+        Ok("all") => true,
+        _ => false,
+    };
+    let seed = STATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sample = crash_cuts(seed);
+    if sample.is_none() && !every {
+        return Ok(());
+    }
+    let records = crate::ledger::records_of_dir_sized(dir, SEGMENT).map_err(|e| e.to_string())?;
+    let records = opened(records, sealer)?;
+    same_compacted_at(&records, 24, |at, n| {
+        every || sample.as_ref().is_some_and(|f| f(at, n))
+    })
+    .map(drop)
+    .map_err(|why| format!("a compaction would change the state: {why}"))
 }
 
 #[test]
@@ -1338,10 +1372,11 @@ mod email {
         if live != 0 {
             return Err(format!("{live} runs are stuck after recovery"));
         }
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|x| x.to_string())?;
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     #[test]
@@ -1626,10 +1661,11 @@ mod http {
         if live != 0 {
             return Err(format!("{live} runs are stuck after recovery"));
         }
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|x| x.to_string())?;
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     #[test]
@@ -1839,6 +1875,7 @@ mod seal {
             return Err(format!("{live} runs are stuck after recovery"));
         }
         engine.inner().compact().map_err(|x| x.to_string())?;
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|x| x.to_string())?;
@@ -1848,7 +1885,7 @@ mod seal {
                 "sealed bytes in plaintext after recovery: {found:?}"
             ));
         }
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     #[test]
@@ -2171,10 +2208,11 @@ mod remote {
                 }
             }
         }
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|e| e.to_string())?;
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     #[test]
@@ -2717,10 +2755,11 @@ mod remote_workers {
                 return Err(format!("{run} was completed by {by} with {output:?}"));
             }
         }
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|e| e.to_string())?;
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     #[test]
@@ -3029,10 +3068,11 @@ mod alone {
         if live > waiting {
             return Err(format!("{live} runs are stuck after recovery"));
         }
+        let sealer = engine.inner().sealer.clone();
         engine
             .shutdown(Duration::from_secs(1))
             .map_err(|e| e.to_string())?;
-        Ok(())
+        super::compacted_alike(dir, sealer.as_deref())
     }
 
     /// A death while marked that is on the disk, then the open that counts

@@ -10,6 +10,51 @@
 //! state, so two states found equal stay so whatever follows, unless they
 //! differ in something the picture leaves out; the records after the cut
 //! are there to show that.
+//!
+//! Who runs it, on every log they leave: the random lives and the kill
+//! tests (each case, every cut, followed for 24 records); the model (each
+//! case and each death, every cut, followed to the end); the crash suite
+//! (a sample of the crash states chosen by their number: the last cuts of
+//! some, every cut of fewer, see [`crash_cuts`]; `EVENTS_IO_CRASH_CUTS=all`
+//! checks every cut of every state, `none` none).
+//!
+//! # What the picture reads as equal
+//!
+//! Four things differ between the two replays without a difference in
+//! what the engine does next, and the picture ([`run_picture`]) reads each
+//! pair as one. A planted fault beside each, in the same field, is still
+//! caught.
+//!
+//! 1. A mark of a clean failure, [`core::Mark::Failed`], reads as no mark.
+//!    Its only reader is an `EffectStarted` of the same token, which turns
+//!    it into a mark of token 0 (the outcome is unknown). The engine writes
+//!    that entry only in the same unit as the failure, and a unit is one
+//!    record, so no cut falls between them; the snapshot does not restate
+//!    the failed mark, and nothing after the cut can read it.
+//! 2. The fences are compared by what the poison check counts
+//!    ([`core::Step::counted`]), not by the index of the last progress.
+//!    That index is read nowhere else but by the snapshot itself, which
+//!    restates the fences before it ahead of the progress and those after
+//!    it behind, so a snapshot of either state counts the same again.
+//! 3. A step waiting for a retry, with a fence since its last failure or
+//!    progress, reads as ready. The fence took away the attempt the retry
+//!    started, whose start a snapshot restates only while it runs: the
+//!    replay of the snapshot finds the step still waiting for the retry,
+//!    the full replay finds it ready. The retry's time is before that
+//!    attempt began, so before the snapshot, and the step is due at once
+//!    at the next open, as a ready one is. Only a wall clock set back past
+//!    that time would hold it, until the clock reaches the time again.
+//! 4. A step running under token 0 reads as ready. A snapshot restates so
+//!    a compensation that was chosen and not yet started, to keep the next
+//!    in the walk behind it. Token 0 is no attempt's: no result, failure or
+//!    fence matches it, a start of a real attempt replaces it as it
+//!    replaces ready, and an open makes every running step ready before
+//!    anything is dispatched.
+//!
+//! Beside these, what lives in memory only is left out (tickets, the newest
+//! token seen, the workers that failed a step, the attempt behind a mark of
+//! token 0), and no cut is made right after an open's epoch, since an open
+//! records its counts before anything else.
 
 use std::collections::BTreeMap;
 
@@ -124,18 +169,8 @@ impl Replayed {
 }
 
 /// Everything about run `r` that a replay rebuilds and the engine reads,
-/// but what lives in memory only (tickets, the newest token seen, the
-/// workers that failed it, the attempt behind a mark of token 0). A mark
-/// of a clean failure reads as none: it only tells an `EffectStarted` of
-/// the same attempt in the same record what it means. The last progress
-/// is read as what it decides, the fences the poison check counts
-/// ([`rules::counted_fences`]): fences recorded later all count. A step waiting for a
-/// retry with a fence since its last failure or progress reads as ready:
-/// the fence took away an attempt that retry started, which a snapshot
-/// does not restate, and the replay of the fence finds the step waiting
-/// for a retry whose time has passed. A step running under token 0 reads
-/// as ready: a snapshot restates so a compensation chosen and not started,
-/// and recovery makes it ready before anything is dispatched.
+/// but what lives in memory only, with the four pairs the module docs list
+/// read as one.
 fn run_picture(r: &core::Run) -> String {
     let order = r.done_order();
     let mut p = format!(
@@ -243,6 +278,22 @@ fn differs(
 /// [`crate::ledger::records_of`]) cut after each record, following each cut
 /// for `window` records. Returns the number of cuts checked.
 pub(crate) fn same_compacted(records: &[Vec<u8>], window: usize) -> Result<usize, String> {
+    same_compacted_at(records, window, |_, _| true)
+}
+
+/// [`same_compacted`] at the cuts `cut` takes: `cut(at, records)` for the
+/// cut after the first `at` records.
+///
+/// One replay of the whole log goes on record by record. At each cut taken
+/// the state it has built is compacted, and the compacted state replayed on
+/// its own then follows it for `window` records, each compared with it on
+/// the runs the record touches; so the log is replayed once, and each
+/// record once more for each cut whose window holds it.
+pub(crate) fn same_compacted_at(
+    records: &[Vec<u8>],
+    window: usize,
+    cut: impl Fn(usize, usize) -> bool,
+) -> Result<usize, String> {
     if records.is_empty() {
         return Err("no records: nothing to check".into());
     }
@@ -254,41 +305,95 @@ pub(crate) fn same_compacted(records: &[Vec<u8>], window: usize) -> Result<usize
         return Err("a sealed log: the check reads plaintext only".into());
     }
     let mut checked = 0;
+    let mut a = Replayed::new(&log)?;
+    // The compacted states still following the replay, with their cuts.
+    let mut following: Vec<(usize, Replayed)> = Vec::new();
     for at in 0..=log.len() {
-        let mut a = Replayed::new(&log)?;
-        for record in &log[..at] {
-            for e in record {
-                a.apply(e)?;
-            }
-            a.settle();
-        }
         // An open records its counts right after its epoch, before anything
         // else: no compaction comes between.
-        if a.fences.ctx.fresh {
-            continue;
+        if cut(at, log.len()) && !a.fences.ctx.fresh {
+            let b = a.compacted(&log)?;
+            if let Some(why) = differs(at, None, &a.picture(None), &b.picture(None)) {
+                return Err(why);
+            }
+            checked += 1;
+            if window > 0 {
+                following.push((at, b));
+            }
         }
-        let mut b = a.compacted(&log)?;
-        if let Some(why) = differs(at, None, &a.picture(None), &b.picture(None)) {
-            return Err(why);
+        let Some(record) = log.get(at) else { break };
+        for e in record {
+            a.apply(e)?;
         }
-        checked += 1;
-        for (j, record) in log.iter().enumerate().skip(at).take(window) {
+        a.settle();
+        let mut runs: Vec<RunId> = record.iter().filter_map(core::run_of).collect();
+        runs.dedup();
+        let pictures: Vec<_> = runs
+            .iter()
+            .map(|&run| (run, a.picture(Some(run))))
+            .collect();
+        for (from, b) in &mut following {
             for e in record {
-                a.apply(e)?;
                 b.apply(e)?;
             }
-            a.settle();
             b.settle();
-            let mut runs: Vec<RunId> = record.iter().filter_map(core::run_of).collect();
-            runs.dedup();
-            for run in runs {
-                if let Some(why) =
-                    differs(at, Some(j), &a.picture(Some(run)), &b.picture(Some(run)))
-                {
+            for (run, x) in &pictures {
+                if let Some(why) = differs(*from, Some(at), x, &b.picture(Some(*run))) {
                     return Err(why);
                 }
             }
         }
+        following.retain(|(from, _)| at + 1 - from < window);
     }
     Ok(checked)
 }
+
+/// `records` with their sealed entries opened with `sealer`, the keys of
+/// the engine that wrote them.
+pub(crate) fn opened(
+    records: Vec<Vec<u8>>,
+    sealer: Option<&crate::seal::Sealer>,
+) -> Result<Vec<Vec<u8>>, String> {
+    records
+        .iter()
+        .map(|r| {
+            codec::open_record(r, sealer)
+                .map(std::borrow::Cow::into_owned)
+                .map_err(|e| e.describe())
+        })
+        .collect()
+}
+
+/// The cuts the crash suite checks in a crash state, chosen by `seed`, the
+/// number of the state; `None` for a state it does not check. One state in
+/// [`CRASH_ONE_IN`] has every cut checked; one in [`CRASH_TAIL_ONE_IN`] of
+/// the others has the last [`CRASH_TAIL`] cuts checked, where the crash
+/// and the recovery after it are. The states of a workload share most of
+/// their logs, so the sample covers each cut of the workload many times
+/// over. Each state checked costs a replay of its whole log: the last two
+/// cuts of every state took the engine's crash test from about 130 s to
+/// over 300 s, and every cut of every state to well over half an hour;
+/// this sample takes it to about 170 s.
+#[cfg(outage)]
+pub(crate) fn crash_cuts(seed: u64) -> Option<impl Fn(usize, usize) -> bool> {
+    // SplitMix64 of the seed.
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let z = z ^ (z >> 31);
+    let every = z.is_multiple_of(CRASH_ONE_IN);
+    (every || (z >> 32).is_multiple_of(CRASH_TAIL_ONE_IN))
+        .then_some(move |at: usize, n: usize| every || at + CRASH_TAIL >= n)
+}
+
+/// The cuts at the end of a crash state's log that are checked.
+#[cfg(outage)]
+pub(crate) const CRASH_TAIL: usize = 2;
+
+/// One crash state in this many has its last cuts checked.
+#[cfg(outage)]
+pub(crate) const CRASH_TAIL_ONE_IN: u64 = 8;
+
+/// One crash state in this many has every cut checked.
+#[cfg(outage)]
+pub(crate) const CRASH_ONE_IN: u64 = 256;

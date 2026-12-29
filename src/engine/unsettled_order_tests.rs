@@ -111,6 +111,17 @@ fn next_life(engine: Engine, dir: &TempDir) -> Res<Vec<(DeadLetterKind, String)>
     Ok(l)
 }
 
+/// A compaction at any record of the log so far replays as the whole log
+/// does (`compaction_check`).
+fn compacts_alike(engine: &Engine, dir: &TempDir) -> R {
+    engine.inner().settle()?;
+    let records = crate::ledger::records_of_dir(dir.path())?;
+    let records = super::compaction_check::opened(records, None)?;
+    super::compaction_check::same_compacted(&records, usize::MAX)
+        .map_err(|why| format!("a compaction would change the state: {why}"))?;
+    Ok(())
+}
+
 /// `n` letters now, the same in the next life.
 fn same_in_the_next_life(
     engine: Engine,
@@ -561,7 +572,9 @@ fn test_order_a_discard_then_a_death_leaves_the_other_payment_alone_in_the_lette
 // ------------------------------------------------------------ two payments
 
 /// Two payments in flight at a cancel. The first one's letter is
-/// discarded; the second then pays, and gets a letter of its own.
+/// discarded; the second then pays, and gets a letter of its own. A
+/// compaction anywhere in the log replays as the whole log does, with the
+/// first payment's output dropped once its discard settles it.
 #[test]
 fn test_order_a_discard_leaves_a_payment_still_running_to_its_own_letter() -> R {
     let dir = TempDir::new("order-two");
@@ -584,8 +597,10 @@ fn test_order_a_discard_leaves_a_payment_still_running_to_its_own_letter() -> R 
     assert!(first[0].1.contains("\"a\" ran") && !first[0].1.contains("\"b\""));
     engine.dead_letters().discard(run)?;
     assert!(letters(&engine)?.is_empty());
+    compacts_alike(&engine, &dir)?;
     b.answer(Answer::Paid);
     wait_for("the second letter", || Ok(letters(&engine)?.len() == 1))?;
+    compacts_alike(&engine, &dir)?;
     let said = same_in_the_next_life(engine, &dir, 1)?;
     assert!(
         said[0].1.contains("\"b\" ran") && !said[0].1.contains("\"a\""),

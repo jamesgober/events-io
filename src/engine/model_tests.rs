@@ -1148,15 +1148,8 @@ fn same_compacted(engine: &Engine, store: &Store) -> Result<(), TestCaseError> {
         Store::Standby(dir) => crate::ledger::records_of_dir(dir.path()),
     }
     .map_err(|e| fail(e.to_string()))?;
-    let sealer = engine.inner().sealer.as_deref();
-    let records = records
-        .iter()
-        .map(|r| {
-            crate::ledger::codec::open_record(r, sealer)
-                .map(std::borrow::Cow::into_owned)
-                .map_err(|e| fail(e.describe()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let records =
+        super::compaction_check::opened(records, engine.inner().sealer.as_deref()).map_err(fail)?;
     super::compaction_check::same_compacted(&records, usize::MAX)
         .map(drop)
         .map_err(|why| TestCaseError::fail(format!("a compaction would change the state: {why}")))
