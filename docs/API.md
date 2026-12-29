@@ -838,6 +838,8 @@ pub struct DeadLetter {
 pub enum DeadLetterKind { StepFailed, CompensationFailed, EffectUnknown, EffectUnsettled /* 0.7.3 */ }
 ```
 
+A step still waiting for a worker when its run goes to the dead letters does not run: it gets a failure that says `not run: the run went to the dead-letter queue while this step waited`, and a replay runs it. One whose condition is found false then is skipped, as in a live run. A handler already running goes on, and its result is recorded.
+
 A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict. For a run dead-lettered as `CompensationFailed`, `step` names the step whose compensation failed, and a replay runs the compensations that are left, from that one.
 
 A letter's `reason` also names each other at-most-once step of the run whose effect is unsettled (0.7.3): `step "pay" runs at most once and is still running: its effect may still happen`, `... and may have run`, `step "pay" ran, and was not undone, after its run was cancelled` for one that succeeded once its run was in the dead letters, or, in a cancelled run whose compensation failed, `step "pay" succeeded after its run was cancelled, and its compensation has not run: a replay runs it`. A discard drops them with the run. A replay brings back one that may have run as `EffectUnknown`, and one that ran after a cancel stays known until its run ends, in an `EffectUnsettled` letter.

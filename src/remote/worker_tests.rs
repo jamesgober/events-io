@@ -495,12 +495,13 @@ fn test_a_replay_is_not_ended_by_a_remote_step_that_was_waiting_when_the_run_die
         assert!(s.failures[0].reason.contains("not run"), "{s:?}");
 
         owner.dead_letters().replay(run)?;
-        // An old worker's own report of it comes after the replay.
-        let _ = failed(&c, old);
-        // The connection has room for one task: the old one gave it up.
+        // The connection has room for one task: the old one gave it up with
+        // the answer, with nothing more from its worker.
         wait("the step again", || catch.got().len() == 2)?;
         let new = catch.got()[1];
         assert_ne!(new.token, old.token);
+        // An older worker's own report of it, come after the replay.
+        let _ = failed(&c, old);
         assert!(hold(&c, new)?);
         if once {
             let r = c.task_request(|req, out| Msg::EffectStarted { req, task: new }.encode(out));
