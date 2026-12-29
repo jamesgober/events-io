@@ -383,7 +383,11 @@ fn script_child() -> R {
         f.sync_all()?;
     }
     let mut replayed = false;
+    let mut said = Said::new(&marks, start)?;
     loop {
+        for run in saved_runs(&marks)? {
+            said.state(&engine, run)?;
+        }
         if plan.inline {
             engine.run_until_idle()?;
         }
@@ -395,13 +399,22 @@ fn script_child() -> R {
             for run in saved_runs(&marks)? {
                 let d = engine.monitor().run(run)?.ok_or("no such run")?;
                 if d.status == RunStatus::DeadLettered {
-                    engine.dead_letters().replay(run)?;
+                    said.line(&format!("letters {:?}", engine.dead_letters().list()))?;
+                    let got = engine.dead_letters().replay(run);
+                    said.line(&format!("replay of {run}: {got:?}"))?;
+                    got?;
                     replayed = true;
                 }
             }
         }
         if plan.stop_ms > 0 && start.elapsed() >= Duration::from_millis(plan.stop_ms) {
-            engine.shutdown(Duration::ZERO)?;
+            let monitor = engine.monitor();
+            let got = engine.shutdown(Duration::ZERO);
+            said.line(&format!("shut down: {got:?}"))?;
+            for run in saved_runs(&marks)? {
+                said.line(&format!("after it: {:?}", monitor.run(run)))?;
+            }
+            got?;
             return Ok(());
         }
         if plan.end_when_done {
@@ -421,6 +434,38 @@ fn script_child() -> R {
             return Err("the life did not end".into());
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a child sees of its runs, in `said`, in ms after it started: read
+/// by a test that fails.
+struct Said {
+    file: std::fs::File,
+    start: Instant,
+    last: String,
+}
+
+impl Said {
+    fn new(marks: &Path, start: Instant) -> std::io::Result<Self> {
+        Ok(Self {
+            file: std::fs::File::create(marks.join("said"))?,
+            start,
+            last: String::new(),
+        })
+    }
+
+    fn line(&mut self, what: &str) -> std::io::Result<()> {
+        writeln!(self.file, "{} {what}", self.start.elapsed().as_millis())
+    }
+
+    /// The state of `run`, when it is not the one said last.
+    fn state(&mut self, engine: &Engine, run: RunId) -> R {
+        let now = format!("{:?}", engine.monitor().run(run)?);
+        if now != self.last {
+            self.line(&now)?;
+            self.last = now;
+        }
+        Ok(())
     }
 }
 
@@ -466,6 +511,9 @@ struct Lives {
 struct Seen {
     status: RunStatus,
     verdicts: Vec<Verdict>,
+    /// All the monitor says of the run, for a test that fails.
+    #[allow(dead_code)]
+    detail: String,
 }
 
 impl Lives {
@@ -563,6 +611,7 @@ impl Lives {
             out.push(Seen {
                 status: d.status,
                 verdicts: d.steps.iter().flat_map(|s| s.verdicts.clone()).collect(),
+                detail: format!("{d:?}"),
             });
         }
         drop(e);
@@ -583,6 +632,38 @@ fn ended(mut child: Child, secs: u64) -> Res<bool> {
             return Err("a child did not end".into());
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A test that fails shows what the last child said, and the ledger's
+/// records as the child left them, before any other open, and keeps the
+/// directory.
+impl Drop for Lives {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for name in ["said", "starts", "health"] {
+            let what = std::fs::read_to_string(self.marks.join(name)).unwrap_or_default();
+            eprintln!("---- {}, life {}: {name}\n{what}", self.name, self.life);
+        }
+        let to = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("kill-kept")
+            .join(format!("{}-{}", self.name, std::process::id()));
+        let copied = copy_dir(self._tmp.path(), &to).map_err(|e| e.to_string());
+        eprintln!("---- kept in {}: {copied:?}", to.display());
+        match crate::ledger::records_of_dir(&self.ledger) {
+            Ok(records) => {
+                for (i, r) in records.iter().enumerate() {
+                    match crate::ledger::codec::decode_all(r) {
+                        Ok(entries) => eprintln!("record {i}: {entries:?}"),
+                        Err(e) => eprintln!("record {i}, {} bytes: {e:?}", r.len()),
+                    }
+                }
+            }
+            Err(e) => eprintln!("the records: {e}"),
+        }
     }
 }
 
