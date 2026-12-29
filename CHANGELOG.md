@@ -51,6 +51,7 @@ To be released as 0.7.3.
   - Nothing starts while a compensation of the run is in flight: ready, running, waiting for its retry, or failed, live, after a replay and after a compaction. A walk with no such late success runs its compensations in the same order and number as before.
   - A run already in the dead letters keeps its letter `step "pay" ran, and was not undone`: this version's replay of that run does not compensate the step, since a person may have undone it by hand. Settle such letters before going back to 0.7.2 or older: on 0.7.2 a replay of the run takes the step as done and compensates it, and a compaction on an older version can have the same effect here. Let cancelled runs that still compensate end before going back to 0.7.2 or older, too: a step that succeeded while another compensation ran is compensated once there, but not after that compensation. From a 0.7.3 snapshot its compensation runs first; from a log 0.7.3 did not compact, the two run at once. A compensation an older version recorded for such a step settles it: back on 0.7.3 no letter says it was not undone.
   - Compensations run at least once: one cut by a crash runs again in the next life.
+- The packaged crate, as crates.io serves it, failed 8 of its own tests with all features and 1 with default features: the package left out the files they read. It now ships the sealed envelope's golden file, the fuzz seed corpora, which are now kept in `tests/seeds`, and the HTTP tests' CA certificate. No private key ships: the HTTPS test, which needs the test server's key, skips in a packaged crate and says so. A new CI job packages the crate, unpacks it outside the checkout and runs its tests with default and all features. The 0.7.1 and 0.7.2 packages have the failures; the library itself is not affected.
 
 ### Changed
 
@@ -66,7 +67,7 @@ To be released as 0.7.3.
 - The dead letter of a poison task that timed out gives the step's timeout: `(timed out, timed out, with a timeout of 30 s)`. The docs of `Policy::timeout` say that a step's timeout counts its own writes to the disk (the wait for what it rests on, an at-most-once step's effect record, its checkpoints), and must be longer than those take on that disk.
 - `EmitError::Ledger`, `DefineError::Ledger`, `CancelError::Ledger` and `DeadLetterError::Ledger` say that the request "may not have been recorded" instead of "could not be recorded", and `CtxError::Ledger` says the same of a checkpoint or sub-task. A write cut off by a failing or closing ledger, such as a replay or discard made as the engine shuts down, can still be on the disk at the next open.
 
-## [0.7.2] - 2026-12-27
+## [0.7.2] - 2026-12-29
 
 ### Fixed
 

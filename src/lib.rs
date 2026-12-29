@@ -229,6 +229,62 @@ pub(crate) mod test_net {
     }
 }
 
+/// The files the unit tests read, under `tests/`: the sealed envelope's
+/// golden file, the fuzz seed corpora and the HTTP tests' certificates and
+/// key. The package ships them all but the HTTPS server's key and
+/// certificate, and CI runs the packaged crate's tests, so a test that reads
+/// a file the package leaves out fails there; the error names the file.
+#[cfg(test)]
+pub(crate) mod test_files {
+    use std::path::{Path, PathBuf};
+
+    /// `rel` under the crate's root.
+    pub(crate) fn path(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+    }
+
+    /// The bytes of the file `rel`.
+    #[cfg_attr(not(any(feature = "seal", feature = "http")), allow(dead_code))]
+    pub(crate) fn read(rel: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(path(rel)).map_err(|e| missing(rel, &e))
+    }
+
+    /// True in a packaged crate, where `rel` is a file the package leaves
+    /// out on purpose; the test that needs it then says so and skips. Only
+    /// the HTTPS test's server key and certificate are left out like this,
+    /// so that no private key ships.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub(crate) fn left_out(rel: &str) -> bool {
+        if packaged() && !path(rel).exists() {
+            eprintln!("skipped: {rel} is not in the package");
+            return true;
+        }
+        false
+    }
+
+    /// The files in the directory `rel`.
+    pub(crate) fn list(rel: &str) -> Result<Vec<PathBuf>, String> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(path(rel)).map_err(|e| missing(rel, &e))? {
+            files.push(entry.map_err(|e| missing(rel, &e))?.path());
+        }
+        Ok(files)
+    }
+
+    /// Cargo writes `Cargo.toml.orig` into every package it makes.
+    fn packaged() -> bool {
+        path("Cargo.toml.orig").exists()
+    }
+
+    fn missing(rel: &str, e: &std::io::Error) -> String {
+        if packaged() {
+            format!("{rel}: {e}; the package leaves it out (Cargo.toml's exclude)")
+        } else {
+            format!("{rel}: {e}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

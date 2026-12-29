@@ -2683,12 +2683,12 @@ mod tests {
         Ok(())
     }
 
-    /// Writes the fuzz target's seed corpus, `fuzz/seeds/spec_decode/`,
+    /// Writes the fuzz target's seed corpus, `tests/seeds/spec_decode/`,
     /// when `EVENTS_IO_WRITE_SEEDS` is set; otherwise checks that every
     /// committed seed still decodes.
     #[test]
     fn test_spec_decode_seeds_decode() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/spec_decode");
+        let dir = crate::test_files::path("tests/seeds/spec_decode");
         if std::env::var_os("EVENTS_IO_WRITE_SEEDS").is_some() {
             std::fs::create_dir_all(&dir)?;
             for (i, spec) in seed_specs()?.iter().enumerate() {
@@ -2699,8 +2699,8 @@ mod tests {
             std::fs::write(dir.join("format4-sealed"), sealed_spec()?.encode())?;
         }
         let mut seen = 0;
-        for entry in std::fs::read_dir(&dir)? {
-            let bytes = std::fs::read(entry?.path())?;
+        for path in crate::test_files::list("tests/seeds/spec_decode")? {
+            let bytes = std::fs::read(path)?;
             assert!(Spec::decode("p", &bytes).is_ok());
             assert_eq!(Spec::fuzz_check(&bytes), Ok(()));
             seen += 1;

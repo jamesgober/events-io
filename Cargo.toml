@@ -34,7 +34,11 @@ documentation = "https://docs.rs/events-io"
 authors = ["James Gober <me@jamesgober.com>"]
 
 # Keep development-only paths out of the published package (what .gitignore
-# keeps out of the repository stays out of it too).
+# keeps out of the repository stays out of it too). What the unit tests read
+# ships, so the packaged crate passes its own tests (CI checks it): the sealed
+# envelope's golden file, the fuzz seed corpora in tests/seeds and the HTTP
+# tests' CA certificate. No private key ships: the HTTPS test, which needs the
+# test server's key, skips in a packaged crate and says so.
 exclude = [
     "/.github",
     "/.editorconfig",
@@ -48,7 +52,9 @@ exclude = [
     "/docs",
     "/benches",
     "/compare",
-    "/tests",
+    "/tests/compat",
+    "/tests/data/http-site.key",
+    "/tests/data/http-site.pem",
     "/fuzz",
     "/proptest-regressions",
 ]

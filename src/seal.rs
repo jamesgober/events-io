@@ -287,11 +287,11 @@ mod tests {
         let got = s
             .seal_with(&PLACE, b"events-io sealed output", &[0x5a; 12])
             .unwrap();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sealed-v1.bin");
+        let golden = "tests/fixtures/sealed-v1.bin";
         if std::env::var_os("EVENTS_IO_WRITE_GOLDEN").is_some() {
-            std::fs::write(path, &got).unwrap();
+            std::fs::write(crate::test_files::path(golden), &got).unwrap();
         }
-        let want = std::fs::read(path).unwrap();
+        let want = crate::test_files::read(golden).unwrap();
         assert_eq!(got, want, "the envelope format changed");
         assert_eq!(&got[..5], &[1, 0, 0, 0, 3]);
         assert_eq!(got.len(), OVERHEAD + 23);

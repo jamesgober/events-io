@@ -3,7 +3,11 @@
 # `pipeline_file`, `cron`, `db_write_value`, `notification_value`,
 # `email_value`, `http_url`, `http_response`, `sealed_envelope`, `wire_decode`,
 # `hello`) from the repository root. Its own workspace, never a
-# dependency of events-io, and not published.
+# dependency of events-io, and not published. The seed corpora of
+# `spec_decode`, `wire_decode` and `hello` are in tests/seeds, where the
+# package ships them for the unit tests that check them (cargo leaves this
+# directory out). Name them after the corpus, as CI does:
+# `cargo +nightly fuzz run spec_decode fuzz/corpus/spec_decode tests/seeds/spec_decode`.
 [package]
 name = "events-io-fuzz"
 version = "0.0.0"
