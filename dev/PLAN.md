@@ -738,6 +738,12 @@ A failure that does not repeat is still a bug until it is found. Each one is lis
 | `engine::tests::http::test_an_http_step_survives_a_restart_with_its_request` | 2026-12-20 (Ubuntu, 1.89) | `Error: Locked { dir: "/tmp/events-io-http-restart-..." }` on the reopen right after `shutdown` | The directory lock is freed when the last engine handle drops, and a replaced monitor thread can hold one past `shutdown`. Fix to come in its own change, with a test that fails on the old code. Failed once more on 2026-12-21 (Windows, all features, full suite on a loaded machine; its message was not kept), then passed alone and in three full suites. |
 | `remote::worker_tests::test_an_at_most_once_handler_waits_for_its_mark` | 2026-12-24, CI (macOS Intel, 1.89), on the suspend-count change | `left: [Dead, Frozen]`: the run was dead-lettered as outcome unknown | Found: a race in the test, not the engine. Its host held every copy's `EffectStarted`, later copies included, so on a slow machine a later copy's lease could lapse while its own mark was held, and once let through, the copy was found running with its start recorded: outcome unknown, correctly dead-lettered. The host now holds only the first copy's mark, and the other order has a test of its own (#77). Closed for 0.7.1. |
 
+### 11.5 What the checks of the compensation walk leave out
+
+- **A compensation failed for good counted as begun, not as stopping the walk** (a fault put into `Run::one_in_flight` on purpose): no test fails, because nothing can be seen. A run with such a compensation is a letter, no step of a letter is dispatched, and the letter's replay makes the failed one wait again.
+- **A compensation of a step the run does not count done, kept only when no step in the order is as far along** (the weaker form of the fault): no test fails, because it ties with the step in the order and loses. The stronger form, where it goes first, is caught.
+- **Six of the 228 chains of versions are never reached.** They start at the refund of a payment that succeeds after its run was cancelled, written by 0.7.0, 0.7.1 or 0.7.2, compacted or not. Those versions drop such a result, so their run ends with no refund to stop in. The same chains written by this version are reached and checked.
+
 ---
 
 ## 12. Documentation deliverables

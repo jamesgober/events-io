@@ -11,7 +11,7 @@
 
 ## [Unreleased]
 
-To be released as 0.7.3.
+## [0.7.3] - 2026-12-29
 
 ### Added
 
@@ -436,7 +436,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/jamesgober/events-io/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jamesgober/events-io/compare/v0.6.0...v0.7.0
