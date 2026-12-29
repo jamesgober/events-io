@@ -1994,3 +1994,76 @@ pub(crate) mod hold {
 mod standby_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The records of the log in `store`, each as written, from the first the
+/// store still holds: what the tests' check of compaction cuts the log at.
+#[cfg(all(test, not(events_io_loom)))]
+#[allow(dead_code)]
+pub(crate) fn records_of<S: WalStore>(store: S) -> Result<Vec<Vec<u8>>, OpenError> {
+    let wal = Wal::with_store_and_config(store, wal_config(&LedgerConfig::default()))
+        .map_err(|e| open_error(e, "open the log"))?;
+    records_in(&wal)
+}
+
+/// [`records_of`] the ledger in directory `dir`, which nothing holds open:
+/// in standby mode, the log of each term in turn.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn records_of_dir(dir: &Path) -> Result<Vec<Vec<u8>>, OpenError> {
+    records_of_dir_sized(dir, LedgerConfig::default().segment_size)
+}
+
+/// [`records_of_dir`] of a ledger written with segments of `segment_size`.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn records_of_dir_sized(
+    dir: &Path,
+    segment_size: u64,
+) -> Result<Vec<Vec<u8>>, OpenError> {
+    let io = |source| OpenError::Io {
+        context: "read the ledger directory",
+        source,
+    };
+    // The crash suite's simulated disk, which wal-db reads under the flag.
+    #[cfg(outage)]
+    let entries = outage::fs::read_dir(dir);
+    #[cfg(not(outage))]
+    let entries = fs::read_dir(dir);
+    let mut logs: Vec<(u64, PathBuf)> = Vec::new();
+    for e in entries.map_err(io)? {
+        let e = e.map_err(io)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let term = if name == "log" {
+            Some(0)
+        } else {
+            name.strip_prefix("log-").and_then(|t| t.parse().ok())
+        };
+        if let Some(t) = term {
+            logs.push((t, e.path()));
+        }
+    }
+    logs.sort();
+    let cfg = LedgerConfig::default();
+    let mut out = Vec::new();
+    for (_, log) in logs {
+        let wal = Wal::open_segmented_with(&log, segment_size, wal_config(&cfg))
+            .map_err(|e| open_error(e, "open the log"))?;
+        out.extend(records_in(&wal)?);
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, not(events_io_loom)))]
+fn records_in<S: WalStore>(wal: &Wal<S>) -> Result<Vec<Vec<u8>>, OpenError> {
+    let mut out = Vec::new();
+    for record in wal
+        .iter_from(Lsn::new(0))
+        .map_err(|e| open_error(e, "read the log"))?
+    {
+        out.push(
+            record
+                .map_err(|e| open_error(e, "read the log"))?
+                .data()
+                .to_vec(),
+        );
+    }
+    Ok(out)
+}
