@@ -1138,7 +1138,9 @@ pub(crate) fn decode_event(body: &[u8]) -> Result<MonitorEvent, DecodeError> {
 
 /// The fuzz check for a view body: whatever decodes as a view encodes, and
 /// what it encodes to decodes to the same view. (Not to the same bytes: a
-/// fixed name this version does not know comes back as "unknown".)
+/// fixed name this version does not know comes back as "unknown".) An
+/// unsettled letter comes back as the unknown one it is sent as
+/// ([`dead_kind`]).
 #[cfg(any(test, fuzzing))]
 pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
     fn same<T: std::fmt::Debug>(
@@ -1166,12 +1168,14 @@ pub(crate) fn fuzz_check(data: &[u8]) -> Result<(), String> {
         same("task list", &v, encode_tasks(&v), decode_tasks)?;
     }
     if let Ok(v) = decode_dead_letters(data) {
-        same(
-            "dead-letter list",
-            &v,
-            encode_dead_letters(&v),
-            decode_dead_letters,
-        )?;
+        let bytes = encode_dead_letters(&v);
+        let mut sent = v;
+        for l in &mut sent {
+            if l.kind == DeadLetterKind::EffectUnsettled {
+                l.kind = DeadLetterKind::EffectUnknown;
+            }
+        }
+        same("dead-letter list", &sent, bytes, decode_dead_letters)?;
     }
     if let Ok(v) = decode_event(data) {
         same("event", &v, encode_event(&v), decode_event)?;
@@ -1493,6 +1497,15 @@ pub(crate) mod tests {
             format!("{:?}", decode_dead_letters(&b).map_err(d)?),
             format!("{:?}", vec![dead()])
         );
+        // One that comes with its own kind is read, and sent on so too.
+        let mut own = b;
+        assert_eq!(own.pop(), Some(3));
+        own.push(4);
+        assert_eq!(
+            format!("{:?}", decode_dead_letters(&own).map_err(d)?),
+            format!("{:?}", vec![unsettled])
+        );
+        check(&own)?;
         Ok(())
     }
 
