@@ -4416,6 +4416,94 @@ fn remote_letter_discarded(compact: bool) -> R {
     Ok(())
 }
 
+/// A payment on a remote worker, cancelled while it runs, then answers;
+/// nobody discards the letter. The attempt the cancel cut off is fenced in
+/// the record, not only in memory: the next life shows the run and its
+/// letter as this one did, and the record is in the log; and the letter,
+/// discarded there, stays gone in the life after.
+#[test]
+#[cfg(not(events_io_loom))]
+fn test_a_remote_payment_cut_off_by_a_cancel_reads_the_same_after_a_restart() -> R {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let dir = crate::ledger::tests::TempDir::new("remote-cut-off");
+    let log = Arc::new(SecurityLog::new());
+    let open = || {
+        crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(2)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })
+    };
+    let owner = open()?;
+    owner.pipeline(
+        Pipeline::new("buy")
+            .on("go")
+            .step(Step::new("pay").effect(Effect::AtMostOnce)),
+    )?;
+    let w = worker(&owner, 1)?;
+    let (started, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (started, go) = (Arc::clone(&started), Arc::clone(&go));
+        w.handler("pay", move |_| {
+            started.store(true, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    let run = owner.emit("go", b"")?.runs[0];
+    wait("the payment", || started.load(SeqCst))?;
+    owner.cancel(run)?;
+    wait("the letter", || {
+        owner.dead_letters().list().is_ok_and(|l| l.len() == 1)
+    })?;
+    go.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    let seen = |e: &Engine| -> Result<_, Box<dyn std::error::Error>> {
+        let d = e.monitor().run(run)?.ok_or("no such run")?;
+        let letters: Vec<String> = e
+            .dead_letters()
+            .list()?
+            .into_iter()
+            .map(|l| l.reason)
+            .collect();
+        Ok((d.status, d.steps, d.unsettled, letters))
+    };
+    let now = seen(&owner)?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(5))?;
+    let fenced = crate::ledger::records_of_dir(dir.path())?.iter().any(|r| {
+        crate::ledger::codec::decode_all(r).is_ok_and(|es| {
+            es.iter()
+                .any(|e| matches!(e, crate::ledger::entry::Entry::TaskFenced { run: r, .. } if *r == run))
+        })
+    });
+    assert!(
+        fenced,
+        "the attempt the cancel cut off is fenced in memory only"
+    );
+    let owner = open()?;
+    let then = seen(&owner)?;
+    // The letter discarded in the next life stays gone in the one after.
+    owner.dead_letters().discard(run)?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert_eq!(then, now, "the next life reads the run otherwise");
+    let owner = open()?;
+    let after = owner.dead_letters().list()?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert!(after.is_empty(), "the letter came back: {after:?}");
+    Ok(())
+}
+
 #[test]
 fn test_a_discarded_letter_of_a_remote_payment_stays_discarded_after_a_restart() -> R {
     remote_letter_discarded(false)

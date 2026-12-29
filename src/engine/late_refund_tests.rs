@@ -772,6 +772,72 @@ fn test_a_late_payment_is_refunded_after_the_release_after_a_compaction_and_a_de
     late_payment_then_a_death(true, Release::WaitingForItsRetry)
 }
 
+/// A release chosen and not yet started when the payment succeeds, then a
+/// compaction and a restart: the snapshot must say the release was chosen
+/// first, as the whole log does. Else it holds the payment's completion
+/// ahead of the cancel, and the next life refunds first.
+///
+/// The engine starts a chosen compensation at once (a cancel lets the
+/// worker in the payment go), so the moment is made in the records: the log
+/// of a real run, with the release's start moved to just after the
+/// payment's success, as a log reads when no worker was free until then.
+/// Then a compaction at every record of that log replays as the whole log
+/// does (`compaction_check`).
+#[test]
+fn test_a_release_chosen_before_a_late_payment_stays_first_through_a_compaction() -> R {
+    let dir = TempDir::new("late-refund-chosen");
+    let engine = durable(&dir)?;
+    let shop = Shop::new(&engine, |_| Plan::Hang, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    let run = cancel_while_paying(&engine, &shop)?;
+    shop.pay.release();
+    wait_for("the payment's end", || Ok(shop.at("pay ends").is_some()))?;
+    settle_a_little();
+    shop.release.release();
+    cancelled(&engine, run)?;
+    refund_after_release(&shop, 1);
+    engine.shutdown(Duration::from_secs(5))?;
+    let records = crate::ledger::records_of_dir(dir.path())?;
+    super::compaction_check::same_compacted(&records, records.len())?;
+    let log = records
+        .iter()
+        .map(|r| crate::ledger::codec::decode_all(r).map_err(|e| e.describe()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let encoded =
+        |es: &[Entry<'_>]| crate::ledger::codec::encode_record(es).map_err(|e| format!("{e:?}"));
+    let release_start = |e: &Entry<'_>| matches!(e, Entry::TaskStarted { step: 2, .. });
+    let at = |f: &dyn Fn(&Entry<'_>) -> bool| log.iter().position(|r| r.iter().any(f));
+    let (start, paid) = (
+        at(&release_start).ok_or("no start of the release")?,
+        at(&pay_done).ok_or("no success of the payment")?,
+    );
+    assert!(
+        start < paid,
+        "the release started after the payment's success"
+    );
+    let mut moved = Vec::new();
+    for (i, r) in log.iter().enumerate() {
+        let kept: Vec<Entry<'_>> = r
+            .iter()
+            .filter(|e| !(i == start && release_start(e)))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            moved.push(encoded(&kept)?);
+        }
+        if i == paid {
+            let starts: Vec<Entry<'_>> = log[start]
+                .iter()
+                .filter(|e| release_start(e))
+                .cloned()
+                .collect();
+            moved.push(encoded(&starts)?);
+        }
+    }
+    super::compaction_check::same_compacted(&moved, moved.len())?;
+    Ok(())
+}
+
 /// The release fails for good, then the payment succeeds: the letter says
 /// it ran and was not undone. The letter is replayed (the payment refunded
 /// by hand, say); a compaction comes while the release runs again (or
