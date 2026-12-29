@@ -1507,6 +1507,99 @@ fn test_ledger_a_snapshots_first_record_takes_the_format_its_entries_need()
     Ok(())
 }
 
+/// A topic kept while a snapshot runs: the snapshot's first record is
+/// format 2 and a later one format 3. The log is cut at every byte from the
+/// snapshot's beginning on: each open replays every record that is whole
+/// and nothing of the one that is not, starts at the snapshot once its end
+/// is whole, and takes new entries.
+#[test]
+fn test_ledger_a_topic_kept_during_a_snapshot_then_a_cut_at_every_byte()
+-> Result<(), Box<dyn std::error::Error>> {
+    let k = kept("orders.*");
+    let ends = [
+        (None, 2),
+        (
+            Some(entry::SnapshotEvents {
+                next: entry::EventPos {
+                    term: 1,
+                    number: 7,
+                    anchor: [7; 16],
+                },
+                kept: entry::Kept {
+                    patterns: vec!["orders.*"],
+                    max_age_ms: 60_000,
+                    max_bytes: 1 << 30,
+                    erase_by: None,
+                },
+            }),
+            3,
+        ),
+    ];
+    for (events, end_format) in ends {
+        let store = SharedMem::default();
+        // Where each record ends, from the first one after the epoch.
+        let mut ends_at = Vec::new();
+        {
+            let (ledger, _, _) = open_mem(&store)?;
+            ledger.commit(&[defined(1), run_started(1)])?;
+            ends_at.push(store.bytes().len());
+            let snap = ledger.begin_snapshot_with(&[defined(1)])?;
+            ends_at.push(store.bytes().len());
+            let begin = snap.begin;
+            std::mem::forget(snap);
+            for e in [
+                k.clone(),
+                run_started(1),
+                Entry::SnapshotEnd {
+                    begin,
+                    events: events.clone(),
+                },
+                run_started(2),
+            ] {
+                ledger.commit(&[e])?;
+                ends_at.push(store.bytes().len());
+            }
+            ledger.close()?;
+        }
+        assert_eq!(
+            record_formats(&store)?,
+            vec![2, 2, 2, 3, 2, end_format, 2],
+            "the epoch, the run, then the snapshot's records and one after it"
+        );
+        let bytes = store.bytes().clone();
+        for cut in ends_at[0]..=ends_at[5] {
+            let whole = ends_at.iter().filter(|end| **end <= cut).count();
+            let torn = SharedMem::default();
+            *torn.bytes() = bytes[..cut].to_vec();
+            let (mut started, mut kept_seen) = (Vec::new(), 0);
+            let (ledger, rec) =
+                Ledger::open_store(torn.clone(), LedgerConfig::default(), &mut |e| {
+                    kept_seen += usize::from(*e == k);
+                    started.push(seen(e));
+                    Ok(())
+                })
+                .map_err(|e| format!("cut at {cut}, {whole} records whole: {e}"))?;
+            // The run before the snapshot, then the one it restates; with
+            // the end whole, only what the snapshot holds and what follows.
+            let want: &[u8] = match whole {
+                1..=3 => &[1],
+                4 => &[1, 1],
+                5 => &[1],
+                _ => &[1, 2],
+            };
+            assert_eq!(runs(&started), want, "cut at {cut}, {whole} whole");
+            assert_eq!(kept_seen, usize::from(whole >= 3), "cut at {cut}");
+            assert_eq!(rec.snapshot.is_some(), whole >= 5, "cut at {cut}");
+            ledger.commit(&[run_started(3)])?;
+            ledger.close()?;
+            let (ledger, _, log) = open_mem(&torn)?;
+            assert_eq!(runs(&log).last(), Some(&3), "after the cut at {cut}");
+            ledger.close()?;
+        }
+    }
+    Ok(())
+}
+
 /// The format byte of the record at `lsn` in the ledger in `dir`.
 fn format_at(dir: &std::path::Path, lsn: u64) -> Result<Option<u8>, OpenError> {
     Ok(formats_in(dir)?
