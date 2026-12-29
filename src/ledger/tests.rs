@@ -1456,6 +1456,136 @@ fn test_ledger_a_snapshot_end_without_the_event_log_is_format_2() -> Result<(), 
     Ok(())
 }
 
+/// A snapshot's first record holds the definitions beside `SnapshotBegin`,
+/// in the format they need: format 2 for definitions alone or none, format
+/// 3 for a unit with a format 3 entry. The log opens again after the
+/// snapshot's end cut it, and gives every entry back.
+#[test]
+fn test_ledger_a_snapshots_first_record_takes_the_format_its_entries_need()
+-> Result<(), Box<dyn std::error::Error>> {
+    let k = kept("orders.*");
+    for (with, format) in [
+        (vec![], 2),
+        (vec![defined(1), defined(2)], 2),
+        (vec![defined(1), k.clone()], 3),
+    ] {
+        let dir = TempDir::new("first-record-format");
+        let begin = {
+            let (ledger, _) =
+                Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |_| Ok(()))?;
+            ledger.commit(&[defined(1), run_started(1)])?;
+            let snap = ledger.begin_snapshot_with(&with)?;
+            let begin = snap.begin;
+            ledger.commit(&[run_started(1)])?;
+            snap.finish()?;
+            ledger.commit(&[run_started(2)])?;
+            ledger.close()?;
+            begin
+        };
+        let first = format_at(dir.path(), begin)?;
+        assert_eq!(first, Some(format), "{} entries", with.len());
+        let mut got = Vec::new();
+        let mut started = Vec::new();
+        let (ledger, rec) = reopened(|| {
+            got.clear();
+            started.clear();
+            Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+                if with.contains(e) {
+                    got.push(format!("{e:?}"));
+                }
+                started.push(seen(e));
+                Ok(())
+            })
+        })?;
+        ledger.close()?;
+        assert!(rec.snapshot.is_some());
+        for e in &with {
+            assert!(got.contains(&format!("{e:?}")), "{e:?} is not replayed");
+        }
+        assert_eq!(runs(&started), vec![1, 2]);
+    }
+    Ok(())
+}
+
+/// The format byte of the record at `lsn` in the ledger in `dir`.
+fn format_at(dir: &std::path::Path, lsn: u64) -> Result<Option<u8>, OpenError> {
+    Ok(formats_in(dir)?
+        .into_iter()
+        .find_map(|(at, format)| (at == lsn).then_some(format)))
+}
+
+/// Each record of the ledger in `dir`: where it is, and its format byte.
+fn formats_in(dir: &std::path::Path) -> Result<Vec<(u64, u8)>, OpenError> {
+    let cfg = LedgerConfig::default();
+    let wal = reopened(|| {
+        Wal::open_segmented_with(dir.join("log"), cfg.segment_size, wal_config(&cfg))
+            .map_err(|e| open_error(e, "test"))
+    })?;
+    let mut out = Vec::new();
+    for record in wal.iter().map_err(|e| open_error(e, "test"))? {
+        let record = record.map_err(|e| open_error(e, "test"))?;
+        out.push((
+            record.lsn().get(),
+            record.data().first().copied().unwrap_or_default(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Directories a real 0.7.2 wrote and compacted open here with their run,
+/// are compacted, and open again with it. No record becomes format 3, so
+/// 0.7 can still open them.
+#[test]
+fn test_a_directory_0_7_2_compacted_opens_is_compacted_and_opens_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    for case in ["run", "retry"] {
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v072-walk")
+            .join(case)
+            .join("log");
+        let dir = TempDir::new("from-0-7-2");
+        let log = dir.path().join("log");
+        std::fs::create_dir_all(&log)?;
+        for f in std::fs::read_dir(&from)? {
+            let f = f?;
+            std::fs::copy(f.path(), log.join(f.file_name()))?;
+        }
+        assert!(formats_in(dir.path())?.iter().all(|(_, f)| *f == 2));
+        let open = || crate::Engine::builder().inline().dir(dir.path()).build();
+        // The run of `p`, by the ledger, and its status, by the engine.
+        let run = {
+            let mut run = None;
+            let (l, _) = Ledger::open_dir(dir.path(), LedgerConfig::default(), &mut |e| {
+                if let Entry::RunStarted {
+                    run: id,
+                    pipeline: "p",
+                    ..
+                } = e
+                {
+                    run = Some(*id);
+                }
+                Ok(())
+            })?;
+            l.close()?;
+            run.ok_or("no run of p")?
+        };
+        let status = |e: &crate::Engine| -> Result<String, Box<dyn std::error::Error>> {
+            let run = e.monitor().run(run)?.ok_or("the run is gone")?;
+            Ok(format!("{:?}", run.status))
+        };
+        let e = reopened(open)?;
+        assert_eq!(status(&e)?, "Compensating", "{case}");
+        e.inner().compact()?;
+        e.shutdown(std::time::Duration::from_secs(5))?;
+        let e = reopened(open)?;
+        assert_eq!(status(&e)?, "Compensating", "{case}");
+        e.shutdown(std::time::Duration::from_secs(5))?;
+        let formats = formats_in(dir.path())?;
+        assert!(formats.iter().all(|(_, f)| *f == 2), "{case}: {formats:?}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "seal")]
 #[test]
 fn test_ledger_a_sealed_restated_event_replays_in_plaintext()
