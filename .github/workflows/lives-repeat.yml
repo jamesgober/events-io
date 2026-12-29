@@ -1,0 +1,62 @@
+name: Lives repeated
+
+on:
+  push:
+    branches: ["tmp/lives-repeat-*"]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  lives:
+    name: ${{ matrix.kind }} ${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [replay, suite]
+        copy: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          cargo test --lib --no-run
+          cp "$(ls -t target/debug/deps/events_io-* | grep -v '\.d$' | head -1)" lives
+      - name: Repeat for an hour
+        run: |
+          mkdir -p out
+          end=$((SECONDS + 3600))
+          one() {
+            local i=0
+            while [ $SECONDS -lt $end ] && [ ! -e out/stop ]; do
+              i=$((i + 1))
+              if ! ./lives "${@:2}" > "out/$1-$i.txt" 2>&1; then
+                mv "out/$1-$i.txt" "out/FAILED-$1-$i.txt"
+                touch out/stop
+              fi
+            done
+            echo "$1: $i runs"
+          }
+          if [ "${{ matrix.kind }}" = replay ]; then
+            for p in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              one "p$p" --ignored --exact engine::lives_tests::test_lives_a_run_replayed_while_its_suspect_waits_completes &
+            done
+            wait
+          else
+            one suite --ignored --test-threads=8 lives_tests::test_lives
+          fi
+          if ls out/FAILED-* > /dev/null 2>&1; then
+            head -c 200000 out/FAILED-*
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: lives-${{ matrix.kind }}-${{ matrix.copy }}
+          path: |
+            out/FAILED-*
+            target/kill-kept
+          if-no-files-found: ignore
