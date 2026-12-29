@@ -44,7 +44,7 @@ To be released as 0.7.3.
 
 - `Retry::backoff`'s docs say to use a backoff. With none, a worker that fails at once is free again at once and takes the retry, so one bad worker can spend every attempt before it is retired as misbehaving.
 
-## [0.7.2] - 2026-12-27
+## [0.7.2] - 2026-12-29
 
 ### Fixed
 
