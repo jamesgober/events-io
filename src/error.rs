@@ -765,7 +765,12 @@ pub enum CtxError {
     /// stalled, timed out, or lost): another worker runs the step now, and
     /// this one's result is refused. Return from the handler.
     Fenced,
-    /// The ledger could not record a checkpoint or sub-task.
+    /// The ledger may not have recorded a checkpoint or sub-task: it failed
+    /// or closed, or on a remote worker no answer came from the engine,
+    /// before the record was known to be on the disk. It can still be there,
+    /// and a later attempt then resumes from it. Return from the handler:
+    /// once the ledger has failed or closed, the step's result is not
+    /// recorded either.
     Ledger {
         /// What went wrong.
         reason: String,
@@ -789,7 +794,7 @@ impl fmt::Display for CtxError {
             Self::Fenced => f.write_str(
                 "the task monitor took this task away; another worker runs the step now",
             ),
-            Self::Ledger { reason } => write!(f, "the ledger could not record it: {reason}"),
+            Self::Ledger { reason } => write!(f, "the ledger may not have recorded it: {reason}"),
             Self::InCompensation => {
                 f.write_str("a compensation cannot send follow-up events: its run is ending")
             }

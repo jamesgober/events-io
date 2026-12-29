@@ -1036,7 +1036,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 |---|---|
 | `DefineError` | `InvalidName { name }`, `NoTrigger { pipeline }`, `TooManyTriggers { limit }`, `InvalidPattern { pattern, reason }`, `NoSteps { pipeline }`, `TooManySteps { limit }`, `DuplicateStep { name }`, `UnknownStep { name }`, `InputNotBefore { step, input }`, `Cycle { steps }`, `UnknownHandler { name }`, `DuplicateHandler { name }`, `InvalidPolicy { step, reason }`, `ShuttingDown`, `Ledger(LedgerError)` |
 | `EmitError` | `InvalidTopic { topic, reason }`, `TooLarge { what, size, limit }`, `InvalidHeader { reason }`, `NoPipeline { topic }` (strict only), `TooManyRuns { limit }`, `Busy { limit }` (the in-flight limit is reached; retry later or raise `max_in_flight`), `ShuttingDown`, `Ledger(LedgerError)` |
-| `CtxError` | `TooLarge { what, size, limit }`, `InvalidTopic { topic, reason }`, `TooManyEmits { limit }`; from 0.3.0 `Fenced` (the task was given to another worker; return now) and `Ledger { reason }` (a checkpoint or sub-task could not be recorded) |
+| `CtxError` | `TooLarge { what, size, limit }`, `InvalidTopic { topic, reason }`, `TooManyEmits { limit }`; from 0.3.0 `Fenced` (the task was given to another worker; return now) and `Ledger { reason }` (a checkpoint or sub-task may not have been recorded) |
 | `DeadLetterError` | `UnknownRun { run }`, `Busy { limit }`, `ShuttingDown`, `StillRunning { run, step, worker }` (0.7.3: an effect letter's attempt may still run), `EndedByIntent { run, step }` (0.7.3: the letter's run was cancelled or compensated), `Ledger(LedgerError)` |
 | `RunError` | `NotInline` (`run_until_idle` on an engine with workers), `Ledger(LedgerError)` |
 | `ShutdownError` | `Ledger(LedgerError)` |

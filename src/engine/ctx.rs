@@ -441,8 +441,8 @@ impl<'a> Ctx<'a> {
     /// # Errors
     ///
     /// [`CtxError::TooLarge`] past 1 MiB, [`CtxError::Fenced`] once the
-    /// monitor has taken the task away, [`CtxError::Ledger`] if it could
-    /// not be recorded.
+    /// monitor has taken the task away, [`CtxError::Ledger`] if it may
+    /// not have been recorded.
     ///
     /// # Examples
     ///
