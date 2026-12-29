@@ -856,3 +856,211 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
     );
     Ok(())
 }
+
+/// What one life of a chain did: the version, what it printed, and whether
+/// it ended as it should.
+type Life = (String, Result<String, String>);
+
+/// Runs `version`'s compat program in `mode` on `dir`.
+fn life(exe: &dyn Fn(&str) -> PathBuf, version: &str, mode: &str, dir: &Path) -> Life {
+    let out = Command::new(exe(version)).arg(mode).arg(dir).output();
+    let got = match out {
+        Err(e) => Err(e.to_string()),
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            if out.status.success() {
+                Ok(said)
+            } else {
+                Err(format!("{said}{}", String::from_utf8_lossy(&out.stderr)))
+            }
+        }
+    };
+    (version.to_owned(), got)
+}
+
+/// The undos a `hop` life started: it ends none, so two are two at once.
+fn hop_undos(kind: &str, said: &str) -> Vec<String> {
+    said.lines()
+        .filter_map(|l| l.strip_suffix(" start"))
+        .filter(|n| back_order(kind).contains(n))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lives of an older version and this one in turn, on the three runs that
+/// compensate of the going-back check, held at every point the first life
+/// reaches, compacted there or not: an older version, this one, the same
+/// older version, and this one again; and this one, an older version, and
+/// this one again. The lives between the first and the last start what
+/// their open starts and end nothing (`compat hop`): 0.7.2 then starts two
+/// undos at once where one ran when the process ended, and its log holds a
+/// start of each. Judged as the going-back check judges (see [`judge`]),
+/// plus: with this version as the reader, never two undos at once, in the
+/// life between as in the last.
+#[test]
+#[ignore = "needs the compat binaries: EVENTS_IO_COMPAT_BIN"]
+fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_once() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let exe = |v: &str| bins.join(format!("compat-{v}{}", std::env::consts::EXE_SUFFIX));
+    let root = TempDir::new("compat-turns");
+    let with = |dir: &Path, ext: &str| PathBuf::from(format!("{}.{ext}", dir.display()));
+    // The first life (kind, point, version, compacted or not), then the
+    // lives that follow it, on a copy each.
+    type First<'a> = (&'a str, &'a str, &'a str, &'a str);
+    let mut writes: Vec<(First<'_>, Vec<Vec<&str>>)> = Vec::new();
+    for (kind, points) in BACK_POINTS {
+        for point in *points {
+            for how in ["compact", "plain"] {
+                for old in ["v070", "v071", "v072"] {
+                    writes.push(((*kind, *point, old, how), vec![vec!["new", old, "new"]]));
+                }
+                writes.push((
+                    (*kind, *point, "new", how),
+                    vec![
+                        vec!["v070", "new"],
+                        vec!["v071", "new"],
+                        vec!["v072", "new"],
+                    ],
+                ));
+            }
+        }
+    }
+    type Case = (String, Result<(Back, Vec<Life>), String>);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let cases = std::sync::Mutex::new(Vec::<Case>::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, SeqCst);
+                    let Some(((kind, point, first, how), chains)) = writes.get(i) else {
+                        return;
+                    };
+                    let name = format!("{kind}-{point}-{first}-{how}");
+                    let built = root.path().join(&name);
+                    let wrote = Command::new(exe(first))
+                        .arg("back")
+                        .arg(&built)
+                        .args([kind, point, how])
+                        .output();
+                    let left = match wrote {
+                        Err(e) => Err(e.to_string()),
+                        Ok(out) if out.status.code() == Some(3) => Err(format!(
+                            "skipped: {}",
+                            String::from_utf8_lossy(&out.stdout).trim()
+                        )),
+                        Ok(out) if out.status.success() || !with(&built, "held").exists() => Err(
+                            format!("did not stop: {}", String::from_utf8_lossy(&out.stderr)),
+                        ),
+                        Ok(_) if *how == "compact" && !built.join("log").join("head").exists() => {
+                            Err("not compacted".into())
+                        }
+                        Ok(_) => Ok(()),
+                    };
+                    for chain in chains {
+                        let case = format!(
+                            "{kind} {point}, {how} by {first}, then {}",
+                            chain.join(", ")
+                        );
+                        let got = left.clone().and_then(|()| {
+                            let dir = root.path().join(format!("{name}-{}", chain.join("-")));
+                            copy_dir(&built, &dir).map_err(|e| e.to_string())?;
+                            for ext in ["run", "held", "ended"] {
+                                std::fs::copy(with(&built, ext), with(&dir, ext))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            let mut lives = Vec::new();
+                            let (last, between) = chain.split_last().ok_or("no reader")?;
+                            for v in between {
+                                let l = life(&exe, v, "hop", &dir);
+                                if let Err(e) = &l.1 {
+                                    return Err(format!("{v} hop: {e}"));
+                                }
+                                lives.push(l);
+                            }
+                            let (_, said) = life(&exe, "new", "finish-back", &dir);
+                            let said = said?;
+                            let back = judge(kind, &dir, &said).map_err(|e| e.to_string())?;
+                            debug_assert_eq!(*last, "new");
+                            lives.push(("new".to_owned(), Ok(said)));
+                            Ok((back, lives))
+                        });
+                        cases
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((case, got));
+                    }
+                }
+            });
+        }
+    });
+    let mut cases = cases
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cases.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut failed = Vec::new();
+    let (mut judged, mut skipped) = (0, 0);
+    for (case, got) in &cases {
+        let (back, lives) = match got {
+            Ok(b) => b,
+            Err(e) if e.starts_with("skipped: unreachable") => {
+                skipped += 1;
+                continue;
+            }
+            Err(e) => {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
+        };
+        judged += 1;
+        let kind = case.split(' ').next().unwrap_or_default();
+        let mut why = back.broken.clone();
+        if !back.alone {
+            why.push("two undos at once in the last life".into());
+        }
+        for (i, (v, said)) in lives.iter().enumerate() {
+            let Ok(said) = said else { continue };
+            if v == "new" && i + 1 < lives.len() && hop_undos(kind, said).len() > 1 {
+                why.push(format!("two undos at once in life {}", i + 2));
+            }
+        }
+        let started: Vec<String> = lives
+            .iter()
+            .take(lives.len().saturating_sub(1))
+            .map(|(v, s)| {
+                format!(
+                    "{v} started {:?}",
+                    s.as_deref().map(|s| hop_undos(kind, s)).unwrap_or_default()
+                )
+            })
+            .collect();
+        println!(
+            "{case}: {}; ended {:?}{}",
+            started.join(", "),
+            back.ended,
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(", BROKEN: {why:?}")
+            }
+        );
+        if !why.is_empty() {
+            let said = lives
+                .last()
+                .and_then(|(_, s)| s.as_ref().ok())
+                .cloned()
+                .unwrap_or_default();
+            failed.push(format!("{case}: {why:?}\n{said}"));
+        }
+    }
+    println!("{judged} chains judged, {skipped} points never reached");
+    assert!(
+        failed.is_empty(),
+        "{} cases broke a rule:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    Ok(())
+}

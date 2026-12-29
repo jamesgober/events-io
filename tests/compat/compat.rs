@@ -37,6 +37,10 @@
 //! - `finish-back DIR`: opens a directory `back` left, waits for the run to
 //!   end, and prints its status, its letters, and each start and end of a
 //!   step, in order.
+//! - `hop DIR`: opens a directory `back` or `hop` left with the handlers of
+//!   `back`, every one of them holding, lets what the open starts start,
+//!   prints each start, and stops with the handlers still holding: a life
+//!   between two others, that begins what it begins and ends nothing.
 
 use std::{
     env,
@@ -60,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mode, dir) = match args.as_slice() {
         [mode, dir, ..] => (mode.as_str(), PathBuf::from(dir)),
         _ => {
-            return Err("usage: compat abort DIR | finish DIR MARK | look DIR RUN... | compact DIR | serve DIR FILE | ask ADDR RUN... | trip DIR [compact] | untrip DIR RUN | back DIR KIND POINT compact|plain | finish-back DIR".into());
+            return Err("usage: compat abort DIR | finish DIR MARK | look DIR RUN... | compact DIR | serve DIR FILE | ask ADDR RUN... | trip DIR [compact] | untrip DIR RUN | back DIR KIND POINT compact|plain | finish-back DIR | hop DIR".into());
         }
     };
     if mode == "ask" {
@@ -68,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let engine = match mode {
         "compact" | "trip" => Engine::builder().dir(&dir).compact_after(4096).build()?,
-        "back" | "finish-back" => Engine::builder()
+        "back" | "finish-back" | "hop" => Engine::builder()
             .dir(&dir)
             .workers(8)
             // `back` keeps no finished run, so its snapshot is small, and
@@ -164,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.get(4).is_some_and(|c| c == "compact"),
         ),
         "finish-back" => finish_back(engine, &dir),
+        "hop" => hop(engine),
         _ => Err(format!("unknown mode {mode:?}").into()),
     }
 }
@@ -623,6 +628,57 @@ fn finish_back(engine: Engine, dir: &Path) -> Result<(), Box<dyn std::error::Err
     }
     engine.shutdown(Duration::from_secs(10))?;
     Ok(())
+}
+
+/// Opens a directory `back` or `hop` left with the handlers of `back`, each
+/// holding once it starts, and stops 600 ms after the first undo starts, or
+/// after 2.5 s if none does: the starts an open makes are all recorded by
+/// then. Prints each start. The stop is clean, so the life leaves no slot
+/// that a later life could count against a step: the handlers still hold,
+/// and the process exits under them.
+fn hop(engine: Engine) -> Result<(), Box<dyn std::error::Error>> {
+    let journal = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let undos = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    for name in [
+        "a", "b", "c", "ua", "ub", "x", "y", "z", "ux", "uy", "reserve", "pay", "release", "refund",
+    ] {
+        let (journal, undos) = (Arc::clone(&journal), Arc::clone(&undos));
+        let undo = matches!(name, "ua" | "ub" | "ux" | "uy" | "release" | "refund");
+        engine.handler(name, move |_| {
+            journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("{name} start"));
+            if undo {
+                undos.fetch_add(1, SeqCst);
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        })?;
+    }
+    engine.handler("fill", |_| Ok(()))?;
+    back_pipelines(&engine)?;
+    let start = Instant::now();
+    let mut first = None;
+    while start.elapsed() < Duration::from_millis(2500) {
+        if first.is_none() && undos.load(SeqCst) > 0 {
+            first = Some(Instant::now());
+        }
+        if first.is_some_and(|t| t.elapsed() > Duration::from_millis(600)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for j in journal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        println!("{j}");
+    }
+    engine.shutdown(Duration::from_millis(200))?;
+    std::process::exit(0);
 }
 
 /// Waits up to 60 s for `cond`.

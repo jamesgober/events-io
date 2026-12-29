@@ -4627,10 +4627,12 @@ impl Inner {
 
     /// Records a compensation's completion, if the task still holds its
     /// step, with the run's end when nothing else is left to it. The next
-    /// compensation, if any, is dispatched once this is durable.
+    /// compensation, if any, is dispatched once this is durable, or its
+    /// retry armed then: one that waited again beside another, put back by
+    /// an open with its retry still to come.
     fn compensated(&self, task: &Task, slot: &WorkerSlot, micros: u64) -> Option<Ticket> {
         let now = self.wall();
-        let (ticket, ready, finished, failed_on) = {
+        let (ticket, ready, finished, failed_on, retry) = {
             let mut sh = self.shard(&task.run);
             let r = sh.live.get(&task.run)?;
             let holds = r
@@ -4673,7 +4675,14 @@ impl Inner {
                 .get(&task.run)
                 .map(|r| r.ready().collect())
                 .unwrap_or_default();
-            (ticket, ready, last.then_some(ending.end), failed_on)
+            let retry = sh.live.get(&task.run).and_then(|r| {
+                r.compensations()
+                    .find_map(|c| match r.steps[usize::from(c)].state {
+                        StepState::Retry { at_ms } => Some((c, at_ms)),
+                        _ => None,
+                    })
+            });
+            (ticket, ready, last.then_some(ending.end), failed_on, retry)
         };
         self.mon
             .record_latency(shard_of(&task.run), &task.spec, task.step, micros);
@@ -4688,7 +4697,7 @@ impl Inner {
             run: task.run,
             ready,
             outbox: false,
-            retry: None,
+            retry: retry.map(|(c, at)| Arm::relative(at, c, now, self.wait_clock())),
             compact: finished.is_some(),
             finished: finished.map(|end| (Arc::clone(&task.spec.name), RunStatus::of(end))),
         });
@@ -6048,6 +6057,8 @@ fn replay_entry(
 
 #[cfg(all(test, not(events_io_loom)))]
 mod alone_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod begun_tests;
 #[cfg(test)]
 mod clock_tests;
 #[cfg(all(test, not(events_io_loom)))]

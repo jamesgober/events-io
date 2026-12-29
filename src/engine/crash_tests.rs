@@ -855,7 +855,14 @@ fn compacted_alike(dir: &Path, sealer: Option<&crate::seal::Sealer>) -> Result<(
         every || sample.as_ref().is_some_and(|f| f(at, n))
     })
     .map(drop)
-    .map_err(|why| format!("a compaction would change the state: {why}"))
+    .map_err(|why| {
+        // The sample is chosen by a running count of the states, so a state
+        // replayed alone may get another number and not be checked at all.
+        format!(
+            "a compaction would change the state (crash state {seed}): {why}; replay with \
+             EVENTS_IO_CRASH_CUTS=all to check every cut of every state"
+        )
+    })
 }
 
 #[test]

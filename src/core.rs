@@ -298,6 +298,39 @@ impl StepRun {
         self.ready_at.max(self.progress_ticket)
     }
 
+    /// How firmly a compensation is in flight, for the walk's one rule
+    /// ([`Run::one_in_flight`]): failed for good (0), begun (1: running,
+    /// waiting for its retry, or ready again after a failure), or only
+    /// chosen (2: ready, never failed in this series). `None` if it is not
+    /// in flight. Read only from what a snapshot restates: a step with a
+    /// failure in this series replays as waiting for its retry, a chosen
+    /// one as started under token 0.
+    fn flight(&self) -> Option<u8> {
+        match self.state {
+            StepState::Failed => Some(0),
+            StepState::Running { .. } | StepState::Retry { .. } => Some(1),
+            StepState::Ready if self.failures.len() > self.series => Some(1),
+            StepState::Ready => Some(2),
+            _ => None,
+        }
+    }
+
+    /// The state a compensation takes when the walk comes to it: ready, or
+    /// waiting for its retry if a failure of this series set one. Only one
+    /// that waited again beside another has such a failure (see
+    /// [`Run::one_in_flight`]): its retry is kept, as its attempts are.
+    fn chosen(&self) -> StepState {
+        match self
+            .failures
+            .get(self.series..)
+            .and_then(<[Failure]>::last)
+            .and_then(|f| f.retry_at_ms)
+        {
+            Some(at_ms) => StepState::Retry { at_ms },
+            None => StepState::Ready,
+        }
+    }
+
     /// The token of the attempt that completed it (0 if it is not done).
     pub(crate) fn done_by(&self) -> Token {
         match self.state {
@@ -588,6 +621,7 @@ impl Run {
         if self.ending.is_none() {
             return;
         }
+        self.one_in_flight();
         for i in 0..self.spec.forward {
             let timer = self.is_timer(i);
             let s = &mut self.steps[i];
@@ -601,36 +635,50 @@ impl Run {
         if self.forward_running() {
             return;
         }
-        self.one_in_flight();
         let next = self.next_compensation();
         #[cfg(test)]
         walk_check(self, next);
         if let Some(c) = next {
             let s = &mut self.steps[usize::from(c)];
-            s.state = StepState::Ready;
+            s.state = s.chosen();
             s.ready_at = here();
         }
     }
 
-    /// Keeps one compensation in flight whatever a replay rebuilt: once one
-    /// has begun (running, waiting for its retry, or failed for good), any
-    /// other that is only ready waits again. Nothing has run it, so nothing
-    /// is lost. A live run never has two, nor a replay of a log 0.7.3 wrote
-    /// (see [`restate`](Self::restate)); a replay of a snapshot an older
-    /// version wrote can, and this keeps its compensations one at a time,
-    /// though their order may be wrong.
+    /// The walk's one rule for what a log holds in flight: of its
+    /// compensations in flight, one goes on and every other waits again.
+    /// One failed for good stops the walk, and nothing goes on beside it;
+    /// otherwise the first in the order of those begun (running, waiting
+    /// for a retry, or ready after a failure), else the first chosen. A
+    /// compensation not in the order (of a step the run does not count
+    /// done) never goes on. One that waits again keeps its attempts,
+    /// failures and fences, so its series goes on, and its retry when its
+    /// turn comes ([`StepRun::chosen`]).
+    ///
+    /// A live run never has two in flight, nor a replay of what this
+    /// version wrote: its snapshot restates the one in flight, started
+    /// under its token or token 0, after the steps done, and so ahead of
+    /// a late success's compensation, which the replay chooses first and
+    /// this puts back. An older version can leave two: its snapshot does
+    /// not say which compensation ran, and 0.7.2 starts two after a
+    /// restart, or the refund of a payment it took as done when it
+    /// replayed a letter. Applied wherever the walk moves, so a replay is
+    /// never left with two either, at any record: the same records always
+    /// make the same choice, and a snapshot of it replays to it again.
     fn one_in_flight(&mut self) {
-        let begun = self.compensations().any(|c| {
-            matches!(
-                self.steps[usize::from(c)].state,
-                StepState::Running { .. } | StepState::Retry { .. } | StepState::Failed
-            )
-        });
-        if begun {
-            for s in &mut self.steps[self.spec.forward..] {
-                if s.state == StepState::Ready {
-                    s.state = StepState::Waiting;
-                }
+        let keep = self
+            .compensations()
+            .filter_map(|c| self.steps[usize::from(c)].flight().map(|f| (f, c)))
+            .min_by_key(|&(f, _)| f)
+            .map(|(_, c)| usize::from(c));
+        for (i, s) in self.steps.iter_mut().enumerate().skip(self.spec.forward) {
+            if Some(i) != keep
+                && matches!(
+                    s.state,
+                    StepState::Ready | StepState::Running { .. } | StepState::Retry { .. }
+                )
+            {
+                s.state = StepState::Waiting;
             }
         }
     }
@@ -1264,8 +1312,9 @@ impl Shard {
         if let Some((run, step, token)) = attempt_of(e)
             && let Some(s) = self.run_mut(&run).and_then(|r| r.step_mut(step))
         {
-            // An entry an attempt makes while it runs. After a snapshot,
-            // which restates no start, it shows the attempt was running.
+            // An entry an attempt makes while it runs. After a snapshot
+            // written before 0.7.3, which restates no start, it shows the
+            // attempt was running.
             if token > s.newest
                 && s.state == StepState::Ready
                 && matches!(
@@ -1287,13 +1336,14 @@ impl Shard {
                 if let Some(r) = self.run_mut(run)
                     && let Some(s) = r.steps.get(usize::from(*step))
                 {
-                    // A compensation the log says started is the one in
-                    // flight, though the replay made another ready. A
-                    // snapshot restates a step that succeeded while the
-                    // walk ran ahead of the cancel, so its replay chooses
-                    // that step's compensation first; one written before
-                    // 0.7.3 does not say which compensation ran at all.
-                    // The other waits again (`advance`).
+                    // A compensation the log says started is in flight,
+                    // though the replay made another ready. A snapshot
+                    // restates a step that succeeded while the walk ran
+                    // ahead of the cancel, so its replay chooses that
+                    // step's compensation first; one written before 0.7.3
+                    // does not say which compensation ran at all, and
+                    // 0.7.2 can start two. The walk's one rule keeps one of
+                    // them (`one_in_flight`, through `advance`).
                     let behind = s.state == StepState::Waiting
                         && r.is_compensation(*step)
                         && r.end.is_none();
@@ -1409,10 +1459,10 @@ impl Shard {
             }
             // Written only by the attempt that holds the step, checked under
             // the shard lock, so it is not checked against the step's token
-            // here: a compaction may have restated the step as not running
-            // since (its `TaskStarted` is not restated). Right after the
-            // same attempt's failure, it says that attempt's outcome is
-            // unknown: it is over, with no result.
+            // here: a compaction by a version before 0.7.3, which restated
+            // no `TaskStarted`, may have restated the step as not running
+            // since. Right after the same attempt's failure, it says that
+            // attempt's outcome is unknown: it is over, with no result.
             Entry::EffectStarted {
                 run, step, token, ..
             } => {
