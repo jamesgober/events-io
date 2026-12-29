@@ -167,6 +167,13 @@ impl Mark {
         matches!(self, Self::Started(_) | Self::Ran)
     }
 
+    /// Whether the attempt holding `token` is in flight past its effect
+    /// record. Never for token 0: no attempt holds it, so a result under
+    /// it (a step restated as ran) is never the attempt in flight.
+    pub(crate) fn in_flight(self, token: Token) -> bool {
+        token.get() != 0 && self == Self::Started(token)
+    }
+
     /// How a held mark stands, for the letters and the run detail.
     fn late(self) -> Option<Late> {
         match self {
@@ -333,6 +340,15 @@ impl StepRun {
     #[cfg(test)]
     pub(crate) fn replacements(&self) -> u32 {
         u32::try_from(self.fences.len() - self.fence_series).unwrap_or(u32::MAX)
+    }
+
+    /// Drops its mark, settled, with the output of a run kept beside a mark
+    /// of [`Mark::Ran`]: nothing reads it once the step is not marked so.
+    pub(crate) fn unmark(&mut self) {
+        if self.mark == Mark::Ran {
+            self.output = None;
+        }
+        self.mark = Mark::None;
     }
 
     /// The replacements the poison check counts: those of the current
@@ -506,6 +522,23 @@ impl Run {
         done.into_iter().map(|(_, i)| i).collect()
     }
 
+    /// The compensations that wait ahead of the one in flight (or failed
+    /// for good) in the order. Each undoes a step that completed after the
+    /// walk had passed its place: a late success taken as done while its
+    /// cancelled run compensated. Read from the order of completion, not
+    /// from a clock.
+    pub(crate) fn joined_late(&self) -> Vec<u16> {
+        let mut ahead = Vec::new();
+        for c in self.compensations() {
+            match self.steps[usize::from(c)].state {
+                StepState::Done { .. } => {}
+                StepState::Waiting => ahead.push(c),
+                _ => return ahead,
+            }
+        }
+        Vec::new()
+    }
+
     /// Compensations of the run not yet done.
     pub(crate) fn compensations_left(&self) -> usize {
         self.compensations()
@@ -568,6 +601,7 @@ impl Run {
         if self.forward_running() {
             return;
         }
+        self.one_in_flight();
         let next = self.next_compensation();
         #[cfg(test)]
         walk_check(self, next);
@@ -575,6 +609,29 @@ impl Run {
             let s = &mut self.steps[usize::from(c)];
             s.state = StepState::Ready;
             s.ready_at = here();
+        }
+    }
+
+    /// Keeps one compensation in flight whatever a replay rebuilt: once one
+    /// has begun (running, waiting for its retry, or failed for good), any
+    /// other that is only ready waits again. Nothing has run it, so nothing
+    /// is lost. A live run never has two, nor a replay of a log 0.7.3 wrote
+    /// (see [`restate`](Self::restate)); a replay of a snapshot an older
+    /// version wrote can, and this keeps its compensations one at a time,
+    /// though their order may be wrong.
+    fn one_in_flight(&mut self) {
+        let begun = self.compensations().any(|c| {
+            matches!(
+                self.steps[usize::from(c)].state,
+                StepState::Running { .. } | StepState::Retry { .. } | StepState::Failed
+            )
+        });
+        if begun {
+            for s in &mut self.steps[self.spec.forward..] {
+                if s.state == StepState::Ready {
+                    s.state = StepState::Waiting;
+                }
+            }
         }
     }
 
@@ -691,10 +748,43 @@ impl Run {
     }
 
     /// The entries that restate this run, for a snapshot: replaying them on
-    /// an empty state rebuilds the run as it is now (except a running step,
-    /// which recovery makes ready again in any case).
+    /// an empty state rebuilds the run as it is now, and the entries
+    /// recorded after the snapshot move it on as they move the run itself.
     /// `sealed` is whether the run's pipeline is sealed now, so a pipeline
     /// sealed since its runs started has them sealed by the next snapshot.
+    ///
+    /// What the walk of an ending run and the refund of a late success
+    /// rest on, each restated as the log has it, with a test that fails
+    /// when it is left out:
+    ///
+    /// 1. The order the steps completed in, which the compensations run in
+    ///    the reverse of (`snapshot_walk_tests`, a compaction while a step
+    ///    ran).
+    /// 2. The steps running when the run began to end, started ahead of
+    ///    `Compensating`: the walk waits for them, and their compensations
+    ///    run first once they complete (`snapshot_walk_tests`, a compaction
+    ///    while a step ran).
+    /// 3. The compensations done, so none runs twice
+    ///    (`late_refund_tests`, a refund that fails, replayed).
+    /// 4. The compensation in flight, after those done: started under its
+    ///    attempt's token, or under token 0 if it is chosen and not started.
+    ///    One at a time, and a compensation of a step that succeeded while
+    ///    it was in flight waits for it (`late_refund_tests`, a late payment
+    ///    after a compaction and a death in the release).
+    /// 5. A late success taken as done, as a completion with its output, so
+    ///    its compensation runs once and is given it (`late_refund_tests`,
+    ///    a death in the refund after a compaction).
+    /// 6. The mark of an at-most-once step past its effect record, with its
+    ///    attempt's token, so a result of that attempt is still known for
+    ///    its own (`unsettled_order_tests`, a compaction then a payment
+    ///    while compensating).
+    /// 7. A step given up as ran, with its output and token 0, after the
+    ///    cancel: never the attempt in flight, so never refunded by a
+    ///    replay (`late_refund_tests`, a payment given up, replayed and
+    ///    compacted).
+    ///
+    /// Beside them the tests of random lives and kills check every log they
+    /// leave by a compaction after each record (`compaction_check`).
     pub(crate) fn restate(&self, sealed: bool) -> Vec<Entry<'_>> {
         let mut out = vec![
             self.event.entry_without_key(sealed),
@@ -732,8 +822,9 @@ impl Run {
                 });
             }
         }
-        // Fences carry no token, a restated step being never running, but
-        // for an app crash's (D-088), restated with a token of epoch 0.
+        // Fences carry no token, a step being restated running only after
+        // them, but for an app crash's (D-088), restated with a token of
+        // epoch 0.
         fn fenced<'a>(out: &mut Vec<Entry<'a>>, run: RunId, i: usize, f: &[Verdict], app: &[bool]) {
             for (k, v) in f.iter().enumerate() {
                 let app = app.get(k).copied().unwrap_or(false);
@@ -873,6 +964,10 @@ impl Run {
                 }
             }
         }
+        // The steps of the pipeline running now, after the steps they
+        // follow and ahead of the end begun, as the log has them: the walk
+        // waits for them.
+        out.extend(self.running(0..self.spec.forward));
         if let Some(e) = &self.ending {
             out.push(Entry::Compensating {
                 run: self.id,
@@ -883,15 +978,30 @@ impl Run {
             if self.end.is_none() {
                 out.extend(self.ran_entries(e.at_ms, sealed));
             }
-            for c in self.compensations() {
-                let s = &self.steps[usize::from(c)];
+            // Every compensation done, in any order: the replay chooses the
+            // next in the walk once they are all applied. One of a step this
+            // version does not count done was recorded by an older version.
+            for (c, s) in self.steps.iter().enumerate().skip(self.spec.forward) {
                 if matches!(s.state, StepState::Done { .. }) {
                     out.push(Entry::CompensationDone {
                         run: self.id,
-                        step: c,
+                        step: u16::try_from(c).unwrap_or(u16::MAX),
                         token: s.done_by(),
                         at_ms: s.done_at_ms,
                     });
+                }
+            }
+            // The compensation in flight, after those done: started under
+            // its attempt's token, or under token 0 when it is chosen and
+            // no attempt has started it yet. A step that succeeded while it
+            // was in flight is restated with the completions above, so the
+            // replay chooses that step's compensation first; this start
+            // puts it back behind the one in flight.
+            for (c, s) in self.steps.iter().enumerate().skip(self.spec.forward) {
+                match s.state {
+                    StepState::Running { token } => out.push(self.started(c, token)),
+                    StepState::Ready => out.push(self.started(c, Token::from_u64(0))),
+                    _ => {}
                 }
             }
         }
@@ -905,6 +1015,28 @@ impl Run {
             out.extend(self.ran_entries(end.at_ms, sealed));
         }
         out
+    }
+
+    /// A start for each of steps `steps` that runs now.
+    fn running(&self, steps: std::ops::Range<usize>) -> impl Iterator<Item = Entry<'_>> + '_ {
+        steps.filter_map(move |i| match self.steps[i].state {
+            StepState::Running { token } => Some(self.started(i, token)),
+            _ => None,
+        })
+    }
+
+    /// A start of step `i` under `token`. The worker and the time are not
+    /// kept: a replay reads neither. Recovery makes the step ready again,
+    /// and an open counts no crash for a token of epoch 0 (D-088).
+    fn started(&self, i: usize, token: Token) -> Entry<'_> {
+        Entry::TaskStarted {
+            run: self.id,
+            step: u16::try_from(i).unwrap_or(u16::MAX),
+            attempt: self.steps[i].attempt(),
+            token,
+            worker: 0,
+            at_ms: 0,
+        }
     }
 
     /// Each step that succeeded after its run was cancelled, with its
@@ -1152,13 +1284,30 @@ impl Shard {
             Entry::TaskStarted {
                 run, step, token, ..
             } => {
-                if let Some(s) = self.run_mut(run).and_then(|r| r.step_mut(*step))
-                    && matches!(
-                        s.state,
-                        StepState::Ready | StepState::Running { .. } | StepState::Retry { .. }
-                    )
+                if let Some(r) = self.run_mut(run)
+                    && let Some(s) = r.steps.get(usize::from(*step))
                 {
-                    s.state = StepState::Running { token: *token };
+                    // A compensation the log says started is the one in
+                    // flight, though the replay made another ready. A
+                    // snapshot restates a step that succeeded while the
+                    // walk ran ahead of the cancel, so its replay chooses
+                    // that step's compensation first; one written before
+                    // 0.7.3 does not say which compensation ran at all.
+                    // The other waits again (`advance`).
+                    let behind = s.state == StepState::Waiting
+                        && r.is_compensation(*step)
+                        && r.end.is_none();
+                    if behind
+                        || matches!(
+                            s.state,
+                            StepState::Ready | StepState::Running { .. } | StepState::Retry { .. }
+                        )
+                    {
+                        r.steps[usize::from(*step)].state = StepState::Running { token: *token };
+                    }
+                    if behind {
+                        r.advance();
+                    }
                 }
             }
             Entry::StepCompleted {
@@ -1465,6 +1614,15 @@ impl Shard {
                     s.done_at_ms = *at_ms;
                     s.checkpoint = None;
                     s.subtasks = Vec::new();
+                    // The step it undoes is undone, whoever ran it: a step
+                    // this version gave up as ran, an older version that
+                    // replayed the letter took as done and compensated.
+                    if let Some(f) = r.spec.steps[usize::from(*step)].undoes
+                        && let Some(f) = r.step_mut(f)
+                        && f.mark == Mark::Ran
+                    {
+                        f.unmark();
+                    }
                     r.advance();
                 }
             }
@@ -1640,7 +1798,7 @@ impl Shard {
                 // keeps its mark, and gets a letter of its own.
                 for s in r.steps.iter_mut() {
                     if s.mark.late().is_some_and(Late::lettered) {
-                        s.mark = Mark::None;
+                        s.unmark();
                     }
                 }
                 self.settle_late(*run);
@@ -1654,7 +1812,7 @@ impl Shard {
         if let Entry::StepCompleted { token, .. } = e
             && self
                 .late_step(&run, step)
-                .is_some_and(|s| s.mark == Mark::Started(*token))
+                .is_some_and(|s| s.mark.in_flight(*token))
             && self
                 .late_run(&run)
                 .is_some_and(|r| r.late_compensates(step))
@@ -1767,15 +1925,9 @@ fn walk_check(r: &Run, next: Option<u16>) {
             )
         })
         .count();
-    // Only a step done after the run began to end (a late success taken as
-    // done) puts a compensation that waits ahead of one in flight. A step
-    // done in the same millisecond as the end began is taken as one too.
-    let late = before.is_some_and(|c| {
-        let ending = r.ending.as_ref().map_or(u64::MAX, |e| e.at_ms);
-        r.spec.steps[usize::from(c)]
-            .undoes
-            .is_some_and(|f| r.steps[usize::from(f)].done_at_ms >= ending)
-    });
+    // Only a late success taken as done puts a compensation that waits
+    // ahead of one in flight.
+    let late = before.is_some_and(|c| r.joined_late().contains(&c));
     if (before != next && !late) || in_flight > 1 {
         let why = format!(
             "the walk of {:?} ({}): chose {next:?}, before 0.7.3 {before:?}, {in_flight} in \

@@ -164,26 +164,20 @@ fn with_marks(r: &core::Run, failed: usize, reason: &str) -> String {
     use crate::core::Late;
     let how = if r.cancelled() { "cancelled" } else { "ended" };
     let mut out = reason.to_owned();
-    if let Some(ending) = &r.ending {
-        for c in r.compensations() {
-            let Some(f) = r.spec.steps[usize::from(c)].undoes else {
-                continue;
-            };
-            if usize::from(c) == failed
-                || matches!(r.steps[usize::from(c)].state, StepState::Done { .. })
-                || r.steps[usize::from(f)].done_at_ms < ending.at_ms
-            {
-                continue;
-            }
-            if !out.is_empty() {
-                out.push_str("; ");
-            }
-            out.push_str(&format!(
-                "step {:?} succeeded after its run was {how}, and its compensation has not run: \
-                 a replay runs it",
-                &*r.spec.steps[usize::from(f)].name
-            ));
+    // The compensations still to come that a reader would not expect: of
+    // steps that succeeded late, while the walk ran.
+    for c in r.joined_late() {
+        let Some(f) = r.spec.steps[usize::from(c)].undoes else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push_str("; ");
         }
+        out.push_str(&format!(
+            "step {:?} succeeded after its run was {how}, and its compensation has not run: a \
+             replay runs it",
+            &*r.spec.steps[usize::from(f)].name
+        ));
     }
     for (i, late) in r.marks() {
         if usize::from(i) == failed {
@@ -397,7 +391,12 @@ pub enum DeadLetterKind {
     /// given that output. The walk does not wait for the step: if its last
     /// compensation ends first, the step gets this letter, so the outcome
     /// depends on which comes first. A run already in the dead letters
-    /// keeps its letter, and a replay of it never compensates the step.
+    /// keeps its letter, and this version's replay of it does not
+    /// compensate the step. Settle such letters before going back to 0.7.2
+    /// or older: there a replay of the run takes the step as done and
+    /// compensates it, and a compaction there can have the same effect
+    /// here. A compensation an older version recorded for the step settles
+    /// it.
     ///
     /// Check whether the effect
     /// happened and undo it if needed, then discard the letter; a replay
@@ -6051,6 +6050,8 @@ fn replay_entry(
 mod alone_tests;
 #[cfg(test)]
 mod clock_tests;
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) mod compaction_check;
 #[cfg(test)]
 mod compat_tests;
 #[cfg(all(test, outage))]
@@ -6071,6 +6072,8 @@ mod model_tests;
 mod monitor_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod process_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod snapshot_walk_tests;
 #[cfg(test)]
 mod standby_tests;
 #[cfg(test)]

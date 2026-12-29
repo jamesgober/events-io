@@ -1109,7 +1109,10 @@ impl Step {
     /// handler registered under `handler` runs with this step's output as
     /// its input and this step's idempotency key. A run's compensations run
     /// one at a time, the step completed last first, each under this step's
-    /// retry policy and timeouts. See `docs/API.md`.
+    /// retry policy and timeouts. A compensation that takes longer than
+    /// that timeout is taken away and started again, and again, until its
+    /// attempts run out: make compensations idempotent, and give the step a
+    /// timeout they fit in. See `docs/API.md`.
     ///
     /// # Examples
     ///

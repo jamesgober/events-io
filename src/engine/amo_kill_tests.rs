@@ -332,6 +332,10 @@ fn amo_pipeline(seed: u64, extra: u64) -> Pipeline {
     p.compensate_on_cancel(on_cancel(seed))
 }
 
+/// How many records after each cut the compaction check follows
+/// ([`super::compaction_check`]).
+const COMPACTED_WINDOW: usize = 24;
+
 fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> {
     let case = Arc::new(Case::new(seed, bad));
     let mut store = Slow::default();
@@ -638,6 +642,23 @@ fn amo_one(kind: Kind, seed: u64, bad: &Bad) -> Result<(u64, u64, u64), String> 
             run,
             "a compensation chosen otherwise than before, or two in flight",
         );
+    }
+    // A compaction after any record of the lives changes nothing.
+    let records = if kind == Kind::Standby {
+        crate::ledger::records_of_dir(dir.path())
+    } else {
+        crate::ledger::records_of(store.left())
+    };
+    if let Err(why) = records
+        .map_err(|e| e.to_string())
+        .and_then(|r| super::compaction_check::same_compacted(&r, COMPACTED_WINDOW))
+    {
+        println!("at most once, {kind:?} {seed}: {why}");
+        lk(&case.bad)
+            .entry("a compaction there would change the state".to_owned())
+            .or_insert((0, case.seed))
+            .0 += 1;
+        lk(&case.twice).push(runs.first().copied().unwrap_or(RunId::from_bytes([0; 16])));
     }
     let made = lk(&case.world).values().map(|e| u64::from(e.made)).sum();
     let twice = lk(&case.twice).clone();

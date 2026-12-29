@@ -39,6 +39,8 @@ enum Plan {
     HangThenRetry,
     /// Fails for good.
     Fail,
+    /// Waits until let go, then fails for good.
+    HangThenFail,
 }
 
 /// The handlers of a trip: `reserve`, then `pay` (at most once, held until
@@ -100,6 +102,10 @@ impl Shop {
                         Err(StepError::retry_after(Duration::from_millis(400), "busy"))
                     }
                     Plan::Fail => Err(StepError::permanent("refused")),
+                    Plan::HangThenFail => {
+                        hang.wait();
+                        Err(StepError::permanent("refused"))
+                    }
                 };
                 s.note(format!("{name} {n} ends"));
                 out
@@ -684,4 +690,226 @@ fn test_without_a_late_payment_the_walk_chooses_as_before() -> R {
     assert!(compensated.len() > 10, "too few walks to check");
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
+}
+
+// ------------------------------------------------------------ compactions
+
+/// How the release stands when the first life dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Running,
+    WaitingForItsRetry,
+}
+
+/// The payment succeeds while the release runs, a compaction comes (or
+/// none), and the first life dies with the release running or waiting for
+/// its retry. The next life runs the release, then the refund: never side
+/// by side, never the refund first, and once.
+fn late_payment_then_a_death(compact: bool, release: Release) -> R {
+    let dir = TempDir::new("late-refund-compacted");
+    let engine = durable(&dir)?;
+    let retry = release == Release::WaitingForItsRetry;
+    let first: fn(u32) -> Plan = if retry {
+        |n| {
+            if n == 1 {
+                Plan::HangThenRetry
+            } else {
+                Plan::Hang
+            }
+        }
+    } else {
+        |_| Plan::Hang
+    };
+    let shop = Shop::new(&engine, first, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    let run = cancel_while_paying(&engine, &shop)?;
+    shop.pay.release();
+    wait_for("the payment's end", || Ok(shop.at("pay ends").is_some()))?;
+    settle_a_little();
+    if compact {
+        engine.inner().compact()?;
+    }
+    if retry {
+        shop.release.release();
+        wait_for("the release's failure", || {
+            Ok(shop.at("release 1 ends").is_some())
+        })?;
+        engine.inner().ledger.commit(&[])?;
+    }
+    assert_eq!(shop.refunds(), 0, "{:?}", shop.log());
+    super::alone_tests::kill(engine, &[&shop.pay, &shop.release, &shop.refund])?;
+    let engine = durable(&dir)?;
+    let next = Shop::new(&engine, |_| Plan::Ok, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    cancelled(&engine, run)?;
+    refund_after_release(&next, 1);
+    assert_eq!(next.refunds(), 1);
+    assert_eq!(*lk(&next.refunds_seen), vec![CHARGE.to_vec()]);
+    assert!(letters(&engine)?.is_empty());
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(refunds_recorded(&dir)?, 1);
+    super::snapshot_walk_tests::same_compacted_anywhere(&dir)
+}
+
+#[test]
+fn test_a_late_payment_is_refunded_after_the_release_after_a_death_in_it() -> R {
+    late_payment_then_a_death(false, Release::Running)
+}
+
+#[test]
+fn test_a_late_payment_is_refunded_after_the_release_after_a_compaction_and_a_death_in_it() -> R {
+    late_payment_then_a_death(true, Release::Running)
+}
+
+#[test]
+fn test_a_late_payment_is_refunded_after_the_release_after_a_death_in_its_retry() -> R {
+    late_payment_then_a_death(false, Release::WaitingForItsRetry)
+}
+
+#[test]
+fn test_a_late_payment_is_refunded_after_the_release_after_a_compaction_and_a_death_in_its_retry()
+-> R {
+    late_payment_then_a_death(true, Release::WaitingForItsRetry)
+}
+
+/// The release fails for good, then the payment succeeds: the letter says
+/// it ran and was not undone. The letter is replayed (the payment refunded
+/// by hand, say); a compaction comes while the release runs again (or
+/// none), and the process dies. No later life refunds the payment, and its
+/// letter stays.
+fn given_up_then_replayed(compact: bool) -> R {
+    let dir = TempDir::new("late-refund-given-up");
+    let engine = durable(&dir)?;
+    let shop = Shop::new(&engine, |_| Plan::HangThenFail, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    let run = cancel_while_paying(&engine, &shop)?;
+    shop.release.release();
+    wait_for("the letter", || Ok(!letters(&engine)?.is_empty()))?;
+    shop.pay.release();
+    wait_for("the letter to say so", || {
+        Ok(letters(&engine)?
+            .iter()
+            .any(|l| l.1.contains("\"pay\" ran, and was not undone")))
+    })?;
+    engine.shutdown(Duration::from_secs(5))?;
+    let engine = durable(&dir)?;
+    let shop = Shop::new(&engine, |_| Plan::Hang, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    engine.dead_letters().replay(run)?;
+    wait_for("the release", || Ok(shop.at("release 1 starts").is_some()))?;
+    if compact {
+        engine.inner().compact()?;
+    }
+    super::alone_tests::kill(engine, &[&shop.release])?;
+    let engine = durable(&dir)?;
+    let next = Shop::new(&engine, |_| Plan::Ok, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    cancelled(&engine, run)?;
+    settle_a_little();
+    assert_eq!(
+        shop.refunds() + next.refunds(),
+        0,
+        "refunded what the letter gave up"
+    );
+    let said = letters(&engine)?;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].1.contains("\"pay\" ran, and was not undone"),
+        "{said:?}"
+    );
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(refunds_recorded(&dir)?, 0);
+    super::snapshot_walk_tests::same_compacted_anywhere(&dir)
+}
+
+#[test]
+fn test_a_payment_given_up_is_not_refunded_after_its_letter_is_replayed() -> R {
+    given_up_then_replayed(false)
+}
+
+#[test]
+fn test_a_payment_given_up_is_not_refunded_after_its_letter_is_replayed_and_compacted() -> R {
+    given_up_then_replayed(true)
+}
+
+/// A letter says the payment ran and was not undone, and an older version
+/// replays it: there the payment counts as done, so it records the refund,
+/// then the release, then the end. Back on this version the payment is
+/// undone, and no letter says otherwise.
+#[test]
+fn test_a_payment_an_older_version_refunded_is_in_no_letter() -> R {
+    use crate::id::Token;
+    let dir = TempDir::new("late-refund-older");
+    let engine = durable(&dir)?;
+    let shop = Shop::new(&engine, |_| Plan::HangThenFail, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    let run = cancel_while_paying(&engine, &shop)?;
+    shop.release.release();
+    wait_for("the letter", || Ok(!letters(&engine)?.is_empty()))?;
+    shop.pay.release();
+    wait_for("the letter to say so", || {
+        Ok(letters(&engine)?
+            .iter()
+            .any(|l| l.1.contains("\"pay\" ran, and was not undone")))
+    })?;
+    // What 0.7.2 records as it replays the letter (refund and release are
+    // steps 3 and 2).
+    let done = |step| Entry::CompensationDone {
+        run,
+        step,
+        token: Token::from_u64((9 << 32) | 1),
+        at_ms: now_ms(),
+    };
+    let t = engine.inner().ledger.submit(&[
+        Entry::DeadLetterReplayed { run, new_run: run },
+        done(3),
+        done(2),
+        Entry::RunFinished {
+            run,
+            at_ms: now_ms(),
+            end: RunEnd::Cancelled,
+            reason: "cancelled",
+        },
+    ])?;
+    engine.inner().ledger.wait(t)?;
+    super::alone_tests::kill(engine, &[])?;
+    let engine = durable(&dir)?;
+    Shop::new(&engine, |_| Plan::Ok, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    cancelled(&engine, run)?;
+    let said = letters(&engine)?;
+    assert!(said.is_empty(), "a letter for a payment refunded: {said:?}");
+    engine.shutdown(Duration::from_secs(5))?;
+    super::snapshot_walk_tests::same_compacted_anywhere(&dir)
+}
+
+/// The wall clock goes back a minute after the cancel; the payment then
+/// succeeds and the release fails for good. The letter names the refund
+/// still to come: which steps succeeded late is read from the order they
+/// completed in, not from the clock.
+#[test]
+fn test_the_letter_names_the_refund_to_come_after_the_clock_went_back() -> R {
+    let dir = TempDir::new("late-refund-clock");
+    let engine = durable(&dir)?;
+    let shop = Shop::new(&engine, |_| Plan::HangThenFail, |_| Plan::Ok)?;
+    trip(&engine, Trip::default())?;
+    let run = cancel_while_paying(&engine, &shop)?;
+    engine.inner().jump_wall(-60_000);
+    shop.pay.release();
+    wait_for("the payment's end", || Ok(shop.at("pay ends").is_some()))?;
+    settle_a_little();
+    shop.release.release();
+    wait_for("the letter", || Ok(!letters(&engine)?.is_empty()))?;
+    let said = letters(&engine)?;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].1.contains(
+            "step \"pay\" succeeded after its run was cancelled, and its compensation has not run"
+        ),
+        "{said:?}"
+    );
+    assert_eq!(shop.refunds(), 0);
+    let _ = run;
+    engine.shutdown(Duration::from_secs(5))?;
+    super::snapshot_walk_tests::same_compacted_anywhere(&dir)
 }

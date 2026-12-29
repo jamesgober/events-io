@@ -811,6 +811,19 @@ fn case(kind: Kind, seed: u64) -> Result<BTreeMap<&'static str, u32>, String> {
         *bad.entry("a compensation chosen otherwise than before, or two in flight")
             .or_default() += 1;
     }
+    // A compaction after any record of the case changes nothing.
+    let records = match &disk {
+        Disk::Dir(d) => crate::ledger::records_of_dir(d.path()),
+        Disk::Memory(m) => crate::ledger::records_of(m.left()),
+    };
+    if let Err(why) = records
+        .map_err(|e| e.to_string())
+        .and_then(|r| super::compaction_check::same_compacted(&r, 24))
+    {
+        println!("{kind:?} {seed}: {why}");
+        *bad.entry("a compaction there would change the state")
+            .or_default() += 1;
+    }
     if !kept && !bad.is_empty() {
         println!("{kind:?} {seed}: {bad:?}");
         keep(&disk, kind, seed, &events_of(&saws, &acked));
