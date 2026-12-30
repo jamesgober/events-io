@@ -577,7 +577,7 @@ impl Worker {
         if busy > 0 && !deadline.is_zero() {
             // The engine sends nothing more once it has this, and asks anew
             // what runs here. A task dropped from the queue just now goes to
-            // another worker when its heartbeat timeout has passed.
+            // another worker at once.
             self.client.serve_as(
                 self.capacity,
                 Vec::new(),
