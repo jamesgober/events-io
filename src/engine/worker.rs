@@ -413,6 +413,7 @@ impl Worker {
             resume: p.resume,
             subtasks: p.subtasks,
             alone: false,
+            told: super::ctx::Told::default(),
             asks: super::lease::Asks::default(),
         };
         let token = p.task.token.get();

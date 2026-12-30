@@ -4330,6 +4330,7 @@ impl Inner {
                     resume: st.checkpoint.clone(),
                     subtasks: st.subtasks.clone(),
                     alone: false,
+                    told: ctx::Told::default(),
                     #[cfg(feature = "remote")]
                     asks: lease::Asks::default(),
                 };
@@ -4408,12 +4409,20 @@ impl Inner {
     /// the step runs, or after both, and it finds the step failed and gives
     /// it a new attempt. It never comes between them, where the failure
     /// would end the replayed run.
+    ///
+    /// A task that was told yes is told yes again when its run has died
+    /// since: the question is a copy, and the handler may run by now, as one
+    /// in flight when its run dies goes on.
     fn holds(&self, task: &Task, slot: &WorkerSlot) -> Holds {
         let sh = self.shard(&task.run);
         if !task_holds(&sh, task) {
             return Holds::No;
         }
         if sh.live.contains_key(&task.run) {
+            task.told.hold.store(true, Ordering::Relaxed);
+            return Holds::Yes;
+        }
+        if task.told.hold.load(Ordering::Relaxed) {
             return Holds::Yes;
         }
         self.not_run(sh, task, slot)
@@ -4446,25 +4455,42 @@ impl Inner {
     /// `Yes`, the handler must not run: the task no longer holds its step,
     /// the ledger failed, or its run went to the dead-letter queue since it
     /// asked to hold it, and it is recorded as not run.
+    ///
+    /// Asked again by a copy of the question, once this attempt's mark is
+    /// recorded, it records nothing: it waits until the mark is durable and
+    /// says yes if the task still holds its step, its run live or dead.
     fn mark_effect(&self, task: &Task, slot: &WorkerSlot) -> Holds {
         let ticket = {
             let mut sh = self.shard(&task.run);
             if !task_holds(&sh, task) {
                 return Holds::No;
             }
-            if !sh.live.contains_key(&task.run) {
-                return self.not_run(sh, task, slot);
+            let marked = sh
+                .run(&task.run)
+                .and_then(|r| r.steps.get(usize::from(task.step)))
+                .is_some_and(|s| s.mark == core::Mark::Started(task.token));
+            if marked {
+                // The mark was submitted before the state showed it, so an
+                // empty submit's ticket covers it.
+                let Ok(ticket) = self.ledger.submit(&[]) else {
+                    return Holds::No;
+                };
+                ticket
+            } else {
+                if !sh.live.contains_key(&task.run) {
+                    return self.not_run(sh, task, slot);
+                }
+                let entry = Entry::EffectStarted {
+                    run: task.run,
+                    step: task.step,
+                    token: task.token,
+                };
+                let Ok(ticket) = self.ledger.submit(std::slice::from_ref(&entry)) else {
+                    return Holds::No;
+                };
+                sh.apply(&entry);
+                ticket
             }
-            let entry = Entry::EffectStarted {
-                run: task.run,
-                step: task.step,
-                token: task.token,
-            };
-            let Ok(ticket) = self.ledger.submit(std::slice::from_ref(&entry)) else {
-                return Holds::No;
-            };
-            sh.apply(&entry);
-            ticket
         };
         // Fenced while the record was on its way: its run may be settled by
         // now, so the handler must not start. In a run that only went to the
@@ -4476,7 +4502,13 @@ impl Inner {
         let now = self.wall();
         let mut sh = self.shard(&task.run);
         if task_holds(&sh, task) {
+            task.told.effect.store(true, Ordering::Relaxed);
             return Holds::Yes;
+        }
+        // Another copy of the question was told yes first: its handler may
+        // run, and its result, or the cancel, settles the step.
+        if task.told.effect.load(Ordering::Relaxed) {
+            return Holds::No;
         }
         // Its run was cancelled meanwhile: the handler never starts, so
         // nothing happened, and the step settles with no letter.

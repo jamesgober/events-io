@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
     Condition,
-    ledger::tests::{TempDir, reopened},
+    ledger::{
+        hold::Point,
+        tests::{TempDir, reopened},
+    },
     pipeline::{Pipeline, Step},
 };
 
@@ -120,6 +123,24 @@ impl Two {
     fn die(&self, b: &Task) {
         self.engine.inner().run_inline(b);
         assert!(matches!(self.status(), Ok(RunStatus::DeadLettered)));
+    }
+
+    /// Waits until the run is dead or cancelled in memory.
+    fn not_live(&self) -> R {
+        let start = std::time::Instant::now();
+        while self
+            .engine
+            .inner()
+            .shard(&self.run)
+            .live
+            .contains_key(&self.run)
+        {
+            if start.elapsed() > Duration::from_secs(60) {
+                return Err("the run is still live".into());
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
     }
 
     fn replay(&self) {
@@ -371,5 +392,407 @@ fn test_a_step_recorded_as_not_run_is_replayed_after_a_restart() -> R {
             two.completes(u32::from(kind != Kind::Skipped))?;
         }
     }
+    Ok(())
+}
+
+/// `h`'s condition is false in a run that died: `after_h` waits for it
+/// alone, `last` for it and `b`. The skip satisfies both, nothing is
+/// dispatched in the dead run, and the run is the same live, after a
+/// reopen, and from every compaction. Then it is replayed, or discarded.
+#[test]
+fn test_a_skip_in_a_dead_run_lets_the_steps_after_it_go_on_in_a_replay() -> R {
+    let build = |engine: &Engine, broken: bool| -> Res<Arc<Mutex<Vec<&'static str>>>> {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for name in ["h", "after_h", "last"] {
+            let r = Arc::clone(&ran);
+            engine.handler(name, move |_| {
+                r.lock().unwrap_or_else(PoisonError::into_inner).push(name);
+                Ok(())
+            })?;
+        }
+        let first = AtomicU32::new(u32::from(broken));
+        engine.handler("b", move |_| match first.swap(0, SeqCst) {
+            0 => Ok(()),
+            _ => Err(StepError::permanent("broken")),
+        })?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("p")
+                .step(Step::new("b"))
+                .step(Step::new("h").when(Condition::header("tier").exists()))
+                .step(Step::new("after_h").after(["h"]))
+                .step(Step::new("last").after(["h", "b"])),
+        )?;
+        Ok(ran)
+    };
+    for (compact, discard) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = TempDir::new("dead-skip");
+        let open = || reopened(|| Engine::builder().inline().dir(dir.path()).build());
+        let e = open()?;
+        let ran = build(&e, true)?;
+        let run = e.emit("p", b"")?.runs[0];
+        let inner = e.inner();
+        let (b, h) = (
+            inner.queue.try_pop().ok_or("no b")?,
+            inner.queue.try_pop().ok_or("no h")?,
+        );
+        let rec = Recorder::new(inner);
+        rec.before("skip", || inner.run_inline(&b));
+        let slot = WorkerSlot::new(0);
+        slot.take_bare(h.token.get(), inner.mono(), 0);
+        execute(&rec, &h, &slot);
+        assert_eq!(rec.said(), ["hold", "skip"]);
+        drop(rec);
+        assert!(inner.queue.try_pop().is_none(), "dispatched in a dead run");
+        assert_eq!(e.run_until_idle()?, 0);
+        let seen = |e: &Engine| -> Res<String> {
+            let d = detail(e, run)?;
+            Ok(format!(
+                "{:?} {:?} letters {}",
+                d.status,
+                d.steps.iter().map(|s| s.state).collect::<Vec<_>>(),
+                e.dead_letters().list()?.len()
+            ))
+        };
+        let live = seen(&e)?;
+        assert!(live.starts_with("DeadLettered"), "{live}");
+        assert!(live.contains("Skipped"), "{live}");
+        // Told again, the task records nothing more.
+        assert!(inner.skip(&h).is_none());
+        if compact {
+            inner.compact()?;
+        }
+        e.shutdown(Duration::from_secs(1))?;
+        let e = open()?;
+        let again = build(&e, false)?;
+        assert_eq!(seen(&e)?, live);
+        if discard {
+            e.dead_letters().discard(run)?;
+            assert!(e.inner().skip(&h).is_none());
+            assert_eq!(e.run_until_idle()?, 0);
+        } else {
+            e.dead_letters().replay(run)?;
+            e.run_until_idle()?;
+            assert_eq!(detail(&e, run)?.status, RunStatus::Completed);
+            let mut a = again.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            a.sort_unstable();
+            assert_eq!(a, ["after_h", "last"]);
+        }
+        assert!(
+            ran.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        e.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// The run is cancelled, not dead, at each point where `h` asks: nothing is
+/// recorded as not run, the handler does not run, and the run is cancelled.
+#[test]
+fn test_a_cancel_at_each_point_records_nothing_as_not_run() -> R {
+    for (kind, at) in [
+        (Kind::Plain, "hold"),
+        (Kind::AtMostOnce, "hold"),
+        (Kind::AtMostOnce, "effect_started"),
+        (Kind::Skipped, "skip"),
+    ] {
+        for (undo, dead_too) in [(false, false), (true, false), (false, true)] {
+            let what = format!("{kind:?} at {at}, undo {undo}, dead first {dead_too}");
+            let two = Two::new(Engine::builder().inline().build()?, kind, undo)?;
+            let (b, h) = two.both()?;
+            let rec = Recorder::new(two.engine.inner());
+            rec.before(at, || {
+                if dead_too {
+                    two.die(&b);
+                    two.replay();
+                }
+                assert!(two.engine.cancel(two.run).is_ok());
+            });
+            execute(&rec, &h, &slot(&two, &h));
+            drop(rec);
+            two.engine.run_until_idle()?;
+            assert_eq!(two.ran.load(SeqCst), 0, "{what}");
+            assert_eq!(two.failures()?, [""; 0], "{what}");
+            assert_eq!(two.status()?, RunStatus::Cancelled, "{what}");
+            assert_eq!(two.engine.dead_letters().list()?.len(), 0, "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// Threads that take steps and a thread that replays each letter as soon as
+/// it is there: no replayed run dies of a step that did not run. It is what
+/// sees the look and the record under two holds of the lock, by chance: with
+/// that put back, some 100 of 20,000 runs came back. The limits are far above
+/// what a run takes, so a slow machine does not fail it.
+#[test]
+fn test_replays_at_once_never_come_back_not_run() -> R {
+    let runs: usize = std::env::var("EVENTS_IO_REPLAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3_000);
+    for kind in [Kind::Plain, Kind::AtMostOnce, Kind::Skipped] {
+        let engine = Engine::builder()
+            .memory()
+            .workers(3)
+            .health_every(Duration::from_secs(60))
+            .build()?;
+        engine.handler("h", |_| Ok(()))?;
+        let failed = Mutex::new(std::collections::HashSet::new());
+        engine.handler("b", move |ctx| {
+            let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+            if failed.insert(ctx.run_id()) {
+                Err(StepError::permanent("broken"))
+            } else {
+                Ok(())
+            }
+        })?;
+        engine.handler("z", |_| Ok(()))?;
+        let h = Step::new("h").after(["z"]).max_replacements(0);
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("p")
+                .step(Step::new("z"))
+                .step(Step::new("b").after(["z"]))
+                .step(match kind {
+                    Kind::Plain => h,
+                    Kind::AtMostOnce => h.effect(Effect::AtMostOnce),
+                    Kind::Skipped => h.when(Condition::header("tier").exists()),
+                }),
+        )?;
+        let (mut back, mut not_run) = (0, 0);
+        for _ in 0..runs {
+            let run = engine.emit("p", b"")?.runs[0];
+            let start = std::time::Instant::now();
+            let mut deaths = 0;
+            loop {
+                if engine.dead_letters().replay(run).is_ok() {
+                    deaths += 1;
+                }
+                let d = detail(&engine, run)?;
+                if d.status == RunStatus::Completed {
+                    not_run += d
+                        .steps
+                        .iter()
+                        .map(|s| s.failures.iter().filter(|f| f.reason == NOT_RUN).count())
+                        .sum::<usize>();
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{kind:?} stands still: {d:?}"
+                );
+            }
+            back += usize::from(deaths > 1);
+        }
+        assert_eq!(
+            back, 0,
+            "{kind:?}: {back} of {runs} runs came back, {not_run} steps recorded as not run"
+        );
+        engine.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// The question that a worker asked, and asked again on a new link, comes a
+/// second time once the run is dead, and the first was answered yes: it gets
+/// the same answer and nothing is recorded, since the handler may run. Its
+/// result is recorded, and a replay finds the step done.
+#[test]
+fn test_a_copy_of_a_question_answered_yes_gets_the_same_answer_once_the_run_died() -> R {
+    for once in [false, true] {
+        let two = Two::inline(if once { Kind::AtMostOnce } else { Kind::Plain })?;
+        let (b, h) = two.both()?;
+        let (inner, slot) = (two.engine.inner(), slot(&two, &h));
+        assert_eq!(inner.holds(&h, &slot), Holds::Yes);
+        if once {
+            assert_eq!(inner.mark_effect(&h, &slot), Holds::Yes);
+        }
+        two.die(&b);
+        assert_eq!(inner.holds(&h, &slot), Holds::Yes);
+        if once {
+            assert_eq!(inner.mark_effect(&h, &slot), Holds::Yes);
+        }
+        assert_eq!(two.failures()?, [""; 0]);
+        assert_eq!(slot.failed.load(SeqCst), 0);
+        assert!(inner.complete(&h, &slot, None, &[], 1).is_some());
+        // Settled: a copy later still is told no, before a replay and after.
+        assert_eq!(inner.holds(&h, &slot), Holds::No);
+        assert_eq!(inner.mark_effect(&h, &slot), Holds::No);
+        two.replay();
+        assert_eq!(inner.holds(&h, &slot), Holds::No);
+        two.completes(0)?;
+        assert_eq!(two.failures()?, [""; 0]);
+    }
+    Ok(())
+}
+
+/// Told that it may go on, and the run died before its first question about
+/// the effect: that yes is no yes to the effect. It is recorded as not run,
+/// once, whatever copies of either question come after.
+#[test]
+fn test_a_yes_to_hold_is_not_a_yes_to_the_effect() -> R {
+    let two = Two::inline(Kind::AtMostOnce)?;
+    let (b, h) = two.both()?;
+    let (inner, slot) = (two.engine.inner(), slot(&two, &h));
+    assert_eq!(inner.holds(&h, &slot), Holds::Yes);
+    two.die(&b);
+    assert_eq!(inner.holds(&h, &slot), Holds::Yes);
+    assert_eq!(inner.mark_effect(&h, &slot), Holds::NotRun);
+    assert_eq!(inner.mark_effect(&h, &slot), Holds::No);
+    assert_eq!(inner.holds(&h, &slot), Holds::No);
+    assert_eq!(two.failures()?, [NOT_RUN]);
+    assert_eq!(slot.failed.load(SeqCst), 1);
+    two.replay();
+    two.completes(1)
+}
+
+/// An earlier attempt marked the effect and failed cleanly: its mark is not
+/// this attempt's. In a live run the new attempt marks it again, and in one
+/// that died before that it is recorded as not run.
+#[test]
+fn test_the_mark_of_an_earlier_attempt_is_not_this_ones() -> R {
+    for dead in [false, true] {
+        let two = Two::inline(Kind::AtMostOnce)?;
+        let (b, first) = two.both()?;
+        let inner = two.engine.inner();
+        let one = slot(&two, &first);
+        assert_eq!(inner.holds(&first, &one), Holds::Yes);
+        assert_eq!(inner.mark_effect(&first, &one), Holds::Yes);
+        assert!(
+            inner
+                .fail(&first, &one, &StepError::retry("busy"))
+                .is_some()
+        );
+        let state = || {
+            let sh = inner.shard(&two.run);
+            sh.run(&two.run).map(|r| {
+                (
+                    r.steps[usize::from(first.step)].state,
+                    r.steps[usize::from(first.step)].mark,
+                )
+            })
+        };
+        let Some((StepState::Retry { at_ms }, _)) = state() else {
+            return Err("no retry".into());
+        };
+        inner.wake(two.run, first.step, at_ms);
+        let h = two.next("h")?;
+        assert_ne!(h.token, first.token);
+        let slot = slot(&two, &h);
+        assert_eq!(inner.holds(&h, &slot), Holds::Yes);
+        if dead {
+            two.die(&b);
+            assert_eq!(inner.mark_effect(&h, &slot), Holds::NotRun);
+            assert_eq!(two.failures()?, ["busy", NOT_RUN]);
+        } else {
+            assert_eq!(inner.mark_effect(&h, &slot), Holds::Yes);
+            let mark = state().map(|(_, m)| m);
+            assert_eq!(mark, Some(core::Mark::Started(h.token)));
+        }
+    }
+    Ok(())
+}
+
+/// The mark is recorded and on its way to the disk, or, on a standby
+/// ledger, on the disk with the owner not checked yet, and the run dies: a
+/// copy of the question is not answered before the mark is durable.
+#[test]
+fn test_a_copy_of_the_mark_is_answered_once_the_mark_is_durable() -> R {
+    for (standby, at) in [
+        (false, Point::BeforeWrite),
+        (true, Point::BeforeWrite),
+        (true, Point::AfterDurable),
+    ] {
+        let what = format!("standby {standby}, stopped {at:?}");
+        let dir = TempDir::new("dead-run-copy");
+        let two = Two::new(
+            reopened(|| {
+                Engine::builder()
+                    .inline()
+                    .dir(dir.path())
+                    .standby(standby)
+                    .build()
+            })?,
+            Kind::AtMostOnce,
+            false,
+        )?;
+        let (b, h) = two.both()?;
+        let inner = two.engine.inner();
+        inner.ledger.commit(&[])?;
+        let hold = inner.ledger.hold();
+        let held = hold.armed(at);
+        std::thread::scope(|s| -> R {
+            // Let go before the scope waits for its threads, if this fails.
+            let held = held;
+            let ask = |tx: mpsc::Sender<Holds>| {
+                let (h, two) = (&h, &two);
+                s.spawn(move || {
+                    let _ = tx.send(two.engine.inner().mark_effect(h, &slot(two, h)));
+                });
+            };
+            let (tx, answers) = mpsc::channel();
+            ask(tx.clone());
+            hold.wait_held();
+            // On a thread: an inline engine waits for the disk here too.
+            let death = s.spawn(|| inner.run_inline(&b));
+            two.not_live()?;
+            ask(tx);
+            let early = answers.recv_timeout(Duration::from_millis(200));
+            assert!(early.is_err(), "{what}: {early:?} before it was durable");
+            drop(held);
+            for _ in 0..2 {
+                let a = answers.recv_timeout(Duration::from_secs(60))?;
+                assert_eq!(a, Holds::Yes, "{what}");
+            }
+            death.join().map_err(|_| "the failing step panicked")?;
+            Ok(())
+        })?;
+        assert_eq!(two.failures()?, [""; 0], "{what}");
+    }
+    Ok(())
+}
+
+/// The run is cancelled while a copy of the question waits for the disk,
+/// after the first was told yes: the handler may run, so the copy does not
+/// settle the step as one that never started. Its result is still taken.
+#[test]
+fn test_a_cancel_while_a_copy_of_the_mark_waits_does_not_settle_the_step() -> R {
+    let dir = TempDir::new("dead-run-cancel");
+    let two = Two::new(
+        reopened(|| Engine::builder().inline().dir(dir.path()).build())?,
+        Kind::AtMostOnce,
+        false,
+    )?;
+    let (_b, h) = two.both()?;
+    let inner = two.engine.inner();
+    let one = slot(&two, &h);
+    assert_eq!(inner.holds(&h, &one), Holds::Yes);
+    assert_eq!(inner.mark_effect(&h, &one), Holds::Yes);
+    let hold = inner.ledger.hold();
+    let held = hold.armed(Point::BeforeWrite);
+    std::thread::scope(|s| -> R {
+        let held = held;
+        // Something for the disk, which the copy then waits for.
+        let other = s.spawn(|| two.engine.emit("other", b"").is_ok());
+        hold.wait_held();
+        let copy = s.spawn(|| inner.mark_effect(&h, &slot(&two, &h)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!copy.is_finished(), "the copy did not wait");
+        let cancel = s.spawn(|| two.engine.cancel(two.run).is_ok());
+        two.not_live()?;
+        drop(held);
+        assert_eq!(copy.join().map_err(|_| "the copy panicked")?, Holds::No);
+        assert!(cancel.join().map_err(|_| "the cancel panicked")?);
+        assert!(other.join().map_err(|_| "the emit panicked")?);
+        Ok(())
+    })?;
+    // Still in flight, so its success is recorded and has a letter.
+    assert!(inner.complete(&h, &one, None, &[], 1).is_some());
+    let letters = two.engine.dead_letters().list()?;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_eq!(letters[0].kind, DeadLetterKind::EffectUnsettled);
     Ok(())
 }

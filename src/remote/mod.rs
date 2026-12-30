@@ -14,6 +14,8 @@ pub(crate) mod door;
 pub(crate) mod errors;
 pub(crate) mod host;
 pub(crate) mod keys;
+#[cfg(test)]
+mod late_copy_tests;
 pub(crate) mod line;
 pub(crate) mod listen;
 #[cfg(test)]
