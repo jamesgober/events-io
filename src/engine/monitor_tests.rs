@@ -2238,3 +2238,67 @@ fn test_an_effect_letter_is_not_replayed_while_its_attempt_still_runs() -> R {
     engine.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
+
+/// A snapshot reads the latest verdicts and each run's health; a verdict is
+/// recorded under its run's lock. Neither may wait for the other for good.
+#[test]
+fn test_a_snapshot_beside_verdicts_never_stands_still() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let engine = Arc::new(
+        Engine::builder()
+            .memory()
+            .workers(4)
+            .max_replacements(100)
+            .zombie_cap(100_000)
+            .build()?,
+    );
+    engine.handler("h", |ctx| {
+        while ctx.heartbeat().is_ok() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("h").timeout(Duration::from_millis(1))),
+    )?;
+    let (reads, stop) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let (e, r, s) = (Arc::clone(&engine), Arc::clone(&reads), Arc::clone(&stop));
+        readers.push(std::thread::spawn(move || {
+            while !s.load(SeqCst) {
+                let _ = e.monitor().snapshot();
+                r.fetch_add(1, SeqCst);
+            }
+        }));
+    }
+    for _ in 0..8 {
+        engine.emit("go", b"")?;
+    }
+    let start = std::time::Instant::now();
+    let mut last = (0, start);
+    while start.elapsed() < Duration::from_secs(2) || last.1.elapsed() > Duration::from_millis(500)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        let n = reads.load(SeqCst);
+        if n != last.0 {
+            last = (n, std::time::Instant::now());
+        }
+        if last.1.elapsed() > Duration::from_secs(5) {
+            // Its threads hold locks: a drop would wait for them for good.
+            std::mem::forget(engine);
+            return Err(format!("stood still after {n} snapshots").into());
+        }
+    }
+    stop.store(true, SeqCst);
+    for r in readers {
+        r.join().map_err(|_| "a reader")?;
+    }
+    assert!(engine.monitor().snapshot()?.stuck.len() > 10);
+    Ok(())
+}

@@ -2013,6 +2013,11 @@ impl Monitor {
         drop(registry);
         latency.sort_by(|a, b| (&a.pipeline, &a.step).cmp(&(&b.pipeline, &b.step)));
         let stats = inner.ledger.stats();
+        // Read before the snapshot is put together: a lock taken inside that
+        // expression is held to its end, and the health below takes each
+        // shard's lock, while a verdict takes `stuck` under its shard's.
+        let stuck: Vec<Stuck> = lock(&inner.mon.stuck).iter().cloned().collect();
+        let retired: Vec<RetiredWorker> = lock(&inner.mon.retired).iter().cloned().collect();
         Snapshot {
             at_ms: now_ms(),
             live_runs,
@@ -2020,9 +2025,9 @@ impl Monitor {
             queued: inner.queue.len() + remote_waiting(inner),
             pipelines,
             tasks: Self::tasks_of(inner, &TaskFilter::new()),
-            stuck: lock(&inner.mon.stuck).iter().cloned().collect(),
+            stuck,
             workers,
-            retired: lock(&inner.mon.retired).iter().cloned().collect(),
+            retired,
             zombies: inner.mon.zombies.load(Ordering::Acquire),
             ledger: LedgerInfo {
                 size: stats.end.saturating_sub(stats.head),
