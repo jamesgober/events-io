@@ -141,6 +141,26 @@ fn test_a_client_stuck_in_a_write_goes_on_reading() -> Res<()> {
     Ok(())
 }
 
+/// A small request that finds nothing in its way is written by its caller.
+/// What is queued meanwhile is written once that one is out: the caller
+/// tells the thread that writes, which nobody else would.
+#[test]
+fn test_what_is_queued_while_a_caller_writes_goes_out_after_it() -> Res<()> {
+    let n = net(Duration::from_secs(10), HANG)?;
+    let full = n.sim.fill();
+    let first = n.emit(10);
+    std::thread::sleep(Duration::from_millis(100));
+    let second = n.emit(10);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    let start = Instant::now();
+    full.store(false, SeqCst);
+    done(&first)?;
+    done(&second)?;
+    assert!(start.elapsed() < Duration::from_secs(5), "left behind");
+    Ok(())
+}
+
 /// The caller hears that the link is full, and a request it was told was
 /// not sent is not sent later either.
 #[test]
