@@ -2253,7 +2253,8 @@ fn random_sweep(first: u64, cases: u64) -> (usize, Vec<(RandomWorse, String)>) {
 /// Prints the random sweep's healthy steps that did worse than on 0.7.1,
 /// by kind. `RANDOM_CASES` sets how many cases (30,000 by default), and
 /// `RANDOM_FIRST` the seed of the first (0 by default, the run the docs
-/// quote); `RANDOM_SEED` prints the lives of one case instead.
+/// quote); `RANDOM_SEED` prints the lives of one case instead, and
+/// `RANDOM_ALL` prints the documented limit's steps too.
 #[test]
 #[ignore = "prints the random sweep: run with --nocapture"]
 fn print_the_random_sweep() {
@@ -2297,8 +2298,9 @@ fn print_the_random_sweep() {
     for (k, n) in &kinds {
         println!("{n:8} {k:?}{}", if k.known() { "" } else { ", NOT KNOWN" });
     }
+    let all = std::env::var_os("RANDOM_ALL").is_some();
     for (w, line) in &worse {
-        if *w != RandomWorse::DeadAfterLongCleanLife {
+        if all || *w != RandomWorse::DeadAfterLongCleanLife {
             println!("{w:?}: {line}");
         }
     }

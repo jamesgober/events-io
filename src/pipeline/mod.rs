@@ -331,6 +331,12 @@ impl Policy {
     /// `TimedOut`, retires the worker, and starts the step again from its
     /// last checkpoint. Up to 365 days.
     ///
+    /// The attempt's own writes to the disk count against it: waiting until
+    /// what it rests on is durable, an at-most-once step's effect record,
+    /// its checkpoints. Make it longer than those take on that disk at its
+    /// slowest, or a slow disk turns every attempt into a timeout and the
+    /// step into a poison task.
+    ///
     /// # Examples
     ///
     /// ```
@@ -444,7 +450,9 @@ impl Policy {
     /// twice this many deaths plus 3: 3 deaths for 0, 5 for 1, 9 for the
     /// default 3. With 0, the process dies three times and the fourth start
     /// finds the step in the dead letters. This is the control for a step that causes its own memory
-    /// shortage too, and a dead letter can always be replayed. A memory
+    /// shortage too, and a dead letter can always be replayed. An
+    /// application that dies by itself at every start can get a healthy
+    /// step dead-lettered; a replay after the repair brings it back. A memory
     /// engine and an engine in standby mode count no such death, and
     /// neither does an engine while another durable engine is open in the
     /// same process. A remote worker's process that dies is judged by its
@@ -761,11 +769,38 @@ pub enum Effect {
     /// [`DeadLetterKind::EffectUnknown`](crate::DeadLetterKind::EffectUnknown)
     /// for an operator to settle, by replaying or discarding it. So does a
     /// handler that panics, or that returns [`StepError::unknown`](crate::StepError::unknown).
-    /// Costs one ledger flush before the handler runs.
+    /// It runs again only when an operator replays a letter that names it
+    /// as `EffectUnknown`, or when its handler itself reports a failure
+    /// (`retry`, `permanent`), which is a result. Costs one ledger flush
+    /// before the handler runs.
     ///
-    /// Before you replay a dead letter of a run with an at-most-once step,
-    /// check whether that step's effect happened: the replay can run it
-    /// again, even when the letter names another step of the run.
+    /// The engine never starts the step twice on its own, but it cannot
+    /// stop an attempt it took away: a handler past its timeout keeps
+    /// running, and so does a remote worker cut off from the engine or
+    /// outliving it, and either can make the effect after the letter. An
+    /// operator checks once that worker has stopped; a replay is refused
+    /// while the engine knows the attempt runs, here or on a remote
+    /// worker's open connection, but not on a lost connection or after a
+    /// restart. A restart frees a handler that hangs for good. What closes
+    /// it: give the outside service
+    /// [`Ctx::idempotency_key`](crate::Ctx::idempotency_key), the same for
+    /// every attempt of the step in its run, replays included, so the
+    /// service refuses a second request with it.
+    ///
+    /// A dead letter written by 0.7.2 or earlier stays as it was recorded:
+    /// a poison-task letter of a started at-most-once step runs it again
+    /// when replayed. Check its effect first.
+    ///
+    /// A run that is cancelled, or compensates for another step's failure,
+    /// after this step's effect record and before its result keeps its
+    /// end, and gets a letter of kind
+    /// [`DeadLetterKind::EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled)
+    /// once the step settles: its handler succeeded after the end (the
+    /// effect happened, and was not undone), or its outcome is lost (it
+    /// was taken away, said it does not know, or the engine stopped). A
+    /// handler that fails cleanly leaves no letter. A step that succeeds
+    /// while its run compensates for another step is compensated, as any
+    /// completed step is.
     AtMostOnce,
 }
 
@@ -1074,7 +1109,10 @@ impl Step {
     /// handler registered under `handler` runs with this step's output as
     /// its input and this step's idempotency key. A run's compensations run
     /// one at a time, the step completed last first, each under this step's
-    /// retry policy and timeouts. See `docs/API.md`.
+    /// retry policy and timeouts. A compensation that takes longer than
+    /// that timeout is taken away and started again, and again, until its
+    /// attempts run out: make compensations idempotent, and give the step a
+    /// timeout they fit in. See `docs/API.md`.
     ///
     /// # Examples
     ///

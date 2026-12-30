@@ -1020,7 +1020,7 @@ fn summary(engine: &Engine, now: u64) -> Summary {
                     };
                     format!(
                         "{state:?}/{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}",
-                        s.effect_started,
+                        s.effect_started(),
                         s.failures.len(),
                         s.attempt(),
                         s.output,
@@ -1133,6 +1133,26 @@ fn check(engine: &Engine, store: &Store, done: &Done) -> Result<(), TestCaseErro
         return Err(TestCaseError::fail(w.clone()));
     }
     Ok(())
+}
+
+/// Checks that a compaction after any record of the log, the compactions
+/// of the case included, replays to what the log replays to there, and
+/// after each record that follows. Sealed entries are opened first, with
+/// the engine's keys.
+#[cfg(not(events_io_loom))]
+fn same_compacted(engine: &Engine, store: &Store) -> Result<(), TestCaseError> {
+    let fail = |e: String| TestCaseError::fail(e);
+    engine.inner().settle().map_err(|e| fail(e.to_string()))?;
+    let records = match store.copy().map_err(fail)? {
+        Store::Mem(s) => crate::ledger::records_of(s),
+        Store::Standby(dir) => crate::ledger::records_of_dir(dir.path()),
+    }
+    .map_err(|e| fail(e.to_string()))?;
+    let records =
+        super::compaction_check::opened(records, engine.inner().sealer.as_deref()).map_err(fail)?;
+    super::compaction_check::same_compacted(&records, usize::MAX)
+        .map(drop)
+        .map_err(|why| TestCaseError::fail(format!("a compaction would change the state: {why}")))
 }
 
 /// The handler's plan for the step at `index` given its input.
@@ -1482,6 +1502,8 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
     far::finish(&engine, &mut worker, &done)?;
     engine.run_until_idle().map_err(|e| fail(e.to_string()))?;
     check(&engine, &store, &done)?;
+    #[cfg(not(events_io_loom))]
+    same_compacted(&engine, &store)?;
     prop_assert_eq!(
         engine.inner().counts().0,
         0,
@@ -3500,6 +3522,8 @@ fn after_death(store: &Store, done: &Done, at: u64) -> Result<(), TestCaseError>
         at
     );
     drop(copy);
+    #[cfg(not(events_io_loom))]
+    same_compacted(&engine, store).map_err(|e| fail(e.to_string()))?;
     let _ = engine.shutdown(Duration::from_secs(1));
     Ok(())
 }

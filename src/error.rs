@@ -147,6 +147,10 @@ impl fmt::Display for OpenError {
                 f,
                 "opening the ledger failed while trying to {context}: {source}"
             ),
+            // Its reason says it all, and what to do.
+            Self::Corrupt { reason, .. } if reason.starts_with(START_LOST) => {
+                write!(f, "the ledger was not opened: {reason}")
+            }
             Self::Corrupt { offset, reason } => write!(
                 f,
                 "the ledger has a damaged record at byte {offset} with intact records after it ({reason}); it was not opened and nothing was cut"
@@ -339,7 +343,9 @@ pub enum DefineError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The definition could not be recorded.
+    /// The definition may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// A pipeline file could not be read or is not valid
     /// ([`Engine::load`](crate::Engine::load)).
@@ -443,7 +449,7 @@ impl fmt::Display for DefineError {
                 write!(f, "the policy of step {step:?} is out of range: {reason}")
             }
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the definition could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the definition may not have been recorded: {e}"),
             Self::File(e) => write!(f, "{e}"),
             Self::Unavailable { after } => write!(
                 f,
@@ -643,7 +649,9 @@ pub enum EmitError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The event could not be recorded.
+    /// The event may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -697,7 +705,7 @@ impl fmt::Display for EmitError {
                 "tenant {tenant:?} has {limit} runs in flight; retry later or raise its quota"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the event could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the event may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
@@ -757,7 +765,12 @@ pub enum CtxError {
     /// stalled, timed out, or lost): another worker runs the step now, and
     /// this one's result is refused. Return from the handler.
     Fenced,
-    /// The ledger could not record a checkpoint or sub-task.
+    /// The ledger may not have recorded a checkpoint or sub-task: it failed
+    /// or closed, or on a remote worker no answer came from the engine,
+    /// before the record was known to be on the disk. It can still be there,
+    /// and a later attempt then resumes from it. Return from the handler:
+    /// once the ledger has failed or closed, the step's result is not
+    /// recorded either.
     Ledger {
         /// What went wrong.
         reason: String,
@@ -781,7 +794,7 @@ impl fmt::Display for CtxError {
             Self::Fenced => f.write_str(
                 "the task monitor took this task away; another worker runs the step now",
             ),
-            Self::Ledger { reason } => write!(f, "the ledger could not record it: {reason}"),
+            Self::Ledger { reason } => write!(f, "the ledger may not have recorded it: {reason}"),
             Self::InCompensation => {
                 f.write_str("a compensation cannot send follow-up events: its run is ending")
             }
@@ -790,6 +803,25 @@ impl fmt::Display for CtxError {
 }
 
 impl std::error::Error for CtxError {}
+
+/// How the reason of an [`OpenError::Corrupt`] begins when the file that
+/// says where a log starts is gone along with the log's start.
+pub(crate) const START_LOST: &str =
+    "the file `head` in the log directory, which says where the log starts,";
+
+/// That reason in full; `standby` for an open in standby mode.
+pub(crate) fn start_lost(standby: bool) -> String {
+    format!(
+        "{START_LOST} is missing or cannot be read, and the start of the log is gone, so where the \
+         log starts is not known. Nothing was changed{}. Restore that file, or the whole ledger \
+         directory, from a backup, and do not delete the log's files.",
+        if standby {
+            ", except that this open had already taken its term in `owner`"
+        } else {
+            ""
+        }
+    )
+}
 
 /// A dead-letter operation was refused.
 ///
@@ -815,7 +847,39 @@ pub enum DeadLetterError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The operation could not be recorded.
+    /// A replay of an
+    /// [`EffectUnknown`](crate::DeadLetterKind::EffectUnknown) letter,
+    /// refused: an attempt of its at-most-once step was taken away while
+    /// it ran, and may still make the effect. A replay now could make it
+    /// twice. Wait until that attempt ends, or stop the worker or the
+    /// application it runs in (a restart frees a handler that hangs for
+    /// good), then check whether the effect happened before you replay or
+    /// discard. The engine knows of such an attempt in this process, and on
+    /// a remote worker's open connection; not on a connection that was
+    /// lost, nor from before a restart.
+    StillRunning {
+        /// The run.
+        run: crate::RunId,
+        /// The step whose attempt may still run.
+        step: String,
+        /// Where it runs: a worker of this process, or a remote worker.
+        worker: String,
+    },
+    /// A replay of an
+    /// [`EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled) letter,
+    /// refused: its run ended by intent (cancelled, or compensated), and
+    /// running the step again would undo that end. Check whether the
+    /// effect happened and undo it if needed, then discard the letter.
+    /// Since 0.7.3.
+    EndedByIntent {
+        /// The run.
+        run: crate::RunId,
+        /// The first step the letter names.
+        step: String,
+    },
+    /// The operation may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -851,7 +915,20 @@ impl fmt::Display for DeadLetterError {
                 "{limit} runs are in flight; retry later or raise `max_in_flight`"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the operation could not be recorded: {e}"),
+            Self::StillRunning { run, step, worker } => write!(
+                f,
+                "step {step:?} of run {run} may still be running on {worker}, and could \
+                 still make its effect: wait until it ends, or stop that worker or the \
+                 application, then check whether the effect happened before you replay \
+                 or discard"
+            ),
+            Self::EndedByIntent { run, step } => write!(
+                f,
+                "run {run} ended by intent, and its letter says step {step:?} may have made \
+                 its effect: a replay would run the step again and undo that end; check \
+                 whether the effect happened, undo it if needed, then discard the letter"
+            ),
+            Self::Ledger(e) => write!(f, "the operation may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
@@ -899,7 +976,9 @@ pub enum CancelError {
     },
     /// The engine is shutting down.
     ShuttingDown,
-    /// The cancel could not be recorded.
+    /// The cancel may not have been recorded: the ledger failed or closed
+    /// before it was known to be on the disk. The record can still be found
+    /// there at the next open.
     Ledger(LedgerError),
     /// Over a link (feature `remote`): no reply from the engine within
     /// the connected engine's timeout. Whether the request took
@@ -933,7 +1012,7 @@ impl fmt::Display for CancelError {
                 "run {run} has finished or is in the dead-letter queue; it cannot be cancelled"
             ),
             Self::ShuttingDown => f.write_str("the engine is shutting down"),
-            Self::Ledger(e) => write!(f, "the cancel could not be recorded: {e}"),
+            Self::Ledger(e) => write!(f, "the cancel may not have been recorded: {e}"),
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",

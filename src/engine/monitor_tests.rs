@@ -413,6 +413,42 @@ fn test_a_worker_whose_failures_succeed_elsewhere_is_retired_as_misbehaving() ->
 }
 
 #[test]
+fn test_a_poison_task_that_timed_out_gives_its_timeout() -> R {
+    let engine = fast(2).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("work", move |ctx| {
+        while !g.load(Ordering::Acquire) {
+            let _ = ctx.heartbeat();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    })?;
+    one_step(
+        &engine,
+        Step::new("work")
+            .timeout(Duration::from_millis(150))
+            .max_replacements(1),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    wait_for("the run to be dead-lettered", || {
+        status(&engine, run) == Some(RunStatus::DeadLettered)
+    })?;
+    let dead = engine.dead_letters().list()?;
+    assert_eq!(dead.len(), 1);
+    assert!(
+        dead[0]
+            .reason
+            .contains("(timed out, timed out, with a timeout of 150 ms)"),
+        "{}",
+        dead[0].reason
+    );
+    gate.store(true, Ordering::Release);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
 fn test_a_poison_task_goes_to_the_dead_letter_queue_with_its_verdicts() -> R {
     let engine = fast(2).build()?;
     let gate = Arc::new(AtomicBool::new(false));
@@ -1772,5 +1808,433 @@ fn test_a_step_past_the_first_64_starts_while_others_of_its_run_record() -> R {
             "step 90 started {late:?} after step 60, both ready from the same record"
         );
     }
+    Ok(())
+}
+
+// ------------------------------------------- at most once, beside other steps
+
+/// `pay` runs at most once beside `q`, which fails for good: the run is in
+/// the dead letters for `q` while `pay` is still in its handler.
+fn paid_beside_a_failure(engine: &Engine, pay: Step) -> Result<RunId, Box<dyn std::error::Error>> {
+    engine.handler("z", |_| Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(pay.effect(crate::Effect::AtMostOnce))
+            .step(Step::new("q").after([]))
+            .step(Step::new("z").after(["pay", "q"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    wait_for("the dead letter", || {
+        status(engine, k) == Some(RunStatus::DeadLettered)
+    })?;
+    Ok(k)
+}
+
+/// The process dies with `pay` in its handler, its run already dead-lettered
+/// for `q`. A replay asks for `q`: `pay`, which may have paid, never runs
+/// again, and the run comes back as `EffectUnknown`.
+#[test]
+fn test_a_replay_for_another_step_never_repeats_an_effect_lost_in_a_crash() -> R {
+    let dir = TempDir::new("amo-sibling-crash");
+    let (tx, rx) = mpsc::channel();
+    let k = {
+        let engine = durable(&dir)?;
+        let paying = Arc::new(AtomicBool::new(false));
+        engine.handler("z", |_| Ok(()))?;
+        says(&engine, "pay", &tx, Some(Arc::clone(&paying)), Ok(()))?;
+        {
+            let gate = Arc::new(AtomicBool::new(false));
+            let g = Arc::clone(&gate);
+            engine.handler("q", move |_| {
+                freeze(&g);
+                Err(StepError::permanent("no"))
+            })?;
+            engine.pipeline(
+                Pipeline::new("p")
+                    .on("go")
+                    .step(Step::new("pay").effect(crate::Effect::AtMostOnce))
+                    .step(Step::new("q").after([]))
+                    .step(Step::new("z").after(["pay", "q"])),
+            )?;
+            let k = run_of(&engine.emit("go", b"")?)?;
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10))?, "pay");
+            gate.store(true, Ordering::Release);
+            wait_for("the dead letter", || {
+                status(&engine, k) == Some(RunStatus::DeadLettered)
+            })?;
+            engine.inner().settle()?;
+            let inner = Arc::clone(engine.inner());
+            let held = inner
+                .ledger
+                .hold()
+                .armed_to_kill(crate::ledger::hold::Point::BeforeWrite);
+            let e = die_held(engine, held, &[&paying]);
+            assert!(e.is_empty());
+            // The dead process's handler never returns to a working ledger.
+            drop(inner);
+            k
+        }
+    };
+    let engine = durable(&dir)?;
+    says(&engine, "pay", &tx, None, Ok(()))?;
+    says(&engine, "q", &tx, None, Ok(()))?;
+    engine.handler("z", |_| Ok(()))?;
+    let was = engine.dead_letters().list()?;
+    println!(
+        "after a crash: letter {:?} step {} reason {}",
+        was[0].kind, was[0].step, was[0].reason
+    );
+    engine.dead_letters().replay(k)?;
+    let again = starts(&rx, "pay");
+    let end = status(&engine, k);
+    let kind = engine
+        .dead_letters()
+        .list()?
+        .first()
+        .map(|d| (d.kind, d.step.clone()));
+    println!("after a crash: pay ran again {again}, run {end:?} {kind:?}");
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(!again, "the payment ran twice");
+    assert_eq!(
+        kind,
+        Some((DeadLetterKind::EffectUnknown, "pay".to_owned()))
+    );
+    Ok(())
+}
+
+/// The same with no crash: the run is replayed while `pay` is still in its
+/// handler, which then times out.
+#[test]
+fn test_a_replay_beside_a_running_effect_never_repeats_it() -> R {
+    let engine = fast(4).build()?;
+    let (tx, rx) = mpsc::channel();
+    let gate = Arc::new(AtomicBool::new(false));
+    says(&engine, "pay", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+    let first = AtomicBool::new(true);
+    engine.handler("q", move |_| {
+        if first.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(200 * MS);
+            return Err(StepError::permanent("no"));
+        }
+        Ok(())
+    })?;
+    let k = paid_beside_a_failure(&engine, Step::new("pay").timeout(1500 * MS))?;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10))?, "pay");
+    engine.dead_letters().replay(k)?;
+    let again = starts(&rx, "pay");
+    let kind = engine
+        .dead_letters()
+        .list()?
+        .first()
+        .map(|d| (d.kind, d.step.clone()));
+    println!(
+        "beside a running effect: pay ran again {again}, {:?} {kind:?}",
+        status(&engine, k)
+    );
+    gate.store(true, Ordering::Release);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(!again, "the payment ran twice");
+    assert_eq!(
+        kind,
+        Some((DeadLetterKind::EffectUnknown, "pay".to_owned()))
+    );
+    Ok(())
+}
+
+/// `pay` answers that it does not know its outcome after its run was
+/// dead-lettered for `q`: a replay does not run it again.
+#[test]
+fn test_an_unknown_outcome_in_a_dead_run_is_not_forgotten() -> R {
+    let engine = fast(4).build()?;
+    let (tx, rx) = mpsc::channel();
+    let gate = Arc::new(AtomicBool::new(false));
+    says(
+        &engine,
+        "pay",
+        &tx,
+        Some(Arc::clone(&gate)),
+        Err(StepError::unknown("sent, no answer")),
+    )?;
+    let first = AtomicBool::new(true);
+    engine.handler("q", move |_| {
+        if first.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(200 * MS);
+            return Err(StepError::permanent("no"));
+        }
+        Ok(())
+    })?;
+    let k = paid_beside_a_failure(&engine, Step::new("pay"))?;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10))?, "pay");
+    gate.store(true, Ordering::Release);
+    wait_for("pay's answer", || {
+        engine
+            .monitor()
+            .run(k)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.steps[0].state != StepStatus::Running)
+    })?;
+    let l = engine.dead_letters().list()?;
+    println!(
+        "unknown outcome: letter {:?} step {} reason {}",
+        l[0].kind, l[0].step, l[0].reason
+    );
+    engine.dead_letters().replay(k)?;
+    let again = starts(&rx, "pay");
+    let kind = engine
+        .dead_letters()
+        .list()?
+        .first()
+        .map(|d| (d.kind, d.step.clone()));
+    println!(
+        "unknown outcome: pay ran again {again}, {:?} {kind:?}",
+        status(&engine, k)
+    );
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(!again, "the payment ran twice");
+    assert_eq!(kind.map(|k| k.0), Some(DeadLetterKind::EffectUnknown));
+    Ok(())
+}
+
+/// With `max_replacements(0)`, or at the zombie cap, a started at-most-once
+/// step that times out is dead-lettered as `EffectUnknown`, as with any
+/// other limit: its effect may have happened.
+#[test]
+fn test_a_poison_verdict_on_a_started_effect_says_it_may_have_run() -> R {
+    for (max, cap) in [(0, 8), (3, 0), (3, 8)] {
+        let engine = fast(4).zombie_cap(cap).build()?;
+        let (tx, rx) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        says(&engine, "pay", &tx, Some(Arc::clone(&gate)), Ok(()))?;
+        engine.pipeline(
+            Pipeline::new("p").on("go").step(
+                Step::new("pay")
+                    .effect(crate::Effect::AtMostOnce)
+                    .timeout(300 * MS)
+                    .max_replacements(max),
+            ),
+        )?;
+        let k = run_of(&engine.emit("go", b"")?)?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10))?, "pay");
+        wait_for("the dead letter", || {
+            status(&engine, k) == Some(RunStatus::DeadLettered)
+        })?;
+        let l = engine.dead_letters().list()?;
+        println!(
+            "poison max {max} cap {cap}: {:?}: {}",
+            l[0].kind, l[0].reason
+        );
+        gate.store(true, Ordering::Release);
+        engine.shutdown(Duration::from_secs(5))?;
+        assert_eq!(
+            l[0].kind,
+            DeadLetterKind::EffectUnknown,
+            "max {max} cap {cap}: {}",
+            l[0].reason
+        );
+    }
+    Ok(())
+}
+
+/// The step times out while its effect record waits for the disk: its run
+/// is dead-lettered. The record then lands: the handler must not start any
+/// more, since an operator may already have settled the letter.
+#[test]
+fn test_an_at_most_once_step_fenced_in_its_wait_never_starts() -> R {
+    let dir = TempDir::new("amo-late-start");
+    let engine = durable(&dir)?;
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "pay", &tx, None, Ok(()))?;
+    let inner = Arc::clone(engine.inner());
+    let hold = inner.ledger.hold();
+    let held = hold.armed_when(crate::ledger::hold::Point::BeforeWrite, |e| {
+        matches!(e, crate::ledger::entry::Entry::EffectStarted { .. })
+    });
+    engine.pipeline(
+        Pipeline::new("p").on("go").step(
+            Step::new("pay")
+                .effect(crate::Effect::AtMostOnce)
+                .timeout(300 * MS),
+        ),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    hold.wait_held();
+    wait_for("the dead letter", || {
+        status(&engine, k) == Some(RunStatus::DeadLettered)
+    })?;
+    let l = engine.dead_letters().list()?;
+    println!("fenced in the wait: {:?}: {}", l[0].kind, l[0].reason);
+    drop(held);
+    let ran = starts(&rx, "pay");
+    println!("fenced in the wait: handler started after its dead letter: {ran}");
+    drop(inner);
+    engine.shutdown(Duration::from_secs(5))?;
+    assert!(!ran);
+    Ok(())
+}
+
+/// The run is dead-lettered for `q` while at-most-once `pay` is still in
+/// its condition. A replay runs `pay`, which never started.
+#[test]
+fn test_an_at_most_once_step_in_its_condition_when_its_run_died_runs_at_the_replay() -> R {
+    let engine = fast(4).build()?;
+    let (tx, rx) = mpsc::channel();
+    says(&engine, "pay", &tx, None, Ok(()))?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.condition("c", move |_| {
+        freeze(&g);
+        true
+    })?;
+    let first = AtomicBool::new(true);
+    engine.handler("q", move |_| {
+        if first.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(200 * MS);
+            return Err(StepError::permanent("no"));
+        }
+        Ok(())
+    })?;
+    let k = paid_beside_a_failure(
+        &engine,
+        Step::new("pay")
+            .when(crate::Condition::named("c"))
+            .timeout(Duration::from_secs(60)),
+    )?;
+    gate.store(true, Ordering::Release);
+    std::thread::sleep(300 * MS);
+    engine.dead_letters().replay(k)?;
+    let ran = starts(&rx, "pay");
+    std::thread::sleep(500 * MS);
+    let end = status(&engine, k);
+    println!(
+        "in its condition: pay ran {ran}, run {end:?}, step {:?}",
+        engine.monitor().run(k)?.map(|d| d.steps[0].state)
+    );
+    engine.shutdown(Duration::from_secs(1))?;
+    assert_eq!(end, Some(RunStatus::Completed));
+    Ok(())
+}
+
+/// `q` fails for good and ends the run while `a`, before it in the
+/// pipeline, is still in its handler; then `a` fails too. The letter names
+/// `q`, whose failure ended the run, not the first failed step by position.
+#[test]
+fn test_a_dead_letter_names_the_step_whose_failure_ended_the_run() -> R {
+    let engine = fast(4).build()?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(&gate);
+    engine.handler("a", move |_| {
+        freeze(&g);
+        Err(StepError::permanent("a refused"))
+    })?;
+    engine.handler("q", |_| Err(StepError::permanent("q refused")))?;
+    engine.handler("z", |_| Ok(()))?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("a"))
+            .step(Step::new("q").after([]))
+            .step(Step::new("z").after(["a", "q"])),
+    )?;
+    let k = run_of(&engine.emit("go", b"")?)?;
+    wait_for("the dead letter", || {
+        status(&engine, k) == Some(RunStatus::DeadLettered)
+    })?;
+    gate.store(true, Ordering::Release);
+    wait_for("a's failure", || {
+        engine
+            .monitor()
+            .run(k)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.steps[0].state == StepStatus::Failed)
+    })?;
+    let l = engine.dead_letters().list()?;
+    engine.shutdown(Duration::from_secs(5))?;
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].step, "q", "{}", l[0].reason);
+    assert!(l[0].reason.contains("q refused"), "{}", l[0].reason);
+    Ok(())
+}
+
+/// `pay` times out while its handler holds off its effect: the letter says
+/// it may have run, and an operator finds it has not. A replay now would
+/// run it beside the attempt still inside, which makes the effect later:
+/// twice. The replay is refused, naming the step and the worker, until
+/// that handler returns; the effect then shows it happened, and the
+/// operator discards.
+#[test]
+fn test_an_effect_letter_is_not_replayed_while_its_attempt_still_runs() -> R {
+    let engine = fast(2).build()?;
+    let made = Arc::new(AtomicU32::new(0));
+    let inside = Arc::new(AtomicU32::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    {
+        let (made, inside, gate) = (Arc::clone(&made), Arc::clone(&inside), Arc::clone(&gate));
+        engine.handler("pay", move |_| {
+            if inside.fetch_add(1, Ordering::AcqRel) == 0 {
+                freeze(&gate);
+            }
+            made.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })?;
+    }
+    one_step(
+        &engine,
+        Step::new("pay")
+            .effect(crate::Effect::AtMostOnce)
+            .timeout(100 * MS),
+    )?;
+    let run = run_of(&engine.emit("job.run", b"")?)?;
+    let mut letter = None;
+    wait_for("the letter", || {
+        letter = engine
+            .dead_letters()
+            .list()
+            .ok()
+            .and_then(|l| l.into_iter().find(|d| d.run == run));
+        letter.is_some()
+    })?;
+    let letter = letter.ok_or("no letter")?;
+    assert_eq!(letter.kind, DeadLetterKind::EffectUnknown);
+    assert!(
+        letter.reason.contains("may still be running"),
+        "{}",
+        letter.reason
+    );
+    assert_eq!(
+        made.load(Ordering::Acquire),
+        0,
+        "the effect is not made yet"
+    );
+    let refused = engine.dead_letters().replay(run);
+    println!("replay while the attempt runs: {refused:?}");
+    gate.store(true, Ordering::Release);
+    match refused {
+        Err(DeadLetterError::StillRunning {
+            run: r,
+            step,
+            worker,
+        }) => {
+            assert_eq!((r, step.as_str()), (run, "pay"));
+            assert!(worker.contains("of this process"), "{worker}");
+        }
+        other => {
+            wait_for("both effects", || made.load(Ordering::Acquire) == 2)?;
+            return Err(
+                format!("the replay was not refused: {other:?}, effects made twice").into(),
+            );
+        }
+    }
+    // The attempt ends: its effect happened, so the operator discards.
+    wait_for("the effect", || made.load(Ordering::Acquire) == 1)?;
+    wait_for("the attempt to end", || {
+        !engine.inner().dead_effect_still_runs(run)
+    })?;
+    engine.dead_letters().discard(run)?;
+    std::thread::sleep(100 * MS);
+    assert_eq!(made.load(Ordering::Acquire), 1);
+    engine.shutdown(Duration::from_secs(1))?;
     Ok(())
 }

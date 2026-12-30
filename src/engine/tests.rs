@@ -1858,7 +1858,10 @@ fn test_an_unknown_outcome_or_a_panic_dead_letters_an_at_most_once_step() -> R {
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].kind, DeadLetterKind::EffectUnknown);
         assert!(
-            dead[0].reason.contains("outcome is unknown"),
+            dead[0].reason.contains("may have run")
+                && dead[0]
+                    .reason
+                    .contains("replay to run it again, or discard"),
             "{}",
             dead[0].reason
         );

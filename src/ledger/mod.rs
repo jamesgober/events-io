@@ -314,6 +314,13 @@ fn wal_config(cfg: &LedgerConfig) -> WalConfig {
 
 fn open_error(e: WalError, context: &'static str) -> OpenError {
     match e {
+        // Where the log starts is lost: said plainly, with what to do.
+        WalError::Corruption { offset, reason } if reason.to_string().contains("head marker") => {
+            OpenError::Corrupt {
+                offset,
+                reason: crate::error::start_lost(false),
+            }
+        }
         WalError::Corruption { offset, reason } => OpenError::Corrupt {
             offset,
             reason: reason.to_string(),
@@ -407,7 +414,18 @@ impl Ledger {
         })?;
         #[cfg(not(all(test, outage)))]
         let lock = Some(DirLock::wait(dir)?);
-        Self::take_over(dir, cfg, lock, sealer, hook, apply)
+        Self::take_over(dir, cfg, lock, sealer, hook, apply).map_err(|e| match e {
+            // It took its term before it read the older logs.
+            OpenError::Corrupt { offset, reason }
+                if reason.starts_with(crate::error::START_LOST) =>
+            {
+                OpenError::Corrupt {
+                    offset,
+                    reason: crate::error::start_lost(true),
+                }
+            }
+            other => other,
+        })
     }
 
     /// The takeover itself, by an engine that holds the lock or (in tests)
@@ -1738,6 +1756,9 @@ pub(crate) mod hold {
         /// Records still to go before the committer dies
         /// ([`Hold::die_at_record`]).
         die_in: Option<u64>,
+        /// The committer dies at the first record holding an entry this
+        /// accepts ([`Hold::die_at_entry`]).
+        die_at: Option<fn(&super::Entry<'_>) -> bool>,
         /// The committer died there.
         died: bool,
         armed: Option<Point>,
@@ -1747,6 +1768,8 @@ pub(crate) mod hold {
         killed: bool,
         /// Stop only at a batch holding an entry this accepts.
         when: Option<fn(&super::Entry<'_>) -> bool>,
+        /// The entries of the batch a filtered stop took, as shown.
+        taken: Vec<String>,
     }
 
     /// One stop, armed by a test, taken once by the committer.
@@ -1789,10 +1812,15 @@ pub(crate) mod hold {
         }
 
         /// [`arm`](Self::arm), stopping only at a batch that holds an entry
-        /// `when` accepts; the batches before it go through.
+        /// `when` accepts; the batches before it go through. Armed with its
+        /// filter at once: armed first and filtered after, a batch that
+        /// came between was stopped whatever it held.
         pub(crate) fn arm_when(&self, p: Point, when: fn(&super::Entry<'_>) -> bool) {
-            self.arm(p);
-            self.lock().when = Some(when);
+            *self.lock() = State {
+                armed: Some(p),
+                when: Some(when),
+                ..State::default()
+            };
         }
 
         /// [`armed_to_kill`](Self::armed_to_kill), at the first batch that
@@ -1862,6 +1890,13 @@ pub(crate) mod hold {
             self.cv.notify_all();
         }
 
+        /// The entries of the batch a filtered stop took, as shown. For the
+        /// kill tests, which the loom build leaves out.
+        #[cfg(not(events_io_loom))]
+        pub(crate) fn taken(&self) -> Vec<String> {
+            self.lock().taken.clone()
+        }
+
         /// Lets the committer go on.
         pub(crate) fn release(&self) {
             let mut st = self.lock();
@@ -1880,6 +1915,18 @@ pub(crate) mod hold {
         pub(crate) fn die_at_record(&self, n: u64) {
             *self.lock() = State {
                 die_in: Some(n),
+                ..State::default()
+            };
+        }
+
+        /// [`die_at_record`](Self::die_at_record), at the first record that
+        /// holds an entry `when` accepts: the records before it reach the
+        /// log, that one and every later one never do. It does not block.
+        /// For the random lives, which the loom build leaves out.
+        #[cfg(not(events_io_loom))]
+        pub(crate) fn die_at_entry(&self, when: fn(&super::Entry<'_>) -> bool) {
+            *self.lock() = State {
+                die_at: Some(when),
                 ..State::default()
             };
         }
@@ -1912,21 +1959,41 @@ pub(crate) mod hold {
                     }
                     st.die_in = Some(n - units);
                 }
+                if p == Point::BeforeWrite
+                    && let Some(when) = st.die_at
+                {
+                    for (i, start) in bounds.iter().enumerate() {
+                        let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
+                        let mut record = vec![super::codec::FORMAT];
+                        record.extend_from_slice(&buf[*start..end]);
+                        if super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when)) {
+                            st.die_at = None;
+                            st.died = true;
+                            return Stop::Die(i);
+                        }
+                    }
+                }
                 if st.armed != Some(p) {
                     return Stop::Go;
                 }
                 st.when
             };
             if let Some(when) = when {
-                let wanted = bounds.iter().enumerate().any(|(i, start)| {
+                let mut taken = Vec::new();
+                let mut wanted = false;
+                for (i, start) in bounds.iter().enumerate() {
                     let end = bounds.get(i + 1).copied().unwrap_or(buf.len());
                     let mut record = vec![super::codec::FORMAT];
                     record.extend_from_slice(&buf[*start..end]);
-                    super::codec::decode_all(&record).is_ok_and(|es| es.iter().any(when))
-                });
+                    if let Ok(es) = super::codec::decode_all(&record) {
+                        wanted |= es.iter().any(when);
+                        taken.extend(es.iter().map(|e| format!("{e:?}")));
+                    }
+                }
                 if !wanted {
                     return Stop::Go;
                 }
+                self.lock().taken = taken;
             }
             if self.at(p) { Stop::Kill } else { Stop::Go }
         }
@@ -1953,3 +2020,75 @@ pub(crate) mod hold {
 mod standby_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The records of the log in `store`, each as written, from the first the
+/// store still holds: what the tests' check of compaction cuts the log at.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn records_of<S: WalStore>(store: S) -> Result<Vec<Vec<u8>>, OpenError> {
+    let wal = Wal::with_store_and_config(store, wal_config(&LedgerConfig::default()))
+        .map_err(|e| open_error(e, "open the log"))?;
+    records_in(&wal)
+}
+
+/// [`records_of`] the ledger in directory `dir`, which nothing holds open:
+/// in standby mode, the log of each term in turn.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn records_of_dir(dir: &Path) -> Result<Vec<Vec<u8>>, OpenError> {
+    records_of_dir_sized(dir, LedgerConfig::default().segment_size)
+}
+
+/// [`records_of_dir`] of a ledger written with segments of `segment_size`.
+#[cfg(all(test, not(events_io_loom)))]
+pub(crate) fn records_of_dir_sized(
+    dir: &Path,
+    segment_size: u64,
+) -> Result<Vec<Vec<u8>>, OpenError> {
+    let io = |source| OpenError::Io {
+        context: "read the ledger directory",
+        source,
+    };
+    // The crash suite's simulated disk, which wal-db reads under the flag.
+    #[cfg(outage)]
+    let entries = outage::fs::read_dir(dir);
+    #[cfg(not(outage))]
+    let entries = fs::read_dir(dir);
+    let mut logs: Vec<(u64, PathBuf)> = Vec::new();
+    for e in entries.map_err(io)? {
+        let e = e.map_err(io)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let term = if name == "log" {
+            Some(0)
+        } else {
+            name.strip_prefix("log-").and_then(|t| t.parse().ok())
+        };
+        if let Some(t) = term {
+            logs.push((t, e.path()));
+        }
+    }
+    logs.sort();
+    let cfg = LedgerConfig::default();
+    let mut out = Vec::new();
+    for (_, log) in logs {
+        let wal = Wal::open_segmented_with(&log, segment_size, wal_config(&cfg))
+            .map_err(|e| open_error(e, "open the log"))?;
+        out.extend(records_in(&wal)?);
+    }
+    Ok(out)
+}
+
+#[cfg(all(test, not(events_io_loom)))]
+fn records_in<S: WalStore>(wal: &Wal<S>) -> Result<Vec<Vec<u8>>, OpenError> {
+    let mut out = Vec::new();
+    for record in wal
+        .iter_from(Lsn::new(0))
+        .map_err(|e| open_error(e, "read the log"))?
+    {
+        out.push(
+            record
+                .map_err(|e| open_error(e, "read the log"))?
+                .data()
+                .to_vec(),
+        );
+    }
+    Ok(out)
+}

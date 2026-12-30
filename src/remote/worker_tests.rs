@@ -4052,3 +4052,465 @@ fn test_an_error_answer_to_a_sub_task_renews_the_workers_lease() -> R {
     assert!(!answered_then_silent(true)?, "fenced after the error");
     Ok(())
 }
+
+/// What two attempts of `pay` share: the effects made, the calls, the gate
+/// the first call waits behind, and the idempotency key each call had.
+#[derive(Clone, Default)]
+struct Pay {
+    made: Arc<std::sync::atomic::AtomicU32>,
+    calls: Arc<std::sync::atomic::AtomicU32>,
+    go: Arc<std::sync::atomic::AtomicBool>,
+    keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl Pay {
+    /// Serves `pay` on `w`: the first call holds off its effect until `go`.
+    fn serve(&self, w: &Engine) -> R {
+        use std::sync::atomic::Ordering::SeqCst;
+        let p = self.clone();
+        w.handler("pay", move |ctx| {
+            p.keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ctx.idempotency_key().to_string());
+            if p.calls.fetch_add(1, SeqCst) == 0 {
+                while !p.go.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            p.made.fetch_add(1, SeqCst);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn made(&self) -> u32 {
+        self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn open(&self) {
+        self.go.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Waits for `run`'s dead letter, which must be `EffectUnknown`.
+fn effect_letter(
+    owner: &Engine,
+    run: RunId,
+) -> Result<crate::DeadLetter, Box<dyn std::error::Error>> {
+    wait("the letter", || {
+        owner
+            .dead_letters()
+            .list()
+            .is_ok_and(|l| l.iter().any(|d| d.run == run))
+    })?;
+    let d = owner
+        .dead_letters()
+        .list()?
+        .into_iter()
+        .find(|d| d.run == run)
+        .ok_or("no letter")?;
+    assert_eq!(d.kind, crate::DeadLetterKind::EffectUnknown, "{}", d.reason);
+    Ok(d)
+}
+
+/// A remote `pay` times out while its handler holds off its effect. The
+/// letter says it may have run, and an operator finds it has not; the
+/// worker's connection still lists the task, so a replay, which would run
+/// it beside the attempt still inside, is refused, naming the step and the
+/// worker. Once the handler returned and the worker said so, the effect
+/// shows it happened, and the operator discards.
+#[test]
+fn test_an_effect_letter_is_not_replayed_while_a_remote_worker_still_runs_it() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .effect(Effect::AtMostOnce)
+                .timeout(Duration::from_millis(150)),
+        ),
+    )?;
+    let w = worker(&owner, 2)?;
+    let pay = Pay::default();
+    pay.serve(&w)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    let letter = effect_letter(&owner, run)?;
+    assert!(
+        letter.reason.contains("may still be running"),
+        "{}",
+        letter.reason
+    );
+    assert_eq!(pay.made(), 0, "the effect is not made yet");
+    let refused = owner.dead_letters().replay(run);
+    println!("replay while the remote attempt runs: {refused:?}");
+    pay.open();
+    match refused {
+        Err(crate::DeadLetterError::StillRunning { step, worker, .. }) => {
+            assert_eq!(step, "pay");
+            assert!(worker.starts_with("remote worker"), "{worker}");
+        }
+        other => {
+            wait("both effects", || pay.made() == 2)?;
+            return Err(
+                format!("the replay was not refused: {other:?}, effects made twice").into(),
+            );
+        }
+    }
+    wait("the effect", || pay.made() == 1)?;
+    wait("the worker to say the attempt ended", || {
+        !owner.inner().dead_effect_still_runs(run)
+    })?;
+    owner.dead_letters().discard(run)?;
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(pay.made(), 1);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The limit, as the docs give it: a remote worker cut off from the engine
+/// while its at-most-once handler runs. The engine judges the task dead and
+/// letters it; it cannot know that the handler still runs, so it takes a
+/// replay, and the cut-off worker makes the effect after the replay made
+/// it: twice. Both attempts carried the same idempotency key, which an
+/// outside service that remembers keys uses to refuse the second.
+#[test]
+fn test_a_remote_worker_cut_off_inside_an_effect_can_make_it_after_a_replay() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .effect(Effect::AtMostOnce)
+                .heartbeat_timeout(Duration::from_millis(300)),
+        ),
+    )?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
+    let cut_off = sim_worker(&sim)?;
+    let pay = Pay::default();
+    pay.serve(&cut_off)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    wait("the first call", || {
+        pay.calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    sim.split(true);
+    sim.cut();
+    effect_letter(&owner, run)?;
+    assert_eq!(pay.made(), 0, "the effect is not made yet");
+    let other = worker(&owner, 1)?;
+    pay.serve(&other)?;
+    owner.dead_letters().replay(run)?;
+    wait("the replay's effect", || pay.made() == 1)?;
+    pay.open();
+    wait("the cut-off worker's effect", || pay.made() == 2)?;
+    let keys = pay
+        .keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!("cut off: effects {}, keys {keys:?}", pay.made());
+    other.shutdown(Duration::from_secs(1))?;
+    cut_off.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the attempts' keys differ");
+    Ok(())
+}
+
+/// A remote task times out while its handler runs, and the network splits
+/// before the worker is asked whether it still runs it: the question goes
+/// unanswered for the whole probe timeout, 2 s, past the time to ask again,
+/// a second on. The monitor sleeps until the deadline; it does not wake
+/// again and again, as it did when the time already passed was taken as
+/// the next one due.
+#[test]
+fn test_the_monitor_sleeps_while_a_question_about_a_task_taken_away_goes_unanswered() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(2))?;
+    owner.pipeline(
+        Pipeline::new("q").on("q.in").step(
+            Step::new("pay")
+                .timeout(Duration::from_millis(150))
+                .heartbeat_timeout(Duration::from_secs(20)),
+        ),
+    )?;
+    let sim = Arc::new(Sim::new(sim_host(&owner, &log), Script::default()));
+    let _dials = Dials(Arc::clone(&sim));
+    let w = sim_worker(&sim)?;
+    let pay = Pay::default();
+    pay.serve(&w)?;
+    let run = owner.emit("q.in", b"")?.runs[0];
+    wait("the call", || {
+        pay.calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })?;
+    // Timed out at 150 ms; asked a second later, into the split.
+    std::thread::sleep(Duration::from_millis(400));
+    sim.split(true);
+    let before = owner.inner().monitor_wakes();
+    std::thread::sleep(Duration::from_millis(2_600));
+    let after = owner.inner().monitor_wakes();
+    let (wakes, past) = (after.0 - before.0, after.1 - before.1);
+    println!("in 2.6 s of an unanswered question: {wakes} wake-ups, {past} sweeps due in the past");
+    sim.split(false);
+    pay.open();
+    let _ = ended(&owner, run);
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    assert_eq!(past, 0, "a sweep named a time already passed");
+    // The health check runs every 20 ms while work is in flight.
+    assert!(wakes < 400, "{wakes} wake-ups");
+    Ok(())
+}
+
+/// A payment on a remote worker, cancelled while it runs; it succeeds while
+/// its run releases the seat. A run that compensates lets its steps on
+/// links finish, as in the engine's own process: the success is taken, and
+/// refunded with its charge once the seat is released, with no letter.
+#[test]
+fn test_a_remote_payment_that_succeeds_while_its_cancelled_run_compensates_is_refunded() -> R {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let (go, released, refunds) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(Vec::<Vec<u8>>::new())),
+    );
+    owner.handler("reserve", |_| Ok(()))?;
+    {
+        let released = Arc::clone(&released);
+        owner.handler("release", move |_| {
+            while !released.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    {
+        let refunds = Arc::clone(&refunds);
+        owner.handler("refund", move |ctx| {
+            refunds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ctx.input().to_vec());
+            Ok(())
+        })?;
+    }
+    owner.pipeline(
+        Pipeline::new("trip")
+            .on("go")
+            .compensate_on_cancel(true)
+            .step(Step::new("reserve").compensate("release"))
+            .step(
+                Step::new("pay")
+                    .effect(Effect::AtMostOnce)
+                    .compensate("refund"),
+            ),
+    )?;
+    let w = worker(&owner, 1)?;
+    let started = Arc::new(AtomicBool::new(false));
+    {
+        let (started, go) = (Arc::clone(&started), Arc::clone(&go));
+        w.handler("pay", move |ctx| {
+            started.store(true, SeqCst);
+            // It pays, whatever it is told.
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctx.set_output(b"charge 9").map_err(StepError::retry)?;
+            Ok(())
+        })?;
+    }
+    let run = owner.emit("go", b"")?.runs[0];
+    wait("the payment", || started.load(SeqCst))?;
+    owner.cancel(run)?;
+    go.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    // Nothing is refunded while the seat's release is in flight.
+    let early = refunds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    released.store(true, SeqCst);
+    assert_eq!(ended(&owner, run)?, RunStatus::Cancelled);
+    std::thread::sleep(Duration::from_millis(200));
+    let letters = owner.dead_letters().list()?;
+    assert!(letters.is_empty(), "{letters:?}");
+    assert_eq!(early, 0);
+    assert_eq!(
+        *refunds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![b"charge 9".to_vec()]
+    );
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// A payment on a remote worker, cancelled while it runs: the worker is
+/// told to stop, and the letter says the payment may have run. A person
+/// checks and discards it (after a compaction, if `compact`); the payment
+/// then answers. Nothing is said again, in this life or the next.
+fn remote_letter_discarded(compact: bool) -> R {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let dir = crate::ledger::tests::TempDir::new("remote-discard");
+    let log = Arc::new(SecurityLog::new());
+    let open = || {
+        crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(2)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })
+    };
+    let owner = open()?;
+    owner.pipeline(
+        Pipeline::new("buy")
+            .on("go")
+            .step(Step::new("pay").effect(Effect::AtMostOnce)),
+    )?;
+    let w = worker(&owner, 1)?;
+    let (started, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (started, go) = (Arc::clone(&started), Arc::clone(&go));
+        w.handler("pay", move |_| {
+            started.store(true, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    let run = owner.emit("go", b"")?.runs[0];
+    wait("the payment", || started.load(SeqCst))?;
+    owner.cancel(run)?;
+    wait("the letter", || {
+        owner.dead_letters().list().is_ok_and(|l| l.len() == 1)
+    })?;
+    let said = owner.dead_letters().list()?;
+    assert!(said[0].reason.contains("may have run"), "{said:?}");
+    if compact {
+        owner.inner().compact()?;
+    }
+    owner.dead_letters().discard(run)?;
+    go.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    let live = owner.dead_letters().list()?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert!(live.is_empty(), "in this life: {live:?}");
+    let owner = open()?;
+    let then = owner.dead_letters().list()?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert!(then.is_empty(), "the letter came back: {then:?}");
+    Ok(())
+}
+
+/// A payment on a remote worker, cancelled while it runs, then answers;
+/// nobody discards the letter. The attempt the cancel cut off is fenced in
+/// the record, not only in memory: the next life shows the run and its
+/// letter as this one did, and the record is in the log; and the letter,
+/// discarded there, stays gone in the life after.
+#[test]
+#[cfg(not(events_io_loom))]
+fn test_a_remote_payment_cut_off_by_a_cancel_reads_the_same_after_a_restart() -> R {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let dir = crate::ledger::tests::TempDir::new("remote-cut-off");
+    let log = Arc::new(SecurityLog::new());
+    let open = || {
+        crate::test_net::listening(|| {
+            Engine::builder()
+                .dir(dir.path())
+                .workers(2)
+                .health_every(Duration::from_millis(20))
+                .listen("127.0.0.1:0")
+                .peer_key(worker_key())
+                .security_sink(log.clone())
+                .build()
+        })
+    };
+    let owner = open()?;
+    owner.pipeline(
+        Pipeline::new("buy")
+            .on("go")
+            .step(Step::new("pay").effect(Effect::AtMostOnce)),
+    )?;
+    let w = worker(&owner, 1)?;
+    let (started, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (started, go) = (Arc::clone(&started), Arc::clone(&go));
+        w.handler("pay", move |_| {
+            started.store(true, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })?;
+    }
+    let run = owner.emit("go", b"")?.runs[0];
+    wait("the payment", || started.load(SeqCst))?;
+    owner.cancel(run)?;
+    wait("the letter", || {
+        owner.dead_letters().list().is_ok_and(|l| l.len() == 1)
+    })?;
+    go.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    let seen = |e: &Engine| -> Result<_, Box<dyn std::error::Error>> {
+        let d = e.monitor().run(run)?.ok_or("no such run")?;
+        let letters: Vec<String> = e
+            .dead_letters()
+            .list()?
+            .into_iter()
+            .map(|l| l.reason)
+            .collect();
+        Ok((d.status, d.steps, d.unsettled, letters))
+    };
+    let now = seen(&owner)?;
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(5))?;
+    let fenced = crate::ledger::records_of_dir(dir.path())?.iter().any(|r| {
+        crate::ledger::codec::decode_all(r).is_ok_and(|es| {
+            es.iter()
+                .any(|e| matches!(e, crate::ledger::entry::Entry::TaskFenced { run: r, .. } if *r == run))
+        })
+    });
+    assert!(
+        fenced,
+        "the attempt the cancel cut off is fenced in memory only"
+    );
+    let owner = open()?;
+    let then = seen(&owner)?;
+    // The letter discarded in the next life stays gone in the one after.
+    owner.dead_letters().discard(run)?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert_eq!(then, now, "the next life reads the run otherwise");
+    let owner = open()?;
+    let after = owner.dead_letters().list()?;
+    owner.shutdown(Duration::from_secs(5))?;
+    assert!(after.is_empty(), "the letter came back: {after:?}");
+    Ok(())
+}
+
+#[test]
+fn test_a_discarded_letter_of_a_remote_payment_stays_discarded_after_a_restart() -> R {
+    remote_letter_discarded(false)
+}
+
+#[test]
+fn test_a_discarded_letter_of_a_remote_payment_stays_discarded_after_a_compaction_and_a_restart()
+-> R {
+    remote_letter_discarded(true)
+}

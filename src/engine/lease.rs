@@ -128,6 +128,10 @@ pub(crate) struct Slot<L> {
     pub(crate) retired: AtomicBool,
     /// Taken away from its task by the monitor; the thread may never return.
     pub(crate) abandoned: AtomicBool,
+    /// Taken away while its thread may be inside the task's condition or
+    /// handler: set under the task's shard lock, with the fence, so a dead
+    /// letter written there sees it at once (`abandoned` comes after).
+    pub(crate) left_inside: AtomicBool,
     /// The thread has ended.
     pub(crate) ended: AtomicBool,
     /// Attempts this worker failed that later succeeded on another worker,
@@ -161,6 +165,7 @@ impl<L: Clone> Slot<L> {
             owes_done: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+            left_inside: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             suspect: AtomicU32::new(0),
             done: AtomicU64::new(0),
@@ -253,6 +258,12 @@ impl<L: Clone> Slot<L> {
     pub(crate) fn lease(&self, token: u64) -> Option<L> {
         let l = lock(&self.lease).clone();
         if self.holds(token) { l } else { None }
+    }
+
+    /// The lease of the last task the slot took, whether or not it still
+    /// holds it.
+    pub(crate) fn last_lease(&self) -> Option<L> {
+        lock(&self.lease).clone()
     }
 
     /// Whether the task in hand was silent for `window` at `now`: no

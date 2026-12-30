@@ -103,6 +103,11 @@ pub(crate) struct Faults {
     pub(crate) lose: AtomicBool,
     /// The monitor panics at its next wake-up.
     pub(crate) monitor: AtomicBool,
+    /// How many times the monitor woke.
+    pub(crate) wakes: AtomicU64,
+    /// How many sweeps of the tasks out on links named a time already
+    /// passed as the next one due: each would wake the monitor at once.
+    pub(crate) past_next: AtomicU64,
     /// The next fence, once its entries are applied and the shard is
     /// unlocked, says so on the first channel and waits on the second.
     pub(crate) fence_hold: Mutex<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -592,6 +597,8 @@ impl Inner {
             if self.mon.faults.monitor.swap(false, Ordering::AcqRel) {
                 panic!("events-io test: the monitor failed");
             }
+            #[cfg(test)]
+            self.mon.faults.wakes.fetch_add(1, Ordering::Relaxed);
             let mut next = self.scan(now);
             // Tasks out on links are judged from their leases (D-073).
             #[cfg(feature = "remote")]
@@ -797,6 +804,7 @@ impl Inner {
                 detail: why,
             },
         });
+        out.push(self.unsettled_health());
         if self.inline {
             out.push(self.alone_health());
             return out;
@@ -837,6 +845,36 @@ impl Inner {
         #[cfg(feature = "remote")]
         out.push(self.rooms_health());
         out
+    }
+
+    /// The letters of at-most-once effects left unsettled by a run's end by
+    /// intent, and how many the open found. Always healthy: the letters
+    /// are for an operator, as other dead letters are.
+    fn unsettled_health(&self) -> ComponentHealth {
+        let mut letters = 0usize;
+        for sh in self.shards.iter() {
+            let sh = lock(sh);
+            letters += sh
+                .unsettled
+                .values()
+                .filter(|r| r.unsettled().any(|(_, l)| l.lettered()))
+                .count();
+        }
+        let mut detail =
+            format!("{letters} runs ended by intent with an at-most-once effect left unsettled");
+        if self.unsettled_at_open > 0 {
+            detail.push_str(&format!(", {} found at the open", self.unsettled_at_open));
+        }
+        if letters > 0 {
+            detail.push_str(
+                ": check each letter's effect, undo it if needed, then discard the letter",
+            );
+        }
+        ComponentHealth {
+            component: "unsettled effects",
+            health: Health::Ok,
+            detail,
+        }
     }
 
     /// The rooms on links: slow while tasks wait and a connection serving
@@ -957,8 +995,45 @@ impl Inner {
             );
         let now = now_ms();
         let token = Token::from_u64(lease.token);
-        let (ticket, dead, pipeline, step, ready) = {
+        let (ticket, dead, pipeline, step, ready) = 'fenced: {
             let mut sh = self.shard(&lease.run);
+            // The attempt in flight when its run was cancelled or ended by
+            // intent: taken away, its effect may have happened, and its
+            // letter says so. Its worker goes as any other's does.
+            if let Some(s) = sh.late_step(&lease.run, lease.step) {
+                if s.mark != crate::core::Mark::Started(token)
+                    || slot.is_some_and(|s| !s.fence(lease.token))
+                {
+                    return None;
+                }
+                let r = sh.late_run(&lease.run)?;
+                let pipeline = Arc::clone(&r.spec.name);
+                let step = r.spec.steps.get(usize::from(lease.step))?.name.to_string();
+                if abandon && let Some(s) = slot {
+                    s.left_inside.store(true, Ordering::Release);
+                }
+                let entry = Entry::TaskFenced {
+                    run: lease.run,
+                    step: lease.step,
+                    token,
+                    verdict,
+                };
+                let ticket = self.ledger.submit(std::slice::from_ref(&entry)).ok()?;
+                sh.apply(&entry);
+                push_recent(
+                    &self.mon.stuck,
+                    Stuck {
+                        run: lease.run,
+                        pipeline: pipeline.to_string(),
+                        step: step.clone(),
+                        verdict,
+                        worker: slot.map(|s| s.id),
+                        at_ms: now,
+                        dead_lettered: false,
+                    },
+                );
+                break 'fenced (ticket, false, pipeline, step, Vec::new());
+            }
             let r = sh.live.get(&lease.run)?;
             let st = r.steps.get(usize::from(lease.step))?;
             if st.state != (StepState::Running { token }) {
@@ -979,8 +1054,12 @@ impl Inner {
             {
                 return None;
             }
+            // Seen by a replay of the letter this may write, from now on.
+            if abandon && let Some(s) = slot {
+                s.left_inside.store(true, Ordering::Release);
+            }
             let spec = &r.spec.steps[usize::from(lease.step)];
-            let compensation = r.is_compensation(lease.step);
+            let end = poison_end(r, lease.step);
             let zombies = self.mon.zombies.load(Ordering::Acquire);
             let why = if let Some(why) = poison(r, lease.step, verdict) {
                 Some(why)
@@ -993,13 +1072,14 @@ impl Inner {
             } else {
                 None
             };
+            let why = letter_reason(why, end);
             let entries = fence_entries(
                 lease.run,
                 lease.step,
                 token,
                 verdict,
                 now,
-                compensation,
+                end,
                 why.as_deref(),
             );
             let pipeline = Arc::clone(&r.spec.name);
@@ -1303,6 +1383,74 @@ impl Inner {
         self.mon.zombies.load(Ordering::Acquire)
     }
 
+    /// An attempt of an at-most-once step of run `run`, which runs `spec`,
+    /// that was taken away and may still make its effect, as far as this
+    /// engine knows: the step's name and where it runs. Here, a worker
+    /// abandoned inside the step whose thread has not ended; on a link
+    /// (feature `remote`), a task taken away that its worker's connection
+    /// still lists, or has not been asked about yet. A link that was lost,
+    /// and anything before a restart, are not known.
+    pub(crate) fn effect_still_running(&self, run: RunId, spec: &Spec) -> Option<(String, String)> {
+        let once = |step: u16| {
+            spec.steps
+                .get(usize::from(step))
+                .filter(|s| s.effect == crate::Effect::AtMostOnce)
+                .map(|s| s.name.to_string())
+        };
+        let here = lock(&self.mon.workers).iter().find_map(|w| {
+            if !w.left_inside.load(Ordering::Acquire) || w.ended.load(Ordering::Acquire) {
+                return None;
+            }
+            let l = w.last_lease().filter(|l| l.run == run)?;
+            once(l.step).map(|name| {
+                (
+                    name,
+                    format!(
+                        "worker {} of this process, taken away inside the step",
+                        w.id
+                    ),
+                )
+            })
+        });
+        if here.is_some() {
+            return here;
+        }
+        #[cfg(feature = "remote")]
+        if let Some((step, worker, instance)) =
+            self.serving.still_running(run, |step| once(step).is_some())
+        {
+            return once(step).map(|name| {
+                (
+                    name,
+                    instance.map_or_else(
+                        || format!("remote worker {worker:#x}"),
+                        |i| format!("remote worker {i}"),
+                    ),
+                )
+            });
+        }
+        None
+    }
+
+    /// How many times the monitor has woken, and how many sweeps of the
+    /// tasks out on links named a time already passed as the next due.
+    #[cfg(test)]
+    pub(crate) fn monitor_wakes(&self) -> (u64, u64) {
+        let f = &self.mon.faults;
+        (
+            f.wakes.load(Ordering::Relaxed),
+            f.past_next.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether dead run `run` has an at-most-once attempt that may still
+    /// make its effect, as [`Inner::effect_still_running`] knows.
+    #[cfg(test)]
+    pub(crate) fn dead_effect_still_runs(&self, run: RunId) -> bool {
+        let spec = self.shard(&run).dead.get(&run).map(|r| Arc::clone(&r.spec));
+        spec.is_some_and(|s| self.effect_still_running(run, &s).is_some())
+    }
+
     /// A task taken away at open, for the snapshot's recent fences: a
     /// process that died while a suspect held the alone mark (D-088).
     pub(crate) fn note_stuck(&self, stuck: Stuck) {
@@ -1343,8 +1491,17 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
         .map(ToString::to_string)
         .collect();
     all.push(verdict.to_string());
+    // The timeout the attempts ran under, which their own writes to the
+    // disk count against.
+    let timed_out =
+        verdict == Verdict::TimedOut || st.fences[st.fence_series..].contains(&Verdict::TimedOut);
+    let timeout = if timed_out {
+        format!(", with a timeout of {}", millis(spec.watch.timeout_ms))
+    } else {
+        String::new()
+    };
     Some(format!(
-        "{} {:?} is a poison task: its worker was replaced {} time{} ({})",
+        "{} {:?} is a poison task: its worker was replaced {} time{} ({}{timeout})",
         if r.is_compensation(step) {
             "the compensation of step"
         } else {
@@ -1357,6 +1514,50 @@ pub(crate) fn poison(r: &crate::core::Run, step: u16, verdict: Verdict) -> Optio
     ))
 }
 
+/// `ms` as a letter gives it: whole seconds as seconds.
+fn millis(ms: u64) -> String {
+    if ms >= 1000 && ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// What the dead letter of an at-most-once step that may have run tells the
+/// operator to do. The attempt that started may still run (a handler taken
+/// away, a remote worker cut off or outliving its engine), so the check
+/// comes once its worker has stopped.
+pub(crate) const SETTLE: &str = "Its attempt may still be running and could make the effect \
+     later: once its worker has stopped, check whether it happened, then replay to run it \
+     again, or discard.";
+
+/// The reason a last fence records, `why`, for a run that ends as `end`: a
+/// started at-most-once step says it may have run, and what to do.
+pub(crate) fn letter_reason(why: Option<String>, end: RunEnd) -> Option<String> {
+    match (why, end) {
+        (Some(w), RunEnd::EffectUnknown) => Some(format!(
+            "{w}; it runs at most once and may have run. {SETTLE}"
+        )),
+        (w, _) => w,
+    }
+}
+
+/// How the run ends when a fence of `step` is its last: a started
+/// at-most-once step may have had its effect.
+pub(crate) fn poison_end(r: &crate::core::Run, step: u16) -> RunEnd {
+    if r.is_compensation(step) {
+        RunEnd::CompensationFailed
+    } else if r
+        .steps
+        .get(usize::from(step))
+        .is_some_and(crate::core::StepRun::effect_started)
+    {
+        RunEnd::EffectUnknown
+    } else {
+        RunEnd::DeadLettered
+    }
+}
+
 /// What a fence records: `TaskFenced`, and with `why` the step's permanent
 /// failure and its run's end.
 pub(crate) fn fence_entries<'a>(
@@ -1365,7 +1566,7 @@ pub(crate) fn fence_entries<'a>(
     token: Token,
     verdict: Verdict,
     now: u64,
-    compensation: bool,
+    end: RunEnd,
     why: Option<&'a str>,
 ) -> Vec<Entry<'a>> {
     let mut entries = vec![Entry::TaskFenced {
@@ -1386,11 +1587,7 @@ pub(crate) fn fence_entries<'a>(
         entries.push(Entry::RunFinished {
             run,
             at_ms: now,
-            end: if compensation {
-                RunEnd::CompensationFailed
-            } else {
-                RunEnd::DeadLettered
-            },
+            end,
             reason: why,
         });
     }
@@ -1924,6 +2121,10 @@ impl Monitor {
                 .or_else(|| r.ending.as_ref().map(|e| e.reason.to_string()))
                 .filter(|s| !s.is_empty()),
             steps,
+            unsettled: r
+                .unsettled()
+                .map(|(i, _)| r.spec.steps[usize::from(i)].name.to_string())
+                .collect(),
         })
     }
 
@@ -2410,8 +2611,8 @@ pub enum Health {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ComponentHealth {
-    /// `ledger`, `workers`, `acknowledger`, `monitor`, `local alone` or
-    /// `remote rooms`.
+    /// `ledger`, `workers`, `acknowledger`, `monitor`, `local alone`,
+    /// `remote rooms` or `unsettled effects` (since 0.7.3).
     pub component: &'static str,
     /// Its health.
     pub health: Health,
@@ -2876,6 +3077,15 @@ pub struct RunDetail {
     /// Its steps, in definition order, then the compensations of those
     /// that have one ([`StepDetail::compensation`]).
     pub steps: Vec<StepDetail>,
+    /// For a run that ended by intent (cancelled, or compensated): its
+    /// [`Effect::AtMostOnce`](crate::Effect::AtMostOnce) steps whose effect
+    /// record was written and whose result was not, while it stays so.
+    /// Each is still running, or has a letter
+    /// ([`DeadLetterKind::EffectUnsettled`](crate::DeadLetterKind::EffectUnsettled))
+    /// until it is discarded. Empty for any other run. A connected engine
+    /// (feature `remote`) does not receive it, and lists none: read the
+    /// dead letters there. Since 0.7.3.
+    pub unsettled: Vec<String>,
 }
 
 /// One step of a run in detail.

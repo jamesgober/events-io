@@ -682,6 +682,13 @@ impl Inner {
     /// Returns when it is next due.
     pub(crate) fn remote_sweep(self: &Arc<Self>, now: u64) -> Option<u64> {
         let sweep = self.serving.sweep(now);
+        #[cfg(test)]
+        if sweep.next.is_some_and(|n| n <= now) {
+            self.mon
+                .faults
+                .past_next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for (sink, nonce) in &sweep.probes {
             let mut frame = Vec::new();
             if (Msg::Probe { nonce: *nonce }).encode(&mut frame).is_ok() {
@@ -768,7 +775,7 @@ impl Inner {
     pub(crate) fn link_probed(&self, from: ServerId, nonce: u64, tokens: &[Token]) {
         let tokens: Vec<u64> = tokens.iter().map(|t| t.get()).collect();
         let p = self.serving.probed(from, nonce, &tokens, self.mono());
-        if p.judged {
+        if p.judged || p.ask {
             self.mon.wake.poke();
         }
         if p.freed {
@@ -785,18 +792,29 @@ impl Inner {
                 send_cancel(c);
             }
             self.pump_remote();
+            // Its worker is asked whether it still runs it: the monitor
+            // plans that question.
+            self.mon.wake.poke();
         }
     }
 
     /// The run `run` was cancelled and has ended: its tasks out on links are
     /// told to stop, and those waiting for room are forgotten.
     pub(crate) fn remote_cancelled(&self, run: RunId) {
-        let cancels = self.serving.release_run(run, self.mono());
+        let (cancels, tokens) = self.serving.release_run_tokens(run, self.mono());
+        // An at-most-once attempt in flight on a link when its run ended by
+        // intent: its result is refused from now on, so its effect may have
+        // happened, as a replay of the ledger finds too.
+        if !tokens.is_empty() {
+            let mut sh = self.shard(&run);
+            self.forget_attempts(&mut sh, run, |t| tokens.contains(&t.get()));
+        }
         for c in &cancels {
             send_cancel(c);
         }
         if !cancels.is_empty() {
             self.pump_remote();
+            self.mon.wake.poke();
         }
     }
 
@@ -1021,6 +1039,181 @@ mod tests {
             .map_err(|e| e.reason);
         engine.shutdown(Duration::from_secs(1))?;
         assert!(r.is_ok(), "{r:?}");
+        Ok(())
+    }
+
+    /// Every task pushed to `f` so far, in order.
+    #[cfg(not(events_io_loom))]
+    fn tasks(f: &Frames) -> Result<Vec<TaskRef>, Box<dyn std::error::Error>> {
+        let frames = f.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        for frame in frames.iter() {
+            if let Msg::Task { task, .. } = Msg::decode(frame).map_err(|e| format!("{e:?}"))? {
+                out.push(task);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A remote worker runs the release of a cancelled trip, and the
+    /// payment succeeds meanwhile, so its refund comes first in the order.
+    /// An older version opens the directory and starts the refund too. At
+    /// the next open the refund goes on, first in the order, and the
+    /// release waits again, though its remote attempt still runs: that
+    /// attempt's result comes from a life whose leases are gone, and is
+    /// refused, not taken for another attempt; the release is sent again,
+    /// once the refund is done, never beside it. A compensation runs at
+    /// least once, under its idempotency key.
+    #[test]
+    #[cfg(not(events_io_loom))]
+    fn test_a_late_result_of_a_remote_undo_put_back_is_refused_and_the_undo_runs_in_its_turn() -> R
+    {
+        use crate::engine::alone_tests::kill;
+        let dir = crate::ledger::tests::TempDir::new("remote-put-back");
+        let open = || -> Result<Engine, Box<dyn std::error::Error>> {
+            let e = crate::ledger::tests::reopened(|| {
+                Engine::builder()
+                    .dir(dir.path())
+                    .workers(2)
+                    .serve_any()
+                    .build()
+            })?;
+            e.handler("reserve", |_| Ok(()))?;
+            e.pipeline(
+                Pipeline::new("trip")
+                    .on("go")
+                    .compensate_on_cancel(true)
+                    .step(Step::new("reserve").compensate("release"))
+                    .step(
+                        Step::new("pay")
+                            .after(["reserve"])
+                            .effect(crate::Effect::AtMostOnce)
+                            .compensate("refund"),
+                    ),
+            )?;
+            Ok(e)
+        };
+        let wait = |what: &str, mut cond: Box<dyn FnMut() -> bool + '_>| -> R {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !cond() {
+                if std::time::Instant::now() > until {
+                    return Err(format!("timed out waiting for {what}").into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        let ask = |inner: &super::Inner, from, t: &TaskRef, a: OwnedAsk| {
+            status(&inner.link_task(from, t, &a).0)
+        };
+        let compensated = || OwnedAsk::Compensated { micros: 1 };
+        let e = open()?;
+        let inner = Arc::clone(e.inner());
+        let sink = Arc::new(Frames::default());
+        let from = inner.serve_open(1, 4, &["pay", "release", "refund"], None, sink.clone());
+        greet(&inner, from, &sink)?;
+        let run = e.emit("go", b"")?.runs[0];
+        wait(
+            "the payment",
+            Box::new(|| tasks(&sink).is_ok_and(|t| t.len() == 1)),
+        )?;
+        let pay = tasks(&sink)?[0];
+        assert_eq!(ask(&inner, from, &pay, OwnedAsk::Hold), None);
+        assert_eq!(
+            ask(&inner, from, &pay, OwnedAsk::EffectStarted),
+            Some(Status::Recorded)
+        );
+        e.cancel(run)?;
+        wait(
+            "the release",
+            Box::new(|| tasks(&sink).is_ok_and(|t| t.len() == 2)),
+        )?;
+        let release = tasks(&sink)?[1];
+        let _ = ask(&inner, from, &release, OwnedAsk::Hold);
+        let done = OwnedAsk::Complete {
+            output: None,
+            emits: Vec::new(),
+            micros: 1,
+        };
+        assert_eq!(ask(&inner, from, &pay, done), Some(Status::Recorded));
+        let refund = release.step + 1;
+        let older =
+            crate::id::Token::from_u64((u64::from(inner.ledger.epoch()) + 1) << 32 | (1 << 31) | 1);
+        let t = inner
+            .ledger
+            .submit(&[crate::ledger::entry::Entry::TaskStarted {
+                run,
+                step: refund,
+                attempt: 1,
+                token: older,
+                worker: 0,
+                at_ms: 0,
+            }])?;
+        inner.ledger.wait(t)?;
+        drop(inner);
+        kill(e, &[])?;
+
+        let e = open()?;
+        let inner = Arc::clone(e.inner());
+        let sink = Arc::new(Frames::default());
+        let from = inner.serve_open(1, 4, &["release", "refund"], None, sink.clone());
+        greet(&inner, from, &sink)?;
+        wait(
+            "the refund",
+            Box::new(|| tasks(&sink).is_ok_and(|t| !t.is_empty())),
+        )?;
+        std::thread::sleep(Duration::from_millis(300));
+        let sent = tasks(&sink)?;
+        assert_eq!(
+            sent.iter().map(|t| t.step).collect::<Vec<_>>(),
+            [refund],
+            "sent beside the refund"
+        );
+        // The release's attempt from the life before ends now.
+        assert_eq!(
+            ask(&inner, from, &release, compensated()),
+            Some(Status::Refused)
+        );
+        let undone = |e: &Engine| -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(e.monitor().run(run)?.is_some_and(|d| {
+                d.steps.iter().any(|s| {
+                    s.compensation && s.name == "reserve" && s.state == crate::StepStatus::Done
+                })
+            }))
+        };
+        assert!(!undone(&e)?, "the refused result was taken");
+        assert_eq!(
+            tasks(&sink)?.len(),
+            1,
+            "the release was sent beside the refund"
+        );
+        let _ = ask(&inner, from, &sent[0], OwnedAsk::Hold);
+        assert_eq!(
+            ask(&inner, from, &sent[0], compensated()),
+            Some(Status::Recorded)
+        );
+        wait(
+            "the release again",
+            Box::new(|| tasks(&sink).is_ok_and(|t| t.len() == 2)),
+        )?;
+        let again = tasks(&sink)?[1];
+        assert_eq!(again.step, release.step);
+        assert_ne!(again.token, release.token);
+        let _ = ask(&inner, from, &again, OwnedAsk::Hold);
+        assert_eq!(
+            ask(&inner, from, &again, compensated()),
+            Some(Status::Recorded)
+        );
+        wait(
+            "the end",
+            Box::new(|| {
+                e.monitor()
+                    .run(run)
+                    .is_ok_and(|d| d.is_some_and(|d| d.status == crate::RunStatus::Cancelled))
+            }),
+        )?;
+        drop(inner);
+        e.shutdown(Duration::from_secs(5))?;
         Ok(())
     }
 }

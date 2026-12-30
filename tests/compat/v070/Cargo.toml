@@ -15,6 +15,6 @@ name = "poison-v070"
 path = "../poison.rs"
 
 [dependencies]
-events-io = { git = "https://github.com/jamesgober/events-io", tag = "v0.7.0" }
+events-io = { git = "https://github.com/jamesgober/events-io", tag = "v0.7.0", features = ["remote"] }
 
 [workspace]

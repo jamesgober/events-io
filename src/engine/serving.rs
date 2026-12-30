@@ -116,6 +116,10 @@ const SHOW_TAKEN_BACK: u32 = 2;
 /// takes are not counted, as after a restart.
 const MAX_COUNTED_STEPS: usize = 65_536;
 
+/// The most started tasks taken away that the table remembers the run and
+/// step of; past it the oldest is forgotten.
+const MAX_GONE: usize = 65_536;
+
 /// Where to send a task's `Cancel`.
 pub(crate) type Cancel = (Arc<dyn TaskSink>, TaskRef);
 
@@ -162,6 +166,12 @@ struct Table {
     /// counts from nothing. An entry goes when the step's worker asks to
     /// hold a task, its result is recorded, or its run is cancelled.
     taken_back: HashMap<(RunId, u16), TakenBack>,
+    /// The run and step of each started task taken away whose worker may
+    /// still run it, oldest first: a probe's or a new connection's answer
+    /// that lists the token says the attempt is not over. In memory only: a
+    /// restart knows none of them.
+    gone: HashMap<u64, (RunId, u16)>,
+    gone_order: VecDeque<u64>,
 }
 
 /// A step's tasks taken back without being asked for.
@@ -348,6 +358,9 @@ pub(crate) struct Probed {
     pub(crate) judged: bool,
     /// A task taken away has ended: its room is free for a waiting task.
     pub(crate) freed: bool,
+    /// Tasks taken away are still listed, and the time to ask about them
+    /// again has passed while the probe was out: the monitor asks now.
+    pub(crate) ask: bool,
 }
 
 /// What a sweep found and did.
@@ -729,6 +742,7 @@ impl Serving {
         let l = t.leases.remove(&token)?;
         if !l.settled {
             t.stopping(l.server, token, l.silence_ms, now);
+            t.note_gone(token, &l);
         }
         Some(t.cancel_of(&l))
     }
@@ -748,7 +762,14 @@ impl Serving {
     /// waiting for room (the run was cancelled). Each keeps its room while
     /// its worker may still run it. Returns where to send the `Cancel` of
     /// each task out on an open connection.
+    #[cfg(test)]
     pub(crate) fn release_run(&self, run: RunId, now: u64) -> Vec<Cancel> {
+        self.release_run_tokens(run, now).0
+    }
+
+    /// [`release_run`](Self::release_run), with the tokens of the tasks
+    /// it took away.
+    pub(crate) fn release_run_tokens(&self, run: RunId, now: u64) -> (Vec<Cancel>, Vec<u64>) {
         let mut t = lock(&self.table);
         for q in t.waiting.values_mut() {
             q.retain(|task| task.run != run);
@@ -762,13 +783,14 @@ impl Serving {
             .map(|(k, _)| *k)
             .collect();
         let mut out = Vec::new();
-        for token in tokens {
-            if let Some(l) = t.leases.remove(&token) {
-                t.stopping(l.server, token, l.silence_ms, now);
+        for token in &tokens {
+            if let Some(l) = t.leases.remove(token) {
+                t.stopping(l.server, *token, l.silence_ms, now);
+                t.note_gone(*token, &l);
                 out.extend(t.cancel_of(&l));
             }
         }
-        out
+        (out, tokens)
     }
 
     /// The tasks waiting for a room, and the connections that keep them
@@ -1028,6 +1050,11 @@ impl Serving {
                 Verdict::Lost | Verdict::Dead => t.free(l.server),
                 _ => t.stopping(l.server, token, l.silence_ms, now),
             }
+            // A dead connection's worker may still run it, and say so on a
+            // new connection.
+            if verdict != Verdict::Lost {
+                t.note_gone(token, &l);
+            }
             out.reopened = true;
             let cancel = match verdict {
                 Verdict::Dead => None,
@@ -1058,6 +1085,16 @@ impl Serving {
                 started,
                 cancel,
             });
+        }
+        // Tasks this sweep took away are asked about too: the monitor must
+        // wake for them, though nothing else is due. A time already passed
+        // is not taken: a probe is out then (an answer that clears it, or
+        // its deadline, wakes the monitor), and a wake in the past would
+        // keep it from sleeping until then.
+        for s in t.servers.values() {
+            if s.open && !s.stopping.is_empty() && s.ask_at > now {
+                earliest(&mut out.next, s.ask_at);
+            }
         }
         let gone: Vec<ServerId> = t
             .servers
@@ -1090,6 +1127,8 @@ impl Serving {
         // tokens, and every token asked about is looked up in it.
         let answered: HashSet<u64> = tokens.iter().copied().collect();
         let mut out = Probed::default();
+        // Tasks taken away that this answer shows have ended.
+        let mut ended = Vec::new();
         for token in &probe.tokens {
             if let Some(l) = t.leases.get_mut(token)
                 && !l.settled
@@ -1150,6 +1189,7 @@ impl Serving {
             } else if s.stopping.remove(token).is_some() {
                 s.held = s.held.saturating_sub(1);
                 out.freed = true;
+                ended.push(*token);
             }
         }
         if s.open {
@@ -1172,8 +1212,43 @@ impl Serving {
         }
         if s.stopping.is_empty() {
             s.ask_at = 0;
+        } else if s.open && s.ask_at <= now {
+            out.ask = true;
+        }
+        for token in ended {
+            t.gone.remove(&token);
         }
         out
+    }
+
+    /// A started task of run `run`, of a step `of` takes, taken away while
+    /// its worker still runs it, as far as the table knows: listed by an
+    /// open connection's last answer, or not asked about yet. The step, the
+    /// worker's number and its instance. A connection that closed, and an
+    /// engine that restarted, know nothing of the tasks they had.
+    pub(crate) fn still_running(
+        &self,
+        run: RunId,
+        of: impl Fn(u16) -> bool,
+    ) -> Option<(u16, u32, Option<String>)> {
+        let t = lock(&self.table);
+        t.servers
+            .iter()
+            .filter(|(_, s)| s.open)
+            .find_map(|(id, s)| {
+                s.stopping.keys().find_map(|token| {
+                    t.gone
+                        .get(token)
+                        .filter(|(r, step)| *r == run && of(*step))
+                        .map(|(_, step)| {
+                            (
+                                *step,
+                                worker_id(*id),
+                                s.instance.as_deref().map(str::to_owned),
+                            )
+                        })
+                })
+            })
     }
 
     /// One of `worker`'s failed attempts was followed by a success on
@@ -1307,6 +1382,22 @@ impl Table {
             secret,
             silence_ms: limits.silence_ms,
             with_spec,
+        }
+    }
+
+    /// Remembers the run and step of `token`, taken away from `l`'s
+    /// worker, if the worker asked to hold it: its handler may still run.
+    fn note_gone(&mut self, token: u64, l: &Lease) {
+        if !l.started {
+            return;
+        }
+        if self.gone.insert(token, (l.task.run, l.task.step)).is_none() {
+            self.gone_order.push_back(token);
+        }
+        while self.gone_order.len() > MAX_GONE {
+            if let Some(old) = self.gone_order.pop_front() {
+                self.gone.remove(&old);
+            }
         }
     }
 
@@ -1720,6 +1811,45 @@ mod tests {
         let nonce = nonce_of(&s.sweep(61_001))?;
         assert!(s.probed(a, nonce, &[], 61_002).freed);
         assert!(s.place(&handler(), task(2)?, 12, LIMITS, 61_002).is_some());
+        Ok(())
+    }
+
+    /// A task taken away whose worker does not answer the question about
+    /// it within a second: the time to ask again passes while the probe is
+    /// out. Each sweep then names a time still ahead as the next one due,
+    /// the probe's deadline, and never one already passed, which would wake
+    /// the monitor at once, again and again, until the deadline. An answer
+    /// that comes after the time to ask again says to ask at once.
+    #[test]
+    fn test_a_probe_out_past_the_time_to_ask_again_is_waited_for_not_spun_on() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 2_000,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 1, &["h"], None, Arc::new(Frames::default()));
+        s.place(&handler(), task(1)?, 11, lim(10_000, 600_000), 0);
+        assert!(s.started(1, 11));
+        assert!(matches!(s.release(1, 0), Some(Some(_))));
+        // Asked at 1000: unanswered at 3000, asked again from 2000.
+        let sw = s.sweep(1_000);
+        nonce_of(&sw)?;
+        assert_eq!(sw.next, Some(2_000));
+        for now in [1_500, 2_000, 2_001, 2_500, 2_999] {
+            let sw = s.sweep(now);
+            assert!(sw.probes.is_empty(), "at {now}: asked twice at once");
+            let due = if now < 2_000 { 2_000 } else { 3_000 };
+            assert_eq!(sw.next, Some(due), "at {now}");
+        }
+        // Unanswered: asked again at once.
+        let sw = s.sweep(3_000);
+        let nonce = nonce_of(&sw)?;
+        assert!(sw.next.is_some_and(|n| n > 3_000), "{:?}", sw.next);
+        // Answered after the time to ask again, still running.
+        let p = s.probed(a, nonce, &[1], 4_500);
+        assert!(p.ask && !p.freed && !p.judged, "{p:?}");
+        let sw = s.sweep(4_500);
+        nonce_of(&sw)?;
+        assert!(sw.next.is_some_and(|n| n > 4_500), "{:?}", sw.next);
         Ok(())
     }
 
