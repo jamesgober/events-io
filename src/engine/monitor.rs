@@ -226,6 +226,14 @@ impl Drop for Ended<'_> {
     }
 }
 
+/// How many of `workers` are not retired or ended.
+fn live(workers: &[Arc<WorkerSlot>]) -> usize {
+    workers
+        .iter()
+        .filter(|w| !w.retired.load(Ordering::Acquire) && !w.ended.load(Ordering::Acquire))
+        .count()
+}
+
 impl Inner {
     /// Whether some worker's thread has ended and is not yet dropped, for
     /// the tests.
@@ -277,10 +285,23 @@ impl Inner {
         self.start_monitor()
     }
 
-    fn spawn_worker(self: &Arc<Self>) -> io::Result<u32> {
+    /// Starts a worker if the pool is short of one; `false` if it is not.
+    fn spawn_worker(self: &Arc<Self>) -> io::Result<bool> {
         let id = self.mon.next_worker.fetch_add(1, Ordering::AcqRel);
         let slot = Arc::new(WorkerSlot::placed(id, self.alone.take_place()));
-        lock(&self.mon.workers).push(Arc::clone(&slot));
+        {
+            // Counted and added under one lock: a monitor that was held up
+            // and the one started in its place can both be here, and each
+            // would start a worker for the same gap. Nothing takes one that
+            // is too many away again.
+            let mut workers = lock(&self.mon.workers);
+            if live(&workers) >= self.mon.target.load(Ordering::Acquire) {
+                drop(workers);
+                self.alone.free_place(slot.place);
+                return Ok(false);
+            }
+            workers.push(Arc::clone(&slot));
+        }
         let me = Arc::clone(self);
         let s = Arc::clone(&slot);
         match std::thread::Builder::new()
@@ -290,7 +311,7 @@ impl Inner {
             Ok(h) => {
                 lock(&self.mon.handles).insert(id, h);
                 self.publish(|| MonitorEvent::WorkerStarted { worker: id });
-                Ok(id)
+                Ok(true)
             }
             Err(e) => {
                 lock(&self.mon.workers).retain(|w| w.id != id);
@@ -367,21 +388,25 @@ impl Inner {
 
     /// Workers that are not retired or ended.
     fn live_workers(&self) -> usize {
-        lock(&self.mon.workers)
-            .iter()
-            .filter(|w| !w.retired.load(Ordering::Acquire) && !w.ended.load(Ordering::Acquire))
-            .count()
+        live(&lock(&self.mon.workers))
+    }
+
+    /// Asks for a pool of `n`, for the tests: the next
+    /// [`top_up`](Self::top_up) fills it.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn want_workers(&self, n: usize) {
+        self.mon.target.store(n, Ordering::Release);
     }
 
     /// Starts workers until the pool is back to its size, unless too many
     /// abandoned workers are still running.
-    fn top_up(self: &Arc<Self>) {
+    pub(crate) fn top_up(self: &Arc<Self>) {
         let target = self.mon.target.load(Ordering::Acquire);
         while self.running()
             && self.live_workers() < target
             && self.mon.zombies.load(Ordering::Acquire) <= self.mon.zombie_cap
         {
-            if self.spawn_worker().is_err() {
+            if !matches!(self.spawn_worker(), Ok(true)) {
                 break;
             }
         }

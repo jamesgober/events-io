@@ -693,6 +693,31 @@ fn test_the_watchdog_restarts_a_failed_monitor() -> R {
     Ok(())
 }
 
+/// A monitor that was held up and the one the watchdog started in its place
+/// can fill the pool at the same moment: together they start what is
+/// missing, and not a worker more, which would never leave.
+#[test]
+fn test_two_monitors_that_fill_the_pool_at_once_start_no_worker_too_many() -> R {
+    const PAIR: usize = 2;
+    let engine = fast(1).memory().build()?;
+    let inner = engine.inner();
+    let gate = std::sync::Barrier::new(PAIR);
+    for n in 2..=60 {
+        inner.want_workers(n);
+        std::thread::scope(|s| {
+            for _ in 0..PAIR {
+                s.spawn(|| {
+                    gate.wait();
+                    inner.top_up();
+                });
+            }
+        });
+        assert_eq!(engine.monitor().snapshot()?.workers.len(), n);
+    }
+    engine.shutdown(Duration::from_secs(20))?;
+    Ok(())
+}
+
 /// The monitor hangs while the only task's handler is silent, and the only
 /// other reader of the clock is an operator reading the monitor less often
 /// than the gap the judging clock leaves out (D-085). Each read's gap is
