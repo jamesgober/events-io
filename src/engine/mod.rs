@@ -27,6 +27,7 @@ mod slots;
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
 pub(crate) mod serving;
+mod sinks;
 #[cfg(feature = "remote")]
 mod watches;
 #[cfg(feature = "remote")]
@@ -2655,13 +2656,18 @@ impl Engine {
     }
 }
 
+/// How long an engine dropped without `shutdown` waits for its last events
+/// to reach the watchers: a program that only drops its engine hears of the
+/// runs that just ended.
+const DROP_WATCH_WAIT: Duration = Duration::from_secs(1);
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // Dropped without `shutdown`: stop at once. Running steps resume at
         // the next open.
         match &self.side {
             Side::Local(inner) => {
-                let _ = inner.shutdown(Duration::ZERO);
+                let _ = inner.stop(Duration::ZERO, DROP_WATCH_WAIT);
                 #[cfg(test)]
                 {
                     let early = std::mem::take(&mut *lock(&inner.early));
@@ -6017,6 +6023,12 @@ impl Inner {
     }
 
     fn shutdown(&self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        self.stop(deadline, Duration::ZERO)
+    }
+
+    /// As [`shutdown`](Self::shutdown), waiting at least `watches` for the
+    /// events on their way to the watchers.
+    fn stop(&self, deadline: Duration, watches: Duration) -> Result<ShutdownReport, ShutdownError> {
         if self
             .state
             .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
@@ -6057,7 +6069,8 @@ impl Inner {
         self.acts.stop();
         // The watchers last: the acts drained just now tell of runs that
         // ended.
-        self.stop_watchers();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        self.stop_watchers(left.max(watches));
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();
@@ -6299,3 +6312,5 @@ mod tests;
 mod unsettled_order_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod unsettled_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod watch_tests;

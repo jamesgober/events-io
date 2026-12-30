@@ -11,6 +11,10 @@ use loom::sync::{Mutex, MutexGuard};
 #[cfg(not(all(test, events_io_loom)))]
 use std::sync::{Mutex, MutexGuard};
 
+use std::sync::Arc;
+
+use super::sinks::{Sinks, Taken, Watch};
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -26,79 +30,51 @@ pub(crate) trait LinkWatch {
 
 /// The sinks, and whether the link's watch is on.
 pub(crate) struct Watches<S> {
-    /// Whether the link's watch is on. Lock order: `on`, then `sinks`.
+    /// Whether the link's watch is on. Held over the link's request, and
+    /// never while a sink is called or dropped.
     on: Mutex<bool>,
-    sinks: Mutex<Sinks<S>>,
-}
-
-struct Sinks<S> {
-    list: Vec<(u64, S)>,
-    next: u64,
+    sinks: Sinks<S>,
 }
 
 impl<S> Watches<S> {
     pub(crate) fn new() -> Self {
         Self {
             on: Mutex::new(false),
-            sinks: Mutex::new(Sinks {
-                list: Vec::new(),
-                next: 0,
-            }),
+            sinks: Sinks::new(),
         }
     }
 
-    /// Adds `sink`, starting the link's watch if it is off; the id to
-    /// remove it by. When the link's watch will not start, `failed` is
-    /// called with every sink and the reason (and the next add tries
-    /// again).
-    pub(crate) fn add(
-        &self,
-        sink: S,
-        link: &dyn LinkWatch,
-        failed: impl FnOnce(&mut [(u64, S)], String),
-    ) -> u64 {
+    /// Adds `sink`, starting the link's watch if it is off. When the link's
+    /// watch will not start, the reason is returned too, for the caller to
+    /// tell the sinks (and the next add tries again).
+    pub(crate) fn add(&self, sink: S, link: &dyn LinkWatch) -> (Arc<Watch<S>>, Option<String>) {
         let mut on = lock(&self.on);
-        let id = {
-            let mut s = lock(&self.sinks);
-            let id = s.next;
-            s.next += 1;
-            s.list.push((id, sink));
-            id
-        };
+        let watch = self.sinks.add(sink);
+        let mut refused = None;
         if !*on {
             match link.start() {
                 Ok(()) => *on = true,
-                Err(reason) => failed(&mut lock(&self.sinks).list, reason),
+                Err(reason) => refused = Some(reason),
             }
         }
-        id
+        (watch, refused)
     }
 
     /// Removes sink `id`, stopping the link's watch with the last one. The
-    /// sink is returned, to be dropped with no lock held.
-    pub(crate) fn remove(&self, id: u64, link: &dyn LinkWatch) -> Option<S> {
+    /// watch ends when what is returned drops, with no lock held.
+    pub(crate) fn remove(&self, id: u64, link: &dyn LinkWatch) -> Option<Taken<S>> {
         let mut on = lock(&self.on);
-        let (sink, empty) = {
-            let mut s = lock(&self.sinks);
-            let sink = s
-                .list
-                .iter()
-                .position(|(i, _)| *i == id)
-                .map(|at| s.list.remove(at).1);
-            (sink, s.list.is_empty())
-        };
-        if empty && *on {
+        let taken = self.sinks.take(id);
+        if self.sinks.count() == 0 && *on {
             link.stop();
             *on = false;
         }
-        sink
+        taken
     }
 
     /// Calls `f` with every sink, in the order they were added.
-    pub(crate) fn each(&self, mut f: impl FnMut(&mut S)) {
-        for (_, sink) in &mut lock(&self.sinks).list {
-            f(sink);
-        }
+    pub(crate) fn deliver<E>(&self, events: &[E], f: impl Fn(&mut S, &E)) {
+        self.sinks.deliver(events, f);
     }
 
     /// Forgets that the link's watch is on (the link is closed).
@@ -138,43 +114,37 @@ mod tests {
     fn test_the_first_sink_starts_the_link_watch_and_the_last_stops_it() {
         let link = Link::default();
         let w = Watches::new();
-        let a = w.add('a', &link, |_, _| {});
-        let b = w.add('b', &link, |_, _| {});
+        let a = w.add('a', &link).0.id();
+        let b = w.add('b', &link).0.id();
         assert_eq!(link.starts.load(Ordering::Relaxed), 1);
-        let mut seen = String::new();
-        w.each(|s| seen.push(*s));
-        assert_eq!(seen, "ab");
-        assert_eq!(w.remove(a, &link), Some('a'));
+        let seen = std::sync::Mutex::new(String::new());
+        w.deliver(&[()], |s, ()| super::lock(&seen).push(*s));
+        assert_eq!(*super::lock(&seen), "ab");
+        assert!(w.remove(a, &link).is_some());
         assert_eq!(link.stops.load(Ordering::Relaxed), 0);
-        assert_eq!(w.remove(a, &link), None, "removed once");
-        assert_eq!(w.remove(b, &link), Some('b'));
+        assert!(w.remove(a, &link).is_none(), "removed once");
+        assert!(w.remove(b, &link).is_some());
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
         // A new first sink starts it again.
-        let _ = w.add('c', &link, |_, _| {});
+        let _ = w.add('c', &link);
         assert_eq!(link.starts.load(Ordering::Relaxed), 2);
     }
 
     #[test]
-    fn test_a_refused_link_watch_is_told_to_every_sink_and_tried_again() {
+    fn test_a_refused_link_watch_is_said_and_tried_again() {
         let refusing = Link {
             refuse: true,
             ..Link::default()
         };
         let w = Watches::new();
-        let mut told = Vec::new();
-        let _ = w.add('a', &refusing, |sinks, reason| {
-            told.push((sinks.len(), reason));
-        });
-        let _ = w.add('b', &refusing, |sinks, reason| {
-            told.push((sinks.len(), reason));
-        });
-        assert_eq!(told, [(1, "refused".to_owned()), (2, "refused".to_owned())]);
+        assert_eq!(w.add('a', &refusing).1.as_deref(), Some("refused"));
+        assert_eq!(w.add('b', &refusing).1.as_deref(), Some("refused"));
         let link = Link::default();
-        let _ = w.add('c', &link, |_, _| {});
+        assert_eq!(w.add('c', &link).1, None);
         assert_eq!(link.starts.load(Ordering::Relaxed), 1);
         // Closed: the next add starts a new one.
         w.closed();
-        let _ = w.add('d', &link, |_, _| {});
+        let _ = w.add('d', &link);
         assert_eq!(link.starts.load(Ordering::Relaxed), 2);
     }
 }
@@ -220,11 +190,11 @@ mod loom_tests {
         loom::model(|| {
             let link = Arc::new(Link::default());
             let w = Arc::new(Watches::new());
-            let first = w.add(1u8, &*link, |_, _| {});
+            let first = w.add(1u8, &*link).0.id();
             let t = {
                 let (link, w) = (Arc::clone(&link), Arc::clone(&w));
                 loom::thread::spawn(move || {
-                    let _ = w.add(2u8, &*link, |_, _| {});
+                    let _ = w.add(2u8, &*link);
                 })
             };
             let _ = w.remove(first, &*link);
@@ -239,8 +209,8 @@ mod loom_tests {
         loom::model(|| {
             let link = Arc::new(Link::default());
             let w = Arc::new(Watches::new());
-            let a = w.add(1u8, &*link, |_, _| {});
-            let b = w.add(2u8, &*link, |_, _| {});
+            let a = w.add(1u8, &*link).0.id();
+            let b = w.add(2u8, &*link).0.id();
             let t = {
                 let (link, w) = (Arc::clone(&link), Arc::clone(&w));
                 loom::thread::spawn(move || {
