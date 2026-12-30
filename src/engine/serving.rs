@@ -2158,6 +2158,30 @@ mod tests {
         Ok(())
     }
 
+    /// A task the answer lists stays with its worker, though the request to
+    /// hold it is still on its way.
+    #[test]
+    fn test_a_listed_task_is_not_taken_back_before_it_is_asked_for() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
+        let line = s.arrivals(a, None);
+        for n in 1..=2 {
+            s.place(&handler(), task(n)?, 10 + n, lim(60_000, 600_000), 0)
+                .ok_or("not placed")?;
+        }
+        let _ = s.close(a);
+        let b = s.open(1, 2, &[], None, Arc::new(Frames::default()));
+        let _ = s.arrivals(b, line);
+        let nonce = s.greet(b, 100).ok_or("no greeting")?;
+        assert!(s.probed(b, nonce, &[1], 110).judged);
+        assert_eq!(sorted(&s.sweep(111)), [(2, Verdict::Lost, false)]);
+        assert!(s.started(1, 11));
+        Ok(())
+    }
+
     /// A worker that serves something still runs what it has queued, sooner
     /// or later: nothing is taken back from it before its lease lapses.
     #[test]
