@@ -254,7 +254,7 @@ fn dead_runs_with_verdicts(dir: &Path) -> Res<Vec<(RunId, RunStatus)>> {
     {
         let entered = Arc::clone(&entered);
         engine.handler("b", move |ctx| {
-            let n = u32::from(ctx.payload().first().copied().unwrap_or_default());
+            let n = u32::from(ctx.input().first().copied().unwrap_or_default());
             while entered.load(SeqCst) < n {
                 std::thread::sleep(Duration::from_millis(2));
             }

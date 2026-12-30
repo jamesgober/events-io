@@ -497,7 +497,6 @@ fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -
                     move || open().map_err(|e| e.to_string())
                 });
                 engine.shutdown(Duration::from_secs(5))?;
-                drop(engine);
 
                 let engine = next.join().map_err(|_| "the next engine")??;
                 assert_eq!(picture(&engine, run)?, said, "{what}");
@@ -824,7 +823,7 @@ fn test_a_run_replayed_and_cancelled_gets_its_letter_in_the_same_life() -> R {
     engine.cancel(run)?;
     assert_eq!(status(&engine, run)?, Some(RunStatus::Cancelled));
     wait_for("the verdict", || Ok(pool(&engine)?.1 == 1))?;
-    let l = letter(&engine, run)?;
+    let l = letter(&engine)?;
     assert_eq!(l.kind, DeadLetterKind::EffectUnsettled, "{l:?}");
     assert!(l.reason.contains("may have run"), "{l:?}");
     h.hang.release();
