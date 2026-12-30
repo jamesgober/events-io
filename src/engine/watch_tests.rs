@@ -203,7 +203,10 @@ fn test_a_callback_that_blocks_is_waited_for_up_to_a_limit() -> R {
             assert!(undelivered > 0, "the event the callback has is not done");
             let limit = if shutdown { DEADLINE } else { DROP_WATCH_WAIT };
             assert!(took >= limit, "{took:?} of {limit:?}");
-            assert!(took < limit + HANG / 2, "{took:?} of {limit:?}");
+            // Less than a second more: a connected engine waited for the
+            // callback again when the handle went, and once more after it.
+            let most = limit + Duration::from_millis(700);
+            assert!(took < most, "{took:?} of {limit:?}");
             drop(go);
             Ok(())
         })?;

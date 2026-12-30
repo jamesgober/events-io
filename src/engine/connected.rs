@@ -24,6 +24,7 @@
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     time::Duration,
@@ -89,6 +90,9 @@ pub(crate) struct Connected {
     events: Mutex<Option<Events>>,
     delivery: Arc<Delivery>,
     thread: std::thread::ThreadId,
+    /// Set by the first stop: a handle dropped after a shutdown, and then
+    /// this, have nothing left to stop or to wait for.
+    stopped: AtomicBool,
 }
 
 /// The one watch a connected engine keeps on its link.
@@ -229,6 +233,7 @@ impl Connected {
             events: Mutex::new(Some(Events::new(tx, waiting))),
             delivery,
             thread,
+            stopped: AtomicBool::new(false),
         }))
     }
 
@@ -453,6 +458,9 @@ impl Connected {
     /// As [`shutdown`](Self::shutdown), waiting at least `watches` for the
     /// events on their way to the sinks.
     fn stop(&self, deadline: Duration, watches: Duration) -> (usize, usize) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return (0, 0);
+        }
         let start = std::time::Instant::now();
         let busy = self.worker.get().map_or(0, |w| w.stop(deadline));
         self.client.close();
