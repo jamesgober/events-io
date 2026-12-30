@@ -24,9 +24,7 @@ use super::{
     sim::{Script, Sim},
     wire::Msg,
 };
-use crate::{
-    Engine, MAX_PAYLOAD, MonitorEvent, Pipeline, RemoteKey, RunStatus, SecurityLog, Step,
-};
+use crate::{Engine, MAX_PAYLOAD, MonitorEvent, Pipeline, RemoteKey, RunStatus, SecurityLog, Step};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
