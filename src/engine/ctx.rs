@@ -1,6 +1,10 @@
 //! What a handler sees: the task it runs, and the context it works through.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 #[cfg(feature = "remote")]
 use super::lease::Asks;
@@ -34,6 +38,21 @@ pub const MAX_SUBTASK_BYTES: usize = 4 * 1024 * 1024;
 /// A step handler: any function or closure from a context to a result.
 pub(crate) type HandlerFn = Arc<dyn Fn(&mut Ctx<'_>) -> Result<(), StepError> + Send + Sync>;
 
+/// What a task's worker was told. A worker asks again on a new link when the
+/// old one goes down before the answer, and the network can deliver the first
+/// question after the second was answered: such a copy must not settle a step
+/// whose handler may be running. Read and written under the shard lock. Gone
+/// with its task: leases live in memory and a task is built only with a new
+/// token, so an engine that opens the ledger again, or takes it over, refuses
+/// a question about an old one before it gets here.
+#[derive(Default)]
+pub(crate) struct Told {
+    /// It may go on: its run was live, and it held its step.
+    pub(crate) hold: AtomicBool,
+    /// Its effect is marked, and its handler may run.
+    pub(crate) effect: AtomicBool,
+}
+
 /// One attempt of one step, as a worker receives it.
 pub(crate) struct Task {
     pub(crate) run: RunId,
@@ -58,6 +77,7 @@ pub(crate) struct Task {
     pub(crate) subtasks: Vec<(Box<str>, Arc<[u8]>)>,
     /// A suspect that holds the alone mark, its slot marked so (D-088).
     pub(crate) alone: bool,
+    pub(crate) told: Told,
     /// The requests about it that the engine holds, for a task out on a
     /// link (D-087).
     #[cfg(feature = "remote")]

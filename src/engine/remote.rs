@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::{
-    Accept, Emitted, Inner, PipelineVersion, Ticket, check_emit,
+    Accept, Emitted, Holds, Inner, PipelineVersion, Ticket, check_emit,
     ctx::{self, FollowUp, HandlerFn, Task, panic_message},
     lease::Arrivals,
     lock,
@@ -533,17 +533,23 @@ impl Inner {
                 // it may have started, and counts if it is replaced. A lease
                 // already judged is gone, and the answer is no.
                 if self.serving.started(token, r.secret) {
-                    let (holds, live) = self.current(&task);
-                    TaskAnswer::Held { holds, live }
+                    let holds = self.holds(&task, &slot);
+                    self.if_not_run(token, holds);
+                    let holds = holds == Holds::Yes;
+                    TaskAnswer::Held { holds, live: holds }
                 } else {
                     refused(ask)
                 }
             }
-            OwnedAsk::EffectStarted => ack(if self.mark_effect(&task) {
-                Status::Recorded
-            } else {
-                Status::Refused
-            }),
+            OwnedAsk::EffectStarted => {
+                let marked = self.mark_effect(&task, &slot);
+                self.if_not_run(token, marked);
+                ack(if marked == Holds::Yes {
+                    Status::Recorded
+                } else {
+                    Status::Refused
+                })
+            }
             OwnedAsk::Checkpoint(state) => match Inner::checkpoint(self, &task, &slot, state) {
                 Ok(seq) => TaskAnswer::Ack {
                     status: Status::Recorded,
@@ -604,6 +610,16 @@ impl Inner {
             }
         };
         (answer, None)
+    }
+
+    /// A task recorded as not run when its worker asked about it: its worker
+    /// drops it, so its lease is settled, as after a result, and its room
+    /// goes to a waiting task.
+    fn if_not_run(&self, token: u64, answer: Holds) {
+        if answer == Holds::NotRun {
+            self.serving.settle(token, self.mono());
+            self.pump_remote();
+        }
     }
 
     /// The answer to a result: `Recorded` once durable, or, when it was not

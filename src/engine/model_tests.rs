@@ -1447,7 +1447,7 @@ fn run(ops: &[Op], store: Store) -> Result<(), TestCaseError> {
                     let spec = &task.spec.steps[usize::from(task.step)];
                     if spec.effect != Effect::AtMostOnce {
                         inner.run_inline(&task);
-                    } else if inner.mark_effect(&task) {
+                    } else if inner.marks_effect(&task) {
                         prop_assert!(once.contains_key(&task.run));
                         expect.insert(task.run, true);
                         marked.push(task.run);
@@ -3413,7 +3413,7 @@ fn killed(ops: &[Op], at: u64) -> Result<bool, TestCaseError> {
                     let spec = &task.spec.steps[usize::from(task.step)];
                     if spec.effect != Effect::AtMostOnce {
                         inner.run_inline(&task);
-                    } else if inner.mark_effect(&task) {
+                    } else if inner.marks_effect(&task) {
                         if v % 2 == 0 {
                             let lease = inner.lease_of(&task);
                             if let Some(t) = inner.fence(&lease, Verdict::Frozen, None) {

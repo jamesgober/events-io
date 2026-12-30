@@ -1600,6 +1600,7 @@ mod tests {
             resume: None,
             subtasks: Vec::new(),
             alone: false,
+            told: crate::engine::ctx::Told::default(),
             asks: crate::engine::lease::Asks::default(),
         }))
     }
