@@ -811,9 +811,10 @@ impl Client {
     }
 
     /// Queues a message that has no reply, if the link is up; `false` if it
-    /// is not (nothing is kept to send later). It waits for nothing. A
-    /// heartbeat, or an answer to a probe, that was not written yet gives
-    /// way to the new one.
+    /// is not (nothing is kept to send later). It waits for nothing. What a
+    /// worker says of its running tasks goes before the requests that wait,
+    /// and a heartbeat, or an answer to a probe, that was not written yet
+    /// gives way to the new one.
     pub(crate) fn send_now(&self, msg: &Msg<'_>) -> bool {
         let mut bytes = Vec::new();
         if msg.encode(&mut bytes).is_err() {
@@ -822,6 +823,7 @@ impl Client {
         let kind = match msg {
             Msg::Heartbeat { task, .. } => Some(Kind::Heartbeat(task.token.get())),
             Msg::ProbeReply { .. } => Some(Kind::ProbeReply),
+            Msg::Ping { nonce } if nonce & WORKER_PING != 0 => Some(Kind::Beaten),
             _ => None,
         };
         let mut st = lock(&self.shared.state);

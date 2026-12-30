@@ -4953,3 +4953,184 @@ fn test_a_shutdown_takes_the_longest_deadline() -> R {
     assert_eq!(owner.shutdown(Duration::MAX)?.busy_workers, 0);
     Ok(())
 }
+
+// ------------------------------------------- a slow link with much to send
+
+/// What a healthy handler does while the link is slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    /// Beats on time.
+    Beats,
+    /// Waits for a checkpoint, behind all that is queued.
+    Checkpoint,
+    /// Returned: its result is behind all that is queued.
+    Returns,
+}
+
+/// A worker on a link that takes about 0.3 s for each MiB, and 24 events of
+/// 1 MiB emitted from its process while `during` says so.
+struct Slow {
+    sim: Arc<Sim>,
+    worker: Arc<Engine>,
+    emitting: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Slow {
+    fn new(owner: &Engine, log: &Arc<SecurityLog>) -> Result<Self, Box<dyn std::error::Error>> {
+        let sim = Arc::new(Sim::new(sim_host(owner, log), Script::default()));
+        let worker = Arc::new(sim_worker(&sim)?);
+        Ok(Self {
+            sim,
+            worker,
+            emitting: Vec::new(),
+        })
+    }
+
+    /// Fills the queue; it takes longer to send than any window here.
+    fn fill(&mut self) {
+        self.sim.pace(16);
+        for _ in 0..24 {
+            let w = Arc::clone(&self.worker);
+            self.emitting.push(std::thread::spawn(move || {
+                let _ = w.emit("noise", &vec![3; crate::MAX_PAYLOAD]);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn end(self) -> R {
+        self.sim.pace(0);
+        for t in self.emitting {
+            t.join().map_err(|_| "an emitting thread panicked")?;
+        }
+        let worker = Arc::into_inner(self.worker).ok_or("the worker is still held")?;
+        worker.shutdown(Duration::from_secs(5))?;
+        Ok(())
+    }
+}
+
+/// A healthy task keeps its worker while megabytes wait for a slow link: its
+/// heartbeats do not wait behind them, and a handler that waits for the
+/// engine is no silent one.
+#[test]
+fn test_a_healthy_task_on_a_slow_link_with_much_to_send_keeps_its_worker() -> R {
+    for busy in [Busy::Beats, Busy::Checkpoint, Busy::Returns] {
+        let log = Arc::new(SecurityLog::new());
+        let owner = owner(&log, worker_key)?;
+        owner.pipeline(
+            Pipeline::new("p").on("p.in").step(
+                Step::new("work")
+                    .heartbeat_timeout(Duration::from_secs(2))
+                    .max_replacements(0),
+            ),
+        )?;
+        let mut slow = Slow::new(&owner, &log)?;
+        let (inside, full) = (flag(), flag());
+        let (i, f) = (Arc::clone(&inside), Arc::clone(&full));
+        slow.worker.handler("work", move |ctx| {
+            use std::sync::atomic::Ordering::SeqCst;
+            i.store(true, SeqCst);
+            while !f.load(SeqCst) {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            while busy == Busy::Beats && start.elapsed() < Duration::from_secs(4) {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if busy == Busy::Checkpoint {
+                ctx.checkpoint(b"half")?;
+            }
+            Ok(())
+        })?;
+        let run = owner.emit("p.in", b"")?.runs[0];
+        wait("the handler", || {
+            inside.load(std::sync::atomic::Ordering::SeqCst)
+        })?;
+        slow.fill();
+        full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let end = ended(&owner, run)?;
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert_eq!(end, RunStatus::Completed, "{busy:?}: {d:?}");
+        assert_eq!(d.steps[0].attempts, 1, "{busy:?}: {d:?}");
+        slow.end()?;
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// The engine asks what a worker runs, for a task that went silent, and the
+/// answer comes too late over a slow link: the connection is closed, and the
+/// healthy task beside the silent one goes on over the next.
+#[test]
+fn test_a_probe_answer_late_on_a_slow_link_costs_no_healthy_task() -> R {
+    let log = Arc::new(SecurityLog::new());
+    // Less than one write takes on the slow link: every answer is late.
+    let owner = owner_probing(&log, worker_key, Duration::from_millis(5))?;
+    for (name, replacements) in [("silent", 3), ("healthy", 0)] {
+        owner.pipeline(
+            Pipeline::new(name).on(&format!("{name}.in")).step(
+                Step::new(name)
+                    .heartbeat_timeout(Duration::from_secs(2))
+                    .max_replacements(replacements),
+            ),
+        )?;
+    }
+    let mut slow = Slow::new(&owner, &log)?;
+    let go = flag();
+    let _open = Open(Arc::clone(&go));
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let g = Arc::clone(&go);
+    slow.worker.handler("silent", move |_| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hangs = first.swap(false, SeqCst);
+        while hangs && !g.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    })?;
+    let (inside, over) = (flag(), flag());
+    let (i, o) = (Arc::clone(&inside), Arc::clone(&over));
+    slow.worker.handler("healthy", move |ctx| {
+        i.store(true, std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            ctx.heartbeat()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        o.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })?;
+    let silent = owner.emit("silent.in", b"")?.runs[0];
+    let healthy = owner.emit("healthy.in", b"")?.runs[0];
+    wait("the healthy handler", || {
+        inside.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    slow.fill();
+    wait("the healthy handler's end", || {
+        over.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    slow.sim.pace(0);
+    let end = ended(&owner, healthy)?;
+    let d = owner.monitor().run(healthy)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    let d = owner.monitor().run(silent)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts.first(), Some(&crate::Verdict::Dead));
+    assert!(slow.sim.dials() > 1, "the connection was not closed");
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ended(&owner, silent)?, RunStatus::Completed);
+    slow.end()?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// Lets a handler go when the test is over, however it ends.
+struct Open(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}

@@ -32,7 +32,7 @@ use std::{
 use super::{
     Accept, MonitorEvent,
     ctx::{ErrorKind, FollowUp, HandlerFn, Task},
-    link::{ToCore, execute},
+    link::{ToCore, asking, execute},
     monitor::WorkerSlot,
     queue::Queue,
     rounds::Rounds,
@@ -364,26 +364,59 @@ impl Worker {
             worker: self,
             task: p.task,
         };
-        let Some(spec) = p.spec.clone() else {
-            link.refuse(&StepError::retry(format!(
+        let token = p.task.token.get();
+        let now = self.mono();
+        // The slot holds the token before the task counts as running, so a
+        // cancel that finds it running can fence it.
+        slot.take_bare(token, now, p.resume.as_ref().map_or(0, |(s, _)| *s));
+        let started = lock(&self.running).start(
+            token,
+            Running {
+                task: p.task,
+                slot: Arc::clone(slot),
+                lease_ms: p.lease_ms,
+                renewed: now,
+                beat_sent: now,
+            },
+        );
+        if !started {
+            // The engine took it away before it started: nothing to say.
+            slot.release(token);
+            return;
+        }
+        self.rounds.wake();
+        match self.task_of(p) {
+            Ok(task) => execute(&link, &task, slot),
+            // It counts as running until this is answered, as every task
+            // with a result on its way does: an answer to a probe goes
+            // before a result that waits to be sent.
+            Err(e) => asking(&link, slot, || link.refuse(&e)),
+        }
+        lock(&self.running).running.remove(&token);
+        slot.release(token);
+    }
+
+    /// The task as its handler runs it, or why this worker cannot run it.
+    fn task_of(&self, p: Pushed) -> Result<Task, StepError> {
+        let spec = p.spec.ok_or_else(|| {
+            StepError::retry(format!(
                 "the worker has no definition of version {} of the pipeline",
                 p.version
-            )));
-            return;
-        };
-        let Some(step) = spec.steps.get(usize::from(p.task.step)) else {
-            link.refuse(&StepError::permanent(
-                "the task's step is not in its pipeline",
-            ));
-            return;
-        };
-        let Some(handler) = lock(&self.handlers).get(&*step.handler).cloned() else {
-            link.refuse(&StepError::permanent(format!(
-                "handler {:?} is not served by this worker",
-                step.handler
-            )));
-            return;
-        };
+            ))
+        })?;
+        let step = spec
+            .steps
+            .get(usize::from(p.task.step))
+            .ok_or_else(|| StepError::permanent("the task's step is not in its pipeline"))?;
+        let handler = lock(&self.handlers)
+            .get(&*step.handler)
+            .cloned()
+            .ok_or_else(|| {
+                StepError::permanent(format!(
+                    "handler {:?} is not served by this worker",
+                    step.handler
+                ))
+            })?;
         let input = match step.input {
             Some(src) => p
                 .outputs
@@ -392,7 +425,7 @@ impl Worker {
                 .map_or_else(|| Arc::from(&[][..]), |(_, o)| Arc::clone(o)),
             None => Arc::clone(&p.payload),
         };
-        let task = Task {
+        Ok(Task {
             run: p.task.run,
             step: p.task.step,
             token: p.task.token,
@@ -417,36 +450,12 @@ impl Worker {
             alone: false,
             told: super::ctx::Told::default(),
             asks: super::lease::Asks::default(),
-        };
-        let token = p.task.token.get();
-        let now = self.mono();
-        // The slot holds the token before the task counts as running, so a
-        // cancel that finds it running can fence it.
-        slot.take_bare(token, now, task.resume.as_ref().map_or(0, |(s, _)| *s));
-        let started = lock(&self.running).start(
-            token,
-            Running {
-                task: p.task,
-                slot: Arc::clone(slot),
-                lease_ms: p.lease_ms,
-                renewed: now,
-                beat_sent: now,
-            },
-        );
-        if !started {
-            // The engine took it away before it started: nothing to say.
-            slot.release(token);
-            return;
-        }
-        self.rounds.wake();
-        execute(&link, &task, slot);
-        lock(&self.running).running.remove(&token);
-        slot.release(token);
+        })
     }
 
     /// The heartbeat timer: each round, a `Heartbeat` for every task whose
-    /// handler beat since the last one, then a `Ping`; and every task whose
-    /// lease lapsed is fenced.
+    /// handler beat since the last one, or waits for the engine, then a
+    /// `Ping`; and every task whose lease lapsed is fenced.
     fn beat_loop(&self) {
         loop {
             let round = {
@@ -463,15 +472,17 @@ impl Worker {
                         // answer renews it: a request that got none says
                         // nothing of the engine, and checks the lease as
                         // it fails (`lapse`).
-                        if r.slot.asks.quiet_since().is_some()
-                            && now.saturating_sub(r.renewed) > r.lease_ms
-                        {
+                        let waits = r.slot.asks.quiet_since().is_none();
+                        if !waits && now.saturating_sub(r.renewed) > r.lease_ms {
                             // The engine has not heard from the task for a
                             // whole lease: it fences it there too.
                             r.slot.fence(*token);
                             continue;
                         }
-                        if beat > r.beat_sent && r.slot.holds(*token) {
+                        // A handler that waits for the engine cannot beat.
+                        // Its request may still be in the queue here, behind
+                        // others, where the engine does not know of it.
+                        if (beat > r.beat_sent || waits) && r.slot.holds(*token) {
                             r.beat_sent = beat;
                             covered.push(*token);
                             beats.push((r.task, (progress > 0).then_some(progress)));
@@ -577,7 +588,9 @@ impl Worker {
         if busy > 0 && !deadline.is_zero() {
             // The engine sends nothing more once it has this, and asks anew
             // what runs here. A task dropped from the queue just now goes to
-            // another worker at once.
+            // another worker at once. No list of handlers can follow this
+            // one: `add` needs a borrow of the engine, and only the end of
+            // the engine, which has none left, comes here.
             self.client.serve_as(
                 self.capacity,
                 Vec::new(),
@@ -895,10 +908,85 @@ impl ToCore for OnLink<'_> {
 
 #[cfg(all(test, not(events_io_loom)))]
 mod held_tests {
-    use std::sync::Arc;
+    use std::{
+        io,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
-    use super::{Held, Running, WorkerSlot, probed};
-    use crate::{RunId, Token, remote::wire::TaskRef};
+    use super::{Held, Pushed, Running, Worker, WorkerSlot, lock, probed};
+    use crate::{
+        EventId, RunId, Token,
+        remote::{
+            client::{Client, ClientConfig, Dialer, Halves},
+            wire::TaskRef,
+        },
+    };
+
+    /// No engine answers.
+    struct Nobody;
+
+    impl Dialer for Nobody {
+        fn dial(&self, _: &str, _: Duration) -> io::Result<Halves> {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    /// The answer to a probe goes before a result that waits to be sent, so
+    /// it must name the task until the result is answered: one this worker
+    /// cannot run too.
+    #[test]
+    fn test_a_refused_task_is_listed_until_its_refusal_is_answered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = Client::start(
+            ClientConfig {
+                addrs: vec!["engine".to_owned()],
+                key_id: 1,
+                secret: crypt_io::Zeroizing::new([7; 32]),
+                timeout: Duration::from_secs(1),
+                connect_timeout: Duration::from_secs(1),
+            },
+            Arc::new(Nobody),
+        )?;
+        let worker = Worker::new(Arc::new(client), 1);
+        let slot = Arc::new(WorkerSlot::new(1));
+        let task = TaskRef {
+            run: RunId::from_bytes([1; 16]),
+            step: 0,
+            token: Token::from_u64(9),
+            secret: 5,
+        };
+        let pushed = Pushed {
+            task,
+            attempt: 1,
+            key_step: 0,
+            version: 1,
+            spec: None,
+            event: EventId::from_bytes([2; 16]),
+            topic: "p.in".into(),
+            headers: Vec::new(),
+            payload: Arc::from(&[][..]),
+            outputs: Vec::new(),
+            resume: None,
+            subtasks: Vec::new(),
+            lease_ms: 60_000,
+        };
+        let listed = || probed(&lock(&worker.running));
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| worker.run(pushed, &slot));
+            let start = Instant::now();
+            while !runs.is_finished() && start.elapsed() < Duration::from_millis(500) {
+                if slot.asks.quiet_since().is_none() {
+                    assert_eq!(listed(), [task.token]);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the refusal was never seen waiting");
+        });
+        assert!(listed().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_a_probe_lists_a_task_whose_handler_is_stuck_even_once_fenced_here() {

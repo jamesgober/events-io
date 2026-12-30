@@ -12,6 +12,11 @@
 //! request that finds nothing in its way: its caller writes it, which spares
 //! two thread switches ([`direct`](Outbox::direct)).
 //!
+//! What a worker says of its running tasks goes before the requests that
+//! wait ([`Kind`]): with megabytes queued on a slow link a heartbeat would
+//! come too late, and the engine take a healthy task away. It waits for no
+//! more than the write under way.
+//!
 //! This holds no lock and waits for nothing: the client does, and the loom
 //! model below.
 
@@ -34,13 +39,18 @@ pub(crate) trait Closer: Send {
     fn close(&self);
 }
 
-/// A message with no reply that a newer one of its kind stands in for while
-/// it is not written yet.
+/// A message about the tasks a worker runs. It goes before the requests that
+/// wait: none of these says anything of a request queued before it. A task
+/// is among those that run until its result is answered, so an answer to a
+/// probe may pass the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// A task's heartbeat, by its token.
+    /// A task's heartbeat, by its token. A newer one takes its place.
     Heartbeat(u64),
-    /// Which tasks the worker runs.
+    /// The ping behind a round of heartbeats, whose answer says that they
+    /// arrived: it must not pass them.
+    Beaten,
+    /// Which tasks the worker runs. A newer one stands in for it.
     ProbeReply,
 }
 
@@ -72,6 +82,10 @@ struct Link<W> {
 
 /// See the module.
 pub(crate) struct Outbox<W> {
+    /// The messages with a [`Kind`], which go before `items`, but after an
+    /// [`Item::Serve`] that is first there: on a new connection the engine
+    /// takes them for tasks served on it.
+    first: VecDeque<Item>,
     items: VecDeque<Item>,
     /// The bytes of the requests in `items`.
     bytes: usize,
@@ -84,6 +98,7 @@ pub(crate) struct Outbox<W> {
 impl<W> Outbox<W> {
     pub(crate) fn new() -> Self {
         Self {
+            first: VecDeque::new(),
             items: VecDeque::new(),
             bytes: 0,
             line: VecDeque::new(),
@@ -126,7 +141,7 @@ impl<W> Outbox<W> {
     /// Whether a thread writes and nothing else waits to be written.
     #[cfg(test)]
     pub(crate) fn writing_the_last(&self) -> bool {
-        self.items.is_empty() && self.link.as_ref().is_some_and(|l| l.writer.is_none())
+        self.is_empty() && self.link.as_ref().is_some_and(|l| l.writer.is_none())
     }
 
     /// The bytes written that no answer has said were read.
@@ -162,20 +177,17 @@ impl<W> Outbox<W> {
         if self.link.is_none() {
             return false;
         }
-        let same =
-            |i: &Item| matches!(i, Item::Message { kind: k, .. } if k.is_some() && *k == kind);
-        let at = self.items.iter().position(same);
         let item = Item::Message { kind, bytes };
-        match (kind, at) {
+        let Some(kind) = kind else {
+            self.items.push_back(item);
+            return true;
+        };
+        let same = |i: &Item| matches!(i, Item::Message { kind: k, .. } if *k == Some(kind));
+        match self.first.iter().position(same) {
             // In the older one's place: a heartbeat is not to lose its turn
-            // each time the task beats.
-            (Some(Kind::Heartbeat(_)), Some(at)) => self.items[at] = item,
-            // At the end: the answer counts for everything queued before it.
-            (_, Some(at)) => {
-                self.items.remove(at);
-                self.items.push_back(item);
-            }
-            (_, None) => self.items.push_back(item),
+            // each time the task beats, and the ping behind it stays behind.
+            Some(at) if kind != Kind::Beaten => self.first[at] = item,
+            _ => self.first.push_back(item),
         }
         true
     }
@@ -193,13 +205,14 @@ impl<W> Outbox<W> {
     /// Whether somebody has to be told that there is something to write: not
     /// while a thread writes, which looks again when it is done.
     pub(crate) fn wants_writer(&self) -> bool {
-        !self.items.is_empty() && self.link.as_ref().is_some_and(|l| l.writer.is_some())
+        !self.is_empty() && self.link.as_ref().is_some_and(|l| l.writer.is_some())
     }
 
     /// Whether the caller that just queued a request of `len` bytes is to
     /// write it itself.
     pub(crate) fn direct(&self, len: usize) -> bool {
         self.items.len() == 1
+            && self.first.is_empty()
             && self.link.as_ref().is_some_and(|l| {
                 let unread = l.written.saturating_sub(l.read);
                 l.writer.is_some() && unread.saturating_add(len as u64) <= DIRECT
@@ -210,7 +223,7 @@ impl<W> Outbox<W> {
     /// something to write and nobody writes. What to write comes from
     /// [`next`](Self::next); [`end`](Self::end) must follow.
     pub(crate) fn begin(&mut self) -> Option<(u64, W)> {
-        if self.items.is_empty() {
+        if self.is_empty() {
             return None;
         }
         let link = self.link.as_mut()?;
@@ -219,7 +232,12 @@ impl<W> Outbox<W> {
 
     /// The next message, for the thread that writes.
     pub(crate) fn next(&mut self) -> Option<Item> {
-        let item = self.items.pop_front()?;
+        let from = match self.items.front() {
+            Some(Item::Serve) => &mut self.items,
+            _ if self.first.is_empty() => &mut self.items,
+            _ => &mut self.first,
+        };
+        let item = from.pop_front()?;
         if let Item::Request { len, .. } = &item {
             self.bytes -= len;
         }
@@ -257,14 +275,15 @@ impl<W> Outbox<W> {
             l.writer = Some(writer);
             l.last = now;
         }
-        !self.items.is_empty()
+        !self.is_empty()
     }
 
     // -------------------------------------------------------- connections
 
     /// Connection `number` is up, with `items` to write first. They stand
     /// for everything queued so far: what the client serves, and every
-    /// request without an answer.
+    /// request without an answer. What was said of the running tasks is for
+    /// the connection it was said on; the next round says it again.
     pub(crate) fn connected(
         &mut self,
         number: u64,
@@ -274,6 +293,7 @@ impl<W> Outbox<W> {
         now: Instant,
     ) {
         self.cut();
+        self.first.clear();
         self.items = items.into_iter().collect();
         self.bytes = self.items.iter().fold(0, |n, i| match i {
             Item::Request { len, .. } => n + len,
@@ -307,9 +327,14 @@ impl<W> Outbox<W> {
         self.link.as_ref().is_some_and(|l| l.number == number)
     }
 
+    /// Whether nothing waits to be written.
+    fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.items.is_empty()
+    }
+
     /// Whether everything is written.
     pub(crate) fn idle(&self) -> bool {
-        self.items.is_empty() && self.link.as_ref().is_none_or(|l| l.writer.is_some())
+        self.is_empty() && self.link.as_ref().is_none_or(|l| l.writer.is_some())
     }
 
     /// Whether nothing was written for `time`, nor is about to be.
@@ -410,21 +435,39 @@ mod tests {
     }
 
     #[test]
-    fn test_a_newer_message_stands_in_for_one_not_written_yet() {
+    fn test_what_is_said_of_running_tasks_goes_before_what_waits() {
+        let (mut o, _) = up(1);
+        o.request(1, 1);
+        assert!(message(&mut o, None, 2));
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 10));
+        assert!(message(&mut o, Some(Kind::Beaten), 11));
+        assert!(message(&mut o, Some(Kind::ProbeReply), 12));
+        assert!(message(&mut o, Some(Kind::Heartbeat(8)), 13));
+        assert!(message(&mut o, Some(Kind::Beaten), 14));
+        // Newer ones take the place of the older, and each ping stays
+        // behind the heartbeats it is about.
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 20));
+        assert!(message(&mut o, Some(Kind::ProbeReply), 22));
+        assert!(!o.direct(1));
+        assert_eq!(says(&mut o), [20, 11, 22, 13, 14, 1, 2]);
+        assert!(o.idle() && !o.wants_writer() && o.begin().is_none());
+    }
+
+    #[test]
+    fn test_what_a_new_connection_serves_goes_before_its_heartbeats() {
         let (mut o, _) = up(1);
         assert!(message(&mut o, Some(Kind::Heartbeat(7)), 10));
-        assert!(message(&mut o, Some(Kind::Heartbeat(8)), 20));
-        assert!(message(&mut o, Some(Kind::ProbeReply), 30));
-        o.request(40, 1);
-        assert!(message(&mut o, None, 50));
-        assert!(message(&mut o, None, 51));
-        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 11));
-        assert!(message(&mut o, Some(Kind::ProbeReply), 31));
-        // The heartbeat in the old one's place, the answer at the end.
-        assert_eq!(says(&mut o), [11, 20, 40, 50, 51, 31]);
+        let items = [Item::Serve, Item::Request { req: 1, len: 1 }];
+        o.connected(2, 'w', Box::new(Closed::default()), items, Instant::now());
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 20));
+        assert_eq!(says(&mut o), [0, 20, 1]);
+        // One queued behind requests holds no heartbeat up.
+        o.request(2, 1);
         o.serve();
         o.serve();
-        assert_eq!(says(&mut o), [0]);
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 21));
+        assert!(o.wants_writer());
+        assert_eq!(says(&mut o), [21, 2, 0]);
     }
 
     #[test]
