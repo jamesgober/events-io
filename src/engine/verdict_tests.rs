@@ -896,3 +896,28 @@ fn test_a_run_replayed_and_cancelled_gets_its_letter_in_the_same_life() -> R {
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }
+
+/// The run is cancelled while the worker waits for the effect record, past
+/// the step's timeout. Its thread is in no handler: it is about to be free.
+#[test]
+fn test_a_worker_at_its_effect_record_is_not_taken_back_for_a_run_that_is_gone() -> R {
+    let engine = Engine::builder().inline().build()?;
+    let (h, _bad) = define(&engine, true, false)?;
+    h.hang.release();
+    let run = engine.emit("cancelled", b"")?.runs[0];
+    let inner = engine.inner();
+    let z = inner.queue.try_pop().ok_or("no task z")?;
+    inner.run_inline(&z);
+    let task = inner.queue.try_pop().ok_or("no task h")?;
+    let (slot, lease) = held(&engine, &task);
+    let rec = Recorder::new(inner);
+    rec.before("effect_started", || {
+        assert!(engine.cancel(run).is_ok());
+        let _ = inner.fence(&lease, Verdict::TimedOut, Some(&slot));
+    });
+    execute(&rec, &task, &slot);
+    assert!(rec.said().contains(&"effect_started"));
+    assert_eq!(h.calls(), 0);
+    assert!(!slot.abandoned.load(SeqCst), "a worker about to be free");
+    Ok(())
+}

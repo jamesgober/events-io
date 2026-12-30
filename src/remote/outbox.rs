@@ -171,6 +171,15 @@ impl<W> Outbox<W> {
         true
     }
 
+    /// Queues messages that belong together on the link that is up; `false`,
+    /// and none of them, without one.
+    pub(crate) fn messages(&mut self, all: Vec<(Option<Kind>, Vec<u8>)>) -> bool {
+        self.link.is_some()
+            && all
+                .into_iter()
+                .all(|(kind, bytes)| self.message(kind, bytes))
+    }
+
     /// Queues a message with no reply, on the link that is up; `false`
     /// without one.
     pub(crate) fn message(&mut self, kind: Option<Kind>, bytes: Vec<u8>) -> bool {
@@ -468,6 +477,49 @@ mod tests {
         assert!(message(&mut o, Some(Kind::Heartbeat(7)), 21));
         assert!(o.wants_writer());
         assert_eq!(says(&mut o), [21, 2, 0]);
+    }
+
+    #[test]
+    fn test_a_heartbeat_queued_during_a_write_is_told_of() {
+        let (mut o, _) = up(1);
+        o.request(1, 1);
+        let Some((1, w)) = o.begin() else {
+            panic!("no writer");
+        };
+        let _ = o.next();
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 10));
+        assert!(o.end(1, w, true, Instant::now()), "left behind");
+    }
+
+    #[test]
+    fn test_heartbeats_of_the_last_connection_are_not_sent_on_the_next() {
+        let (mut o, _) = up(1);
+        assert!(message(&mut o, Some(Kind::Heartbeat(7)), 10));
+        o.connected(2, 'w', Box::new(Closed::default()), [], Instant::now());
+        assert_eq!(says(&mut o), [] as [u8; 0]);
+    }
+
+    /// The link is made again while a round of heartbeats and its ping wait,
+    /// or was down when they came: the ping never goes without them, since
+    /// its answer renews the leases they are about.
+    #[test]
+    fn test_a_round_of_heartbeats_and_its_ping_go_together_or_not_at_all() {
+        let round = || {
+            vec![
+                (Some(Kind::Heartbeat(7)), vec![7]),
+                (Some(Kind::Heartbeat(8)), vec![8]),
+                (Some(Kind::Beaten), vec![11]),
+            ]
+        };
+        let mut o = Outbox::<char>::new();
+        assert!(!o.messages(round()));
+        assert_eq!(says(&mut o), [] as [u8; 0]);
+        let (mut o, _) = up(1);
+        assert!(o.messages(round()));
+        o.connected(2, 'w', Box::new(Closed::default()), [], Instant::now());
+        assert_eq!(says(&mut o), [] as [u8; 0]);
+        assert!(o.messages(round()));
+        assert_eq!(says(&mut o), [7, 8, 11]);
     }
 
     #[test]

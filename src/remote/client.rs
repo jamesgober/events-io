@@ -816,18 +816,30 @@ impl Client {
     /// and a heartbeat, or an answer to a probe, that was not written yet
     /// gives way to the new one.
     pub(crate) fn send_now(&self, msg: &Msg<'_>) -> bool {
-        let mut bytes = Vec::new();
-        if msg.encode(&mut bytes).is_err() {
-            return false;
+        self.send_all_now(std::slice::from_ref(msg))
+    }
+
+    /// As [`send_now`](Self::send_now), for messages that belong together:
+    /// all of them are queued on one connection, or none is. A ping says
+    /// that the heartbeats before it arrived, so it is not to go out on a
+    /// connection they were not sent on.
+    pub(crate) fn send_all_now(&self, msgs: &[Msg<'_>]) -> bool {
+        let mut items = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            let mut bytes = Vec::new();
+            if msg.encode(&mut bytes).is_err() {
+                return false;
+            }
+            let kind = match msg {
+                Msg::Heartbeat { task, .. } => Some(Kind::Heartbeat(task.token.get())),
+                Msg::ProbeReply { .. } => Some(Kind::ProbeReply),
+                Msg::Ping { nonce } if nonce & WORKER_PING != 0 => Some(Kind::Beaten),
+                _ => None,
+            };
+            items.push((kind, bytes));
         }
-        let kind = match msg {
-            Msg::Heartbeat { task, .. } => Some(Kind::Heartbeat(task.token.get())),
-            Msg::ProbeReply { .. } => Some(Kind::ProbeReply),
-            Msg::Ping { nonce } if nonce & WORKER_PING != 0 => Some(Kind::Beaten),
-            _ => None,
-        };
         let mut st = lock(&self.shared.state);
-        let queued = !st.stopped && st.out.message(kind, bytes);
+        let queued = !st.stopped && st.out.messages(items);
         if queued {
             self.shared.wake_writer(&st);
         }

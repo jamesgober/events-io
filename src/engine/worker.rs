@@ -485,13 +485,13 @@ impl Worker {
                         if (beat > r.beat_sent || waits) && r.slot.holds(*token) {
                             r.beat_sent = beat;
                             covered.push(*token);
-                            beats.push((r.task, (progress > 0).then_some(progress)));
+                            beats.push(Msg::Heartbeat {
+                                task: r.task,
+                                progress: (progress > 0).then_some(progress),
+                            });
                         }
                         round = round.min(Duration::from_millis(r.lease_ms / 3));
                     }
-                }
-                for (task, progress) in beats {
-                    let _ = self.client.send_now(&Msg::Heartbeat { task, progress });
                 }
                 if !covered.is_empty() {
                     let nonce = WORKER_PING | self.next_ping.fetch_add(1, Ordering::Relaxed);
@@ -507,7 +507,8 @@ impl Worker {
                         pings.pop_front();
                     }
                     drop(pings);
-                    let _ = self.client.send_now(&Msg::Ping { nonce });
+                    beats.push(Msg::Ping { nonce });
+                    let _ = self.client.send_all_now(&beats);
                 }
                 round.max(ROUND_MIN)
             };
