@@ -11,6 +11,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A handler that hung past its timeout kept its worker for good when its run was not live any more: in the dead letters after another step failed, discarded while the handler ran, or cancelled. With one worker nothing else ran after that, and the `workers` health part said all was well. It is now taken away at its step's timeout as in any other run, or when it freezes or stalls: another worker starts, `Snapshot::stuck` and `MonitorEvent::TaskFenced` name the step, and health counts the abandoned thread until the handler returns. The zombie cap holds as before: past it no worker is started until one of those handlers returns. Since 0.3.0 for dead letters, and since 0.4.0 for cancels.
+- A dead letter went on saying that an at-most-once step was still running after the remote worker running it was lost, until the next start. It now says that the step may have run as soon as the worker's lease has ended.
+- A run replayed after the remote worker of one of its steps was lost could stand still: the step stayed `Running` with nobody running it, until something else happened in the engine. It now goes on at once.
+- In a cancelled run, the worker of an at-most-once step past its effect record could be taken away as frozen although it had just sent a heartbeat: the check that it is still silent was not made again before it was taken away, as it is in any other run. 0.7.3 has this.
+
+### Changed
+
+- A handler that returns after its step's timeout, in a run already in the dead letters, no longer has its result recorded. It is refused, as in a live run: by then the attempt is over, and a replay may have started the next one, so two attempts of the step could both have counted. On a replay such a step runs again, or, if it runs at most once and its effect record was written, the run comes back to the dead letters as `EffectUnknown`. Give a step whose late result matters a longer timeout.
+- `Engine::shutdown` no longer waits until its deadline for a handler that hung past its timeout in a run that was not live: it counts in `ShutdownReport::abandoned_workers`, not in `busy_workers`.
+- `Stuck::dead_lettered` is also true for a verdict in a run that was in the dead letters already.
+
 ## [0.7.3] - 2026-12-29
 
 ### Added

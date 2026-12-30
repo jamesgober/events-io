@@ -151,6 +151,19 @@ A verdict on a task:
 3. abandons the worker if it is still inside the handler (`Frozen`, `Stalled`, `TimedOut`): its slot is marked retired and abandoned, it counts as a zombie until its handler returns, and its result, heartbeats and checkpoints are refused from then on;
 4. dispatches the step again (a new token) without waiting for the fence to be durable: everything the new attempt records comes after the fence in the ledger, so none of it can be durable without it (D-044). It goes at once when its own last checkpoint or sub-task output is durable, and otherwise once that is, since the new attempt reads it. Any other ready step of the run, or in an ending run the next compensation, goes once the record that made it ready is durable, as after any result (D-089); and tops the pool back up to its size with a new worker thread, unless the zombie count has reached `zombie_cap` (default 16).
 
+**A run that is not live (0.7.4).** The ledger's side of a verdict (1, 2 and 4) and the worker's side (3, and topping up the pool) are decided one by one, under the lock of the run's shard:
+
+| The run | The ledger | The worker |
+|---|---|---|
+| Live, the step running under the token | 1, then 2 or 4 | 3 |
+| In the dead letters, the step running under the token | `TaskFenced` alone: the run has its end already, nothing goes again before a replay, and a replay starts the count of verdicts over | 3 |
+| Cancelled or ended by intent, an at-most-once step past its effect record | `TaskFenced`, so its letter says that it may have run | 3 |
+| Cancelled, ended or discarded, any other step | nothing | 3, if its thread is still in the step's condition or handler |
+
+The last row needs to know where the thread is, since the ledger no longer does: a worker's slot holds the token of the task whose condition or handler its thread is in. It is set right before either is called, and cleared when it returns or panics, before the effect record is flushed and before a result is recorded. A result is recorded under the same shard lock, so a slot that still names the task there means that no result of it is recorded. A worker that came out of the handler and waits for the ledger is left alone: it is about to be free.
+
+A replay that brings a run back with a step running wakes the monitor, so that a step nobody holds is found by the health check on an engine where nothing else happens.
+
 ### A step that ends the process
 
 A handler or a `when` condition that ends the engine's own process (an abort, `std::process::exit`, a fault in native code) leaves no verdict behind, so a durable engine keeps a small file beside its log, `slots` (D-088):
