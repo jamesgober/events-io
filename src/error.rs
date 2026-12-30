@@ -357,6 +357,13 @@ pub enum DefineError {
         /// How long the call waited.
         after: std::time::Duration,
     },
+    /// Over a link (feature `remote`): the link was up and took nothing more
+    /// within the connected engine's timeout, so the request was never sent
+    /// and had no effect.
+    LinkFull {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
     /// Over a link: the engine refused the request, since the link's key
     /// may not make it.
     NotAllowed {
@@ -454,6 +461,11 @@ impl fmt::Display for DefineError {
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::LinkFull { after } => write!(
+                f,
+                "the link to the engine is full: the request was not sent within {} ms",
                 after.as_millis()
             ),
             Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
@@ -660,6 +672,13 @@ pub enum EmitError {
         /// How long the call waited.
         after: std::time::Duration,
     },
+    /// Over a link (feature `remote`): the link was up and took nothing more
+    /// within the connected engine's timeout, so the request was never sent
+    /// and had no effect.
+    LinkFull {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
     /// Over a link: the engine refused the request, since the link's key
     /// may not make it.
     NotAllowed {
@@ -709,6 +728,11 @@ impl fmt::Display for EmitError {
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::LinkFull { after } => write!(
+                f,
+                "the link to the engine is full: the request was not sent within {} ms",
                 after.as_millis()
             ),
             Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
@@ -888,6 +912,13 @@ pub enum DeadLetterError {
         /// How long the call waited.
         after: std::time::Duration,
     },
+    /// Over a link (feature `remote`): the link was up and took nothing more
+    /// within the connected engine's timeout, so the request was never sent
+    /// and had no effect.
+    LinkFull {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
     /// Over a link: the engine refused the request, since the link's key
     /// may not make it.
     NotAllowed {
@@ -932,6 +963,11 @@ impl fmt::Display for DeadLetterError {
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::LinkFull { after } => write!(
+                f,
+                "the link to the engine is full: the request was not sent within {} ms",
                 after.as_millis()
             ),
             Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
@@ -987,6 +1023,13 @@ pub enum CancelError {
         /// How long the call waited.
         after: std::time::Duration,
     },
+    /// Over a link (feature `remote`): the link was up and took nothing more
+    /// within the connected engine's timeout, so the request was never sent
+    /// and had no effect.
+    LinkFull {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
     /// Over a link: the engine refused the request, since the link's key
     /// may not make it.
     NotAllowed {
@@ -1016,6 +1059,11 @@ impl fmt::Display for CancelError {
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::LinkFull { after } => write!(
+                f,
+                "the link to the engine is full: the request was not sent within {} ms",
                 after.as_millis()
             ),
             Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),
@@ -1107,6 +1155,13 @@ pub enum MonitorError {
         /// How long the call waited.
         after: std::time::Duration,
     },
+    /// Over a link (feature `remote`): the link was up and took nothing more
+    /// within the connected engine's timeout, so the request was never sent
+    /// and had no effect.
+    LinkFull {
+        /// How long the call waited.
+        after: std::time::Duration,
+    },
     /// Over a link: the key may not read the engine's state (it lacks the
     /// `MONITOR` right). The engine reports the refusal as a security
     /// signal.
@@ -1132,6 +1187,11 @@ impl fmt::Display for MonitorError {
             Self::Unavailable { after } => write!(
                 f,
                 "no reply from the engine within {} ms",
+                after.as_millis()
+            ),
+            Self::LinkFull { after } => write!(
+                f,
+                "the link to the engine is full: the request was not sent within {} ms",
                 after.as_millis()
             ),
             Self::NotAllowed { reason } => write!(f, "not allowed: {reason}"),

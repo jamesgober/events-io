@@ -661,7 +661,9 @@ impl OnLink<'_> {
                     pause = (pause * 2).min(ROUND_MAX);
                 }
                 Ok(_) | Err(ClientError::Closed | ClientError::Invalid(_)) => return,
-                Err(ClientError::Unavailable { .. }) => self.worker.lapse(token),
+                Err(ClientError::Unavailable { .. } | ClientError::Full { .. }) => {
+                    self.worker.lapse(token);
+                }
             }
         }
     }
@@ -701,6 +703,15 @@ impl OnLink<'_> {
                 self.worker.lapse(self.task.token.get());
                 CtxError::Ledger {
                     reason: format!("no reply from the engine within {} ms", after.as_millis()),
+                }
+            }
+            Err(ClientError::Full { after }) => {
+                self.worker.lapse(self.task.token.get());
+                CtxError::Ledger {
+                    reason: format!(
+                        "the link to the engine is full: the request was not sent within {} ms",
+                        after.as_millis()
+                    ),
                 }
             }
             Err(ClientError::Closed) => CtxError::Ledger {

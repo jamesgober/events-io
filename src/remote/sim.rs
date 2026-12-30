@@ -24,6 +24,7 @@ use super::{
     client::{Dialer, Halves, ReadHalf, WriteHalf},
     host::Host,
     line::{Line, Next, Replies, Spawn},
+    outbox::Closer,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,18 +142,42 @@ impl ReadHalf for ClientRead {
 }
 
 struct ClientWrite {
-    up: Arc<Pipe>,
-    down: Arc<Pipe>,
+    ends: Ends,
+    full: Arc<AtomicBool>,
+    /// How long each write takes, in milliseconds.
+    pace: Arc<AtomicUsize>,
 }
 
 impl WriteHalf for ClientWrite {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.up.write(bytes)
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> io::Result<()> {
+        // As a socket on Windows: closing it does not end the write.
+        let start = Instant::now();
+        while self.full.load(Ordering::Acquire) {
+            if start.elapsed() >= limit {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pace = self.pace.load(Ordering::Acquire);
+        if pace > 0 {
+            std::thread::sleep(Duration::from_millis(pace as u64));
+        }
+        self.ends.0.write(bytes)
     }
 
-    fn close(&mut self) {
-        self.up.close();
-        self.down.close();
+    fn closer(&self) -> io::Result<Box<dyn Closer>> {
+        Ok(Box::new(self.ends.clone()))
+    }
+}
+
+/// Both directions of a connection: the client's, then the engine's.
+#[derive(Clone)]
+struct Ends(Arc<Pipe>, Arc<Pipe>);
+
+impl Closer for Ends {
+    fn close(&self) {
+        self.0.close();
+        self.1.close();
     }
 }
 
@@ -178,6 +203,9 @@ pub(crate) struct Sim {
     peer: SocketAddr,
     /// Split: the engine's frames are held and dials fail.
     split: Arc<AtomicBool>,
+    /// Whether the open connections take no more of what the client writes.
+    full: Mutex<Arc<AtomicBool>>,
+    pace: Arc<AtomicUsize>,
     /// The open connections' pipes, to cut on a restart.
     open: Mutex<Vec<(Arc<Pipe>, Arc<Pipe>)>>,
     /// How many connections carried a frame past the handshake.
@@ -195,6 +223,8 @@ impl Sim {
             script,
             peer: SocketAddr::from(([10, 0, 0, 9], 40_000)),
             split: Arc::new(AtomicBool::new(false)),
+            full: Mutex::default(),
+            pace: Arc::default(),
             open: Mutex::new(Vec::new()),
             carried: Arc::new(AtomicUsize::new(0)),
             dials: AtomicUsize::new(0),
@@ -248,6 +278,20 @@ impl Sim {
         }
     }
 
+    /// The connections open now take no more of what the client writes,
+    /// until the flag returned is off; what the engine writes still arrives.
+    /// Connections made later are not full.
+    pub(crate) fn fill(&self) -> Arc<AtomicBool> {
+        let full = std::mem::take(&mut *lock(&self.full));
+        full.store(true, Ordering::Release);
+        full
+    }
+
+    /// From now on each write of a client takes `ms` milliseconds.
+    pub(crate) fn pace(&self, ms: usize) {
+        self.pace.store(ms, Ordering::Release);
+    }
+
     /// Splits the network (`true`) or heals it.
     pub(crate) fn split(&self, on: bool) {
         self.split.store(on, Ordering::Release);
@@ -273,6 +317,7 @@ impl Dialer for Sim {
         }
         let up = Arc::new(Pipe::default());
         let down = Arc::new(Pipe::default());
+        let full = Arc::clone(&lock(&self.full));
         let woken = Arc::new(AtomicBool::new(false));
         let w = Arc::clone(&woken);
         let wake_up = Arc::clone(&up);
@@ -302,7 +347,11 @@ impl Dialer for Sim {
         lock(&self.pumps).push(pump);
         Ok((
             Box::new(ClientRead(Arc::clone(&down))),
-            Box::new(ClientWrite { up, down }),
+            Box::new(ClientWrite {
+                ends: Ends(up, down),
+                full,
+                pace: Arc::clone(&self.pace),
+            }),
         ))
     }
 }

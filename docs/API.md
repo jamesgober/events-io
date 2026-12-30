@@ -871,6 +871,7 @@ let engine = Engine::builder()
     .build()?;
 ```
 
+- A link that is full takes requests more slowly, and nothing else stops for it (0.7.4). A connected process keeps at most 64 MiB of requests not sent yet; a call past that waits for room, within `remote_timeout`. A call whose request could not be sent in that time fails with `LinkFull { after }` and is not sent later. `Unavailable { after }` means that it was sent, or that there was no link: whether it took effect is then not known.
 - A request is answered once its record is durable. A connected process resends unanswered requests after a lost connection, and the engine answers a resend as a duplicate: with the application's key, or with a key generated for an emit without one, kept for `remote_resend_window`.
 - A request beyond its key's rights, or a define with `remote_define(false)`, is answered with `NOT_ALLOWED` and reported as `rights.exceeded`; the connection stays. A failed handshake, a frame that does not open or a message only the engine sends closes the link and counts against the source at the door.
 - A remote define is checked here: each built-in step must be configured on this engine and each named condition registered on it. It is a `remote.define` security signal and a `MonitorEvent::RemoteDefine` naming the key, and the ledger records which key made each new version.
@@ -1069,6 +1070,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | Type | Variants |
 |---|---|
 | `EmitError`, `DefineError`, `CancelError`, `DeadLetterError` | add `Unavailable { after }` (no reply over the link in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly) |
+| `EmitError`, `DefineError`, `CancelError`, `DeadLetterError`, `MonitorError` | add `LinkFull { after }` (0.7.4): the link was up and took nothing more in time; the request was never sent and had no effect |
 | `DefineError` | adds `NotOwner { call }` (`condition` or `unseal` in a connected process) |
 | `RunError` | adds `NotOwner { call }` (`run_until_idle` in a connected process) |
 | `MonitorError` | new: `Unavailable { after }`, `NotAllowed { reason }`, `ShuttingDown`, `Remote { code, reason }`; returned by `Monitor::snapshot`, `run`, `tasks` and `DeadLetters::list` |

@@ -14,9 +14,12 @@
 ### Added
 
 - `ShutdownReport::undelivered_events`: how many monitor events had not reached the watchers when the deadline passed, the one a callback was still busy with included.
+- `LinkFull { after }` in `EmitError`, `DefineError`, `CancelError`, `DeadLetterError` and `MonitorError`: the link to the engine was up and took nothing more within `remote_timeout`. The request was never sent and is not sent later, so it had no effect. `Unavailable` stays the error for a request that was sent and got no answer.
 
 ### Fixed
 
+- A link with large traffic in both directions could stand still. The thread of a connected engine that reads the link could wait for a write, while the engine at the other end waited to be read before it read on. The engine then cut the link after about 5 s, and it could happen again on the next one: emits got no answer in time, and tasks came late or went to other workers. The reading thread now waits for no write, and neither do a worker's heartbeats. At most 64 MiB of requests wait to be sent, the first to come the first to go, so small ones do not hold up a large one for good. Since 0.6.0, when remote workers came in.
+- A `shutdown` or drop of a connected engine could last until the engine at the other end cut a full link. It now leaves a write that is stuck behind.
 - A watch callback that started or stopped a watch, its own included, waited for itself for good, and `Engine::shutdown` never returned. A callback that held the last handle on the engine could hang the thread that stopped its watch. A callback may now do both. A watch started in a callback gets the events after the one it was started at. Since 0.3.0, when `watch` came in.
 - `Engine::shutdown` waited for a watch callback that blocks whatever its deadline. It now waits up to its deadline, and dropping an engine without `shutdown` waits up to a second for the last events to be delivered. What is not delivered by then is counted in the report and still delivered while the program runs on; give `shutdown` time for it if the program is about to exit.
 - On a connected engine, starting or stopping a watch waited until the callbacks of all the others had returned. Stopping one now waits only for its own. Since 0.6.0, when connected engines came in.
