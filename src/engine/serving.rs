@@ -50,7 +50,8 @@
 //! given no tasks for the quarantine time.
 //!
 //! The table has its own lock and never calls into the engine while holding
-//! it, so it is never held together with a shard lock.
+//! it, so it is only ever the last of the engine's locks a thread takes: a
+//! dispatch looks a handler up in it with a shard held.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
