@@ -125,6 +125,9 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 - **A handler that hangs past its step's timeout gives its worker back whatever has become of its run:** in the dead letters, discarded or cancelled, not only while it is live. The [0.7.4 release notes](./docs/release/v0.7.4.md) say what works differently.
 - **A run whose remote worker was lost while it was in the dead letters** says so in its letter without a restart, and goes on at once when it is replayed.
+- **A connected engine goes on reading while its link takes no write,** so large traffic in both directions no longer stands still. A caller whose request could not be sent in time gets `LinkFull`: it had no effect.
+- **A watch callback may start and stop watches, drop the engine, and block:** `shutdown` keeps its deadline, and its report counts the events not delivered by then.
+- **Remote workers keep all their threads busy** after a new connection or a new handler, and the tasks a stopping worker drops go to another one at once.
 
 ## What shipped in 0.7.3
 
