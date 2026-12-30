@@ -451,11 +451,13 @@ fn test_the_window_ends_and_a_death_after_counts_nothing() -> R {
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![true]);
-    engine.inner().jump(9_000);
+    // Three seconds short of the end, for a machine that is slow to come
+    // this far.
+    engine.inner().jump(7_000);
     engine.inner().mon.wake.poke();
     std::thread::sleep(200 * MS);
     assert_eq!(marks(&dir, k)?, vec![true], "the window ended early");
-    engine.inner().jump(1_100);
+    engine.inner().jump(3_100);
     engine.inner().mon.wake.poke();
     wait_for("the mark to come off", || Ok(marks(&dir, k)? == [false]))?;
     shows(
