@@ -339,6 +339,65 @@ fn test_at_the_zombie_cap_no_worker_is_started_until_a_handler_returns() -> R {
     Ok(())
 }
 
+/// Two handlers that hang in runs already in the dead letters, one more than
+/// the zombie cap allows for: the second worker is not replaced. As soon as
+/// one of the two returns the pool is whole again by itself, though the
+/// other still hangs.
+#[test]
+fn test_past_the_zombie_cap_one_return_in_a_dead_run_makes_the_pool_whole() -> R {
+    // Rare health checks: a pool made whole again only by one is too late.
+    let engine = Engine::builder()
+        .memory()
+        .workers(2)
+        .zombie_cap(1)
+        .health_every(Duration::from_secs(3600))
+        .build()?;
+    let gates = [Gate(Hang::default()), Gate(Hang::default())];
+    let inside = Arc::new(AtomicU32::new(0));
+    let g = [gates[0].clone(), gates[1].clone()];
+    let i = Arc::clone(&inside);
+    engine.handler("z", |_| Ok(()))?;
+    engine.handler("h", move |_| {
+        g[i.fetch_add(1, SeqCst) as usize].wait();
+        Ok(())
+    })?;
+    // Fails its run once the other step's handler is inside.
+    let failed = AtomicU32::new(0);
+    engine.handler("b", move |_| {
+        let n = failed.fetch_add(1, SeqCst);
+        while inside.load(SeqCst) <= n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(StepError::permanent("broken"))
+    })?;
+    engine.pipeline(
+        Pipeline::new("p")
+            .on("go")
+            .step(Step::new("z"))
+            .step(step(false, Duration::from_secs(1)))
+            .step(Step::new("b").after(["z"])),
+    )?;
+    for pool_then in [(2, 1), (1, 2)] {
+        let run = engine.emit("go", b"")?.runs[0];
+        wait_for("the verdict", || Ok(pool(&engine)? == pool_then))?;
+        assert_eq!(status(&engine, run)?, Some(RunStatus::DeadLettered));
+        let s = engine.monitor().snapshot()?;
+        let stuck = s.stuck.iter().find(|s| s.run == run).ok_or("no verdict")?;
+        assert!(stuck.dead_lettered, "{stuck:?}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(pool(&engine)?, (1, 2), "replaced past the cap");
+    gates[1].release();
+    wait_for(
+        "the pool to be whole again",
+        || Ok(pool(&engine)? == (2, 1)),
+    )?;
+    gates[0].release();
+    wait_for("the last thread to leave", || Ok(pool(&engine)? == (2, 0)))?;
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
 /// A shutdown waits for a handler still in its worker's hands, and not for
 /// one taken away.
 #[test]
