@@ -21,7 +21,7 @@ use crate::{
     ledger::tests::{TempDir, reopened},
     remote::{
         host::OwnedAsk,
-        wire::{Msg, Status, TaskRef},
+        wire::{FailKind, Msg, Status, TaskRef},
     },
 };
 
@@ -358,5 +358,84 @@ fn test_a_replay_goes_on_after_its_worker_was_gone() -> Res<()> {
             e.shutdown(Duration::from_secs(1))?;
         }
     }
+    Ok(())
+}
+
+/// A replay that brings a run back with a step still running wakes the
+/// monitor. Here nobody has the step, which the monitor finds after two
+/// looks. The step that is replayed waits for a worker that never comes, so
+/// nothing else wakes the monitor.
+#[test]
+fn test_a_replay_has_the_monitor_look_for_a_step_nobody_runs() -> Res<()> {
+    const HEALTH: Duration = Duration::from_millis(400);
+    let e = Engine::builder()
+        .memory()
+        .workers(2)
+        .health_every(HEALTH)
+        .serve_any()
+        .build()?;
+    let (go, ran) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (g, r) = (Arc::clone(&go), Arc::clone(&ran));
+    e.handler("z", |_| Ok(()))?;
+    e.handler("a", move |_| {
+        while !g.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })?;
+    e.handler("lost", move |_| {
+        r.store(true, SeqCst);
+        Ok(())
+    })?;
+    e.pipeline(
+        Pipeline::new("p")
+            .on("p")
+            .step(Step::new("z"))
+            .step(Step::new("h").after(["z"]))
+            .step(Step::new("a").after(["z"]))
+            .step(Step::new("lost").after(["a"])),
+    )?;
+    let inner = e.inner();
+    let one = Conn::open(inner);
+    let run = e.emit("p", b"")?.runs[0];
+    wait("the task", || one.got().len() == 1)?;
+    let t = one.got()[0];
+    ask(inner, &one, &t, &OwnedAsk::Hold);
+    wait("a", || {
+        e.monitor()
+            .snapshot()
+            .is_ok_and(|s| s.tasks.iter().any(|t| t.step == "a"))
+    })?;
+    // `lost` is taken and dropped, and its run dies, before the monitor has
+    // looked for it twice.
+    inner.mon.faults.lose.store(true, SeqCst);
+    go.store(true, SeqCst);
+    wait("the lost task", || !inner.mon.faults.lose.load(SeqCst))?;
+    ask(
+        inner,
+        &one,
+        &t,
+        &OwnedAsk::Fail {
+            kind: FailKind::Permanent,
+            reason: "broken".into(),
+        },
+    );
+    inner.serve_close(one.id());
+    assert_eq!(detail(&e, run)?.status, RunStatus::DeadLettered);
+    // Long enough for the monitor to go to sleep with nothing in hand.
+    std::thread::sleep(HEALTH * 4);
+    assert!(!ran.load(SeqCst));
+    let running = |d: &RunDetail| {
+        d.steps
+            .iter()
+            .any(|s| s.name == "lost" && s.state == StepStatus::Running)
+    };
+    assert!(running(&detail(&e, run)?));
+    e.dead_letters().replay(run)?;
+    wait("the step nobody ran", || ran.load(SeqCst))?;
+    e.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
