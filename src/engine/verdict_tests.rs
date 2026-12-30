@@ -46,6 +46,29 @@ struct First {
     returned: Arc<AtomicU32>,
 }
 
+/// A test that fails lets its handlers go, so the engine can stop.
+impl Drop for First {
+    fn drop(&mut self) {
+        self.hang.release();
+    }
+}
+
+/// A gate the test holds, open once the test is over.
+struct Gate(Hang);
+
+impl std::ops::Deref for Gate {
+    type Target = Hang;
+    fn deref(&self) -> &Hang {
+        &self.0
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl First {
     fn on(engine: &Engine, name: &str, panics: bool) -> Res<Self> {
         let f = Self::default();
@@ -81,11 +104,11 @@ fn step(once: bool, timeout: Duration) -> Step {
 
 /// The pipelines `p`, whose step `h` hangs beside `b`, which fails its
 /// first call once told to, and `q`, of one quick step.
-fn define(engine: &Engine, once: bool, panics: bool) -> Res<(First, Hang)> {
+fn define(engine: &Engine, once: bool, panics: bool) -> Res<(First, Gate)> {
     define_with(engine, once, panics, TIMEOUT)
 }
 
-fn define_with(engine: &Engine, once: bool, panics: bool, timeout: Duration) -> Res<(First, Hang)> {
+fn define_with(engine: &Engine, once: bool, panics: bool, timeout: Duration) -> Res<(First, Gate)> {
     let h = First::on(engine, "h", panics)?;
     let bad = Hang::default();
     let (b, first) = (bad.clone(), AtomicU32::new(0));
@@ -121,7 +144,7 @@ fn define_with(engine: &Engine, once: bool, panics: bool, timeout: Duration) -> 
             .compensate_on_cancel(true),
     )?;
     engine.pipeline(Pipeline::new("q").on("quick").step(Step::new("quick")))?;
-    Ok((h, bad))
+    Ok((h, Gate(bad)))
 }
 
 fn memory(workers: usize) -> Builder {
@@ -159,7 +182,8 @@ fn status(engine: &Engine, run: RunId) -> Res<Option<RunStatus>> {
     Ok(engine.monitor().run(run)?.map(|d| d.status))
 }
 
-/// How many workers take tasks, and how many are abandoned.
+/// How many workers take tasks, and how many are abandoned. The two are
+/// counted one after the other: wait for a pair, do not read it once.
 fn pool(engine: &Engine) -> Res<(usize, usize)> {
     let s = engine.monitor().snapshot()?;
     let left = s
@@ -167,7 +191,6 @@ fn pool(engine: &Engine) -> Res<(usize, usize)> {
         .iter()
         .filter(|w| w.state == WorkerState::Abandoned)
         .count();
-    assert!(s.zombies >= left, "{s:?}");
     Ok((s.workers.len() - left, s.zombies))
 }
 
@@ -502,7 +525,6 @@ fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -
                 assert_eq!(picture(&engine, run)?, said, "{what}");
                 let (h, bad) = define(&engine, once, false)?;
                 h.hang.release();
-                bad.release();
                 engine.dead_letters().replay(run)?;
                 if once {
                     wait_for("its own letter", || {
@@ -512,8 +534,10 @@ fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -
                     })?;
                     assert_eq!(h.calls(), 0, "{what}");
                 } else {
+                    // Before `b` fails, which ends the run again.
                     wait_for("the step on the replay", || Ok(h.calls() == 1))?;
                 }
+                bad.release();
                 engine.shutdown(Duration::from_secs(5))?;
             }
         }
