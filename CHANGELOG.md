@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-30
+
 ### Fixed
 
 - A handler that hung past its timeout kept its worker for good when its run was not live any more: in the dead letters after another step failed, discarded while the handler ran, or cancelled. With one worker nothing else ran after that, and the `workers` health part said all was well. It is now taken away at its step's timeout as in any other run, or when it freezes or stalls: another worker starts, `Snapshot::stuck` and `MonitorEvent::TaskFenced` name the step, and health counts the abandoned thread until the handler returns. The zombie cap holds as before: past it no worker is started until one of those handlers returns. Since 0.3.0 for dead letters, and since 0.4.0 for cancels.
@@ -457,7 +459,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/jamesgober/events-io/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/jamesgober/events-io/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1

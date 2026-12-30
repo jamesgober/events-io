@@ -31,7 +31,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: optimisation and benchmarks (<code>0.7.3</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: optimisation and benchmarks (<code>0.7.4</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -121,7 +121,12 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 <br>
 
-## What ships in 0.7.3
+## What ships in 0.7.4
+
+- **A handler that hangs past its step's timeout gives its worker back whatever has become of its run:** in the dead letters, discarded or cancelled, not only while it is live. The [0.7.4 release notes](./docs/release/v0.7.4.md) say what works differently.
+- **A run whose remote worker was lost while it was in the dead letters** says so in its letter without a restart, and goes on at once when it is replayed.
+
+## What shipped in 0.7.3
 
 - **A step that ends the engine's own process is counted:** an abort, `std::process::exit` or a fault in native code in a local handler or condition. A durable engine notes each local step in a `slots` file beside its log: two 64-byte writes per task and a header write about once a second while work runs, none flushed. A step running at two unclean ends is a suspect, however soon after its start each death came. In a life that marks, suspects get the alone mark one at a time, each for `crash_window` from its start, and run beside the others; a death while a step holds the mark, a kill from outside included, is recorded as a `Crashed` verdict, and a life without marks follows. A step that ends the process early in its run, every time, reaches the dead letters after twice `max_replacements` plus 3 deaths, instead of running again after every restart. Back up and restore `slots` together with the ledger's `log/`, or delete it.
 - **Healthy steps are very rarely worse off than on 0.7.1, and then they can be replayed:** a return or progress clears a suspect, nothing is counted while another durable engine is open in the process or an abandoned handler runs, and a step whose last death came later in its run than the window is never marked.
