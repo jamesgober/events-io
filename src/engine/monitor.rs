@@ -2225,7 +2225,8 @@ impl Monitor {
     /// waited for: the call under way is the last. So do not stop a watch
     /// while you hold a lock its sink takes. A sink that blocks holds up
     /// the others; a shutdown waits for it up to its deadline, and dropping
-    /// the engine without one up to a second.
+    /// the engine without one up to a second. Events not delivered by then
+    /// still are while the program runs on.
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
     /// after every event of the run published before its end was recorded.
