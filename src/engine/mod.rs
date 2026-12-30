@@ -3482,12 +3482,15 @@ impl Inner {
             crate::pipeline::file::Mode::Single
         })?;
         {
+            // The registry before the handlers: an emit holds the registry
+            // while it waits for a shard, and a dispatch holds a shard while
+            // it waits for the handlers.
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
                 let spec = p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                     h.conds.contains_key(name)
                 })?;
-                let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
                 self.check_sealing(&spec, &reg, false)?;
             }
         }
