@@ -276,9 +276,16 @@ impl Events {
         Self { to, waiting }
     }
 
-    pub(crate) fn try_send(&self, event: MonitorEvent) -> Result<(), TrySendError<MonitorEvent>> {
+    /// Puts `event` in the channel, or says why not: the event is gone then.
+    pub(crate) fn try_send(&self, event: MonitorEvent) -> Result<(), TrySendError<()>> {
         self.waiting.queued();
-        self.to.try_send(event).inspect_err(|_| self.waiting.done())
+        self.to.try_send(event).map_err(|e| {
+            self.waiting.done();
+            match e {
+                TrySendError::Full(_) => TrySendError::Full(()),
+                TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+            }
+        })
     }
 }
 
