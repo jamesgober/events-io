@@ -22,7 +22,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -35,6 +35,7 @@ use super::{
     link::{ToCore, execute},
     monitor::WorkerSlot,
     queue::Queue,
+    rounds::Rounds,
 };
 use crate::{
     Emitted, IdempotencyKey, StepError,
@@ -153,11 +154,6 @@ struct Ping {
     tokens: Vec<u64>,
 }
 
-/// What the timer thread sleeps on.
-struct Timer {
-    stopped: bool,
-}
-
 /// A connected engine's worker.
 pub(crate) struct Worker {
     /// Itself, for the client's calls.
@@ -168,14 +164,17 @@ pub(crate) struct Worker {
     /// `EVENTS_IO_INSTANCE`; sent with every `Serve`.
     instance: Option<String>,
     handlers: Mutex<HashMap<Arc<str>, HandlerFn>>,
+    /// Held while the engine is told what is served, so the last word is
+    /// the whole list. Lock order: this, then `handlers`.
+    telling: Mutex<()>,
     /// The definitions the engine sent, by pipeline and version.
     specs: Mutex<Specs>,
     queue: Queue<Pushed>,
     running: Mutex<Held<Running>>,
     pings: Mutex<VecDeque<Ping>>,
     next_ping: AtomicU64,
-    timer: Mutex<Timer>,
-    tick: Condvar,
+    /// What the heartbeat thread sleeps on between its rounds.
+    rounds: Rounds,
     threads: Mutex<Vec<JoinHandle<()>>>,
     started: AtomicBool,
     epoch: Instant,
@@ -221,13 +220,13 @@ impl Worker {
             capacity: capacity.max(1),
             instance: crate::remote::supervisor::instance_of_env(),
             handlers: Mutex::new(HashMap::new()),
+            telling: Mutex::new(()),
             specs: Mutex::new(HashMap::new()),
             queue: Queue::new(),
             running: Mutex::new(Held::new()),
             pings: Mutex::new(VecDeque::new()),
             next_ping: AtomicU64::new(0),
-            timer: Mutex::new(Timer { stopped: false }),
-            tick: Condvar::new(),
+            rounds: Rounds::new(),
             threads: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
             epoch: Instant::now(),
@@ -249,27 +248,27 @@ impl Worker {
     #[cfg(test)]
     pub(crate) fn jump(&self, ms: u64) {
         self.skew.fetch_add(ms, Ordering::AcqRel);
-        self.tick.notify_all();
+        self.rounds.wake();
     }
 
     /// Serves `name` with `f` from now on. The first handler starts the
     /// worker's threads; each one restates to the engine what is served.
     /// `false` if the name is taken.
     pub(crate) fn add(self: &Arc<Self>, name: &str, f: HandlerFn) -> std::io::Result<bool> {
-        let names = {
+        {
             let mut h = lock(&self.handlers);
             if h.contains_key(name) {
                 return Ok(false);
             }
             h.insert(name.into(), f);
-            let mut names: Vec<String> = h.keys().map(|k| k.to_string()).collect();
-            names.sort();
-            names
-        };
+        }
         if !self.started.swap(true, Ordering::AcqRel) {
             self.start()?;
         }
         let to: Arc<dyn Served> = Arc::new(ToWorker(self.me.clone()));
+        let _telling = lock(&self.telling);
+        let mut names: Vec<String> = lock(&self.handlers).keys().map(|k| k.to_string()).collect();
+        names.sort();
         self.client
             .serve_as(self.capacity, names, self.instance.clone(), to);
         Ok(true)
@@ -439,7 +438,7 @@ impl Worker {
             slot.release(token);
             return;
         }
-        self.tick.notify_all();
+        self.rounds.wake();
         execute(&link, &task, slot);
         lock(&self.running).running.remove(&token);
         slot.release(token);
@@ -501,15 +500,7 @@ impl Worker {
                 }
                 round.max(ROUND_MIN)
             };
-            let t = lock(&self.timer);
-            if t.stopped {
-                return;
-            }
-            let (t, _) = self
-                .tick
-                .wait_timeout(t, round)
-                .unwrap_or_else(PoisonError::into_inner);
-            if t.stopped {
+            if !self.rounds.sleep(round) {
                 return;
             }
         }
@@ -597,8 +588,7 @@ impl Worker {
                 .queue
                 .wait_idle(until.saturating_duration_since(Instant::now()));
         }
-        lock(&self.timer).stopped = true;
-        self.tick.notify_all();
+        self.rounds.stop();
         let threads = std::mem::take(&mut *lock(&self.threads));
         for t in threads {
             // A thread still in a handler past the deadline is left to end

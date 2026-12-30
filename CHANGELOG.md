@@ -11,6 +11,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Handlers registered by several threads at once on a connected engine could be left unserved: an older list of them could reach the engine after a newer one. The engine then kept the tasks of a missing handler waiting until another handler was registered or the link was made again. Since 0.6.0.
+- `Engine::shutdown(Duration::MAX)` panicked. It now waits for as long as it takes.
+- The first heartbeat of a task on a remote worker could be sent up to a second late, when the task started just as the heartbeat thread went to sleep. With a heartbeat timeout near a second or less the engine could take such a task away. Since 0.6.0.
+
 ## [0.7.3] - 2026-12-29
 
 ### Added
