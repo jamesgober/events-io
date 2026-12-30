@@ -1901,6 +1901,32 @@ impl Handlers {
     }
 }
 
+// The lock order. A thread takes a lock only while it holds locks of the
+// rows above it, or none:
+//
+//  1. `compacting`, `cron_pass`: each held over waits for the ledger.
+//  2. `registry`: never read twice by one thread, since a writer that waits
+//     between the two stops the second.
+//  3. The ledger's snapshot, held to the end of a compaction.
+//  4. `crons`, `dedupe`: never both.
+//  5. The shards, several only in `accept`, by index.
+//  6. `handlers`: under a shard in a dispatch, under the registry in a load.
+//  7. The serving table (feature `remote`), then a connection's arrivals.
+//  8. `sealed`, the quota counts, `rng`, `timers`, the queues, and the
+//     monitor's `stuck`: nothing is taken under them but a clock's lock.
+//  9. The ledger's own: a change of epoch, its state, the stripes by index,
+//     the waiters. Its committer takes none of the engine's locks, so an
+//     append may wait for it with any of them held.
+//
+// Taken with none of these held, and none of these taken under them: the
+// monitor's `retired`, `workers` (then a slot's lease), `handles` and
+// `health` (then the watch queue), and the list of watches, under which the
+// application's sinks run. `COUNTING` in `alone` comes before that module's
+// other locks, a queue and the monitor's wake-up.
+//
+// A guard made inside an expression lives to the end of its statement: to
+// the end of the block after `if let` and `match`, and of the whole value in
+// a struct expression.
 pub(crate) struct Inner {
     ledger: Ledger,
     inline: bool,
@@ -3482,12 +3508,15 @@ impl Inner {
             crate::pipeline::file::Mode::Single
         })?;
         {
+            // The registry before the handlers: an emit holds the registry
+            // while it waits for a shard, and a dispatch holds a shard while
+            // it waits for the handlers.
+            let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
             let h = lock(&self.handlers);
             for p in &loaded.pipelines {
                 let spec = p.resolve(&self.policy, &|name| self.known(&h, name), &|name| {
                     h.conds.contains_key(name)
                 })?;
-                let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
                 self.check_sealing(&spec, &reg, false)?;
             }
         }
@@ -3671,7 +3700,8 @@ impl Inner {
             reason: f.describe(),
         })?;
         let now = self.wall();
-        // Lock order everywhere: registry, dedupe, shards in index order.
+        // The registry, then the crons or the dedupe keys, then the shards
+        // in index order (the lock order at `Inner`).
         let reg = self.registry.read().unwrap_or_else(PoisonError::into_inner);
         let mut names: Vec<Arc<str>> = Vec::new();
         let mut crons = None;
@@ -5466,8 +5496,8 @@ impl Inner {
         }
         // An effect letter is not replayed while an attempt taken away may
         // still make the effect: the replay would make it again. Asked
-        // without the shard lock, which the serving table is never held
-        // with; the letter is read again under the lock, and one that
+        // without the shard lock, which the list of workers is never taken
+        // under; the letter is read again under the lock, and one that
         // changed meanwhile (another replay ran the run and it died again)
         // is asked about again.
         let (ticket, ready) = loop {

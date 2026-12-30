@@ -4356,3 +4356,65 @@ fn test_definitions_over_one_record_hold_emits_off_and_they_go_on_after() -> R {
     );
     Ok(())
 }
+
+/// An emit waits for a shard with the registry held, a define waits for the
+/// registry, and a load waits behind the define. The load must not hold the
+/// handlers there: the dispatch that has the shard needs them.
+#[test]
+fn test_a_load_waiting_for_the_registry_leaves_the_handlers_free() -> R {
+    let engine = Arc::new(Engine::memory()?);
+    engine.handler("work", |_| Ok(()))?;
+    let text = "[pipeline.p]\non = \"t\"\n\n[[pipeline.p.step]]\nname = \"work\"\n";
+    engine.load_str(text)?;
+    let inner = engine.inner();
+    let within = |what: &str, done: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(what.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+
+    // As a dispatch would, with any run's shard.
+    let shards: Vec<_> = inner.shards.iter().map(lock).collect();
+    let e = Arc::clone(&engine);
+    let emit = std::thread::spawn(move || e.emit("t", b"").is_ok());
+    let emitting = within("the emit never took the registry", &|| {
+        inner.registry.try_write().is_err()
+    });
+    let e = Arc::clone(&engine);
+    let t = text.to_owned();
+    let define = std::thread::spawn(move || e.load_str(&t).is_ok());
+    let defining = within("the define never waited for the registry", &|| {
+        inner.registry.try_read().is_err()
+    });
+    let (started, starts) = std::sync::mpsc::channel();
+    let e = Arc::clone(&engine);
+    let t = text.to_owned();
+    let load = std::thread::spawn(move || {
+        let _ = started.send(());
+        e.load_str(&t).is_ok()
+    });
+    starts.recv()?;
+    // Long enough for the load to get as far as it can.
+    std::thread::sleep(Duration::from_millis(200));
+    let free = within(
+        "a load waits for the registry with the handlers held",
+        &|| inner.handlers.try_lock().is_ok(),
+    );
+    drop(shards);
+    emitting?;
+    defining?;
+    if let Err(e) = free {
+        // Those threads may wait for each other for good.
+        std::mem::forget(engine);
+        return Err(e.into());
+    }
+    assert!(emit.join().is_ok_and(|ok| ok));
+    assert!(define.join().is_ok_and(|ok| ok));
+    assert!(load.join().is_ok_and(|ok| ok));
+    Ok(())
+}
