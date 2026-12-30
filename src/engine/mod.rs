@@ -26,6 +26,8 @@ mod slots;
 #[cfg(feature = "remote")]
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
+mod rounds;
+#[cfg(feature = "remote")]
 pub(crate) mod serving;
 pub(crate) mod sinks;
 #[cfg(feature = "remote")]
@@ -2580,6 +2582,9 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn shutdown(self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        // `Duration::MAX`, for "however long it takes", is past what a clock
+        // can hold once it is added to the time.
+        let deadline = deadline.min(LONGEST_SHUTDOWN);
         match &self.side {
             Side::Local(inner) => inner.shutdown(deadline),
             #[cfg(feature = "remote")]
@@ -2669,6 +2674,9 @@ impl Engine {
 /// to reach the watchers: a program that only drops its engine hears of the
 /// runs that just ended.
 const DROP_WATCH_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest a shutdown waits.
+const LONGEST_SHUTDOWN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 impl Drop for Engine {
     fn drop(&mut self) {

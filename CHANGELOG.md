@@ -31,6 +31,9 @@
 - A `shutdown` or drop of a connected engine could last until the engine at the other end cut a full link. It now leaves a write that is stuck behind.
 - A worker whose link was made again, or that registered another handler while it worked, could be given fewer tasks at once than it has threads until its link ended. It took a worker with two threads or more, and that moment to fall between the engine recording the result of one of its tasks and the answer reaching it, while another of its tasks still ran. The engine then went on holding a room for the finished task. The worker's other threads went on working, so nothing was lost or run twice. Since 0.7.1.
 - A task that reached a worker as it was stopping, and that it dropped, was kept for it until its lease ended, though the worker had said it runs nothing more. It now goes to another worker as soon as the stopping one has answered what it still runs, with no attempt counted. A worker that has ended its last task and closed its link by then has not answered: such a task waits for its lease as before.
+- Handlers registered by several threads at once on a connected engine could be left unserved: an older list of them could reach the engine after a newer one. The engine then kept the tasks of a missing handler waiting until another handler was registered or the link was made again. Since 0.6.0.
+- `Engine::shutdown(Duration::MAX)` panicked. It now waits for as long as it takes.
+- The first heartbeat of a task on a remote worker could be sent up to a second late, when the task started just as the heartbeat thread went to sleep. With a heartbeat timeout near a second or less the engine could take such a task away. Since 0.6.0.
 
 ### Changed
 

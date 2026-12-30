@@ -4896,3 +4896,60 @@ fn test_a_connected_shutdown_leaves_a_hanging_handler_at_its_deadline() -> R {
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
 }
+
+/// Handlers registered by several threads at once are all served: the last
+/// list the engine is told of is the whole one.
+#[test]
+fn test_handlers_registered_at_once_are_all_served() -> R {
+    const THREADS: usize = 6;
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    for round in 0..60 {
+        let w = worker(&owner, 1)?;
+        let gate = std::sync::Barrier::new(THREADS);
+        let registered = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    let (w, gate) = (&w, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        w.handler(&format!("h{n}"), |_| Ok(())).is_ok()
+                    })
+                })
+                .collect();
+            threads.into_iter().all(|t| t.join().unwrap_or(false))
+        });
+        assert!(registered);
+        wait(&format!("all handlers of round {round}"), || {
+            owner
+                .monitor()
+                .snapshot()
+                .is_ok_and(|s| s.remote_workers.iter().any(|w| w.handlers.len() == THREADS))
+        })?;
+        w.shutdown(Duration::from_secs(1))?;
+        wait("the worker to leave", || {
+            owner
+                .monitor()
+                .snapshot()
+                .is_ok_and(|s| s.remote_workers.is_empty())
+        })?;
+    }
+    Ok(())
+}
+
+/// The longest deadline there is means "however long it takes", on both
+/// kinds of engine.
+#[test]
+fn test_a_shutdown_takes_the_longest_deadline() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let (w, run, go) = slow_worker(&owner, 1)?;
+    let stop = std::thread::spawn(move || w.shutdown(Duration::MAX).map(|r| r.busy_workers));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!stop.is_finished());
+    go.send(())?;
+    assert_eq!(stop.join().map_err(|_| "the shutdown panicked")??, 0);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    assert_eq!(owner.shutdown(Duration::MAX)?.busy_workers, 0);
+    Ok(())
+}
