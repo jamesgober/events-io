@@ -5525,11 +5525,19 @@ impl Inner {
                 dead: d.dead,
                 event: None,
             });
-            let ready: Vec<u16> = sh
+            let (ready, runs): (Vec<u16>, bool) = sh
                 .live
                 .get(&run)
-                .map(|r| r.ready().collect())
+                .map(|r| (r.ready().collect(), r.has_running()))
                 .unwrap_or_default();
+            drop(sh);
+            // A step still running when its run died is watched again. The
+            // monitor may sleep with nothing in hand: it looks now, and
+            // again a health period later, so a step nobody has is found
+            // on an engine where nothing else happens.
+            if runs {
+                self.mon.wake.poke();
+            }
             break (ticket, ready);
         };
         self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
@@ -6269,3 +6277,5 @@ mod tests;
 mod unsettled_order_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod unsettled_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod verdict_tests;

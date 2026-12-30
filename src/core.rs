@@ -525,6 +525,15 @@ impl Run {
             .any(|i| !self.is_timer(i) && matches!(self.steps[i].state, StepState::Running { .. }))
     }
 
+    /// Whether any step, a compensation included, runs on a worker: a timer
+    /// step waits on no worker.
+    pub(crate) fn has_running(&self) -> bool {
+        self.steps
+            .iter()
+            .enumerate()
+            .any(|(i, s)| !self.is_timer(i) && matches!(s.state, StepState::Running { .. }))
+    }
+
     /// The compensations of an ending run, in the order they run: the
     /// compensation step of each completed step that has one, the step
     /// completed last first. None for a cancel, unless the pipeline

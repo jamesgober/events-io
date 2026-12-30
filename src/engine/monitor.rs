@@ -949,8 +949,9 @@ impl Inner {
 
     /// Takes back a remote task that never started: its worker never asked
     /// to hold it, so its handler never ran. The step runs again under a new
-    /// token, and no fence is recorded or counted against the poison limit.
-    /// Returns whether the step still ran the task.
+    /// token, in a run in the dead letters once it is replayed, and no fence
+    /// is recorded or counted against the poison limit. Returns whether the
+    /// step still ran the task.
     #[cfg(feature = "remote")]
     pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
         let ready: Vec<u16> = {
@@ -962,13 +963,16 @@ impl Inner {
             if self.ledger.submit(&[]).is_err() {
                 return false;
             }
-            let Some(r) = sh.live.get_mut(&lease.run) else {
-                return false;
-            };
-            if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
+            if !sh
+                .run_mut(&lease.run)
+                .is_some_and(|r| r.withdraw(lease.step, Token::from_u64(lease.token)))
+            {
                 return false;
             }
-            r.ready().collect()
+            sh.live
+                .get(&lease.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default()
         };
         // Each step goes once what it rests on is durable (D-089): the
         // taken-back step at once, unless its progress is still on its way.
@@ -982,6 +986,13 @@ impl Inner {
     /// cap is reached, when its run goes to the dead-letter queue. Returns
     /// the fence's ticket, if it recorded one (the dispatch does not wait
     /// for it).
+    ///
+    /// The run need not be live. In the dead letters it has its end already:
+    /// the fence alone is recorded, so its letter and a replay know that the
+    /// attempt is over, and nothing goes again before a replay, which starts
+    /// the count of verdicts over. Cancelled, or its letter discarded, the
+    /// ledger has nothing to say of the attempt, except of an at-most-once
+    /// step whose effect started. The worker is taken back in every case.
     pub(crate) fn fence(
         self: &Arc<Self>,
         lease: &Lease,
@@ -995,102 +1006,68 @@ impl Inner {
             );
         let now = now_ms();
         let token = Token::from_u64(lease.token);
-        let (ticket, dead, pipeline, step, ready) = 'fenced: {
+        let pipeline = Arc::clone(&lease.spec.name);
+        let step = lease.step_name();
+        let (ticket, dead, ready) = {
             let mut sh = self.shard(&lease.run);
             // The attempt in flight when its run was cancelled or ended by
             // intent: taken away, its effect may have happened, and its
-            // letter says so. Its worker goes as any other's does.
-            if let Some(s) = sh.late_step(&lease.run, lease.step) {
-                if s.mark != crate::core::Mark::Started(token)
-                    || slot.is_some_and(|s| !s.fence(lease.token))
-                {
-                    return None;
-                }
-                let r = sh.late_run(&lease.run)?;
-                let pipeline = Arc::clone(&r.spec.name);
-                let step = r.spec.steps.get(usize::from(lease.step))?.name.to_string();
-                if abandon && let Some(s) = slot {
-                    s.left_inside.store(true, Ordering::Release);
-                }
-                let entry = Entry::TaskFenced {
-                    run: lease.run,
-                    step: lease.step,
-                    token,
-                    verdict,
-                };
-                let ticket = self.ledger.submit(std::slice::from_ref(&entry)).ok()?;
-                sh.apply(&entry);
-                push_recent(
-                    &self.mon.stuck,
-                    Stuck {
-                        run: lease.run,
-                        pipeline: pipeline.to_string(),
-                        step: step.clone(),
-                        verdict,
-                        worker: slot.map(|s| s.id),
-                        at_ms: now,
-                        dead_lettered: false,
-                    },
-                );
-                break 'fenced (ticket, false, pipeline, step, Vec::new());
-            }
-            let r = sh.live.get(&lease.run)?;
-            let st = r.steps.get(usize::from(lease.step))?;
-            if st.state != (StepState::Running { token }) {
-                return None;
-            }
-            // A task judged silent is fenced only if it still is, read
-            // under this lock, which its worker's requests to the core take
-            // to check that it holds its step: either the request sees the
-            // fence, or this sees the request (D-087).
-            if verdict == Verdict::Frozen
-                && let Some(s) = slot
-                && !s.silent_for(self.mono(), lease.watch().heartbeat_ms)
-            {
+            // letter says so.
+            let late = sh
+                .late_step(&lease.run, lease.step)
+                .is_some_and(|s| s.mark == crate::core::Mark::Started(token));
+            let runs = sh
+                .run(&lease.run)
+                .and_then(|r| r.steps.get(usize::from(lease.step)))
+                .is_some_and(|s| s.state == StepState::Running { token });
+            let recorded = late || runs;
+            // Nothing to record: only a worker whose thread is still in the
+            // handler is taken back. One that came out is about to be free,
+            // its result recorded or refused.
+            if !recorded && !(abandon && slot.is_some_and(|s| s.is_inside(lease.token))) {
                 return None;
             }
             if let Some(s) = slot
-                && !s.fence(lease.token)
+                && !self.let_go(lease, verdict, s, abandon)
             {
                 return None;
             }
-            // Seen by a replay of the letter this may write, from now on.
-            if abandon && let Some(s) = slot {
-                s.left_inside.store(true, Ordering::Release);
-            }
-            let spec = &r.spec.steps[usize::from(lease.step)];
-            let end = poison_end(r, lease.step);
-            let zombies = self.mon.zombies.load(Ordering::Acquire);
-            let why = if let Some(why) = poison(r, lease.step, verdict) {
-                Some(why)
-            } else if abandon && zombies >= self.mon.zombie_cap {
-                Some(format!(
-                    "step {:?} was {verdict} while {zombies} abandoned workers were still \
-                     running (the zombie cap)",
-                    &*spec.name
-                ))
+            let live = sh.live.get(&lease.run).filter(|_| runs);
+            let end = live.map_or(RunEnd::DeadLettered, |r| poison_end(r, lease.step));
+            let why = live.and_then(|r| {
+                let zombies = self.mon.zombies.load(Ordering::Acquire);
+                if let Some(why) = poison(r, lease.step, verdict) {
+                    Some(why)
+                } else if abandon && zombies >= self.mon.zombie_cap {
+                    Some(format!(
+                        "step {step:?} was {verdict} while {zombies} abandoned workers were still \
+                         running (the zombie cap)",
+                    ))
+                } else {
+                    None
+                }
+            });
+            let why = letter_reason(why, end);
+            let dead_already = live.is_none() && runs;
+            let ticket = if recorded {
+                let entries = fence_entries(
+                    lease.run,
+                    lease.step,
+                    token,
+                    verdict,
+                    now,
+                    end,
+                    why.as_deref(),
+                );
+                let ticket = self.ledger.submit(&entries).ok()?;
+                for e in &entries {
+                    let d = sh.apply(e);
+                    self.count(d);
+                }
+                Some(ticket)
             } else {
                 None
             };
-            let why = letter_reason(why, end);
-            let entries = fence_entries(
-                lease.run,
-                lease.step,
-                token,
-                verdict,
-                now,
-                end,
-                why.as_deref(),
-            );
-            let pipeline = Arc::clone(&r.spec.name);
-            let step = spec.name.to_string();
-            let Ok(ticket) = self.ledger.submit(&entries) else {
-                return None;
-            };
-            for e in &entries {
-                let d = sh.apply(e);
-                self.count(d);
-            }
             // Recorded before the shard is unlocked: a reader that sees the
             // fence or the dead letter sees the stuck task too (`stuck` is
             // only ever locked after a shard, or alone).
@@ -1103,16 +1080,17 @@ impl Inner {
                     verdict,
                     worker: slot.map(|s| s.id),
                     at_ms: now,
-                    dead_lettered: why.is_some(),
+                    dead_lettered: why.is_some() || dead_already,
                 },
             );
             // The step again, or, in an ending run, whatever comes next.
             let ready: Vec<u16> = sh
                 .live
                 .get(&lease.run)
+                .filter(|_| runs)
                 .map(|r| r.ready().collect())
                 .unwrap_or_default();
-            (ticket, why.is_some(), pipeline, step, ready)
+            (ticket, why.is_some(), ready)
         };
         #[cfg(test)]
         if let Some((reached, release)) = lock(&self.mon.faults.fence_hold).take() {
@@ -1147,7 +1125,7 @@ impl Inner {
                 self.queue.done();
             }
         }
-        if dead {
+        if dead && let Some(ticket) = ticket {
             self.after(Act {
                 ticket,
                 run: lease.run,
@@ -1157,7 +1135,7 @@ impl Inner {
                 compact: true,
                 finished: Some((Arc::clone(&pipeline), RunStatus::DeadLettered)),
             });
-        } else {
+        } else if !ready.is_empty() {
             // The step again without waiting for the fence to be durable
             // (PLAN D-044): the new attempt's `TaskStarted` and everything
             // it records come after `TaskFenced` in the ledger, so none of
@@ -1171,7 +1149,30 @@ impl Inner {
         if abandon {
             self.top_up();
         }
-        Some(ticket)
+        ticket
+    }
+
+    /// The worker's side of a verdict on the task it holds, under the lock
+    /// of the task's shard: takes the task out of its slot, and notes that
+    /// its thread was left inside, which a replay of a letter written from
+    /// now on sees. `false`, and nothing done, if the worker let go of the
+    /// task already.
+    ///
+    /// A task judged silent is taken only if it still is, read under this
+    /// lock, which its worker's requests to the core take to check that it
+    /// holds its step: either the request sees the fence, or this sees the
+    /// request (D-087).
+    fn let_go(&self, lease: &Lease, verdict: Verdict, slot: &WorkerSlot, abandon: bool) -> bool {
+        if verdict == Verdict::Frozen && !slot.silent_for(self.mono(), lease.watch().heartbeat_ms) {
+            return false;
+        }
+        if !slot.fence(lease.token) {
+            return false;
+        }
+        if abandon {
+            slot.left_inside.store(true, Ordering::Release);
+        }
+        true
     }
 
     // ------------------------------------------------------------ the ledger
@@ -1441,6 +1442,18 @@ impl Inner {
             f.wakes.load(Ordering::Relaxed),
             f.past_next.load(Ordering::Relaxed),
         )
+    }
+
+    /// The worker that holds the task of step `step` of run `run`, and its
+    /// lease.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn slot_of(&self, run: RunId, step: &str) -> Option<(Arc<WorkerSlot>, Lease)> {
+        lock(&self.mon.workers).iter().find_map(|w| {
+            let l = w
+                .lease(w.token())
+                .filter(|l| l.run == run && l.step_name() == step)?;
+            Some((Arc::clone(w), l))
+        })
     }
 
     /// Whether dead run `run` has an at-most-once attempt that may still
@@ -2744,7 +2757,7 @@ pub struct Stuck {
     /// When, in milliseconds since the Unix epoch.
     pub at_ms: u64,
     /// Whether its run went to the dead-letter queue (a poison task, or the
-    /// zombie cap) instead of being dispatched again.
+    /// zombie cap) instead of being dispatched again, or was there already.
     pub dead_lettered: bool,
 }
 

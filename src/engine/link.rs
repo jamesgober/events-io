@@ -219,18 +219,18 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
     }
     // The condition is the application's code too: it runs inside the
     // slot (D-088).
-    core.handler_starts(task, slot);
+    starts(core, task, slot);
     if let Some(c) = &task.spec.steps[usize::from(task.step)].when {
         let check = ctx::Check::new(task);
         match catch_unwind(AssertUnwindSafe(|| check.passes(c, task.check.as_ref()))) {
             Ok(true) => {}
             Ok(false) => {
-                core.handler_ended(task, slot);
+                ended(core, task, slot);
                 asking(core, slot, || core.skip(task));
                 return;
             }
             Err(p) => {
-                core.handler_ended(task, slot);
+                ended(core, task, slot);
                 let reason = format!("the step's condition panicked: {}", panic_message(&*p));
                 asking(core, slot, || {
                     core.fail(task, slot, &StepError::retry(reason))
@@ -244,25 +244,26 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         // Only the time in the condition and the handler is watched: the
         // slot is empty while the effect record is flushed, and written
         // again before the handler.
+        slot.leave();
         core.effect_waits(task, slot);
         if !asking(core, slot, || core.effect_started(task, slot)) {
-            core.handler_ended(task, slot);
+            ended(core, task, slot);
             return;
         }
-        core.handler_starts(task, slot);
+        starts(core, task, slot);
         // Taken away since the mark was recorded: fenced by the monitor
         // here, or on a connected worker by a cancel or a lease that lapsed
         // while the answer came. Its letter says the effect may have
         // happened; the handler must not make it now.
         if !slot.holds(task.token.get()) {
-            core.handler_ended(task, slot);
+            ended(core, task, slot);
             return;
         }
     }
     let started = Instant::now();
     let mut ctx = Ctx::new(task, core, slot);
     let result = catch_unwind(AssertUnwindSafe(|| (task.handler)(&mut ctx)));
-    core.handler_ended(task, slot);
+    ended(core, task, slot);
     let outcome = match result {
         Ok(Ok(())) => Ok((ctx.output.take(), std::mem::take(&mut ctx.emits))),
         Ok(Err(e)) => Err(e),
@@ -283,6 +284,18 @@ pub(super) fn execute(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
         Ok((output, emits)) => core.complete(task, slot, output.as_deref(), &emits, micros),
         Err(e) => core.fail(task, slot, &e),
     }
+}
+
+/// The condition or the handler of `task` is about to run.
+fn starts(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
+    slot.enter(task.token.get());
+    core.handler_starts(task, slot);
+}
+
+/// It returned or panicked; its result is not recorded yet.
+fn ended(core: &dyn ToCore, task: &Task, slot: &WorkerSlot) {
+    slot.leave();
+    core.handler_ended(task, slot);
 }
 
 /// A request the worker waits on, counted on its slot from before it goes
