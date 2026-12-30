@@ -160,6 +160,8 @@ struct Timer {
 
 /// A connected engine's worker.
 pub(crate) struct Worker {
+    /// Itself, for the client's calls.
+    me: std::sync::Weak<Self>,
     client: Arc<Client>,
     capacity: u32,
     /// The instance a supervisor started this process as, from
@@ -213,7 +215,8 @@ impl Served for ToWorker {
 
 impl Worker {
     pub(crate) fn new(client: Arc<Client>, capacity: u32) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             client,
             capacity: capacity.max(1),
             instance: crate::remote::supervisor::instance_of_env(),
@@ -266,7 +269,7 @@ impl Worker {
         if !self.started.swap(true, Ordering::AcqRel) {
             self.start()?;
         }
-        let to: Arc<dyn Served> = Arc::new(ToWorker(Arc::downgrade(self)));
+        let to: Arc<dyn Served> = Arc::new(ToWorker(self.me.clone()));
         self.client
             .serve_as(self.capacity, names, self.instance.clone(), to);
         Ok(true)
@@ -575,11 +578,27 @@ impl Worker {
         if !self.started.load(Ordering::Acquire) {
             return 0;
         }
+        let until = Instant::now() + deadline;
         self.queue.stop();
-        let _ = self.queue.wait_empty(deadline);
+        // The threads in `run`: `running` misses one that has just taken
+        // its task.
+        let mut busy = self.queue.wait_idle(Duration::ZERO);
+        if busy > 0 && !deadline.is_zero() {
+            // The engine sends nothing more meanwhile, and asks anew what
+            // runs here: a task dropped from the queue just now goes to
+            // another worker at once.
+            self.client.serve_as(
+                self.capacity,
+                Vec::new(),
+                self.instance.clone(),
+                Arc::new(ToWorker(self.me.clone())),
+            );
+            busy = self
+                .queue
+                .wait_idle(until.saturating_duration_since(Instant::now()));
+        }
         lock(&self.timer).stopped = true;
         self.tick.notify_all();
-        let busy = lock(&self.running).running.len();
         let threads = std::mem::take(&mut *lock(&self.threads));
         for t in threads {
             // A thread still in a handler past the deadline is left to end

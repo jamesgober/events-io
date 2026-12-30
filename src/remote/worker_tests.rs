@@ -3,7 +3,7 @@
 //! leases.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -4622,4 +4622,92 @@ fn test_a_discarded_letter_of_a_remote_payment_stays_discarded_after_a_restart()
 fn test_a_discarded_letter_of_a_remote_payment_stays_discarded_after_a_compaction_and_a_restart()
 -> R {
     remote_letter_discarded(true)
+}
+
+/// A connected engine that serves "slow" with a handler that says it began
+/// and then waits for `go`, and a run of it that has begun.
+#[allow(clippy::type_complexity)]
+fn slow_worker(
+    owner: &Engine,
+    workers: usize,
+) -> Result<(Engine, RunId, mpsc::Sender<()>), Box<dyn std::error::Error>> {
+    owner.pipeline(Pipeline::new("slow").on("go").step(Step::new("slow")))?;
+    let w = worker(owner, workers)?;
+    let (began, begins) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    w.handler("slow", move |_| {
+        let _ = began.send(());
+        let _ = gone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv_timeout(Duration::from_secs(20));
+        Ok(())
+    })?;
+    let run = owner.emit("go", b"")?.runs[0];
+    begins.recv_timeout(Duration::from_secs(10))?;
+    Ok((w, run, go))
+}
+
+/// `shutdown` of a connected engine waits for the running handler, whose
+/// result counts, and the engine gives the worker nothing more meanwhile.
+#[test]
+fn test_a_connected_shutdown_waits_for_the_running_handler() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let (w, run, go) = slow_worker(&owner, 2)?;
+    let stop = std::thread::spawn(move || {
+        let start = Instant::now();
+        let busy = w.shutdown(Duration::from_secs(10)).map(|r| r.busy_workers);
+        (busy.ok(), start.elapsed())
+    });
+    wait("the worker to serve nothing", || {
+        owner
+            .monitor()
+            .snapshot()
+            .is_ok_and(|s| s.remote_workers.iter().all(|w| w.handlers.is_empty()))
+    })?;
+    // Another worker gets what comes now, at once.
+    let other = worker(&owner, 1)?;
+    other.handler("slow", |_| Ok(()))?;
+    let start = Instant::now();
+    let next = owner.emit("go", b"")?.runs[0];
+    assert_eq!(ended(&owner, next)?, RunStatus::Completed);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(!stop.is_finished(), "the handler still runs");
+    std::thread::sleep(Duration::from_millis(300));
+    go.send(())?;
+    let (busy, took) = stop.join().map_err(|_| "the shutdown panicked")?;
+    assert_eq!(busy, Some(0));
+    assert!(took < Duration::from_secs(9), "waited {took:?}");
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Completed, "{d:?}");
+    assert_eq!(d.steps[0].attempts, 1);
+    other.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// A handler that hangs holds a connected engine's `shutdown` no longer
+/// than its deadline, and is counted as busy.
+#[test]
+fn test_a_connected_shutdown_leaves_a_hanging_handler_at_its_deadline() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let (w, run, go) = slow_worker(&owner, 1)?;
+    let start = Instant::now();
+    let report = w.shutdown(Duration::from_millis(500))?;
+    let took = start.elapsed();
+    assert_eq!(report.busy_workers, 1);
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    assert_eq!(d.status, RunStatus::Running, "{d:?}");
+    drop(go);
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
 }
