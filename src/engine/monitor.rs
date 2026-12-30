@@ -21,19 +21,20 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, io,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::Sender,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use super::{
     Act, Inner, Task,
     lease::{IDLE, Slot, Wake, Woke},
     lock, now_ms,
+    sinks::{Delivery, Sinks},
 };
 use crate::{
     core::StepState,
@@ -151,7 +152,7 @@ pub(crate) struct Monitoring {
     health: Mutex<Vec<ComponentHealth>>,
     /// Monotonic milliseconds when the acknowledger last finished an act.
     pub(crate) ack_beat: AtomicU64,
-    pub(crate) watchers: Watchers,
+    pub(crate) watchers: Arc<Watchers>,
     latency: Box<[Mutex<Latency>]>,
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -181,7 +182,7 @@ impl Monitoring {
             retired: Mutex::new(VecDeque::new()),
             health: Mutex::new(Vec::new()),
             ack_beat: AtomicU64::new(0),
-            watchers: Watchers::new(),
+            watchers: Arc::new(Watchers::new()),
             latency: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             #[cfg(test)]
             faults: Faults::default(),
@@ -1362,9 +1363,10 @@ impl Inner {
     }
 
     /// Ends every watch: after the acts are drained at shutdown, since a
-    /// run's `RunFinished` goes out from its act.
-    pub(crate) fn stop_watchers(&self) {
-        self.mon.watchers.stop();
+    /// run's `RunFinished` goes out from its act. Waits up to `limit` for
+    /// what is queued to be delivered; how many events were not.
+    pub(crate) fn stop_watchers(&self, limit: Duration) -> usize {
+        self.mon.watchers.stop(limit)
     }
 
     /// The worker threads to join at shutdown: every one not abandoned.
@@ -1763,34 +1765,33 @@ struct WatchQueue {
 
 /// The watchers of an engine and the thread that delivers to them.
 pub(crate) struct Watchers {
-    count: AtomicUsize,
     queue: Mutex<WatchQueue>,
     cv: Condvar,
-    sinks: Mutex<Vec<(u64, Box<dyn MonitorSink>)>>,
-    next: AtomicU64,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    sinks: Sinks<Box<dyn MonitorSink>>,
+    /// The delivery thread, once there is one.
+    thread: Mutex<Option<std::thread::ThreadId>>,
+    delivery: Arc<Delivery>,
     dropped_total: AtomicU64,
 }
 
 impl Watchers {
     fn new() -> Self {
         Self {
-            count: AtomicUsize::new(0),
             queue: Mutex::new(WatchQueue {
                 events: VecDeque::new(),
                 dropped: 0,
                 stopped: false,
             }),
             cv: Condvar::new(),
-            sinks: Mutex::new(Vec::new()),
-            next: AtomicU64::new(1),
+            sinks: Sinks::new(),
             thread: Mutex::new(None),
+            delivery: Arc::default(),
             dropped_total: AtomicU64::new(0),
         }
     }
 
     fn publish(&self, make: impl FnOnce() -> MonitorEvent) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if self.sinks.count() == 0 {
             return;
         }
         let e = make();
@@ -1802,27 +1803,49 @@ impl Watchers {
             q.dropped += 1;
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.delivery.waiting().queued();
             q.events.push_back(e);
         }
         drop(q);
         self.cv.notify_one();
     }
 
-    fn stop(&self) {
+    fn add(self: &Arc<Self>, sink: Box<dyn MonitorSink>) -> u64 {
+        let id = self.sinks.add(sink).id();
+        let mut t = lock(&self.thread);
+        if t.is_none() && !lock(&self.queue).stopped {
+            let me = Arc::clone(self);
+            *t = std::thread::Builder::new()
+                .name("events-io-watch".into())
+                .spawn(move || {
+                    let _delivers = me.delivery.begin();
+                    me.deliver();
+                })
+                .ok()
+                .map(|h| h.thread().id());
+        }
+        id
+    }
+
+    /// Takes no more events and waits up to `limit` for the ones queued to
+    /// be delivered. A sink that takes longer keeps its thread, which ends
+    /// after it. Called from a sink, this does not wait. How many events
+    /// were not delivered by then.
+    fn stop(&self, limit: Duration) -> usize {
         lock(&self.queue).stopped = true;
         self.cv.notify_all();
-        let h = lock(&self.thread).take();
-        if let Some(h) = h
-            && h.thread().id() != std::thread::current().id()
-        {
-            let _ = h.join();
+        let thread = *lock(&self.thread);
+        if thread.is_some_and(|t| t != std::thread::current().id()) {
+            self.delivery.wait(limit)
+        } else {
+            self.delivery.waiting().count()
         }
     }
 
     /// Delivers queued events until stopped, then what is left.
     fn deliver(&self) {
         loop {
-            let (batch, dropped, stopped) = {
+            let (mut batch, dropped, stopped) = {
                 let mut q = lock(&self.queue);
                 while q.events.is_empty() && q.dropped == 0 && !q.stopped {
                     q = self
@@ -1834,19 +1857,14 @@ impl Watchers {
                 let dropped = std::mem::take(&mut q.dropped);
                 (batch, dropped, q.stopped)
             };
-            let mut sinks = lock(&self.sinks);
-            let send = |e: &MonitorEvent, sinks: &mut Vec<(u64, Box<dyn MonitorSink>)>| {
-                // A sink that panics is dropped; the others go on.
-                sinks.retain_mut(|(_, s)| catch_unwind(AssertUnwindSafe(|| s.event(e))).is_ok());
-            };
             if dropped > 0 {
-                send(&MonitorEvent::Dropped { events: dropped }, &mut sinks);
+                self.delivery.waiting().queued();
+                batch.insert(0, MonitorEvent::Dropped { events: dropped });
             }
-            for e in &batch {
-                send(e, &mut sinks);
-            }
-            self.count.store(sinks.len(), Ordering::Release);
-            drop(sinks);
+            // A sink that panics is dropped; the others go on.
+            let waiting = self.delivery.waiting();
+            self.sinks
+                .deliver(&batch, |s, e| s.event(e), || waiting.done());
             if stopped {
                 return;
             }
@@ -2221,11 +2239,18 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
-    /// A sink must not start or stop a watch, hold the last handle on the
-    /// engine, or block. It is called with the list of watches held: the
-    /// first waits for itself for good, and a shutdown waits for the sink,
-    /// whatever its deadline. Send the event to a channel and act on it in
-    /// a thread of your own.
+    /// A sink may start and stop watches, its own included, and use the
+    /// engine. A watch started in a sink gets the events after the one it
+    /// was started at. Stopping a watch waits for a call of its sink under
+    /// way, so no call comes after, except in a sink, where nothing is
+    /// waited for: the call under way is the last. So do not stop a watch
+    /// while you hold a lock its sink takes. A sink that blocks holds up
+    /// the others; a shutdown waits for it up to its deadline, and dropping
+    /// the engine without one up to a second. Events not delivered by then
+    /// still are while the program runs on; the shutdown's report counts
+    /// them ([`ShutdownReport::undelivered_events`]).
+    ///
+    /// [`ShutdownReport::undelivered_events`]: crate::ShutdownReport::undelivered_events
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
     /// after every event of the run published before its end was recorded.
@@ -2268,28 +2293,10 @@ impl Monitor {
                 };
             }
         };
-        let w = &inner.mon.watchers;
-        let id = w.next.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut sinks = lock(&w.sinks);
-            sinks.push((id, Box::new(sink)));
-            w.count.store(sinks.len(), Ordering::Release);
-        }
-        let mut t = lock(&w.thread);
-        if t.is_none() && !lock(&w.queue).stopped {
-            let me = Arc::downgrade(inner);
-            *t = std::thread::Builder::new()
-                .name("events-io-watch".into())
-                .spawn(move || {
-                    if let Some(inner) = me.upgrade() {
-                        inner.mon.watchers.deliver();
-                    }
-                })
-                .ok();
-        }
+        let watchers = &inner.mon.watchers;
         WatchHandle {
-            id,
-            from: WatchFrom::Local(Arc::downgrade(inner)),
+            id: watchers.add(Box::new(sink)),
+            from: WatchFrom::Local(Arc::downgrade(watchers)),
         }
     }
 }
@@ -2320,7 +2327,7 @@ pub struct WatchHandle {
 }
 
 enum WatchFrom {
-    Local(Weak<Inner>),
+    Local(Weak<Watchers>),
     #[cfg(feature = "remote")]
     Connected(Weak<super::connected::Connected>),
 }
@@ -2343,12 +2350,9 @@ impl WatchHandle {
 impl Drop for WatchHandle {
     fn drop(&mut self) {
         match &self.from {
-            WatchFrom::Local(inner) => {
-                if let Some(inner) = inner.upgrade() {
-                    let w = &inner.mon.watchers;
-                    let mut sinks = lock(&w.sinks);
-                    sinks.retain(|(id, _)| *id != self.id);
-                    w.count.store(sinks.len(), Ordering::Release);
+            WatchFrom::Local(w) => {
+                if let Some(w) = w.upgrade() {
+                    drop(w.sinks.take(self.id));
                 }
             }
             #[cfg(feature = "remote")]
