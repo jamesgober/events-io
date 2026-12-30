@@ -839,7 +839,7 @@ pub struct DeadLetter {
 pub enum DeadLetterKind { StepFailed, CompensationFailed, EffectUnknown, EffectUnsettled /* 0.7.3 */ }
 ```
 
-A step still waiting for a worker when its run goes to the dead letters does not run: it gets a failure that says `not run: the run went to the dead-letter queue while this step waited`, and a replay runs it. One whose condition is found false then is skipped, as in a live run. A handler already running goes on, and its result is recorded.
+A step still waiting for a worker when its run goes to the dead letters does not run: it gets a failure that says `not run: the run went to the dead-letter queue while this step waited`, and a replay runs it. One whose condition is found false then is skipped, as in a live run. A handler already running goes on. Its result is recorded if it comes before the step's timeout, and a later one is refused (0.7.4).
 
 A replayed run keeps its completed steps and its history; its failed steps start a new series of attempts, and a new allowance of `max_replacements`. `Monitor::run` shows every attempt kept and every verdict. For a run dead-lettered as `CompensationFailed`, `step` names the step whose compensation failed, and a replay runs the compensations that are left, from that one.
 
@@ -1070,7 +1070,7 @@ Every error enum is `#[non_exhaustive]`, implements `std::error::Error` with its
 | Type | Variants |
 |---|---|
 | `EmitError`, `DefineError`, `CancelError`, `DeadLetterError` | add `Unavailable { after }` (no reply over the link in time), `NotAllowed { reason }` (beyond the key's rights) and `Remote { code, reason }` (a refusal this version cannot rebuild exactly) |
-| `EmitError`, `DefineError`, `CancelError`, `DeadLetterError`, `MonitorError` | add `LinkFull { after }` (0.7.4): the link was up and took nothing more in time; the request was never sent and had no effect |
+| `EmitError`, `DefineError`, `CancelError`, `DeadLetterError`, `MonitorError` | add `LinkFull { after }` (0.7.4): the link was up, and the request still waited to be sent when the timeout ran out; it was never sent and had no effect |
 | `DefineError` | adds `NotOwner { call }` (`condition` or `unseal` in a connected process) |
 | `RunError` | adds `NotOwner { call }` (`run_until_idle` in a connected process) |
 | `MonitorError` | new: `Unavailable { after }`, `NotAllowed { reason }`, `ShuttingDown`, `Remote { code, reason }`; returned by `Monitor::snapshot`, `run`, `tasks` and `DeadLetters::list` |

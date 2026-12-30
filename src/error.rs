@@ -357,9 +357,9 @@ pub enum DefineError {
         /// How long the call waited.
         after: std::time::Duration,
     },
-    /// Over a link (feature `remote`): the link was up and took nothing more
-    /// within the connected engine's timeout, so the request was never sent
-    /// and had no effect.
+    /// Over a link (feature `remote`): the link was up, and the request still
+    /// waited to be sent when the connected engine's timeout ran out. It was
+    /// never sent and had no effect.
     LinkFull {
         /// How long the call waited.
         after: std::time::Duration,
@@ -672,9 +672,9 @@ pub enum EmitError {
         /// How long the call waited.
         after: std::time::Duration,
     },
-    /// Over a link (feature `remote`): the link was up and took nothing more
-    /// within the connected engine's timeout, so the request was never sent
-    /// and had no effect.
+    /// Over a link (feature `remote`): the link was up, and the request still
+    /// waited to be sent when the connected engine's timeout ran out. It was
+    /// never sent and had no effect.
     LinkFull {
         /// How long the call waited.
         after: std::time::Duration,
@@ -912,9 +912,9 @@ pub enum DeadLetterError {
         /// How long the call waited.
         after: std::time::Duration,
     },
-    /// Over a link (feature `remote`): the link was up and took nothing more
-    /// within the connected engine's timeout, so the request was never sent
-    /// and had no effect.
+    /// Over a link (feature `remote`): the link was up, and the request still
+    /// waited to be sent when the connected engine's timeout ran out. It was
+    /// never sent and had no effect.
     LinkFull {
         /// How long the call waited.
         after: std::time::Duration,
@@ -1023,9 +1023,9 @@ pub enum CancelError {
         /// How long the call waited.
         after: std::time::Duration,
     },
-    /// Over a link (feature `remote`): the link was up and took nothing more
-    /// within the connected engine's timeout, so the request was never sent
-    /// and had no effect.
+    /// Over a link (feature `remote`): the link was up, and the request still
+    /// waited to be sent when the connected engine's timeout ran out. It was
+    /// never sent and had no effect.
     LinkFull {
         /// How long the call waited.
         after: std::time::Duration,
@@ -1155,9 +1155,9 @@ pub enum MonitorError {
         /// How long the call waited.
         after: std::time::Duration,
     },
-    /// Over a link (feature `remote`): the link was up and took nothing more
-    /// within the connected engine's timeout, so the request was never sent
-    /// and had no effect.
+    /// Over a link (feature `remote`): the link was up, and the request still
+    /// waited to be sent when the connected engine's timeout ran out. It was
+    /// never sent and had no effect.
     LinkFull {
         /// How long the call waited.
         after: std::time::Duration,
