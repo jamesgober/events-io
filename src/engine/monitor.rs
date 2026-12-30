@@ -693,7 +693,9 @@ impl Inner {
             if slot.pay_done() {
                 self.queue.done();
             }
-            if let Some(h) = lock(&self.mon.handles).remove(&slot.id) {
+            // Taken first: the lock is not held while the thread ends.
+            let handle = lock(&self.mon.handles).remove(&slot.id);
+            if let Some(h) = handle {
                 let _ = h.join();
             }
             if slot.abandoned.load(Ordering::Acquire) {
@@ -2217,6 +2219,12 @@ impl Monitor {
     /// and is told how many with [`MonitorEvent::Dropped`]. A sink that
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
+    ///
+    /// A sink must not start or stop a watch, hold the last handle on the
+    /// engine, or block. It is called with the list of watches held: the
+    /// first waits for itself for good, and a shutdown waits for the sink,
+    /// whatever its deadline. Send the event to a channel and act on it in
+    /// a thread of your own.
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
     /// after every event of the run published before its end was recorded.
