@@ -16,13 +16,13 @@ use std::{
 use crypt_io::Zeroizing;
 
 use super::{
-    client::{Client, ClientConfig, ClientError, Dialer, Reply, Tcp},
+    client::{Client, ClientConfig, ClientError, Dialer, Reply, Served, Tcp},
     door::DoorConfig,
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
-    outbox::MAX_UNSENT,
+    outbox::{MAX_UNSENT, Outbox},
     sim::{Script, Sim},
-    wire::Msg,
+    wire::{Msg, TaskRef},
 };
 use crate::{Engine, MAX_PAYLOAD, MonitorEvent, Pipeline, RemoteKey, RunStatus, SecurityLog, Step};
 
@@ -30,6 +30,8 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const SECRET: [u8; 32] = [7; 32];
 const KIB: usize = 1024;
+/// So many of the largest payloads fit the queue, and one more does not.
+const FIT: usize = MAX_UNSENT / MAX_PAYLOAD - 1;
 /// Far longer than anything here takes, unless it stands still.
 const HANG: Duration = Duration::from_secs(20);
 
@@ -44,7 +46,7 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
     let engine = Engine::builder().inline().build()?;
     engine.handler("pack", |_| Ok(()))?;
     engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("pack")))?;
-    let rights = Rights::EMIT | Rights::MONITOR;
+    let rights = Rights::EMIT | Rights::MONITOR | Rights::SERVE;
     let config = Config {
         addr: "127.0.0.1:0".to_owned(),
         keys: vec![Arc::new(PeerKey::new("web", 1, &SECRET).rights(rights))],
@@ -79,6 +81,16 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
     })
 }
 
+/// A worker that does nothing.
+struct Nothing;
+
+impl Served for Nothing {
+    fn task(&self, _: &Msg<'_>) {}
+    fn pong(&self, _: u64) {}
+    fn probe(&self, _: u64) {}
+    fn cancel(&self, _: &TaskRef) {}
+}
+
 type Emitted = Result<Reply, ClientError>;
 
 impl Net {
@@ -97,8 +109,33 @@ impl Net {
     fn stuck(&self) -> (Arc<AtomicBool>, mpsc::Receiver<Emitted>) {
         let full = self.sim.fill();
         let first = self.emit(100 * KIB);
-        std::thread::sleep(Duration::from_millis(100));
+        self.writing();
         (full, first)
+    }
+
+    /// Waits until a thread writes the last there is to write.
+    fn writing(&self) {
+        while !self.client.out(Outbox::writing_the_last) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until `is` holds of the bytes not written yet and the number
+    /// of callers waiting for room, and returns those bytes.
+    fn unsent(&self, what: &str, is: impl Fn(usize, usize) -> bool) -> Res<usize> {
+        let start = Instant::now();
+        while start.elapsed() < HANG {
+            let (bytes, line) = self.client.out(Outbox::unsent);
+            if is(bytes, line) {
+                return Ok(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(format!(
+            "timed out waiting for {what}: {:?}",
+            self.client.out(Outbox::unsent)
+        )
+        .into())
     }
 
     fn runs(&self) -> Res<usize> {
@@ -149,7 +186,7 @@ fn test_what_is_queued_while_a_caller_writes_goes_out_after_it() -> Res<()> {
     let n = net(Duration::from_secs(10), HANG)?;
     let full = n.sim.fill();
     let first = n.emit(10);
-    std::thread::sleep(Duration::from_millis(100));
+    n.writing();
     let second = n.emit(10);
     std::thread::sleep(Duration::from_millis(100));
     assert!(first.try_recv().is_err() && second.try_recv().is_err());
@@ -207,6 +244,68 @@ fn test_requests_past_the_room_wait_for_it() -> Res<()> {
     Ok(())
 }
 
+/// Each answer says that the engine read the request, so on a link that
+/// keeps up a caller goes on writing its small requests itself.
+#[test]
+fn test_what_was_answered_does_not_count_as_unread() -> Res<()> {
+    let n = net(Duration::from_secs(60), HANG)?;
+    for _ in 0..40 {
+        done(&n.emit(KIB))?;
+        assert_eq!(n.client.out(Outbox::unread), 0);
+    }
+    Ok(())
+}
+
+/// A request that gave up leaves its room to those that wait, at once, and
+/// all of them that fit get in, however they wake.
+#[test]
+fn test_the_room_of_a_request_that_gave_up_goes_to_those_that_wait() -> Res<()> {
+    let n = net(Duration::from_secs(60), Duration::from_secs(4))?;
+    let (full, _first) = n.stuck();
+    let _one = n.emit(MAX_PAYLOAD);
+    n.unsent("the first", |bytes, _| bytes >= MAX_PAYLOAD)?;
+    std::thread::sleep(Duration::from_secs(1));
+    let _more: Vec<_> = (1..FIT).map(|_| n.emit(MAX_PAYLOAD)).collect();
+    n.unsent("the others", |bytes, _| bytes >= FIT * MAX_PAYLOAD)?;
+    std::thread::sleep(Duration::from_secs(1));
+    let large = n.emit(MAX_PAYLOAD);
+    n.unsent("the large one in line", |_, line| line == 1)?;
+    let _small: Vec<_> = (0..8).map(|_| n.emit(10)).collect();
+    n.unsent("the small ones in line", |_, line| line == 9)?;
+    let bytes = n.unsent("the line to move", |_, line| line == 0)?;
+    assert!(
+        bytes >= FIT * MAX_PAYLOAD,
+        "only the first gave up yet: {bytes}"
+    );
+    assert!(large.try_recv().is_err(), "it got in, and did not give up");
+    full.store(false, SeqCst);
+    Ok(())
+}
+
+/// A caller that waits for room has it once a request before it is being
+/// written, not when that one is answered.
+#[test]
+fn test_the_room_of_a_request_being_written_is_free() -> Res<()> {
+    let n = net(Duration::from_secs(60), HANG * 3)?;
+    let full = n.sim.fill();
+    // Nothing in the way has an answer that would wake the one that waits.
+    assert!(n.client.send_now(&Msg::Ping { nonce: 1 }));
+    n.writing();
+    let mut all: Vec<_> = (0..FIT).map(|_| n.emit(MAX_PAYLOAD)).collect();
+    n.unsent("the queue", |bytes, _| bytes >= FIT * MAX_PAYLOAD)?;
+    all.push(n.emit(MAX_PAYLOAD));
+    n.unsent("the last one in line", |_, line| line == 1)?;
+    n.sim.pace(200);
+    full.store(false, SeqCst);
+    let _ = n.unsent("the line to move", |_, line| line == 0)?;
+    assert_eq!(n.runs()?, 0, "the first is still being written");
+    n.sim.pace(0);
+    for r in &all {
+        done(r)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn test_closing_a_client_does_not_wait_for_a_stuck_write() -> Res<()> {
     let n = net(Duration::from_secs(5), HANG)?;
@@ -237,6 +336,24 @@ fn test_closing_a_client_writes_what_is_queued() -> Res<()> {
     let late = n.emit(10).recv_timeout(HANG)?;
     assert!(matches!(late, Err(ClientError::Closed)), "{late:?}");
     Ok(())
+}
+
+/// The same on a link that is slow: the engine hears what was queued just
+/// before the client closed.
+#[test]
+fn test_closing_a_client_waits_for_a_slow_write() -> Res<()> {
+    let n = net(Duration::from_secs(5), HANG)?;
+    let (tx, events) = mpsc::channel();
+    let _watch = n.engine.monitor().watch(tx);
+    n.sim.pace(50);
+    n.client
+        .serve(1, vec!["late".to_owned()], Arc::new(Nothing));
+    n.client.close();
+    loop {
+        if let MonitorEvent::RemoteWorkerJoined { .. } = events.recv_timeout(HANG)? {
+            return Ok(());
+        }
+    }
 }
 
 /// A thread stuck in a write on the last connection has no part in the next.
@@ -277,9 +394,15 @@ fn test_a_slow_link_that_moves_is_not_given_up_on() -> Res<()> {
 #[test]
 fn test_a_link_that_takes_nothing_is_given_up_on() -> Res<()> {
     let n = net(Duration::from_millis(200), HANG)?;
-    let (_full, first) = n.stuck();
+    let (full, first) = n.stuck();
     done(&first)?;
     assert!(n.client.connections() >= 2);
+    // The thread stuck in the write on the last link has left it too.
+    let start = Instant::now();
+    while Arc::strong_count(&full) > 1 {
+        assert!(start.elapsed() < HANG, "a thread is still in its write");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(n.runs()?, 1);
     Ok(())
 }

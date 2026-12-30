@@ -435,7 +435,7 @@ impl State {
     }
 }
 
-struct Writer {
+pub(crate) struct Writer {
     sealer: Sealer,
     half: Box<dyn WriteHalf>,
     out: Vec<u8>,
@@ -571,6 +571,12 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn connections(&self) -> u64 {
         lock(&self.shared.state).connections
+    }
+
+    /// What `f` says of the queue of what is still to be written.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn out<R>(&self, f: impl FnOnce(&Outbox<Writer>) -> R) -> R {
+        f(&lock(&self.shared.state).out)
     }
 
     /// Emits; `key` is the caller's or a generated one.
