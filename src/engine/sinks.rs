@@ -124,8 +124,8 @@ impl<S> Sinks<S> {
 
     /// Calls `f` with every callback for each of `events`, in the order the
     /// watches were added. A watch added meanwhile gets the events after
-    /// the one it was added at.
-    pub(crate) fn deliver<E>(&self, events: &[E], f: impl Fn(&mut S, &E)) {
+    /// the one it was added at. `done` is called after each event.
+    pub(crate) fn deliver<E>(&self, events: &[E], f: impl Fn(&mut S, &E), done: impl Fn()) {
         let mut watches = Vec::new();
         let mut seen = 0;
         for e in events {
@@ -142,6 +142,7 @@ impl<S> Sinks<S> {
                     drop(self.take(w.id));
                 }
             }
+            done();
         }
     }
 }
@@ -160,23 +161,50 @@ impl<S> Drop for Taken<S> {
 pub(crate) struct Delivery {
     ended: Mutex<bool>,
     change: Condvar,
+    waiting: Waiting,
+}
+
+/// How many events are on their way to the callbacks, the one being
+/// delivered included.
+#[derive(Clone, Default)]
+pub(crate) struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    /// An event is on its way: called before the delivery can have it.
+    pub(crate) fn queued(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One was delivered, or could not be queued after all.
+    pub(crate) fn done(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl Delivery {
+    pub(crate) fn waiting(&self) -> &Waiting {
+        &self.waiting
+    }
+
     /// This thread delivers events from now on, until the guard drops.
     pub(crate) fn begin(self: &Arc<Self>) -> Delivers {
         DELIVERS.with(|d| d.set(true));
         Delivers(Arc::clone(self))
     }
 
-    /// Waits up to `limit` for the delivery to end; whether it did.
-    pub(crate) fn wait(&self, limit: Duration) -> bool {
+    /// Waits up to `limit` for the delivery to end; how many events were
+    /// not delivered by then.
+    pub(crate) fn wait(&self, limit: Duration) -> usize {
         let start = Instant::now();
         let mut ended = lock(&self.ended);
         while !*ended {
             let left = limit.saturating_sub(start.elapsed());
             if left.is_zero() {
-                return false;
+                return self.waiting.count();
             }
             ended = self
                 .change
@@ -184,7 +212,7 @@ impl Delivery {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        true
+        0
     }
 }
 
@@ -210,10 +238,14 @@ mod tests {
         let a = sinks.add('a');
         let b = sinks.add('b');
         let seen = Mutex::new(String::new());
-        sinks.deliver(&[1, 2], |s, e| {
-            lock(&seen).push(*s);
-            assert!((*s, *e) != ('a', 1), "said by the test");
-        });
+        sinks.deliver(
+            &[1, 2],
+            |s, e| {
+                lock(&seen).push(*s);
+                assert!((*s, *e) != ('a', 1), "said by the test");
+            },
+            || (),
+        );
         assert_eq!(*lock(&seen), "abb");
         assert_eq!(sinks.count(), 1);
         assert!(sinks.take(a.id()).is_none());
@@ -226,12 +258,16 @@ mod tests {
         let sinks = Sinks::new();
         sinks.add('a');
         let seen = Mutex::new(Vec::new());
-        sinks.deliver(&[1, 2, 3], |s, e| {
-            lock(&seen).push((*s, *e));
-            if (*s, *e) == ('a', 1) {
-                sinks.add('b');
-            }
-        });
+        sinks.deliver(
+            &[1, 2, 3],
+            |s, e| {
+                lock(&seen).push((*s, *e));
+                if (*s, *e) == ('a', 1) {
+                    sinks.add('b');
+                }
+            },
+            || (),
+        );
         assert_eq!(
             *lock(&seen),
             [('a', 1), ('a', 2), ('b', 2), ('a', 3), ('b', 3)]
@@ -250,11 +286,15 @@ mod tests {
             let s = Arc::clone(&sinks);
             let calls = std::thread::spawn(move || {
                 let n = AtomicUsize::new(0);
-                s.deliver(&[1, 2, 3], |(), _| {
-                    n.fetch_add(1, Ordering::Relaxed);
-                    let _ = began.send(());
-                    let _ = goes.recv();
-                });
+                s.deliver(
+                    &[1, 2, 3],
+                    |(), _| {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        let _ = began.send(());
+                        let _ = goes.recv();
+                    },
+                    || (),
+                );
                 n.into_inner()
             });
             assert!(begins.recv().is_ok());
@@ -276,12 +316,15 @@ mod tests {
     #[test]
     fn test_a_delivery_is_waited_for_up_to_the_limit() {
         let d = Arc::new(Delivery::default());
-        assert!(!d.wait(Duration::from_millis(5)));
+        d.waiting().queued();
+        d.waiting().queued();
+        d.waiting().done();
+        assert_eq!(d.wait(Duration::from_millis(5)), 1);
         let on = d.begin();
         let w = Arc::clone(&d);
         let t = std::thread::spawn(move || w.wait(Duration::MAX));
         drop(on);
-        assert_eq!(t.join().ok(), Some(true));
+        assert_eq!(t.join().ok(), Some(0));
         assert!(!DELIVERS.with(Cell::get));
     }
 }
@@ -304,9 +347,13 @@ mod loom_tests {
             let t = {
                 let (sinks, ended) = (Arc::clone(&sinks), loom::sync::Arc::clone(&ended));
                 loom::thread::spawn(move || {
-                    sinks.deliver(&[1, 2], |(), _| {
-                        assert!(!ended.load(Ordering::SeqCst), "called after its end");
-                    });
+                    sinks.deliver(
+                        &[1, 2],
+                        |(), _| {
+                            assert!(!ended.load(Ordering::SeqCst), "called after its end");
+                        },
+                        || (),
+                    );
                 })
             };
             drop(sinks.take(id));

@@ -85,6 +85,7 @@ The task monitor: leases, heartbeats, progress, checkpoints and sub-tasks; healt
 | `RunDetail` | `StepDetail`, `AttemptFailure`, `RunStatus`, `StepStatus` |
 | `MonitorEvent`, `MonitorSink`, `WatchHandle`, `TaskFilter`, `Verdict` | the watch feed and its sink; filters; the verdicts |
 | `ShutdownReport::abandoned_workers` | workers the monitor gave up on that were still running at shutdown |
+| `ShutdownReport::undelivered_events` | monitor events not delivered to the watchers when the deadline passed; delivered while the program runs on |
 | `CtxError::Fenced`, `CtxError::Ledger` | the task was taken away; the record failed |
 | [Limits](#limits) | `MAX_CHECKPOINT`, `MAX_SUBTASKS`, `MAX_SUBTASK_BYTES`, `MAX_REPLACEMENTS` |
 

@@ -27,7 +27,7 @@ mod slots;
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
 pub(crate) mod serving;
-mod sinks;
+pub(crate) mod sinks;
 #[cfg(feature = "remote")]
 mod watches;
 #[cfg(feature = "remote")]
@@ -498,6 +498,11 @@ pub struct ShutdownReport {
     /// whose handlers were still running. They are left to end on their
     /// own; whatever they return is refused.
     pub abandoned_workers: usize,
+    /// Monitor events on their way to the watchers that were not delivered
+    /// when the deadline passed, the one a sink was still busy with
+    /// included. They are delivered while the program runs on, and lost if
+    /// it exits.
+    pub undelivered_events: usize,
 }
 
 type OpenFn = Box<
@@ -2581,9 +2586,11 @@ impl Engine {
             Side::Connected(c) => {
                 // A task still running here is the engine's to send again
                 // once its lease lapses; nothing it returns now is sent.
+                let (busy_workers, undelivered_events) = c.shutdown(deadline);
                 Ok(ShutdownReport {
-                    busy_workers: c.shutdown(deadline),
+                    busy_workers,
                     abandoned_workers: 0,
+                    undelivered_events,
                 })
             }
         }
@@ -6039,6 +6046,7 @@ impl Inner {
             return Ok(ShutdownReport {
                 busy_workers: 0,
                 abandoned_workers: 0,
+                undelivered_events: 0,
             });
         }
         // A suspect that holds the mark loses it before anything waits: a
@@ -6072,7 +6080,7 @@ impl Inner {
         // The watchers last: the acts drained just now tell of runs that
         // ended.
         let left = until.saturating_duration_since(std::time::Instant::now());
-        self.stop_watchers(left.max(watches));
+        let undelivered_events = self.stop_watchers(left.max(watches));
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();
@@ -6089,6 +6097,7 @@ impl Inner {
         Ok(ShutdownReport {
             busy_workers: still,
             abandoned_workers: self.zombies(),
+            undelivered_events,
         })
     }
 

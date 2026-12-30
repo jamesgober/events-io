@@ -24,7 +24,7 @@
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver},
     },
     time::Duration,
 };
@@ -33,7 +33,7 @@ use super::{
     DeadLetter, Emitted, MonitorEvent, PipelineVersion,
     ctx::HandlerFn,
     monitor::{Health, MonitorSink, RunDetail, Snapshot, TaskFilter, TaskInfo},
-    sinks::Delivery,
+    sinks::{Delivery, Waiting},
     watches::{LinkWatch, Watches},
     worker::Worker,
 };
@@ -41,7 +41,7 @@ use crate::{
     CancelError, DeadLetterError, DefineError, EmitError, MonitorError, RunId,
     pipeline::Pipeline,
     remote::{
-        client::{Client, ClientConfig, ClientError, Dialer, Reply, Tcp},
+        client::{Client, ClientConfig, ClientError, Dialer, Events, Reply, Tcp},
         errors::{self, WireError},
         keys::RemoteKey,
         view,
@@ -86,7 +86,7 @@ pub(crate) struct Connected {
     worker: OnceLock<Arc<Worker>>,
     sinks: Arc<Sinks>,
     /// Where the link's watch sends its events; `None` once closed.
-    events: Mutex<Option<SyncSender<MonitorEvent>>>,
+    events: Mutex<Option<Events>>,
     delivery: Arc<Delivery>,
     thread: std::thread::ThreadId,
 }
@@ -94,7 +94,7 @@ pub(crate) struct Connected {
 /// The one watch a connected engine keeps on its link.
 struct OnLink<'a> {
     client: &'a Client,
-    events: &'a Mutex<Option<SyncSender<MonitorEvent>>>,
+    events: &'a Mutex<Option<Events>>,
 }
 
 impl LinkWatch for OnLink<'_> {
@@ -202,12 +202,13 @@ impl Connected {
         let sinks = Arc::new(Sinks::new());
         let to = Arc::clone(&sinks);
         let delivery = Arc::new(Delivery::default());
+        let waiting = delivery.waiting().clone();
         let d = Arc::clone(&delivery);
         let thread = std::thread::Builder::new()
             .name("events-io-watch".to_owned())
             .spawn(move || {
                 let _delivers = d.begin();
-                deliver(&rx, &to);
+                deliver(&rx, &to, d.waiting());
             })?
             .thread()
             .id();
@@ -216,7 +217,7 @@ impl Connected {
             capacity: capacity.max(1),
             worker: OnceLock::new(),
             sinks,
-            events: Mutex::new(Some(tx)),
+            events: Mutex::new(Some(Events::new(tx, waiting))),
             delivery,
             thread,
         }))
@@ -434,14 +435,15 @@ impl Connected {
     }
 
     /// Stops the worker, waiting up to `deadline` for its running tasks to
-    /// report, then closes the link; the tasks still running.
-    pub(crate) fn shutdown(&self, deadline: Duration) -> usize {
+    /// report, then closes the link; the tasks still running, and how many
+    /// events were not delivered to the sinks.
+    pub(crate) fn shutdown(&self, deadline: Duration) -> (usize, usize) {
         self.stop(deadline, Duration::ZERO)
     }
 
     /// As [`shutdown`](Self::shutdown), waiting at least `watches` for the
     /// events on their way to the sinks.
-    fn stop(&self, deadline: Duration, watches: Duration) -> usize {
+    fn stop(&self, deadline: Duration, watches: Duration) -> (usize, usize) {
         let start = std::time::Instant::now();
         let busy = self.worker.get().map_or(0, |w| w.stop(deadline));
         self.client.close();
@@ -453,11 +455,13 @@ impl Connected {
         // Closed from a sink (its handle on the engine dropped there): the
         // thread ends by itself once this call returns, as it does when a
         // sink takes longer than this waits.
-        if self.thread != std::thread::current().id() {
+        let undelivered = if self.thread == std::thread::current().id() {
+            self.delivery.waiting().count()
+        } else {
             let left = deadline.saturating_sub(start.elapsed());
-            let _ = self.delivery.wait(left.max(watches));
-        }
-        busy
+            self.delivery.wait(left.max(watches))
+        };
+        (busy, undelivered)
     }
 }
 
@@ -474,9 +478,9 @@ enum WireOutcome {
 }
 
 /// Hands each event to every sink until both senders are gone.
-fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Sinks) {
+fn deliver(rx: &Receiver<MonitorEvent>, sinks: &Sinks, waiting: &Waiting) {
     while let Ok(event) = rx.recv() {
-        sinks.deliver(&[event], |sink, event| sink.event(event));
+        sinks.deliver(&[event], |sink, event| sink.event(event), || waiting.done());
     }
 }
 

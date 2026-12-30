@@ -1361,10 +1361,10 @@ impl Inner {
     }
 
     /// Ends every watch: after the acts are drained at shutdown, since a
-    /// run's `RunFinished` goes out from its act.
-    /// Waits up to `limit` for what is queued to be delivered.
-    pub(crate) fn stop_watchers(&self, limit: Duration) {
-        self.mon.watchers.stop(limit);
+    /// run's `RunFinished` goes out from its act. Waits up to `limit` for
+    /// what is queued to be delivered; how many events were not.
+    pub(crate) fn stop_watchers(&self, limit: Duration) -> usize {
+        self.mon.watchers.stop(limit)
     }
 
     /// The worker threads to join at shutdown: every one not abandoned.
@@ -1789,6 +1789,7 @@ impl Watchers {
             q.dropped += 1;
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.delivery.waiting().queued();
             q.events.push_back(e);
         }
         drop(q);
@@ -1814,13 +1815,16 @@ impl Watchers {
 
     /// Takes no more events and waits up to `limit` for the ones queued to
     /// be delivered. A sink that takes longer keeps its thread, which ends
-    /// after it. Called from a sink, this does not wait.
-    fn stop(&self, limit: Duration) {
+    /// after it. Called from a sink, this does not wait. How many events
+    /// were not delivered by then.
+    fn stop(&self, limit: Duration) -> usize {
         lock(&self.queue).stopped = true;
         self.cv.notify_all();
         let thread = *lock(&self.thread);
         if thread.is_some_and(|t| t != std::thread::current().id()) {
-            let _ = self.delivery.wait(limit);
+            self.delivery.wait(limit)
+        } else {
+            self.delivery.waiting().count()
         }
     }
 
@@ -1840,10 +1844,13 @@ impl Watchers {
                 (batch, dropped, q.stopped)
             };
             if dropped > 0 {
+                self.delivery.waiting().queued();
                 batch.insert(0, MonitorEvent::Dropped { events: dropped });
             }
             // A sink that panics is dropped; the others go on.
-            self.sinks.deliver(&batch, |s, e| s.event(e));
+            let waiting = self.delivery.waiting();
+            self.sinks
+                .deliver(&batch, |s, e| s.event(e), || waiting.done());
             if stopped {
                 return;
             }
@@ -2226,7 +2233,10 @@ impl Monitor {
     /// while you hold a lock its sink takes. A sink that blocks holds up
     /// the others; a shutdown waits for it up to its deadline, and dropping
     /// the engine without one up to a second. Events not delivered by then
-    /// still are while the program runs on.
+    /// still are while the program runs on; the shutdown's report counts
+    /// them ([`ShutdownReport::undelivered_events`]).
+    ///
+    /// [`ShutdownReport::undelivered_events`]: crate::ShutdownReport::undelivered_events
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
     /// after every event of the run published before its end was recorded.

@@ -46,7 +46,7 @@ use super::{
 use crate::{
     MonitorEvent,
     core::GENERATED_KEY,
-    engine::monitor::Health,
+    engine::{monitor::Health, sinks::Waiting},
     id::{EventId, RunId},
     pipeline::Policy,
 };
@@ -263,10 +263,35 @@ impl Pending {
     }
 }
 
+/// Where a watch's events go: a bounded channel, and the count of those on
+/// their way through it.
+#[derive(Clone)]
+pub(crate) struct Events {
+    to: SyncSender<MonitorEvent>,
+    waiting: Waiting,
+}
+
+impl Events {
+    pub(crate) fn new(to: SyncSender<MonitorEvent>, waiting: Waiting) -> Self {
+        Self { to, waiting }
+    }
+
+    pub(crate) fn try_send(&self, event: MonitorEvent) -> Result<(), TrySendError<MonitorEvent>> {
+        self.waiting.queued();
+        self.to.try_send(event).inspect_err(|_| self.waiting.done())
+    }
+}
+
+impl From<SyncSender<MonitorEvent>> for Events {
+    fn from(to: SyncSender<MonitorEvent>) -> Self {
+        Self::new(to, Waiting::default())
+    }
+}
+
 /// The watch on the link: its request and where its events go.
 struct Watching {
     req: u64,
-    to: SyncSender<MonitorEvent>,
+    to: Events,
     /// Events the channel had no room for since the last one it took.
     dropped: u64,
     /// Sent again on a new connection and not answered yet: its answer
@@ -495,7 +520,8 @@ impl Client {
 
     /// Watches the engine's monitor events into `to`, replacing any watch
     /// already on; `Done` once the engine started it.
-    pub(crate) fn watch(&self, to: SyncSender<MonitorEvent>) -> Result<Reply, ClientError> {
+    pub(crate) fn watch(&self, to: impl Into<Events>) -> Result<Reply, ClientError> {
+        let to = to.into();
         let reply = self.send_request(|req, out| Msg::Watch { req }.encode(out), None, Some(to));
         if !matches!(reply, Ok(Reply::Done)) {
             lock(&self.shared.state).watch = None;
@@ -539,7 +565,7 @@ impl Client {
         &self,
         encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
         op: Option<(Operation, RunId, [u8; 16])>,
-        watch: Option<SyncSender<MonitorEvent>>,
+        watch: Option<Events>,
     ) -> Result<Reply, ClientError> {
         let s = &self.shared;
         let start = Instant::now();

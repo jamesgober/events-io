@@ -189,15 +189,18 @@ fn test_a_callback_that_blocks_is_waited_for_up_to_a_limit() -> R {
             w.happen()?;
             begins.recv_timeout(HANG)?;
             let engine = w.engine;
-            let took = returns("the end of the engine", move || {
+            let (took, undelivered) = returns("the end of the engine", move || {
                 let start = Instant::now();
-                if shutdown {
-                    let _ = engine.shutdown(DEADLINE);
+                let undelivered = if shutdown {
+                    let report = engine.shutdown(DEADLINE);
+                    report.map_or(0, |r| r.undelivered_events)
                 } else {
                     drop(engine);
-                }
-                start.elapsed()
+                    1
+                };
+                (start.elapsed(), undelivered)
             })?;
+            assert!(undelivered > 0, "the event the callback has is not done");
             let limit = if shutdown { DEADLINE } else { DROP_WATCH_WAIT };
             assert!(took >= limit, "{took:?} of {limit:?}");
             assert!(took < limit + HANG / 2, "{took:?} of {limit:?}");

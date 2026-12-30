@@ -73,8 +73,8 @@ impl<S> Watches<S> {
     }
 
     /// Calls `f` with every sink, in the order they were added.
-    pub(crate) fn deliver<E>(&self, events: &[E], f: impl Fn(&mut S, &E)) {
-        self.sinks.deliver(events, f);
+    pub(crate) fn deliver<E>(&self, events: &[E], f: impl Fn(&mut S, &E), done: impl Fn()) {
+        self.sinks.deliver(events, f, done);
     }
 
     /// Forgets that the link's watch is on (the link is closed).
@@ -118,7 +118,7 @@ mod tests {
         let b = w.add('b', &link).0.id();
         assert_eq!(link.starts.load(Ordering::Relaxed), 1);
         let seen = std::sync::Mutex::new(String::new());
-        w.deliver(&[()], |s, ()| super::lock(&seen).push(*s));
+        w.deliver(&[()], |s, ()| super::lock(&seen).push(*s), || ());
         assert_eq!(*super::lock(&seen), "ab");
         assert!(w.remove(a, &link).is_some());
         assert_eq!(link.stops.load(Ordering::Relaxed), 0);
