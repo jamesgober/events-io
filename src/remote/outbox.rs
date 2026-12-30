@@ -25,7 +25,12 @@ use std::{collections::VecDeque, time::Duration, time::Instant};
 /// The most bytes of requests waiting to be written. A caller past it waits
 /// for room. One request is smaller than this, so it always finds room in
 /// the end.
+#[cfg(not(test))]
 pub(crate) const MAX_UNSENT: usize = 64 * 1024 * 1024;
+/// The tests fill it, and a build that is not optimised can take a minute to
+/// seal and open 64 MiB on a slow machine.
+#[cfg(test)]
+pub(crate) const MAX_UNSENT: usize = 8 * 1024 * 1024;
 
 /// The most bytes the engine may still have to read for a caller to write
 /// its own request. The buffers of a socket take this much at once, so the
@@ -365,7 +370,8 @@ mod tests {
 
     use super::*;
 
-    const MIB: usize = 1024 * 1024;
+    /// A 64th of the room.
+    const PART: usize = MAX_UNSENT / 64;
 
     #[derive(Default, Clone)]
     struct Closed(Arc<AtomicUsize>);
@@ -400,18 +406,18 @@ mod tests {
     #[test]
     fn test_a_large_request_waiting_for_room_is_not_passed_by_small_ones() {
         let (mut o, _) = up(1);
-        o.request(1, 24 * MIB);
-        o.request(2, 24 * MIB);
-        assert!(!o.admits(3, 24 * MIB));
+        o.request(1, 24 * PART);
+        o.request(2, 24 * PART);
+        assert!(!o.admits(3, 24 * PART));
         o.line_up(3);
         // There is room for the small one, and it waits behind the other.
         assert!(!o.admits(4, 10));
         o.line_up(4);
         o.line_up(3);
         assert!(matches!(o.next(), Some(Item::Request { req: 1, .. })));
-        assert!(o.admits(3, 24 * MIB) && !o.admits(4, 10));
+        assert!(o.admits(3, 24 * PART) && !o.admits(4, 10));
         o.leave_line(3);
-        o.request(3, 24 * MIB);
+        o.request(3, 24 * PART);
         assert!(o.admits(4, 10));
         o.leave_line(4);
         assert!(!o.waited_for());
@@ -430,13 +436,16 @@ mod tests {
     #[test]
     fn test_the_room_is_that_of_the_requests_not_written_yet() {
         let mut o = Outbox::<char>::new();
-        o.request(1, 40 * MIB);
-        o.request(2, 20 * MIB);
-        assert!(!o.admits(3, 5 * MIB));
+        o.request(1, 40 * PART);
+        o.request(2, 20 * PART);
+        assert!(!o.admits(3, 5 * PART));
         assert!(o.withdraw(2));
-        assert!(o.admits(3, 5 * MIB));
+        assert!(o.admits(3, 5 * PART));
         // A new connection sends again what was sent on the last one.
-        let again = [1, 3].map(|req| Item::Request { req, len: 32 * MIB });
+        let again = [1, 3].map(|req| Item::Request {
+            req,
+            len: 32 * PART,
+        });
         o.connected(1, 'w', Box::new(Closed::default()), again, Instant::now());
         assert!(!o.admits(4, 1));
         let _ = o.next();

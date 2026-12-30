@@ -345,7 +345,8 @@ fn test_closing_a_client_waits_for_a_slow_write() -> Res<()> {
     let n = net(Duration::from_secs(5), HANG)?;
     let (tx, events) = mpsc::channel();
     let _watch = n.engine.monitor().watch(tx);
-    n.sim.pace(50);
+    // Well within what a close waits, on a slow machine too.
+    n.sim.pace(20);
     n.client
         .serve(1, vec!["late".to_owned()], Arc::new(Nothing));
     n.client.close();
@@ -380,11 +381,12 @@ fn test_a_new_connection_does_not_wait_for_a_write_on_the_last_one() -> Res<()> 
 /// silent, which it is until it has read all of it.
 #[test]
 fn test_a_slow_link_that_moves_is_not_given_up_on() -> Res<()> {
-    let n = net(Duration::from_millis(200), HANG)?;
-    n.sim.pace(50);
+    let n = net(Duration::from_secs(1), HANG)?;
+    n.sim.pace(400);
     let start = Instant::now();
-    done(&n.emit(MAX_PAYLOAD))?;
-    assert!(start.elapsed() > Duration::from_millis(750));
+    // Nine writes; an engine may be silent for three heartbeats.
+    done(&n.emit(512 * KIB))?;
+    assert!(start.elapsed() > Duration::from_millis(3_200));
     assert_eq!(n.client.connections(), 1);
     Ok(())
 }

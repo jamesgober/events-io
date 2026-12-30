@@ -4967,8 +4967,11 @@ enum Busy {
     Returns,
 }
 
-/// A worker on a link that takes about 0.3 s for each MiB, and 24 events of
-/// 1 MiB emitted from its process while `during` says so.
+/// A worker on a link that takes 0.1 s for each write, and events emitted
+/// from its process that take about 5 s to go. Slow by the link and not by
+/// the bytes: a build that is not optimised can take a second to seal and
+/// open 1 MiB on a slow machine, and the heartbeats would then wait for the
+/// engine to read.
 struct Slow {
     sim: Arc<Sim>,
     worker: Arc<Engine>,
@@ -4988,11 +4991,12 @@ impl Slow {
 
     /// Fills the queue; it takes longer to send than any window here.
     fn fill(&mut self) {
-        self.sim.pace(16);
-        for _ in 0..24 {
+        self.sim.pace(100);
+        // Two of them make a write of two pieces.
+        for _ in 0..48 {
             let w = Arc::clone(&self.worker);
             self.emitting.push(std::thread::spawn(move || {
-                let _ = w.emit("noise", &vec![3; crate::MAX_PAYLOAD]);
+                let _ = w.emit("noise", &vec![3; 33 * 1024]);
             }));
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -5020,7 +5024,7 @@ fn test_a_healthy_task_on_a_slow_link_with_much_to_send_keeps_its_worker() -> R 
         owner.pipeline(
             Pipeline::new("p").on("p.in").step(
                 Step::new("work")
-                    .heartbeat_timeout(Duration::from_secs(2))
+                    .heartbeat_timeout(Duration::from_secs(3))
                     .max_replacements(0),
             ),
         )?;
@@ -5072,7 +5076,7 @@ fn test_a_probe_answer_late_on_a_slow_link_costs_no_healthy_task() -> R {
         owner.pipeline(
             Pipeline::new(name).on(&format!("{name}.in")).step(
                 Step::new(name)
-                    .heartbeat_timeout(Duration::from_secs(2))
+                    .heartbeat_timeout(Duration::from_secs(3))
                     .max_replacements(replacements),
             ),
         )?;
@@ -5095,7 +5099,7 @@ fn test_a_probe_answer_late_on_a_slow_link_costs_no_healthy_task() -> R {
     slow.worker.handler("healthy", move |ctx| {
         i.store(true, std::sync::atomic::Ordering::SeqCst);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(6) {
             ctx.heartbeat()?;
             std::thread::sleep(Duration::from_millis(20));
         }
