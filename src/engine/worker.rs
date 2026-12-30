@@ -584,9 +584,9 @@ impl Worker {
         // its task.
         let mut busy = self.queue.wait_idle(Duration::ZERO);
         if busy > 0 && !deadline.is_zero() {
-            // The engine sends nothing more meanwhile, and asks anew what
-            // runs here: a task dropped from the queue just now goes to
-            // another worker at once.
+            // The engine sends nothing more once it has this, and asks anew
+            // what runs here. A task dropped from the queue just now goes to
+            // another worker when its heartbeat timeout has passed.
             self.client.serve_as(
                 self.capacity,
                 Vec::new(),
