@@ -211,6 +211,7 @@ fn test_a_handler_that_hangs_outside_a_live_run_gives_its_worker_back() -> R {
                 (stuck[0].verdict, &*stuck[0].step),
                 (Verdict::TimedOut, "h")
             );
+            assert_eq!(stuck[0].dead_lettered, how == How::Dead, "{what}");
             loop {
                 let e = told.recv_timeout(Duration::from_secs(20))?;
                 if let MonitorEvent::TaskFenced { run: r, step, .. } = e {
@@ -219,6 +220,11 @@ fn test_a_handler_that_hangs_outside_a_live_run_gives_its_worker_back() -> R {
                 }
             }
             quick_runs(&engine, 4)?;
+            if how == How::Undone {
+                wait_for("the end of the compensations", || {
+                    Ok(status(&engine, run)? == Some(RunStatus::Cancelled))
+                })?;
+            }
             h.hang.release();
             wait_for("the abandoned thread to leave", || {
                 Ok(pool(&engine)? == (2, 0))
@@ -456,10 +462,11 @@ fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -
             for standby in [false, true] {
                 let what = format!("at most once {once}, compact {compact}, standby {standby}");
                 let dir = TempDir::new("verdict");
-                let open = || {
+                let path = dir.path().to_path_buf();
+                let open = move || {
                     reopened(|| {
                         Engine::builder()
-                            .dir(dir.path())
+                            .dir(&path)
                             .standby(standby)
                             .workers(3)
                             .health_every(Duration::from_millis(30))
@@ -483,9 +490,16 @@ fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -
                     let records = super::compaction_check::opened(records, None)?;
                     super::compaction_check::same_compacted(&records, usize::MAX)?;
                 }
+                // The standby waits for the directory while the first engine
+                // still has it, and takes over from it.
+                let next = std::thread::spawn({
+                    let open = open.clone();
+                    move || open().map_err(|e| e.to_string())
+                });
                 engine.shutdown(Duration::from_secs(5))?;
+                drop(engine);
 
-                let engine = open()?;
+                let engine = next.join().map_err(|_| "the next engine")??;
                 assert_eq!(picture(&engine, run)?, said, "{what}");
                 let (h, bad) = define(&engine, once, false)?;
                 h.hang.release();
@@ -795,5 +809,27 @@ fn wait_quick(what: &str, mut cond: impl FnMut() -> Res<bool>) -> R {
         }
         std::thread::yield_now();
     }
+    Ok(())
+}
+
+/// A dead run replayed while its at-most-once step still hangs, and then
+/// cancelled: the verdict comes in the same life, and with it the letter
+/// that says the step may have run.
+#[test]
+fn test_a_run_replayed_and_cancelled_gets_its_letter_in_the_same_life() -> R {
+    let engine = memory(3).build()?;
+    let (h, bad) = define_with(&engine, true, false, Duration::from_secs(2))?;
+    let run = hangs(&engine, How::Dead, &h, &bad)?;
+    engine.dead_letters().replay(run)?;
+    engine.cancel(run)?;
+    assert_eq!(status(&engine, run)?, Some(RunStatus::Cancelled));
+    wait_for("the verdict", || Ok(pool(&engine)?.1 == 1))?;
+    let l = letter(&engine, run)?;
+    assert_eq!(l.kind, DeadLetterKind::EffectUnsettled, "{l:?}");
+    assert!(l.reason.contains("may have run"), "{l:?}");
+    h.hang.release();
+    wait_for("the thread to leave", || Ok(pool(&engine)? == (3, 0)))?;
+    assert_eq!(h.calls(), 1);
+    engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }

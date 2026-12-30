@@ -456,7 +456,7 @@ fn test_process_a_frozen_worker_is_judged_dead_and_its_late_result_refused() -> 
             // Marks slower than the step's heartbeat timeout, as a flush can
             // be on a busy machine: the task must not be judged while it
             // still runs before the test freezes it or cuts it off.
-            .env(MARK_DELAY, "500")
+            .env(MARK_DELAY, "1500")
             // A pause before the first heartbeat, shorter than the step's
             // heartbeat timeout, as a busy machine can give: the lease must
             // hold through it.
@@ -616,7 +616,7 @@ fn test_process_a_partitioned_worker_is_fenced_and_the_step_recorded_once() -> R
             // Marks slower than the step's heartbeat timeout, as a flush can
             // be on a busy machine: the task must not be judged while it
             // still runs before the test freezes it or cuts it off.
-            .env(MARK_DELAY, "500")
+            .env(MARK_DELAY, "1500")
             // A pause before the first heartbeat, shorter than the step's
             // heartbeat timeout, as a busy machine can give: the lease must
             // hold through it.

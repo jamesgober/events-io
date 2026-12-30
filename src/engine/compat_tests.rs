@@ -231,6 +231,116 @@ fn check(
     Ok(())
 }
 
+/// Two dead runs, each with a step beside the one that failed, whose handler
+/// hung past its timeout after its run had died: the verdicts are the last
+/// records of both. The second one's step runs at most once.
+fn dead_runs_with_verdicts(dir: &Path) -> Res<Vec<(RunId, RunStatus)>> {
+    let engine = Engine::builder().dir(dir).workers(4).build()?;
+    let (entered, go) = (
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (entered, go) = (Arc::clone(&entered), Arc::clone(&go));
+        engine.handler("hang", move |_| {
+            entered.fetch_add(1, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        })?;
+    }
+    engine.handler("z", |_| Ok(()))?;
+    {
+        let entered = Arc::clone(&entered);
+        engine.handler("b", move |ctx| {
+            let n = u32::from(ctx.payload().first().copied().unwrap_or_default());
+            while entered.load(SeqCst) < n {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(StepError::permanent("refused"))
+        })?;
+    }
+    for (name, effect) in [("d", Effect::AtLeastOnce), ("e", Effect::AtMostOnce)] {
+        engine.pipeline(
+            Pipeline::new(name)
+                .on(&format!("{name}.go"))
+                .step(Step::new("z"))
+                .step(
+                    Step::new("hang")
+                        .after(["z"])
+                        .effect(effect)
+                        .timeout(Duration::from_secs(1)),
+                )
+                .step(Step::new("b").after(["z"])),
+        )?;
+    }
+    let mut runs = Vec::new();
+    for (n, topic) in [(1u8, "d.go"), (2, "e.go")] {
+        let run = engine.emit(topic, &[n])?.runs[0];
+        wait("the death", || {
+            Ok(status(&engine, run)? == Some(RunStatus::DeadLettered))
+        })?;
+        wait("the verdict", || {
+            let d = engine.monitor().run(run)?.ok_or("no run")?;
+            Ok(d.steps
+                .iter()
+                .any(|s| s.name == "hang" && s.verdicts == [Verdict::TimedOut]))
+        })?;
+        runs.push((run, RunStatus::DeadLettered));
+    }
+    go.store(true, SeqCst);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(runs)
+}
+
+/// The verdict on a step of a run already in the dead letters, which no
+/// older version records. They open the directory, find both runs in the
+/// dead letters and nothing live, and compact it; this version then says of
+/// both what it said before.
+#[test]
+#[ignore = "needs the compat binaries: see the module doc"]
+fn compat_older_versions_take_a_verdict_in_a_dead_run() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let root = TempDir::new("compat-dead-verdict");
+    let built = root.path().join("built");
+    let runs = dead_runs_with_verdicts(&built)?;
+    let statuses: String = runs.iter().map(|(r, s)| format!("{r} {s:?}\n")).collect();
+    let copy = root.path().join("new");
+    copy_dir(&built, &copy)?;
+    let ours = look(&bins, "new", &copy, &runs)?;
+    println!("this version:\n{ours}");
+    assert!(ours.contains("step \"hang\" runs at most once and may have run"));
+    for version in ["v070", "v071", "v072"] {
+        for compact in [false, true] {
+            let what = format!("{version}, compact {compact}");
+            let dir = root.path().join(format!("{version}-{compact}"));
+            copy_dir(&built, &dir)?;
+            if compact {
+                let exe = bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
+                let out = Command::new(&exe).arg("compact").arg(&dir).output()?;
+                assert!(
+                    out.status.success(),
+                    "{what}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let said = look(&bins, version, &dir, &runs)?;
+            println!("{what}:\n{said}");
+            assert!(
+                said.starts_with(&format!("{statuses}letters 2\n")),
+                "{said}"
+            );
+            assert!(said.ends_with("live 0\n"), "{said}");
+            let again = look(&bins, "new", &dir, &runs)?;
+            assert_eq!(again, ours, "this version after {what}");
+        }
+    }
+    Ok(())
+}
+
 /// A `DeadLetterDiscarded` for a cancelled run and for a compensated one,
 /// neither of them dead-lettered, each after the `TaskFenced` a discard
 /// writes for an attempt it settles.
