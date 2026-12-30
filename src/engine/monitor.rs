@@ -693,7 +693,9 @@ impl Inner {
             if slot.pay_done() {
                 self.queue.done();
             }
-            if let Some(h) = lock(&self.mon.handles).remove(&slot.id) {
+            // Taken first: the lock is not held while the thread ends.
+            let handle = lock(&self.mon.handles).remove(&slot.id);
+            if let Some(h) = handle {
                 let _ = h.join();
             }
             if slot.abandoned.load(Ordering::Acquire) {
