@@ -393,7 +393,7 @@ impl Inner {
 
     /// Asks for a pool of `n`, for the tests: the next
     /// [`top_up`](Self::top_up) fills it.
-    #[cfg(all(test, not(events_io_loom)))]
+    #[cfg(test)]
     pub(crate) fn want_workers(&self, n: usize) {
         self.mon.target.store(n, Ordering::Release);
     }
