@@ -1574,6 +1574,141 @@ fn test_a_task_never_asked_for_is_sent_again_without_counting() -> R {
     Ok(())
 }
 
+/// Says the client's worker started the at-most-once handler of `task`.
+fn effect_started(c: &Client, task: TaskRef) -> Result<Status, String> {
+    status(c.task_request(|req, out| Msg::EffectStarted { req, task }.encode(out)))
+}
+
+/// A worker that stops says it serves nothing, and answers which tasks it
+/// runs. An at-most-once step's request to start crosses that answer, both
+/// ways: the engine has it before the answer, and the handler runs there,
+/// once, or after it has taken the task back, and it is refused, so the
+/// handler runs elsewhere, once. The leases are far from their end
+/// throughout, and nothing counts against the steps (their limit is 0).
+#[test]
+fn test_a_start_that_crosses_a_stopping_workers_answer_runs_once() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(10))?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("pay")
+                .heartbeat_timeout(Duration::from_secs(60))
+                .max_replacements(0)
+                .effect(crate::Effect::AtMostOnce),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    let answer = |n: usize| -> R {
+        wait("the question", || catch.probes().len() >= n)?;
+        let nonce = catch.probes()[n - 1];
+        let tokens = Vec::new();
+        assert!(c.send_now(&Msg::ProbeReply { nonce, tokens }));
+        Ok(())
+    };
+    c.serve(2, vec!["pay".to_owned()], catch.clone());
+    answer(1)?;
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        runs.push(owner.emit("p.in", b"")?.runs[0]);
+    }
+    wait("both tasks", || catch.got().len() == 2)?;
+    let (early, late) = (catch.got()[0], catch.got()[1]);
+
+    // It stops. The first task's thread has just taken it, so the answer
+    // does not list it; its request is there before the answer all the same.
+    c.serve(2, Vec::new(), catch.clone());
+    wait("the question", || catch.probes().len() == 2)?;
+    assert!(hold(&c, early)?);
+    answer(2)?;
+    let elsewhere = Arc::new(Mutex::new(Vec::new()));
+    let w = worker(&owner, 2)?;
+    let seen = Arc::clone(&elsewhere);
+    w.handler("pay", move |ctx| {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ctx.run_id());
+        Ok(())
+    })?;
+    // The second task runs on the other worker long before its lease ends.
+    assert_eq!(ended(&owner, late.run)?, RunStatus::Completed);
+    // Its first worker's request comes after that: it must not start.
+    assert!(!hold(&c, late)?);
+    assert_eq!(effect_started(&c, late)?, Status::Refused);
+    // The first one's handler runs where it asked to.
+    assert_eq!(effect_started(&c, early)?, Status::Recorded);
+    assert_eq!(status(complete(&c, early))?, Status::Recorded);
+    assert_eq!(ended(&owner, early.run)?, RunStatus::Completed);
+    let elsewhere = elsewhere
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(elsewhere, [late.run]);
+    for run in runs {
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+        assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    }
+    c.close();
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The same with workers as they are. One stops with a task in hand while
+/// events pour in, so tasks reach it as it stops and are dropped there. Every
+/// run ends all the same, long before a lease could.
+#[test]
+fn test_tasks_that_reach_a_stopping_worker_run_elsewhere_at_once() -> R {
+    const ROUNDS: usize = 20;
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(10))?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_secs(60))
+                .max_replacements(0),
+        ),
+    )?;
+    let stays = worker(&owner, 1)?;
+    stays.handler("h", |_| Ok(()))?;
+    let mut runs = Vec::new();
+    for _ in 0..ROUNDS {
+        let stops = worker(&owner, 4)?;
+        let (in_hand, taken) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(Some(gate));
+        stops.handler("h", move |_| {
+            let first = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(gate) = first {
+                let _ = in_hand.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+            }
+            Ok(())
+        })?;
+        while taken.try_recv().is_err() {
+            runs.push(owner.emit("p.in", b"")?.runs[0]);
+        }
+        let stopping = std::thread::spawn(move || stops.shutdown(Duration::from_secs(20)));
+        for _ in 0..40 {
+            runs.push(owner.emit("p.in", b"")?.runs[0]);
+        }
+        go.send(())?;
+        let _ = stopping.join().map_err(|_| "the shutdown panicked")??;
+    }
+    for run in runs {
+        assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    }
+    stays.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 /// A remote task taken back because it never started goes out again at
 /// once, and nothing else does: here `c`, which follows `a`, waits for
 /// `a`'s result to be durable. Through 0.7.1 the take-back
