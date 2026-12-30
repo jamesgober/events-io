@@ -1921,9 +1921,11 @@ impl Handlers {
 //
 // Taken with none of these held, and none of these taken under them: the
 // monitor's `retired`, `workers` (then a slot's lease), `handles` and
-// `health` (then the watch queue), and the list of watches, under which the
-// application's sinks run. `COUNTING` in `alone` comes before that module's
-// other locks, a queue and the monitor's wake-up.
+// `health` (then the watch queue), and the list of watches. `COUNTING` in
+// `alone` comes before that module's other locks, a queue and the monitor's
+// wake-up. A watch's callback runs under its own lock alone, and may take any
+// of these: that lock is never waited for with one of them held, nor by a
+// thread that delivers events.
 //
 // A guard made inside an expression lives to the end of its statement: to
 // the end of the block after `if let` and `match`, and of the whole value in

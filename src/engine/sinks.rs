@@ -23,7 +23,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -40,9 +40,7 @@ thread_local! {
 /// One watch's callback.
 pub(crate) struct Watch<S> {
     id: u64,
-    ended: AtomicBool,
-    /// Held over each call; `None` once the watch ended or its callback
-    /// panicked.
+    /// Held over each call; `None` once the watch ended.
     sink: Mutex<Option<S>>,
 }
 
@@ -52,23 +50,16 @@ impl<S> Watch<S> {
     }
 
     /// Calls `f` with the callback, unless the watch ended; `false` if it
-    /// panicked, and is dropped.
+    /// panicked, and its watch is to be removed.
     pub(crate) fn call(&self, f: impl FnOnce(&mut S)) -> bool {
         let mut sink = lock(&self.sink);
-        let Some(s) = sink.as_mut() else { return true };
-        if self.ended.load(Ordering::SeqCst) || catch_unwind(AssertUnwindSafe(|| f(s))).is_ok() {
-            return true;
-        }
-        let gone = sink.take();
-        drop(sink);
-        drop(gone);
-        false
+        sink.as_mut()
+            .is_none_or(|s| catch_unwind(AssertUnwindSafe(|| f(s))).is_ok())
     }
 
     /// Ends the watch: see the module. The callback is dropped with no lock
     /// held, here or by the delivery that still has the watch.
     fn end(&self) {
-        self.ended.store(true, Ordering::SeqCst);
         let gone = if DELIVERS.with(Cell::get) {
             match self.sink.try_lock() {
                 Ok(mut s) => s.take(),
@@ -116,14 +107,14 @@ impl<S> Sinks<S> {
     pub(crate) fn add(&self, sink: S) -> Arc<Watch<S>> {
         let watch = Arc::new(Watch {
             id: self.next.fetch_add(1, Ordering::Relaxed),
-            ended: AtomicBool::new(false),
             sink: Mutex::new(Some(sink)),
         });
         self.change(|l| l.push(Arc::clone(&watch)));
         watch
     }
 
-    /// Takes watch `id` off the list, without ending it.
+    /// Takes watch `id` off the list, so that no later event reaches it; the
+    /// watch ends when what is returned drops.
     pub(crate) fn take(&self, id: u64) -> Option<Taken<S>> {
         self.change(|l| {
             let at = l.iter().position(|w| w.id == id)?;
@@ -228,6 +219,23 @@ mod tests {
         assert!(sinks.take(a.id()).is_none());
         assert!(sinks.take(b.id()).is_some());
         assert_eq!(sinks.count(), 0);
+    }
+
+    #[test]
+    fn test_a_watch_added_in_a_call_gets_the_events_after_it() {
+        let sinks = Sinks::new();
+        sinks.add('a');
+        let seen = Mutex::new(Vec::new());
+        sinks.deliver(&[1, 2, 3], |s, e| {
+            lock(&seen).push((*s, *e));
+            if (*s, *e) == ('a', 1) {
+                sinks.add('b');
+            }
+        });
+        assert_eq!(
+            *lock(&seen),
+            [('a', 1), ('a', 2), ('b', 2), ('a', 3), ('b', 3)]
+        );
     }
 
     /// Off a delivery thread, ending a watch waits for its call; on one it

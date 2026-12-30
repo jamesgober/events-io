@@ -413,8 +413,10 @@ impl Connected {
             // sink's call itself. With no room there, or once closed, the
             // new sink is told here.
             let to = lock(&self.events).clone();
-            if to.is_none_or(|to| to.try_send(event.clone()).is_err()) {
-                let _ = watch.call(|s| s.event(&event));
+            if to.is_none_or(|to| to.try_send(event.clone()).is_err())
+                && !watch.call(|s| s.event(&event))
+            {
+                self.unwatch(watch.id());
             }
         }
         watch.id()
