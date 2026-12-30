@@ -1052,7 +1052,7 @@ impl Inner {
                 }
             });
             let why = letter_reason(why, end);
-            let dead_already = live.is_none() && runs;
+            let dead_already = sh.dead.contains_key(&lease.run);
             let ticket = if recorded {
                 let entries = fence_entries(
                     lease.run,
