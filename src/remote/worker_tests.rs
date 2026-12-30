@@ -3815,7 +3815,13 @@ enum Ask {
 /// letters.
 type Outcome = (RunStatus, Vec<crate::Verdict>, Vec<String>);
 
-/// One run of a step with a 100 ms heartbeat window and no replacement
+/// The heartbeat window of the held requests, and three of them: wide
+/// enough that a thread which starts late on a busy machine is not taken
+/// for a silent one.
+const WINDOW: Duration = Duration::from_millis(500);
+const THREE_WINDOWS_MS: u64 = 1_500;
+
+/// One run of a step with a [`WINDOW`] to beat in and no replacement
 /// allowed, on an owner whose syncs take `sync_ms` once its worker is
 /// ready. The handler, on a connected worker, makes `ask`, then stays
 /// silent for `hang` and returns. Fails if the request failed or the worker
@@ -3846,7 +3852,7 @@ fn held_request(
         Pipeline::new("p").on("p.in").step(
             Step::new("h")
                 .effect(effect)
-                .heartbeat_timeout(Duration::from_millis(100))
+                .heartbeat_timeout(WINDOW)
                 .max_replacements(0),
         ),
     )?;
@@ -3917,7 +3923,7 @@ fn held_request(
 /// A request whose answer waits three heartbeat windows for a sync: the
 /// time is the engine's, so the task completes with no verdict.
 fn held_three_windows(ask: Ask) -> R {
-    let (end, verdicts, dead) = held_request(ask, 300, Duration::ZERO)?;
+    let (end, verdicts, dead) = held_request(ask, THREE_WINDOWS_MS, Duration::ZERO)?;
     assert_eq!(
         (end, verdicts.as_slice(), dead.as_slice()),
         (RunStatus::Completed, &[][..], &[][..]),
@@ -3950,7 +3956,7 @@ fn test_a_sub_task_lookup_held_for_a_slow_sync_does_not_count_against_the_window
 /// frozen: the window runs again from the answer.
 #[test]
 fn test_a_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
-    let (end, verdicts, _) = held_request(Ask::Mark, 300, Duration::from_secs(2))?;
+    let (end, verdicts, _) = held_request(Ask::Mark, THREE_WINDOWS_MS, 8 * WINDOW)?;
     assert_eq!(end, RunStatus::DeadLettered, "{verdicts:?}");
     assert_eq!(
         verdicts.first(),

@@ -22,7 +22,11 @@ use crate::{
     pipeline::{Pipeline, Step},
 };
 
-const TIMEOUT: Duration = Duration::from_millis(300);
+/// How long a step may take where a test waits for its verdict. Long enough
+/// for its thread to reach the handler, and for the run to end, on a busy
+/// machine: a step that runs at most once and is judged before that never
+/// gets to its handler.
+const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How the run of the hanging handler stops being live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,25 @@ fn step(once: bool, timeout: Duration) -> Step {
     } else {
         s
     }
+}
+
+/// Runs `f` for each of `cases`, all at once: most of the time each waits
+/// for a timeout.
+fn each<T: Copy + Send>(cases: &[T], f: impl Fn(T) -> R + Sync) -> R {
+    let f = &f;
+    std::thread::scope(|s| {
+        let all: Vec<_> = cases
+            .iter()
+            .map(|c| {
+                let c = *c;
+                s.spawn(move || f(c).map_err(|e| e.to_string()))
+            })
+            .collect();
+        for t in all {
+            t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        }
+        Ok(())
+    })
 }
 
 /// The pipelines `p`, whose step `h` hangs beside `b`, which fails its
@@ -216,47 +239,46 @@ fn quick_runs(engine: &Engine, n: usize) -> R {
 /// shown and told, and the thread leaves when the handler returns.
 #[test]
 fn test_a_handler_that_hangs_outside_a_live_run_gives_its_worker_back() -> R {
-    for how in ALL {
-        for once in [false, true] {
-            let what = format!("{how:?}, at most once {once}");
-            let engine = memory(2).build()?;
-            let (h, bad) = define(&engine, once, false)?;
-            let (tx, told) = std::sync::mpsc::channel();
-            let _watch = engine.monitor().watch(tx);
-            let run = hangs(&engine, how, &h, &bad)?;
-            wait_for(&format!("the worker: {what}"), || {
-                Ok(pool(&engine)? == (2, 1))
-            })?;
-            let s = engine.monitor().snapshot()?;
-            let stuck: Vec<_> = s.stuck.iter().filter(|s| s.run == run).collect();
-            assert_eq!(stuck.len(), 1, "{what}: {stuck:?}");
-            assert_eq!(
-                (stuck[0].verdict, &*stuck[0].step),
-                (Verdict::TimedOut, "h")
-            );
-            assert_eq!(stuck[0].dead_lettered, how == How::Dead, "{what}");
-            loop {
-                let e = told.recv_timeout(Duration::from_secs(20))?;
-                if let MonitorEvent::TaskFenced { run: r, step, .. } = e {
-                    assert_eq!((r, &*step), (run, "h"), "{what}");
-                    break;
-                }
+    let cases: Vec<_> = ALL.iter().flat_map(|h| [(*h, false), (*h, true)]).collect();
+    each(&cases, |(how, once)| {
+        let what = format!("{how:?}, at most once {once}");
+        let engine = memory(2).build()?;
+        let (h, bad) = define(&engine, once, false)?;
+        let (tx, told) = std::sync::mpsc::channel();
+        let _watch = engine.monitor().watch(tx);
+        let run = hangs(&engine, how, &h, &bad)?;
+        wait_for(&format!("the worker: {what}"), || {
+            Ok(pool(&engine)? == (2, 1))
+        })?;
+        let s = engine.monitor().snapshot()?;
+        let stuck: Vec<_> = s.stuck.iter().filter(|s| s.run == run).collect();
+        assert_eq!(stuck.len(), 1, "{what}: {stuck:?}");
+        assert_eq!(
+            (stuck[0].verdict, &*stuck[0].step),
+            (Verdict::TimedOut, "h")
+        );
+        assert_eq!(stuck[0].dead_lettered, how == How::Dead, "{what}");
+        loop {
+            let e = told.recv_timeout(Duration::from_secs(20))?;
+            if let MonitorEvent::TaskFenced { run: r, step, .. } = e {
+                assert_eq!((r, &*step), (run, "h"), "{what}");
+                break;
             }
-            quick_runs(&engine, 4)?;
-            if how == How::Undone {
-                wait_for("the end of the compensations", || {
-                    Ok(status(&engine, run)? == Some(RunStatus::Cancelled))
-                })?;
-            }
-            h.hang.release();
-            wait_for("the abandoned thread to leave", || {
-                Ok(pool(&engine)? == (2, 0))
-            })?;
-            assert_eq!(h.calls(), 1, "{what}");
-            engine.shutdown(Duration::from_secs(5))?;
         }
-    }
-    Ok(())
+        quick_runs(&engine, 4)?;
+        if how == How::Undone {
+            wait_for("the end of the compensations", || {
+                Ok(status(&engine, run)? == Some(RunStatus::Cancelled))
+            })?;
+        }
+        h.hang.release();
+        wait_for("the abandoned thread to leave", || {
+            Ok(pool(&engine)? == (2, 0))
+        })?;
+        assert_eq!(h.calls(), 1, "{what}");
+        engine.shutdown(Duration::from_secs(5))?;
+        Ok(())
+    })
 }
 
 /// A cancelled run is not in the dead letters, so the verdict on its step
@@ -309,7 +331,7 @@ fn test_a_verdict_says_dead_lettered_of_a_cancelled_run_only_if_it_is() -> R {
 /// ends, and nothing is recorded.
 #[test]
 fn test_a_handler_taken_away_outside_a_live_run_may_panic_later() -> R {
-    for how in ALL {
+    each(&ALL, |how| {
         let engine = memory(2).build()?;
         let (h, bad) = define(&engine, false, true)?;
         let run = hangs(&engine, how, &h, &bad)?;
@@ -320,8 +342,8 @@ fn test_a_handler_taken_away_outside_a_live_run_may_panic_later() -> R {
         assert_eq!(engine.monitor().run(run)?, before, "{how:?}");
         quick_runs(&engine, 4)?;
         engine.shutdown(Duration::from_secs(5))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Past the zombie cap no worker is started for one taken away, and health
@@ -448,7 +470,7 @@ fn test_past_the_zombie_cap_one_return_in_a_dead_run_makes_the_pool_whole() -> R
 /// one taken away.
 #[test]
 fn test_a_shutdown_does_not_wait_for_a_handler_taken_away() -> R {
-    for how in ALL {
+    each(&ALL, |how| {
         let engine = memory(2).build()?;
         let (h, bad) = define(&engine, false, false)?;
         hangs(&engine, how, &h, &bad)?;
@@ -458,8 +480,8 @@ fn test_a_shutdown_does_not_wait_for_a_handler_taken_away() -> R {
         assert!(start.elapsed() < Duration::from_secs(20), "{how:?}");
         assert_eq!((report.busy_workers, report.abandoned_workers), (0, 1));
         h.hang.release();
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A task judged silent is taken away only if it still is, looked at again
@@ -585,69 +607,68 @@ fn picture(engine: &Engine, run: RunId) -> Res<(Option<RunDetail>, Vec<DeadLette
 /// have here.
 #[test]
 fn test_a_verdict_in_a_dead_run_is_the_same_after_a_compaction_and_a_restart() -> R {
-    for once in [false, true] {
-        for compact in [false, true] {
-            for standby in [false, true] {
-                let what = format!("at most once {once}, compact {compact}, standby {standby}");
-                let dir = TempDir::new("verdict");
-                let path = dir.path().to_path_buf();
-                let open = move || {
-                    reopened(|| {
-                        Engine::builder()
-                            .dir(&path)
-                            .standby(standby)
-                            .workers(3)
-                            .health_every(Duration::from_millis(30))
-                            .build()
-                    })
-                };
-                let engine = open()?;
-                let (h, bad) = define(&engine, once, false)?;
-                let run = hangs(&engine, How::Dead, &h, &bad)?;
-                wait_for("the verdict", || Ok(pool(&engine)?.1 == 1))?;
-                let said = picture(&engine, run)?;
-                if compact {
-                    engine.inner().compact()?;
-                }
-                h.hang.release();
-                wait_for("the attempt to leave", || Ok(pool(&engine)?.1 == 0))?;
-                assert_eq!(picture(&engine, run)?, said, "{what}");
-                engine.inner().settle()?;
-                if !standby {
-                    let records = crate::ledger::records_of_dir(dir.path())?;
-                    let records = super::compaction_check::opened(records, None)?;
-                    super::compaction_check::same_compacted(&records, usize::MAX)?;
-                }
-                // The standby waits for the directory while the first engine
-                // still has it, and takes over from it.
-                let next = std::thread::spawn({
-                    let open = open.clone();
-                    move || open().map_err(|e| e.to_string())
-                });
-                engine.shutdown(Duration::from_secs(5))?;
-
-                let engine = next.join().map_err(|_| "the next engine")??;
-                assert_eq!(picture(&engine, run)?, said, "{what}");
-                let (h, bad) = define(&engine, once, false)?;
-                h.hang.release();
-                engine.dead_letters().replay(run)?;
-                if once {
-                    wait_for("its own letter", || {
-                        let l = engine.dead_letters().list()?;
-                        Ok(l.first()
-                            .is_some_and(|l| l.kind == DeadLetterKind::EffectUnknown))
-                    })?;
-                    assert_eq!(h.calls(), 0, "{what}");
-                } else {
-                    // Before `b` fails, which ends the run again.
-                    wait_for("the step on the replay", || Ok(h.calls() == 1))?;
-                }
-                bad.release();
-                engine.shutdown(Duration::from_secs(5))?;
-            }
+    let cases: Vec<_> = (0..8u8)
+        .map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0))
+        .collect();
+    each(&cases, |(once, compact, standby)| {
+        let what = format!("at most once {once}, compact {compact}, standby {standby}");
+        let dir = TempDir::new("verdict");
+        let path = dir.path().to_path_buf();
+        let open = move || {
+            reopened(|| {
+                Engine::builder()
+                    .dir(&path)
+                    .standby(standby)
+                    .workers(3)
+                    .health_every(Duration::from_millis(30))
+                    .build()
+            })
+        };
+        let engine = open()?;
+        let (h, bad) = define(&engine, once, false)?;
+        let run = hangs(&engine, How::Dead, &h, &bad)?;
+        wait_for("the verdict", || Ok(pool(&engine)?.1 == 1))?;
+        let said = picture(&engine, run)?;
+        if compact {
+            engine.inner().compact()?;
         }
-    }
-    Ok(())
+        h.hang.release();
+        wait_for("the attempt to leave", || Ok(pool(&engine)?.1 == 0))?;
+        assert_eq!(picture(&engine, run)?, said, "{what}");
+        engine.inner().settle()?;
+        if !standby {
+            let records = crate::ledger::records_of_dir(dir.path())?;
+            let records = super::compaction_check::opened(records, None)?;
+            super::compaction_check::same_compacted(&records, usize::MAX)?;
+        }
+        // The standby waits for the directory while the first engine
+        // still has it, and takes over from it.
+        let next = std::thread::spawn({
+            let open = open.clone();
+            move || open().map_err(|e| e.to_string())
+        });
+        engine.shutdown(Duration::from_secs(5))?;
+
+        let engine = next.join().map_err(|_| "the next engine")??;
+        assert_eq!(picture(&engine, run)?, said, "{what}");
+        let (h, bad) = define(&engine, once, false)?;
+        h.hang.release();
+        engine.dead_letters().replay(run)?;
+        if once {
+            wait_for("its own letter", || {
+                let l = engine.dead_letters().list()?;
+                Ok(l.first()
+                    .is_some_and(|l| l.kind == DeadLetterKind::EffectUnknown))
+            })?;
+            assert_eq!(h.calls(), 0, "{what}");
+        } else {
+            // Before `b` fails, which ends the run again.
+            wait_for("the step on the replay", || Ok(h.calls() == 1))?;
+        }
+        bad.release();
+        engine.shutdown(Duration::from_secs(5))?;
+        Ok(())
+    })
 }
 
 // ------------------------------------------------------------ the result
