@@ -1161,7 +1161,13 @@ impl Serving {
             let key = t.servers.get(&from).map(|s| s.key_id);
             let moving: Vec<(u64, ServerId)> = answered
                 .iter()
-                .filter_map(|k| t.leases.get(k).map(|l| (*k, l.server)))
+                // One whose result is recorded holds no room any more.
+                .filter_map(|k| {
+                    t.leases
+                        .get(k)
+                        .filter(|l| !l.settled)
+                        .map(|l| (*k, l.server))
+                })
                 .filter(|(_, at)| {
                     *at != from
                         && t.servers
@@ -2405,6 +2411,40 @@ mod tests {
         let _ = s.close(a);
         let sent = s.place(&handler(), task(2)?, 12, lim(15_000, 600_000), 140);
         assert!(sent.is_some(), "the room is still held after task 1 ended");
+        Ok(())
+    }
+
+    /// The link goes as a result is recorded, before its answer is there. The
+    /// worker still lists the task on its next connection, though the task
+    /// is over and its room free: it takes no room there, and none twice
+    /// from the last one.
+    #[test]
+    fn test_a_finished_task_listed_by_a_new_connection_takes_no_room_there() -> R {
+        let s = Serving::new(Judging {
+            probe_ms: 50,
+            quarantine_ms: 1_000,
+        });
+        let a = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
+        for n in 1..=2 {
+            s.place(&handler(), task(n)?, 10 + n, lim(15_000, 600_000), 0)
+                .ok_or("not placed")?;
+            assert!(s.started(n, 10 + n));
+        }
+        s.settle(1, 10);
+        let _ = s.close(a);
+        let b = s.open(1, 2, &["h"], None, Arc::new(Frames::default()));
+        let nonce = s.greet(b, 100).ok_or("no greeting")?;
+        let _ = s.probed(b, nonce, &[1, 2], 110);
+        assert_eq!(s.held_by(b), vec![2]);
+        // Its resent result is told so, and the other one ends too.
+        assert_eq!(s.renew(1, 11, b, 120, None), Found::Settled);
+        s.settle(2, 130);
+        // Both rooms are free again, long after both leases are forgotten.
+        assert!(s.sweep(60_000).judged.is_empty());
+        for n in 3..=4 {
+            let sent = s.place(&handler(), task(n)?, 10 + n, LIMITS, 60_000);
+            assert!(sent.is_some(), "task {n} waits though nothing runs");
+        }
         Ok(())
     }
 

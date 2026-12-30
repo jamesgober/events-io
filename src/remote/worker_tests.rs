@@ -1709,6 +1709,56 @@ fn test_tasks_that_reach_a_stopping_worker_run_elsewhere_at_once() -> R {
     Ok(())
 }
 
+/// The link of a worker with two threads goes just as the result of one of
+/// its two tasks is recorded. It has no answer yet, so it lists both on its
+/// next connection. One thread is free: the next task goes to it, while the
+/// other still runs.
+#[test]
+fn test_a_worker_back_with_a_finished_task_is_given_the_next_one() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_secs(60))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    for _ in 0..2 {
+        owner.emit("p.in", b"")?;
+    }
+    wait("both tasks", || catch.got().len() == 2)?;
+    let (over, runs) = (catch.got()[0], catch.got()[1]);
+    for t in [over, runs] {
+        assert!(hold(&c, t)?);
+    }
+    assert_eq!(status(complete(&c, over))?, Status::Recorded);
+    c.close();
+
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    wait("the question", || !catch.probes().is_empty())?;
+    assert!(c.send_now(&Msg::ProbeReply {
+        nonce: catch.probes()[0],
+        tokens: vec![over.token, runs.token],
+    }));
+    // Told so when it sends the result again.
+    assert_eq!(status(complete(&c, over))?, Status::Already);
+    owner.emit("p.in", b"")?;
+    wait("the next task", || !catch.got().is_empty())?;
+    let next = catch.got()[0];
+    assert!(hold(&c, next)?);
+    for t in [next, runs] {
+        assert_eq!(status(complete(&c, t))?, Status::Recorded);
+        assert_eq!(ended(&owner, t.run)?, RunStatus::Completed);
+    }
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 /// A remote task taken back because it never started goes out again at
 /// once, and nothing else does: here `c`, which follows `a`, waits for
 /// `a`'s result to be durable. Through 0.7.1 the take-back
