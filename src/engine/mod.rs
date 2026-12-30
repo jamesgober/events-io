@@ -6251,6 +6251,8 @@ mod late_refund_tests;
 mod lives_model;
 #[cfg(all(test, not(events_io_loom)))]
 mod lives_tests;
+#[cfg(all(test, feature = "remote"))]
+mod lost_yes_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]

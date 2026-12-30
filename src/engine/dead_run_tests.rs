@@ -215,8 +215,19 @@ fn queued(two: &Two) -> R {
     }
     two.completes(1)?;
     assert_eq!(two.failures()?, [NOT_RUN]);
-    let told = events
-        .try_iter()
+    // Told on another thread, in order: all of it is there once the run's
+    // completion is.
+    let mut seen = Vec::new();
+    loop {
+        let e = events.recv_timeout(Duration::from_secs(60))?;
+        let last = matches!(&e, MonitorEvent::RunFinished { status, .. } if *status == RunStatus::Completed);
+        seen.push(e);
+        if last {
+            break;
+        }
+    }
+    let told = seen
+        .iter()
         .filter(|e| matches!(e, MonitorEvent::StepFailed { step, .. } if step == "h"))
         .count();
     assert_eq!(told, 1);
