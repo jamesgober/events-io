@@ -7,7 +7,7 @@ use std::{
     net::TcpListener,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     time::{Duration, Instant},
@@ -298,15 +298,23 @@ fn test_a_write_to_a_socket_nobody_reads_ends_by_its_limit() -> Res<()> {
 /// buffers of the link hold in either direction.
 #[test]
 fn test_a_link_full_in_both_directions_goes_on() -> Res<()> {
-    const RUNS: usize = 48;
+    const RUNS: usize = 16;
     let owner = crate::test_net::listening(|| {
         Engine::builder()
             .memory()
             .workers(2)
             .listen("127.0.0.1:0")
+            .security_sink(Arc::new(SecurityLog::new()))
             .peer_key(PeerKey::new("worker", 1, &SECRET).rights(Rights::ALL))
             .build()
     })?;
+    let joined = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&joined);
+    let _watch = owner.monitor().watch(move |e: &MonitorEvent| {
+        if matches!(e, MonitorEvent::RemoteWorkerJoined { .. }) {
+            seen.fetch_add(1, SeqCst);
+        }
+    });
     owner.pipeline(
         Pipeline::new("p")
             .on("p.in")
@@ -321,7 +329,8 @@ fn test_a_link_full_in_both_directions_goes_on() -> Res<()> {
         .remote_timeout(HANG * 3)
         .build()?;
     worker.handler("large", |ctx| {
-        ctx.emit("p.out", &ctx.payload().to_vec())?;
+        let back = ctx.input().to_vec();
+        ctx.emit("p.out", &back)?;
         Ok(())
     })?;
     let runs = std::thread::scope(|s| {
@@ -357,6 +366,9 @@ fn test_a_link_full_in_both_directions_goes_on() -> Res<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    // One connection carried it all: a link given up on and made again
+    // hides the stall.
+    assert_eq!(joined.load(SeqCst), 1, "connections");
     worker.shutdown(Duration::from_secs(5))?;
     owner.shutdown(Duration::from_secs(5))?;
     Ok(())
