@@ -259,6 +259,52 @@ fn test_a_handler_that_hangs_outside_a_live_run_gives_its_worker_back() -> R {
     Ok(())
 }
 
+/// A cancelled run is not in the dead letters, so the verdict on its step
+/// says so, though the step's effect is on record. It is in them once a
+/// compensation of it has failed for good, and then the verdict says that.
+#[test]
+fn test_a_verdict_says_dead_lettered_of_a_cancelled_run_only_if_it_is() -> R {
+    for (undo_fails, once) in [(false, true), (true, true), (true, false)] {
+        let what = format!("undo fails {undo_fails}, at most once {once}");
+        let engine = memory(3).build()?;
+        let h = First::on(&engine, "h", false)?;
+        engine.handler("z", |_| Ok(()))?;
+        engine.handler("undo", move |_| {
+            if undo_fails {
+                Err(StepError::permanent("broken"))
+            } else {
+                Ok(())
+            }
+        })?;
+        engine.pipeline(
+            Pipeline::new("p")
+                .on("go")
+                .step(Step::new("z").compensate("undo"))
+                .step(step(once, Duration::from_secs(1)))
+                .compensate_on_cancel(true),
+        )?;
+        let run = engine.emit("go", b"")?.runs[0];
+        h.inside()?;
+        engine.cancel(run)?;
+        let end = if undo_fails {
+            RunStatus::DeadLettered
+        } else {
+            RunStatus::Cancelled
+        };
+        wait_for("the end of the run", || {
+            Ok(status(&engine, run)? == Some(end))
+        })?;
+        assert_eq!(pool(&engine)?, (3, 0), "{what}: the verdict came first");
+        wait_for("the verdict", || Ok(pool(&engine)? == (3, 1)))?;
+        let s = engine.monitor().snapshot()?;
+        let stuck = s.stuck.iter().find(|s| s.run == run).ok_or("no verdict")?;
+        assert_eq!(stuck.dead_lettered, undo_fails, "{what}: {stuck:?}");
+        h.hang.release();
+        engine.shutdown(Duration::from_secs(5))?;
+    }
+    Ok(())
+}
+
 /// The same for a handler that panics once it was taken away: its thread
 /// ends, and nothing is recorded.
 #[test]
