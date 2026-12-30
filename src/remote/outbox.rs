@@ -117,6 +117,24 @@ impl<W> Outbox<W> {
         !self.line.is_empty()
     }
 
+    /// The bytes of requests not written yet, and how many wait for room.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn unsent(&self) -> (usize, usize) {
+        (self.bytes, self.line.len())
+    }
+
+    /// Whether a thread writes and nothing else waits to be written.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn writing_the_last(&self) -> bool {
+        self.items.is_empty() && self.link.as_ref().is_some_and(|l| l.writer.is_none())
+    }
+
+    /// The bytes written that no answer has said were read.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn unread(&self) -> u64 {
+        self.link.as_ref().map_or(0, |l| l.written - l.read)
+    }
+
     // ----------------------------------------------------------- queueing
 
     /// Queues request `req`. With no link up it waits for the next one.
