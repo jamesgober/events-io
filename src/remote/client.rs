@@ -574,7 +574,7 @@ impl Client {
     }
 
     /// What `f` says of the queue of what is still to be written.
-    #[cfg(all(test, not(events_io_loom)))]
+    #[cfg(test)]
     pub(crate) fn out<R>(&self, f: impl FnOnce(&Outbox<Writer>) -> R) -> R {
         f(&lock(&self.shared.state).out)
     }
