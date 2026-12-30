@@ -1026,7 +1026,8 @@ impl Inner {
             // Nothing to record: only a worker whose thread is still in the
             // handler is taken back. One that came out is about to be free,
             // its result recorded or refused.
-            if !recorded && !(abandon && slot.is_some_and(|s| s.is_inside(lease.token))) {
+            let hung = abandon && slot.is_some_and(|s| s.is_inside(lease.token));
+            if !recorded && !hung {
                 return None;
             }
             if let Some(s) = slot

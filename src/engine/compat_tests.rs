@@ -316,18 +316,38 @@ fn compat_older_versions_take_a_verdict_in_a_dead_run() -> Res<()> {
     for version in ["v070", "v071", "v072"] {
         for compact in [false, true] {
             let what = format!("{version}, compact {compact}");
-            let dir = root.path().join(format!("{version}-{compact}"));
-            copy_dir(&built, &dir)?;
-            if compact {
-                let exe = bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
-                let out = Command::new(&exe).arg("compact").arg(&dir).output()?;
-                assert!(
-                    out.status.success(),
-                    "{what}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            let said = look(&bins, version, &dir, &runs)?;
+            let mut tries = 0;
+            let (dir, said) = loop {
+                tries += 1;
+                let dir = root.path().join(format!("{version}-{compact}-{tries}"));
+                copy_dir(&built, &dir)?;
+                if compact {
+                    let exe =
+                        bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
+                    let out = Command::new(&exe).arg("compact").arg(&dir).output()?;
+                    assert!(
+                        out.status.success(),
+                        "{what}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                match look(&bins, version, &dir, &runs) {
+                    Ok(said) => break (dir, said),
+                    // 0.7.0 and 0.7.1 refuse about half of the directories
+                    // they compacted while events came in, whatever is in
+                    // them; 0.7.2 fixed it. This version opens them, and the
+                    // old one gets another try.
+                    Err(e)
+                        if compact
+                            && version != "v072"
+                            && tries < 40
+                            && e.to_string().contains("names a pipeline version") =>
+                    {
+                        assert_eq!(look(&bins, "new", &dir, &runs)?, ours, "{what}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             println!("{what}:\n{said}");
             assert!(
                 said.starts_with(&format!("{statuses}letters 2\n")),
