@@ -372,6 +372,7 @@ fn test_a_replay_has_the_monitor_look_for_a_step_nobody_runs() -> Res<()> {
         .memory()
         .workers(2)
         .health_every(HEALTH)
+        .heartbeat_timeout(5 * HEALTH)
         .serve_any()
         .build()?;
     let (go, ran) = (
@@ -425,8 +426,13 @@ fn test_a_replay_has_the_monitor_look_for_a_step_nobody_runs() -> Res<()> {
     );
     inner.serve_close(one.id());
     assert_eq!(detail(&e, run)?.status, RunStatus::DeadLettered);
-    // Long enough for the monitor to go to sleep with nothing in hand.
-    std::thread::sleep(HEALTH * 4);
+    // The engine remembers the link's task for a heartbeat window after its
+    // end. Then the monitor has nothing in hand and goes to sleep for good.
+    wait("the monitor to sleep", || {
+        let (wakes, _) = inner.monitor_wakes();
+        std::thread::sleep(HEALTH * 3);
+        inner.monitor_wakes().0 == wakes
+    })?;
     assert!(!ran.load(SeqCst));
     let running = |d: &RunDetail| {
         d.steps
