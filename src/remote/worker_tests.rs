@@ -2674,12 +2674,12 @@ impl super::client::ReadHalf for Frozen<Box<dyn super::client::ReadHalf>> {
 }
 
 impl super::client::WriteHalf for Frozen<Box<dyn super::client::WriteHalf>> {
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> std::io::Result<()> {
         self.hold();
-        self.half.write_all(bytes)
+        self.half.write_all(bytes, limit)
     }
-    fn close(&mut self) {
-        self.half.close();
+    fn closer(&self) -> std::io::Result<Box<dyn super::outbox::Closer>> {
+        self.half.closer()
     }
 }
 

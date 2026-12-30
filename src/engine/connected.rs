@@ -121,6 +121,10 @@ fn no_answer(e: ClientError) -> String {
         ClientError::Unavailable { after } => {
             format!("no reply from the engine within {} ms", after.as_millis())
         }
+        ClientError::Full { after } => format!(
+            "the link to the engine is full: the request was not sent within {} ms",
+            after.as_millis()
+        ),
         ClientError::Closed => "the engine is closed".to_owned(),
         ClientError::Invalid(r) => r.to_owned(),
     }
@@ -129,12 +133,14 @@ fn no_answer(e: ClientError) -> String {
 /// What a request's failure to get a reply becomes in each error type.
 trait NoReply: Sized {
     fn unavailable(after: Duration) -> Self;
+    fn full(after: Duration) -> Self;
     fn closed() -> Self;
     fn remote(reason: String) -> Self;
 
     fn of(e: ClientError) -> Self {
         match e {
             ClientError::Unavailable { after } => Self::unavailable(after),
+            ClientError::Full { after } => Self::full(after),
             ClientError::Closed => Self::closed(),
             ClientError::Invalid(reason) => Self::remote(reason.to_owned()),
         }
@@ -150,6 +156,9 @@ macro_rules! no_reply {
         impl NoReply for $t {
             fn unavailable(after: Duration) -> Self {
                 Self::Unavailable { after }
+            }
+            fn full(after: Duration) -> Self {
+                Self::LinkFull { after }
             }
             fn closed() -> Self {
                 Self::ShuttingDown
