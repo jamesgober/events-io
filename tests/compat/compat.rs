@@ -1,5 +1,5 @@
 //! One ledger directory opened by different versions of events-io in turn,
-//! for the CI job `compat`: 0.7.0, 0.7.1 and 0.7.2 must open a directory
+//! for the CI job `compat`: 0.7.0 to 0.7.3 must open a directory
 //! that a later engine left with its `slots` file (D-088), and the later
 //! engine must open it again after them.
 //!

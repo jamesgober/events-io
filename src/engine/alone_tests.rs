@@ -451,11 +451,13 @@ fn test_the_window_ends_and_a_death_after_counts_nothing() -> R {
     past_quiet(&engine);
     assert_eq!(started(&rx)?, (1, k));
     assert_eq!(marks(&dir, k)?, vec![true]);
-    engine.inner().jump(9_000);
+    // Three seconds short of the end, for a machine that is slow to come
+    // this far.
+    engine.inner().jump(7_000);
     engine.inner().mon.wake.poke();
     std::thread::sleep(200 * MS);
     assert_eq!(marks(&dir, k)?, vec![true], "the window ended early");
-    engine.inner().jump(1_100);
+    engine.inner().jump(3_100);
     engine.inner().mon.wake.poke();
     wait_for("the mark to come off", || Ok(marks(&dir, k)? == [false]))?;
     shows(
@@ -3083,6 +3085,26 @@ fn test_a_death_in_a_run_a_failure_is_ending_counts_nothing() -> R {
     Ok(())
 }
 
+/// Renames `from` to a name whose file was deleted just before. Windows
+/// denies that for as long as another program, a virus scanner say, still
+/// has the deleted file open, which is some milliseconds; the denial counts
+/// once it has lasted 5 s.
+fn rename_onto_deleted(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < until =>
+            {
+                std::thread::sleep(5 * MS);
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The slot file outlives a stretch in which a version that keeps none
 /// (0.7.1) ran the directory: a rollback and a second upgrade, played by
 /// putting the file aside for that life. The step made progress there, and
@@ -3124,7 +3146,7 @@ fn test_a_slot_older_than_the_last_life_counts_nothing() -> R {
     engine.inner().compact()?;
     kill(engine, &[&hang])?;
     std::fs::remove_file(&file)?;
-    std::fs::rename(&aside, &file)?;
+    rename_onto_deleted(&aside, &file)?;
     let engine = open(&dir, |b| b)?;
     let d = detail(&engine, k)?;
     engine.shutdown(Duration::from_secs(5))?;

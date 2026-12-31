@@ -21,19 +21,20 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, io,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::Sender,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use super::{
     Act, Inner, Task,
     lease::{IDLE, Slot, Wake, Woke},
     lock, now_ms,
+    sinks::{Delivery, Sinks},
 };
 use crate::{
     core::StepState,
@@ -151,7 +152,7 @@ pub(crate) struct Monitoring {
     health: Mutex<Vec<ComponentHealth>>,
     /// Monotonic milliseconds when the acknowledger last finished an act.
     pub(crate) ack_beat: AtomicU64,
-    pub(crate) watchers: Watchers,
+    pub(crate) watchers: Arc<Watchers>,
     latency: Box<[Mutex<Latency>]>,
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -181,7 +182,7 @@ impl Monitoring {
             retired: Mutex::new(VecDeque::new()),
             health: Mutex::new(Vec::new()),
             ack_beat: AtomicU64::new(0),
-            watchers: Watchers::new(),
+            watchers: Arc::new(Watchers::new()),
             latency: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             #[cfg(test)]
             faults: Faults::default(),
@@ -223,6 +224,14 @@ impl Drop for Ended<'_> {
         self.0.ended.store(true, Ordering::Release);
         self.1.poke();
     }
+}
+
+/// How many of `workers` are not retired or ended.
+fn live(workers: &[Arc<WorkerSlot>]) -> usize {
+    workers
+        .iter()
+        .filter(|w| !w.retired.load(Ordering::Acquire) && !w.ended.load(Ordering::Acquire))
+        .count()
 }
 
 impl Inner {
@@ -276,10 +285,23 @@ impl Inner {
         self.start_monitor()
     }
 
-    fn spawn_worker(self: &Arc<Self>) -> io::Result<u32> {
+    /// Starts a worker if the pool is short of one; `false` if it is not.
+    fn spawn_worker(self: &Arc<Self>) -> io::Result<bool> {
         let id = self.mon.next_worker.fetch_add(1, Ordering::AcqRel);
         let slot = Arc::new(WorkerSlot::placed(id, self.alone.take_place()));
-        lock(&self.mon.workers).push(Arc::clone(&slot));
+        {
+            // Counted and added under one lock: a monitor that was held up
+            // and the one started in its place can both be here, and each
+            // would start a worker for the same gap. Nothing takes one that
+            // is too many away again.
+            let mut workers = lock(&self.mon.workers);
+            if live(&workers) >= self.mon.target.load(Ordering::Acquire) {
+                drop(workers);
+                self.alone.free_place(slot.place);
+                return Ok(false);
+            }
+            workers.push(Arc::clone(&slot));
+        }
         let me = Arc::clone(self);
         let s = Arc::clone(&slot);
         match std::thread::Builder::new()
@@ -289,7 +311,7 @@ impl Inner {
             Ok(h) => {
                 lock(&self.mon.handles).insert(id, h);
                 self.publish(|| MonitorEvent::WorkerStarted { worker: id });
-                Ok(id)
+                Ok(true)
             }
             Err(e) => {
                 lock(&self.mon.workers).retain(|w| w.id != id);
@@ -366,21 +388,25 @@ impl Inner {
 
     /// Workers that are not retired or ended.
     fn live_workers(&self) -> usize {
-        lock(&self.mon.workers)
-            .iter()
-            .filter(|w| !w.retired.load(Ordering::Acquire) && !w.ended.load(Ordering::Acquire))
-            .count()
+        live(&lock(&self.mon.workers))
+    }
+
+    /// Asks for a pool of `n`, for the tests: the next
+    /// [`top_up`](Self::top_up) fills it.
+    #[cfg(test)]
+    pub(crate) fn want_workers(&self, n: usize) {
+        self.mon.target.store(n, Ordering::Release);
     }
 
     /// Starts workers until the pool is back to its size, unless too many
     /// abandoned workers are still running.
-    fn top_up(self: &Arc<Self>) {
+    pub(crate) fn top_up(self: &Arc<Self>) {
         let target = self.mon.target.load(Ordering::Acquire);
         while self.running()
             && self.live_workers() < target
             && self.mon.zombies.load(Ordering::Acquire) <= self.mon.zombie_cap
         {
-            if self.spawn_worker().is_err() {
+            if !matches!(self.spawn_worker(), Ok(true)) {
                 break;
             }
         }
@@ -951,8 +977,9 @@ impl Inner {
 
     /// Takes back a remote task that never started: its worker never asked
     /// to hold it, so its handler never ran. The step runs again under a new
-    /// token, and no fence is recorded or counted against the poison limit.
-    /// Returns whether the step still ran the task.
+    /// token, in a run in the dead letters once it is replayed, and no fence
+    /// is recorded or counted against the poison limit. Returns whether the
+    /// step still ran the task.
     #[cfg(feature = "remote")]
     pub(crate) fn withdraw(self: &Arc<Self>, lease: &Lease) -> bool {
         let ready: Vec<u16> = {
@@ -964,13 +991,16 @@ impl Inner {
             if self.ledger.submit(&[]).is_err() {
                 return false;
             }
-            let Some(r) = sh.live.get_mut(&lease.run) else {
-                return false;
-            };
-            if !r.withdraw(lease.step, Token::from_u64(lease.token)) {
+            if !sh
+                .run_mut(&lease.run)
+                .is_some_and(|r| r.withdraw(lease.step, Token::from_u64(lease.token)))
+            {
                 return false;
             }
-            r.ready().collect()
+            sh.live
+                .get(&lease.run)
+                .map(|r| r.ready().collect())
+                .unwrap_or_default()
         };
         // Each step goes once what it rests on is durable (D-089): the
         // taken-back step at once, unless its progress is still on its way.
@@ -984,6 +1014,13 @@ impl Inner {
     /// cap is reached, when its run goes to the dead-letter queue. Returns
     /// the fence's ticket, if it recorded one (the dispatch does not wait
     /// for it).
+    ///
+    /// The run need not be live. In the dead letters it has its end already:
+    /// the fence alone is recorded, so its letter and a replay know that the
+    /// attempt is over, and nothing goes again before a replay, which starts
+    /// the count of verdicts over. Cancelled, or its letter discarded, the
+    /// ledger has nothing to say of the attempt, except of an at-most-once
+    /// step whose effect started. The worker is taken back in every case.
     pub(crate) fn fence(
         self: &Arc<Self>,
         lease: &Lease,
@@ -997,102 +1034,69 @@ impl Inner {
             );
         let now = now_ms();
         let token = Token::from_u64(lease.token);
-        let (ticket, dead, pipeline, step, ready) = 'fenced: {
+        let pipeline = Arc::clone(&lease.spec.name);
+        let step = lease.step_name();
+        let (ticket, dead, ready) = {
             let mut sh = self.shard(&lease.run);
             // The attempt in flight when its run was cancelled or ended by
             // intent: taken away, its effect may have happened, and its
-            // letter says so. Its worker goes as any other's does.
-            if let Some(s) = sh.late_step(&lease.run, lease.step) {
-                if s.mark != crate::core::Mark::Started(token)
-                    || slot.is_some_and(|s| !s.fence(lease.token))
-                {
-                    return None;
-                }
-                let r = sh.late_run(&lease.run)?;
-                let pipeline = Arc::clone(&r.spec.name);
-                let step = r.spec.steps.get(usize::from(lease.step))?.name.to_string();
-                if abandon && let Some(s) = slot {
-                    s.left_inside.store(true, Ordering::Release);
-                }
-                let entry = Entry::TaskFenced {
-                    run: lease.run,
-                    step: lease.step,
-                    token,
-                    verdict,
-                };
-                let ticket = self.ledger.submit(std::slice::from_ref(&entry)).ok()?;
-                sh.apply(&entry);
-                push_recent(
-                    &self.mon.stuck,
-                    Stuck {
-                        run: lease.run,
-                        pipeline: pipeline.to_string(),
-                        step: step.clone(),
-                        verdict,
-                        worker: slot.map(|s| s.id),
-                        at_ms: now,
-                        dead_lettered: false,
-                    },
-                );
-                break 'fenced (ticket, false, pipeline, step, Vec::new());
-            }
-            let r = sh.live.get(&lease.run)?;
-            let st = r.steps.get(usize::from(lease.step))?;
-            if st.state != (StepState::Running { token }) {
-                return None;
-            }
-            // A task judged silent is fenced only if it still is, read
-            // under this lock, which its worker's requests to the core take
-            // to check that it holds its step: either the request sees the
-            // fence, or this sees the request (D-087).
-            if verdict == Verdict::Frozen
-                && let Some(s) = slot
-                && !s.silent_for(self.mono(), lease.watch().heartbeat_ms)
-            {
+            // letter says so.
+            let late = sh
+                .late_step(&lease.run, lease.step)
+                .is_some_and(|s| s.mark == crate::core::Mark::Started(token));
+            let runs = sh
+                .run(&lease.run)
+                .and_then(|r| r.steps.get(usize::from(lease.step)))
+                .is_some_and(|s| s.state == StepState::Running { token });
+            let recorded = late || runs;
+            // Nothing to record: only a worker whose thread is still in the
+            // handler is taken back. One that came out is about to be free,
+            // its result recorded or refused.
+            let hung = abandon && slot.is_some_and(|s| s.is_inside(lease.token));
+            if !recorded && !hung {
                 return None;
             }
             if let Some(s) = slot
-                && !s.fence(lease.token)
+                && !self.let_go(lease, verdict, s, abandon)
             {
                 return None;
             }
-            // Seen by a replay of the letter this may write, from now on.
-            if abandon && let Some(s) = slot {
-                s.left_inside.store(true, Ordering::Release);
-            }
-            let spec = &r.spec.steps[usize::from(lease.step)];
-            let end = poison_end(r, lease.step);
-            let zombies = self.mon.zombies.load(Ordering::Acquire);
-            let why = if let Some(why) = poison(r, lease.step, verdict) {
-                Some(why)
-            } else if abandon && zombies >= self.mon.zombie_cap {
-                Some(format!(
-                    "step {:?} was {verdict} while {zombies} abandoned workers were still \
-                     running (the zombie cap)",
-                    &*spec.name
-                ))
+            let live = sh.live.get(&lease.run).filter(|_| runs);
+            let end = live.map_or(RunEnd::DeadLettered, |r| poison_end(r, lease.step));
+            let why = live.and_then(|r| {
+                let zombies = self.mon.zombies.load(Ordering::Acquire);
+                if let Some(why) = poison(r, lease.step, verdict) {
+                    Some(why)
+                } else if abandon && zombies >= self.mon.zombie_cap {
+                    Some(format!(
+                        "step {step:?} was {verdict} while {zombies} abandoned workers were still \
+                         running (the zombie cap)",
+                    ))
+                } else {
+                    None
+                }
+            });
+            let why = letter_reason(why, end);
+            let dead_already = sh.dead.contains_key(&lease.run);
+            let ticket = if recorded {
+                let entries = fence_entries(
+                    lease.run,
+                    lease.step,
+                    token,
+                    verdict,
+                    now,
+                    end,
+                    why.as_deref(),
+                );
+                let ticket = self.ledger.submit(&entries).ok()?;
+                for e in &entries {
+                    let d = sh.apply(e);
+                    self.count(d);
+                }
+                Some(ticket)
             } else {
                 None
             };
-            let why = letter_reason(why, end);
-            let entries = fence_entries(
-                lease.run,
-                lease.step,
-                token,
-                verdict,
-                now,
-                end,
-                why.as_deref(),
-            );
-            let pipeline = Arc::clone(&r.spec.name);
-            let step = spec.name.to_string();
-            let Ok(ticket) = self.ledger.submit(&entries) else {
-                return None;
-            };
-            for e in &entries {
-                let d = sh.apply(e);
-                self.count(d);
-            }
             // Recorded before the shard is unlocked: a reader that sees the
             // fence or the dead letter sees the stuck task too (`stuck` is
             // only ever locked after a shard, or alone).
@@ -1105,16 +1109,17 @@ impl Inner {
                     verdict,
                     worker: slot.map(|s| s.id),
                     at_ms: now,
-                    dead_lettered: why.is_some(),
+                    dead_lettered: why.is_some() || dead_already,
                 },
             );
             // The step again, or, in an ending run, whatever comes next.
             let ready: Vec<u16> = sh
                 .live
                 .get(&lease.run)
+                .filter(|_| runs)
                 .map(|r| r.ready().collect())
                 .unwrap_or_default();
-            (ticket, why.is_some(), pipeline, step, ready)
+            (ticket, why.is_some(), ready)
         };
         #[cfg(test)]
         if let Some((reached, release)) = lock(&self.mon.faults.fence_hold).take() {
@@ -1149,7 +1154,7 @@ impl Inner {
                 self.queue.done();
             }
         }
-        if dead {
+        if dead && let Some(ticket) = ticket {
             self.after(Act {
                 ticket,
                 run: lease.run,
@@ -1159,7 +1164,7 @@ impl Inner {
                 compact: true,
                 finished: Some((Arc::clone(&pipeline), RunStatus::DeadLettered)),
             });
-        } else {
+        } else if !ready.is_empty() {
             // The step again without waiting for the fence to be durable
             // (PLAN D-044): the new attempt's `TaskStarted` and everything
             // it records come after `TaskFenced` in the ledger, so none of
@@ -1173,7 +1178,30 @@ impl Inner {
         if abandon {
             self.top_up();
         }
-        Some(ticket)
+        ticket
+    }
+
+    /// The worker's side of a verdict on the task it holds, under the lock
+    /// of the task's shard: takes the task out of its slot, and notes that
+    /// its thread was left inside, which a replay of a letter written from
+    /// now on sees. `false`, and nothing done, if the worker let go of the
+    /// task already.
+    ///
+    /// A task judged silent is taken only if it still is, read under this
+    /// lock, which its worker's requests to the core take to check that it
+    /// holds its step: either the request sees the fence, or this sees the
+    /// request (D-087).
+    fn let_go(&self, lease: &Lease, verdict: Verdict, slot: &WorkerSlot, abandon: bool) -> bool {
+        if verdict == Verdict::Frozen && !slot.silent_for(self.mono(), lease.watch().heartbeat_ms) {
+            return false;
+        }
+        if !slot.fence(lease.token) {
+            return false;
+        }
+        if abandon {
+            slot.left_inside.store(true, Ordering::Release);
+        }
+        true
     }
 
     // ------------------------------------------------------------ the ledger
@@ -1360,9 +1388,10 @@ impl Inner {
     }
 
     /// Ends every watch: after the acts are drained at shutdown, since a
-    /// run's `RunFinished` goes out from its act.
-    pub(crate) fn stop_watchers(&self) {
-        self.mon.watchers.stop();
+    /// run's `RunFinished` goes out from its act. Waits up to `limit` for
+    /// what is queued to be delivered; how many events were not.
+    pub(crate) fn stop_watchers(&self, limit: Duration) -> usize {
+        self.mon.watchers.stop(limit)
     }
 
     /// The worker threads to join at shutdown: every one not abandoned.
@@ -1443,6 +1472,18 @@ impl Inner {
             f.wakes.load(Ordering::Relaxed),
             f.past_next.load(Ordering::Relaxed),
         )
+    }
+
+    /// The worker that holds the task of step `step` of run `run`, and its
+    /// lease.
+    #[cfg(all(test, not(events_io_loom)))]
+    pub(crate) fn slot_of(&self, run: RunId, step: &str) -> Option<(Arc<WorkerSlot>, Lease)> {
+        lock(&self.mon.workers).iter().find_map(|w| {
+            let l = w
+                .lease(w.token())
+                .filter(|l| l.run == run && l.step_name() == step)?;
+            Some((Arc::clone(w), l))
+        })
     }
 
     /// Whether dead run `run` has an at-most-once attempt that may still
@@ -1749,34 +1790,33 @@ struct WatchQueue {
 
 /// The watchers of an engine and the thread that delivers to them.
 pub(crate) struct Watchers {
-    count: AtomicUsize,
     queue: Mutex<WatchQueue>,
     cv: Condvar,
-    sinks: Mutex<Vec<(u64, Box<dyn MonitorSink>)>>,
-    next: AtomicU64,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    sinks: Sinks<Box<dyn MonitorSink>>,
+    /// The delivery thread, once there is one.
+    thread: Mutex<Option<std::thread::ThreadId>>,
+    delivery: Arc<Delivery>,
     dropped_total: AtomicU64,
 }
 
 impl Watchers {
     fn new() -> Self {
         Self {
-            count: AtomicUsize::new(0),
             queue: Mutex::new(WatchQueue {
                 events: VecDeque::new(),
                 dropped: 0,
                 stopped: false,
             }),
             cv: Condvar::new(),
-            sinks: Mutex::new(Vec::new()),
-            next: AtomicU64::new(1),
+            sinks: Sinks::new(),
             thread: Mutex::new(None),
+            delivery: Arc::default(),
             dropped_total: AtomicU64::new(0),
         }
     }
 
     fn publish(&self, make: impl FnOnce() -> MonitorEvent) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if self.sinks.count() == 0 {
             return;
         }
         let e = make();
@@ -1788,27 +1828,49 @@ impl Watchers {
             q.dropped += 1;
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.delivery.waiting().queued();
             q.events.push_back(e);
         }
         drop(q);
         self.cv.notify_one();
     }
 
-    fn stop(&self) {
+    fn add(self: &Arc<Self>, sink: Box<dyn MonitorSink>) -> u64 {
+        let id = self.sinks.add(sink).id();
+        let mut t = lock(&self.thread);
+        if t.is_none() && !lock(&self.queue).stopped {
+            let me = Arc::clone(self);
+            *t = std::thread::Builder::new()
+                .name("events-io-watch".into())
+                .spawn(move || {
+                    let _delivers = me.delivery.begin();
+                    me.deliver();
+                })
+                .ok()
+                .map(|h| h.thread().id());
+        }
+        id
+    }
+
+    /// Takes no more events and waits up to `limit` for the ones queued to
+    /// be delivered. A sink that takes longer keeps its thread, which ends
+    /// after it. Called from a sink, this does not wait. How many events
+    /// were not delivered by then.
+    fn stop(&self, limit: Duration) -> usize {
         lock(&self.queue).stopped = true;
         self.cv.notify_all();
-        let h = lock(&self.thread).take();
-        if let Some(h) = h
-            && h.thread().id() != std::thread::current().id()
-        {
-            let _ = h.join();
+        let thread = *lock(&self.thread);
+        if thread.is_some_and(|t| t != std::thread::current().id()) {
+            self.delivery.wait(limit)
+        } else {
+            self.delivery.waiting().count()
         }
     }
 
     /// Delivers queued events until stopped, then what is left.
     fn deliver(&self) {
         loop {
-            let (batch, dropped, stopped) = {
+            let (mut batch, dropped, stopped) = {
                 let mut q = lock(&self.queue);
                 while q.events.is_empty() && q.dropped == 0 && !q.stopped {
                     q = self
@@ -1820,19 +1882,14 @@ impl Watchers {
                 let dropped = std::mem::take(&mut q.dropped);
                 (batch, dropped, q.stopped)
             };
-            let mut sinks = lock(&self.sinks);
-            let send = |e: &MonitorEvent, sinks: &mut Vec<(u64, Box<dyn MonitorSink>)>| {
-                // A sink that panics is dropped; the others go on.
-                sinks.retain_mut(|(_, s)| catch_unwind(AssertUnwindSafe(|| s.event(e))).is_ok());
-            };
             if dropped > 0 {
-                send(&MonitorEvent::Dropped { events: dropped }, &mut sinks);
+                self.delivery.waiting().queued();
+                batch.insert(0, MonitorEvent::Dropped { events: dropped });
             }
-            for e in &batch {
-                send(e, &mut sinks);
-            }
-            self.count.store(sinks.len(), Ordering::Release);
-            drop(sinks);
+            // A sink that panics is dropped; the others go on.
+            let waiting = self.delivery.waiting();
+            self.sinks
+                .deliver(&batch, |s, e| s.event(e), || waiting.done());
             if stopped {
                 return;
             }
@@ -2207,11 +2264,18 @@ impl Monitor {
     /// panics is dropped. Stops when the handle is dropped or the engine
     /// shuts down.
     ///
-    /// A sink must not start or stop a watch, hold the last handle on the
-    /// engine, or block. It is called with the list of watches held: the
-    /// first waits for itself for good, and a shutdown waits for the sink,
-    /// whatever its deadline. Send the event to a channel and act on it in
-    /// a thread of your own.
+    /// A sink may start and stop watches, its own included, and use the
+    /// engine. A watch started in a sink gets the events after the one it
+    /// was started at. Stopping a watch waits for a call of its sink under
+    /// way, so no call comes after, except in a sink, where nothing is
+    /// waited for: the call under way is the last. So do not stop a watch
+    /// while you hold a lock its sink takes. A sink that blocks holds up
+    /// the others; a shutdown waits for it up to its deadline, and dropping
+    /// the engine without one up to a second. Events not delivered by then
+    /// still are while the program runs on; the shutdown's report counts
+    /// them ([`ShutdownReport::undelivered_events`]).
+    ///
+    /// [`ShutdownReport::undelivered_events`]: crate::ShutdownReport::undelivered_events
     ///
     /// [`MonitorEvent::RunFinished`] comes once the run's end is durable,
     /// after every event of the run published before its end was recorded.
@@ -2254,28 +2318,10 @@ impl Monitor {
                 };
             }
         };
-        let w = &inner.mon.watchers;
-        let id = w.next.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut sinks = lock(&w.sinks);
-            sinks.push((id, Box::new(sink)));
-            w.count.store(sinks.len(), Ordering::Release);
-        }
-        let mut t = lock(&w.thread);
-        if t.is_none() && !lock(&w.queue).stopped {
-            let me = Arc::downgrade(inner);
-            *t = std::thread::Builder::new()
-                .name("events-io-watch".into())
-                .spawn(move || {
-                    if let Some(inner) = me.upgrade() {
-                        inner.mon.watchers.deliver();
-                    }
-                })
-                .ok();
-        }
+        let watchers = &inner.mon.watchers;
         WatchHandle {
-            id,
-            from: WatchFrom::Local(Arc::downgrade(inner)),
+            id: watchers.add(Box::new(sink)),
+            from: WatchFrom::Local(Arc::downgrade(watchers)),
         }
     }
 }
@@ -2306,7 +2352,7 @@ pub struct WatchHandle {
 }
 
 enum WatchFrom {
-    Local(Weak<Inner>),
+    Local(Weak<Watchers>),
     #[cfg(feature = "remote")]
     Connected(Weak<super::connected::Connected>),
 }
@@ -2329,12 +2375,9 @@ impl WatchHandle {
 impl Drop for WatchHandle {
     fn drop(&mut self) {
         match &self.from {
-            WatchFrom::Local(inner) => {
-                if let Some(inner) = inner.upgrade() {
-                    let w = &inner.mon.watchers;
-                    let mut sinks = lock(&w.sinks);
-                    sinks.retain(|(id, _)| *id != self.id);
-                    w.count.store(sinks.len(), Ordering::Release);
+            WatchFrom::Local(w) => {
+                if let Some(w) = w.upgrade() {
+                    drop(w.sinks.take(self.id));
                 }
             }
             #[cfg(feature = "remote")]
@@ -2757,7 +2800,7 @@ pub struct Stuck {
     /// When, in milliseconds since the Unix epoch.
     pub at_ms: u64,
     /// Whether its run went to the dead-letter queue (a poison task, or the
-    /// zombie cap) instead of being dispatched again.
+    /// zombie cap) instead of being dispatched again, or was there already.
     pub dead_lettered: bool,
 }
 

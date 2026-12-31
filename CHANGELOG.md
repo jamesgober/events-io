@@ -11,6 +11,39 @@
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-30
+
+### Added
+
+- `ShutdownReport::undelivered_events`: how many monitor events had not reached the watchers when the deadline passed, the one a callback was still busy with included.
+- `LinkFull { after }` in `EmitError`, `DefineError`, `CancelError`, `DeadLetterError` and `MonitorError`: the link to the engine was up, and the request still waited to be sent when `remote_timeout` ran out. It was never sent and is not sent later, so it had no effect. `Unavailable` stays the error for a request that was sent and got no answer. Code that sends again on `Unavailable` should do so on `LinkFull` too; it is always safe.
+
+### Fixed
+
+- A handler that hung past its timeout kept its worker for good when its run was not live any more: in the dead letters after another step failed, discarded while the handler ran, or cancelled. With one worker nothing else ran after that, and the `workers` health part said all was well. It is now taken away at its step's timeout as in any other run, or when it freezes or stalls: another worker starts, `Snapshot::stuck` and `MonitorEvent::TaskFenced` name the step, and health counts the abandoned thread until the handler returns. The zombie cap holds as before: past it no worker is started until one of those handlers returns. Since 0.3.0 for dead letters, and since 0.4.0 for cancels.
+- A dead letter went on saying that an at-most-once step was still running after the remote worker running it was lost, until the next start. It now says that the step may have run as soon as the worker's lease has ended.
+- A run replayed after the remote worker of one of its steps was lost could stand still: the step stayed `Running` with nobody running it, until something else happened in the engine. It now goes on at once.
+- In a cancelled run, the worker of an at-most-once step past its effect record could be taken away as frozen although it had just sent a heartbeat: the check that it is still silent was not made again before it was taken away, as it is in any other run. 0.7.3 has this.
+- A watch callback that started or stopped a watch, its own included, waited for itself for good, and `Engine::shutdown` never returned. A callback that held the last handle on the engine could hang the thread that stopped its watch. A callback may now do both. A watch started in a callback gets the events after the one it was started at. Since 0.3.0, when `watch` came in.
+- `Engine::shutdown` waited for a watch callback that blocks whatever its deadline. It now waits up to its deadline, and dropping an engine without `shutdown` waits up to a second for the last events to be delivered, connected engines included. What is not delivered by then is counted in the report and still delivered while the program runs on; give `shutdown` time for it if the program is about to exit.
+- On a connected engine, starting or stopping a watch waited until the callbacks of all the others had returned. Stopping one now waits only for its own. Since 0.6.0, when connected engines came in.
+- A link with large traffic in both directions could stand still. The thread of a connected engine that reads the link could wait for a write, while the engine at the other end waited to be read before it read on. The engine then cut the link after about 5 s, and it could happen again on the next one: emits got no answer in time, and tasks came late or went to other workers. The reading thread now waits for no write, and neither does a worker's heartbeat thread. At most 64 MiB of requests wait to be sent, the first to come the first to go, so small ones do not hold up a large one for good. Since 0.6.0, when remote workers came in.
+- A healthy task could be taken away from a worker with much to send over a slow link: its heartbeats waited for every request before them. A worker's heartbeats, and its answers to the engine's question which tasks it runs, now go before the requests that wait, and a handler that waits for the engine, for a checkpoint say, counts as alive while its request is still waiting to be sent. A heartbeat still waits for the write under way, and for what the operating system, or a relay on the way, has already taken. Since 0.6.0.
+- A worker's ping, whose answer renews its own view of its leases, could go out on a new connection without the heartbeats queued just before it on the last one. The engine renews a lease on a heartbeat alone, so it judged as before, but the worker could go on with a task up to one heartbeat timeout longer than it should; a late result was refused as always. Heartbeats and their ping now go together or not at all. Since 0.6.0.
+- A `shutdown` or drop of a connected engine could last until the engine at the other end cut a full link. It now leaves a write that is stuck behind.
+- A worker whose link was made again, or that registered another handler while it worked, could be given fewer tasks at once than it has threads until its link ended. It took a worker with two threads or more, and that moment to fall between the engine recording the result of one of its tasks and the answer reaching it, while another of its tasks still ran. The engine then went on holding a room for the finished task. The worker's other threads went on working, so nothing was lost or run twice. Since 0.7.1.
+- A task that reached a worker as it was stopping, and that it dropped, was kept for it until its lease ended, though the worker had said it runs nothing more. It now goes to another worker as soon as the stopping one has answered what it still runs, with no attempt counted. A worker that has ended its last task and closed its link by then has not answered: such a task waits for its lease as before.
+- Handlers registered by several threads at once on a connected engine could be left unserved: an older list of them could reach the engine after a newer one. The engine then kept the tasks of a missing handler waiting until another handler was registered or the link was made again. Since 0.6.0.
+- The engine could run one worker more than `workers` says, for as long as it lived. When the watchdog replaces a monitor thread that was held up, and the old one goes on at that moment, both could start a worker for the same gap. With `workers(1)`, two steps could then run at the same time. Workers are now counted and added in one step. Since 0.3.0.
+- `Engine::shutdown(Duration::MAX)` panicked. It now waits for as long as it takes.
+- The first heartbeat of a task on a remote worker could be sent up to a second late, when the task started just as the heartbeat thread went to sleep. With a heartbeat timeout near a second or less the engine could take such a task away. Since 0.6.0.
+
+### Changed
+
+- A handler that returns after its step's timeout, in a run already in the dead letters, no longer has its result recorded. It is refused, as in a live run: by then the attempt is over, and a replay may have started the next one, so two attempts of the step could both have counted. On a replay such a step runs again, or, if it runs at most once and its effect record was written, the run comes back to the dead letters as `EffectUnknown`. Give a step whose late result matters a longer timeout.
+- `Engine::shutdown` no longer waits until its deadline for a handler that hung past its timeout in a run that was not live: it counts in `ShutdownReport::abandoned_workers`, not in `busy_workers`.
+- `Stuck::dead_lettered` is also true for a verdict in a run that was in the dead letters already.
+
 ## [0.7.3] - 2026-12-30
 
 ### Added
@@ -449,7 +482,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/jamesgober/events-io/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/jamesgober/events-io/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jamesgober/events-io/compare/v0.7.0...v0.7.1

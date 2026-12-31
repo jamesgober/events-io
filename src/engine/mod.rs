@@ -26,7 +26,10 @@ mod slots;
 #[cfg(feature = "remote")]
 pub(crate) use remote::TaskAnswer;
 #[cfg(feature = "remote")]
+mod rounds;
+#[cfg(feature = "remote")]
 pub(crate) mod serving;
+pub(crate) mod sinks;
 #[cfg(feature = "remote")]
 mod watches;
 #[cfg(feature = "remote")]
@@ -497,6 +500,11 @@ pub struct ShutdownReport {
     /// whose handlers were still running. They are left to end on their
     /// own; whatever they return is refused.
     pub abandoned_workers: usize,
+    /// Monitor events on their way to the watchers that were not delivered
+    /// when the deadline passed, the one a sink was still busy with
+    /// included. They are delivered while the program runs on, and lost if
+    /// it exits.
+    pub undelivered_events: usize,
 }
 
 type OpenFn = Box<
@@ -1920,9 +1928,11 @@ impl Handlers {
 //
 // Taken with none of these held, and none of these taken under them: the
 // monitor's `retired`, `workers` (then a slot's lease), `handles` and
-// `health` (then the watch queue), and the list of watches, under which the
-// application's sinks run. `COUNTING` in `alone` comes before that module's
-// other locks, a queue and the monitor's wake-up.
+// `health` (then the watch queue), and the list of watches. `COUNTING` in
+// `alone` comes before that module's other locks, a queue and the monitor's
+// wake-up. A watch's callback runs under its own lock alone, and may take any
+// of these: that lock is never waited for with one of them held, nor by a
+// thread that delivers events.
 //
 // A guard made inside an expression lives to the end of its statement: to
 // the end of the block after `if let` and `match`, and of the whole value in
@@ -2572,15 +2582,20 @@ impl Engine {
     /// # Ok(()) }
     /// ```
     pub fn shutdown(self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        // `Duration::MAX`, for "however long it takes", is past what a clock
+        // can hold once it is added to the time.
+        let deadline = deadline.min(LONGEST_SHUTDOWN);
         match &self.side {
             Side::Local(inner) => inner.shutdown(deadline),
             #[cfg(feature = "remote")]
             Side::Connected(c) => {
                 // A task still running here is the engine's to send again
                 // once its lease lapses; nothing it returns now is sent.
+                let (busy_workers, undelivered_events) = c.shutdown(deadline);
                 Ok(ShutdownReport {
-                    busy_workers: c.shutdown(deadline),
+                    busy_workers,
                     abandoned_workers: 0,
+                    undelivered_events,
                 })
             }
         }
@@ -2655,13 +2670,21 @@ impl Engine {
     }
 }
 
+/// How long an engine dropped without `shutdown` waits for its last events
+/// to reach the watchers: a program that only drops its engine hears of the
+/// runs that just ended.
+const DROP_WATCH_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest a shutdown waits.
+const LONGEST_SHUTDOWN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // Dropped without `shutdown`: stop at once. Running steps resume at
         // the next open.
         match &self.side {
             Side::Local(inner) => {
-                let _ = inner.shutdown(Duration::ZERO);
+                let _ = inner.stop(Duration::ZERO, DROP_WATCH_WAIT);
                 #[cfg(test)]
                 {
                     let early = std::mem::take(&mut *lock(&inner.early));
@@ -5555,11 +5578,19 @@ impl Inner {
                 dead: d.dead,
                 event: None,
             });
-            let ready: Vec<u16> = sh
+            let (ready, runs): (Vec<u16>, bool) = sh
                 .live
                 .get(&run)
-                .map(|r| r.ready().collect())
+                .map(|r| (r.ready().collect(), r.has_running()))
                 .unwrap_or_default();
+            drop(sh);
+            // A step still running when its run died is watched again. The
+            // monitor may sleep with nothing in hand: it looks now, and
+            // again a health period later, so a step nobody has is found
+            // on an engine where nothing else happens.
+            if runs {
+                self.mon.wake.poke();
+            }
             break (ticket, ready);
         };
         self.ledger.wait(ticket).map_err(DeadLetterError::Ledger)?;
@@ -6017,6 +6048,12 @@ impl Inner {
     }
 
     fn shutdown(&self, deadline: Duration) -> Result<ShutdownReport, ShutdownError> {
+        self.stop(deadline, Duration::ZERO)
+    }
+
+    /// As [`shutdown`](Self::shutdown), waiting at least `watches` for the
+    /// events on their way to the watchers.
+    fn stop(&self, deadline: Duration, watches: Duration) -> Result<ShutdownReport, ShutdownError> {
         if self
             .state
             .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
@@ -6025,6 +6062,7 @@ impl Inner {
             return Ok(ShutdownReport {
                 busy_workers: 0,
                 abandoned_workers: 0,
+                undelivered_events: 0,
             });
         }
         // A suspect that holds the mark loses it before anything waits: a
@@ -6057,7 +6095,8 @@ impl Inner {
         self.acts.stop();
         // The watchers last: the acts drained just now tell of runs that
         // ended.
-        self.stop_watchers();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let undelivered_events = self.stop_watchers(left.max(watches));
         let mut threads = std::mem::take(&mut *lock(&self.threads));
         threads.extend(self.worker_handles());
         let me = std::thread::current().id();
@@ -6074,6 +6113,7 @@ impl Inner {
         Ok(ShutdownReport {
             busy_workers: still,
             abandoned_workers: self.zombies(),
+            undelivered_events,
         })
     }
 
@@ -6299,3 +6339,7 @@ mod tests;
 mod unsettled_order_tests;
 #[cfg(all(test, not(events_io_loom)))]
 mod unsettled_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod verdict_tests;
+#[cfg(all(test, not(events_io_loom)))]
+mod watch_tests;

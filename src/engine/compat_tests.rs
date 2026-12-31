@@ -1,4 +1,4 @@
-//! This version beside 0.7.0, 0.7.1 and 0.7.2, for the letter of an
+//! This version beside 0.7.0 to 0.7.3, for the letter of an
 //! at-most-once effect left unsettled by a cancel or a compensation, and
 //! for the snapshot that says what is running:
 //!
@@ -26,7 +26,7 @@
 //!
 //! Ignored unless asked for: the CI job `compat` runs them with
 //! `EVENTS_IO_COMPAT_BIN` naming the directory of the `compat-v070`,
-//! `compat-v071`, `compat-v072` and `compat-new` binaries.
+//! `compat-v071`, `compat-v072`, `compat-v073` and `compat-new` binaries.
 
 use std::{
     path::{Path, PathBuf},
@@ -206,7 +206,7 @@ fn check(
             String::from_utf8_lossy(m)
         );
     }
-    // The older versions know no letter of a run that ended by intent.
+    // 0.7.2 and older know no letter of a run that ended by intent.
     let mut want: String = runs.iter().map(|(r, s)| format!("{r} {s:?}\n")).collect();
     want.push_str("letters 0\nlive 0\n");
     for (name, from) in [("before", &before), ("with", &built)] {
@@ -214,18 +214,149 @@ fn check(
         copy_dir(from, &dir)?;
         let ours = look(&bins, "new", &dir, &runs)?;
         println!("this version, {name} the records:\n{ours}");
-        for version in ["v070", "v071", "v072"] {
+        for version in ["v070", "v071", "v072", "v073"] {
             let dir = root.path().join(format!("{version}-{name}"));
             copy_dir(from, &dir)?;
             let said = look(&bins, version, &dir, &runs)?;
             println!("{version}, {name} the records:\n{said}");
-            assert_eq!(said, want, "{version}, {name} the records");
+            let want = if version == "v073" { &ours } else { &want };
+            assert_eq!(&said, want, "{version}, {name} the records");
             // And it leaves this version's records as they were.
             let again = look(&bins, "new", &dir, &runs)?;
             assert_eq!(
                 again, ours,
                 "this version after {version}, {name} the records"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Two dead runs, each with a step beside the one that failed, whose handler
+/// hung past its timeout after its run had died: the verdicts are the last
+/// records of both. The second one's step runs at most once.
+fn dead_runs_with_verdicts(dir: &Path) -> Res<Vec<(RunId, RunStatus)>> {
+    let engine = Engine::builder().dir(dir).workers(4).build()?;
+    let (entered, go) = (
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (entered, go) = (Arc::clone(&entered), Arc::clone(&go));
+        engine.handler("hang", move |_| {
+            entered.fetch_add(1, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        })?;
+    }
+    engine.handler("z", |_| Ok(()))?;
+    {
+        let entered = Arc::clone(&entered);
+        engine.handler("b", move |ctx| {
+            let n = u32::from(ctx.input().first().copied().unwrap_or_default());
+            while entered.load(SeqCst) < n {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(StepError::permanent("refused"))
+        })?;
+    }
+    for (name, effect) in [("d", Effect::AtLeastOnce), ("e", Effect::AtMostOnce)] {
+        engine.pipeline(
+            Pipeline::new(name)
+                .on(&format!("{name}.go"))
+                .step(Step::new("z"))
+                .step(
+                    Step::new("hang")
+                        .after(["z"])
+                        .effect(effect)
+                        .timeout(Duration::from_secs(1)),
+                )
+                .step(Step::new("b").after(["z"])),
+        )?;
+    }
+    let mut runs = Vec::new();
+    for (n, topic) in [(1u8, "d.go"), (2, "e.go")] {
+        let run = engine.emit(topic, &[n])?.runs[0];
+        wait("the death", || {
+            Ok(status(&engine, run)? == Some(RunStatus::DeadLettered))
+        })?;
+        wait("the verdict", || {
+            let d = engine.monitor().run(run)?.ok_or("no run")?;
+            Ok(d.steps
+                .iter()
+                .any(|s| s.name == "hang" && s.verdicts == [Verdict::TimedOut]))
+        })?;
+        runs.push((run, RunStatus::DeadLettered));
+    }
+    go.store(true, SeqCst);
+    engine.shutdown(Duration::from_secs(5))?;
+    Ok(runs)
+}
+
+/// The verdict on a step of a run already in the dead letters, which no
+/// older version records. They open the directory, find both runs in the
+/// dead letters and nothing live, and compact it; this version then says of
+/// both what it said before.
+#[test]
+#[ignore = "needs the compat binaries: see the module doc"]
+fn compat_older_versions_take_a_verdict_in_a_dead_run() -> Res<()> {
+    let bins = PathBuf::from(std::env::var_os("EVENTS_IO_COMPAT_BIN").ok_or(
+        "set EVENTS_IO_COMPAT_BIN to the directory of the compat binaries (tests/compat)",
+    )?);
+    let root = TempDir::new("compat-dead-verdict");
+    let built = root.path().join("built");
+    let runs = dead_runs_with_verdicts(&built)?;
+    let statuses: String = runs.iter().map(|(r, s)| format!("{r} {s:?}\n")).collect();
+    let copy = root.path().join("new");
+    copy_dir(&built, &copy)?;
+    let ours = look(&bins, "new", &copy, &runs)?;
+    println!("this version:\n{ours}");
+    assert!(ours.contains("step \"hang\" runs at most once and may have run"));
+    for version in ["v070", "v071", "v072", "v073"] {
+        for compact in [false, true] {
+            let what = format!("{version}, compact {compact}");
+            let mut tries = 0;
+            let (dir, said) = loop {
+                tries += 1;
+                let dir = root.path().join(format!("{version}-{compact}-{tries}"));
+                copy_dir(&built, &dir)?;
+                if compact {
+                    let exe =
+                        bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
+                    let out = Command::new(&exe).arg("compact").arg(&dir).output()?;
+                    assert!(
+                        out.status.success(),
+                        "{what}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                match look(&bins, version, &dir, &runs) {
+                    Ok(said) => break (dir, said),
+                    // 0.7.0 and 0.7.1 refuse about half of the directories
+                    // they compacted while events came in, whatever is in
+                    // them; 0.7.2 fixed it. This version opens them, and the
+                    // old one gets another try.
+                    Err(e)
+                        if compact
+                            && matches!(version, "v070" | "v071")
+                            && tries < 40
+                            && e.to_string().contains("names a pipeline version") =>
+                    {
+                        assert_eq!(look(&bins, "new", &dir, &runs)?, ours, "{what}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            println!("{what}:\n{said}");
+            assert!(
+                said.starts_with(&format!("{statuses}letters 2\n")),
+                "{said}"
+            );
+            assert!(said.ends_with("live 0\n"), "{said}");
+            let again = look(&bins, "new", &dir, &runs)?;
+            assert_eq!(again, ours, "this version after {what}");
         }
     }
     Ok(())
@@ -367,11 +498,11 @@ fn unsettled_runs(dir: &Path) -> Res<[RunId; 3]> {
     Ok(runs)
 }
 
-/// Letters of runs that ended by intent, after a compaction by 0.7.0, 0.7.1
-/// or 0.7.2. Those versions keep such a run only in their history, and drop
+/// Letters of runs that ended by intent, after a compaction by an older
+/// version. 0.7.2 and older keep such a run only in their history, and drop
 /// what this version recorded after its end: the late success, the clean
 /// failure and the discard. Back on this version, each run's letter says
-/// its step may have run.
+/// its step may have run. 0.7.3 keeps all of it.
 #[test]
 #[ignore = "needs the compat binaries: see the module doc"]
 fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_run() -> Res<()> {
@@ -392,7 +523,7 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
         )),
         "{ours}"
     );
-    for version in ["v070", "v071", "v072"] {
+    for version in ["v070", "v071", "v072", "v073"] {
         let dir = root.path().join(version);
         copy_dir(&built, &dir)?;
         let exe = bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
@@ -404,6 +535,10 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
         );
         let said = look(&bins, "new", &dir, &named)?;
         println!("this version after a compaction by {version}:\n{said}");
+        if version == "v073" {
+            assert_eq!(said, ours);
+            continue;
+        }
         // A file cut away can stay on the disk for a while: the letters
         // show the compaction (without one, it would still be one letter).
         assert!(
@@ -426,7 +561,7 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
 /// A run cancelled while it pays, whose payment succeeds while the seat is
 /// being released, and whose process ends there: `compat trip`, with a
 /// compaction of this version before the end or none. All agree: this
-/// version, 0.7.0, 0.7.1 and 0.7.2, opening it next, take the payment made
+/// version, and 0.7.0 to 0.7.3, opening it next, take the payment made
 /// after the cancel as the step done, from the log or from the snapshot
 /// alike, release the seat again and then refund the payment, once, with
 /// the charge it recorded, and say nothing. Nothing runs the payment again.
@@ -460,7 +595,7 @@ fn compat_every_version_refunds_a_payment_made_while_a_cancelled_run_compensates
             compact,
             "the compaction, or none"
         );
-        for version in ["v070", "v071", "v072", "new"] {
+        for version in ["v070", "v071", "v072", "v073", "new"] {
             let dir = root
                 .path()
                 .join(format!("{}-{version}", if compact { "c" } else { "p" }));
@@ -488,10 +623,11 @@ fn compat_every_version_refunds_a_payment_made_while_a_cancelled_run_compensates
     Ok(())
 }
 
-/// A connected 0.7.0, 0.7.1 or 0.7.2 process lists the letters of an engine of
+/// A connected process of an older version lists the letters of an engine of
 /// this version, and replays them: an `EffectUnsettled` letter comes as
-/// `EffectUnknown`, and the refusals, codes it does not know, come back as
-/// `Remote` with their text. The connection goes on serving.
+/// `EffectUnknown`, and the refusals, codes that 0.7.2 and older do not know,
+/// come back there as `Remote` with their text. The connection goes on
+/// serving.
 #[test]
 #[ignore = "needs the compat binaries: see the module doc"]
 fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res<()> {
@@ -512,7 +648,7 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
         let [addr, cancelled, running] = text.split(' ').collect::<Vec<_>>()[..] else {
             return Err(format!("{text:?}").into());
         };
-        for v in ["v070", "v071", "v072", "new"] {
+        for v in ["v070", "v071", "v072", "v073", "new"] {
             let out = Command::new(exe(v))
                 .args(["ask", addr, cancelled, running])
                 .output()?;
@@ -525,7 +661,8 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
                 said.contains(&format!("letter {cancelled} EffectUnknown")),
                 "{v}: {said}"
             );
-            let (ended, still) = if v == "new" {
+            let knows = matches!(v, "v073" | "new");
+            let (ended, still) = if knows {
                 (
                     format!("replay {cancelled} EndedByIntent {{"),
                     "step: \"hang\", worker: \"worker ".to_owned(),
@@ -543,9 +680,9 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
             };
             assert!(said.contains(&ended), "{v}: {said}");
             assert!(said.contains(&still), "{v}: {said}");
-            // This version reads the worker back from the sentence, and
-            // keeps nothing of the rest.
-            if v == "new" {
+            // These read the worker back from the sentence, and keep nothing
+            // of the rest.
+            if knows {
                 assert!(!said.contains("may still be running"), "{said}");
             }
         }
@@ -697,7 +834,7 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
     // this version's, compacted at the point or not, by each older version
     // and this one; each older version's, compacted at the point, by this
     // one.
-    let olds = ["v070", "v071", "v072"];
+    let olds = ["v070", "v071", "v072", "v073"];
     let mut writes = Vec::new();
     for (kind, points) in BACK_POINTS {
         for point in *points {
@@ -707,7 +844,7 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
                     *point,
                     "new",
                     how,
-                    vec!["v070", "v071", "v072", "new"],
+                    vec!["v070", "v071", "v072", "v073", "new"],
                 ));
             }
             for old in olds {
@@ -913,7 +1050,7 @@ fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_
     for (kind, points) in BACK_POINTS {
         for point in *points {
             for how in ["compact", "plain"] {
-                for old in ["v070", "v071", "v072"] {
+                for old in ["v070", "v071", "v072", "v073"] {
                     writes.push(((*kind, *point, old, how), vec![vec!["new", old, "new"]]));
                 }
                 writes.push((
@@ -922,6 +1059,7 @@ fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_
                         vec!["v070", "new"],
                         vec!["v071", "new"],
                         vec!["v072", "new"],
+                        vec!["v073", "new"],
                     ],
                 ));
             }

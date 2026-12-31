@@ -1574,6 +1574,191 @@ fn test_a_task_never_asked_for_is_sent_again_without_counting() -> R {
     Ok(())
 }
 
+/// Says the client's worker started the at-most-once handler of `task`.
+fn effect_started(c: &Client, task: TaskRef) -> Result<Status, String> {
+    status(c.task_request(|req, out| Msg::EffectStarted { req, task }.encode(out)))
+}
+
+/// A worker that stops says it serves nothing, and answers which tasks it
+/// runs. An at-most-once step's request to start crosses that answer, both
+/// ways: the engine has it before the answer, and the handler runs there,
+/// once, or after it has taken the task back, and it is refused, so the
+/// handler runs elsewhere, once. The leases are far from their end
+/// throughout, and nothing counts against the steps (their limit is 0).
+#[test]
+fn test_a_start_that_crosses_a_stopping_workers_answer_runs_once() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(10))?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("pay")
+                .heartbeat_timeout(Duration::from_secs(60))
+                .max_replacements(0)
+                .effect(crate::Effect::AtMostOnce),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    let answer = |n: usize| -> R {
+        wait("the question", || catch.probes().len() >= n)?;
+        let nonce = catch.probes()[n - 1];
+        let tokens = Vec::new();
+        assert!(c.send_now(&Msg::ProbeReply { nonce, tokens }));
+        Ok(())
+    };
+    c.serve(2, vec!["pay".to_owned()], catch.clone());
+    answer(1)?;
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        runs.push(owner.emit("p.in", b"")?.runs[0]);
+    }
+    wait("both tasks", || catch.got().len() == 2)?;
+    let (early, late) = (catch.got()[0], catch.got()[1]);
+
+    // It stops. The first task's thread has just taken it, so the answer
+    // does not list it; its request is there before the answer all the same.
+    c.serve(2, Vec::new(), catch.clone());
+    wait("the question", || catch.probes().len() == 2)?;
+    assert!(hold(&c, early)?);
+    answer(2)?;
+    let elsewhere = Arc::new(Mutex::new(Vec::new()));
+    let w = worker(&owner, 2)?;
+    let seen = Arc::clone(&elsewhere);
+    w.handler("pay", move |ctx| {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ctx.run_id());
+        Ok(())
+    })?;
+    // The second task runs on the other worker long before its lease ends.
+    assert_eq!(ended(&owner, late.run)?, RunStatus::Completed);
+    // Its first worker's request comes after that: it must not start.
+    assert!(!hold(&c, late)?);
+    assert_eq!(effect_started(&c, late)?, Status::Refused);
+    // The first one's handler runs where it asked to.
+    assert_eq!(effect_started(&c, early)?, Status::Recorded);
+    assert_eq!(status(complete(&c, early))?, Status::Recorded);
+    assert_eq!(ended(&owner, early.run)?, RunStatus::Completed);
+    let elsewhere = elsewhere
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(elsewhere, [late.run]);
+    for run in runs {
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+        assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    }
+    c.close();
+    w.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The same with workers as they are. One stops with a task in hand while
+/// events pour in, so tasks reach it as it stops and are dropped there. Every
+/// run ends all the same, long before a lease could.
+#[test]
+fn test_tasks_that_reach_a_stopping_worker_run_elsewhere_at_once() -> R {
+    const ROUNDS: usize = 20;
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner_probing(&log, worker_key, Duration::from_secs(10))?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_secs(60))
+                .max_replacements(0),
+        ),
+    )?;
+    let stays = worker(&owner, 1)?;
+    stays.handler("h", |_| Ok(()))?;
+    let mut runs = Vec::new();
+    for _ in 0..ROUNDS {
+        let stops = worker(&owner, 4)?;
+        let (in_hand, taken) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(Some(gate));
+        stops.handler("h", move |_| {
+            let first = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(gate) = first {
+                let _ = in_hand.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+            }
+            Ok(())
+        })?;
+        while taken.try_recv().is_err() {
+            runs.push(owner.emit("p.in", b"")?.runs[0]);
+        }
+        let stopping = std::thread::spawn(move || stops.shutdown(Duration::from_secs(20)));
+        for _ in 0..40 {
+            runs.push(owner.emit("p.in", b"")?.runs[0]);
+        }
+        go.send(())?;
+        let _ = stopping.join().map_err(|_| "the shutdown panicked")??;
+    }
+    for run in runs {
+        assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert!(d.steps[0].verdicts.is_empty(), "{d:?}");
+    }
+    stays.shutdown(Duration::from_secs(1))?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The link of a worker with two threads goes just as the result of one of
+/// its two tasks is recorded. It has no answer yet, so it lists both on its
+/// next connection. One thread is free: the next task goes to it, while the
+/// other still runs.
+#[test]
+fn test_a_worker_back_with_a_finished_task_is_given_the_next_one() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p")
+            .on("p.in")
+            .step(Step::new("h").heartbeat_timeout(Duration::from_secs(60))),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    for _ in 0..2 {
+        owner.emit("p.in", b"")?;
+    }
+    wait("both tasks", || catch.got().len() == 2)?;
+    let (over, runs) = (catch.got()[0], catch.got()[1]);
+    for t in [over, runs] {
+        assert!(hold(&c, t)?);
+    }
+    assert_eq!(status(complete(&c, over))?, Status::Recorded);
+    c.close();
+
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(2, vec!["h".to_owned()], catch.clone());
+    wait("the question", || !catch.probes().is_empty())?;
+    assert!(c.send_now(&Msg::ProbeReply {
+        nonce: catch.probes()[0],
+        tokens: vec![over.token, runs.token],
+    }));
+    // Told so when it sends the result again.
+    assert_eq!(status(complete(&c, over))?, Status::Already);
+    owner.emit("p.in", b"")?;
+    wait("the next task", || !catch.got().is_empty())?;
+    let next = catch.got()[0];
+    assert!(hold(&c, next)?);
+    for t in [next, runs] {
+        assert_eq!(status(complete(&c, t))?, Status::Recorded);
+        assert_eq!(ended(&owner, t.run)?, RunStatus::Completed);
+    }
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
 /// A remote task taken back because it never started goes out again at
 /// once, and nothing else does: here `c`, which follows `a`, waits for
 /// `a`'s result to be durable. Through 0.7.1 the take-back
@@ -2674,12 +2859,12 @@ impl super::client::ReadHalf for Frozen<Box<dyn super::client::ReadHalf>> {
 }
 
 impl super::client::WriteHalf for Frozen<Box<dyn super::client::WriteHalf>> {
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> std::io::Result<()> {
         self.hold();
-        self.half.write_all(bytes)
+        self.half.write_all(bytes, limit)
     }
-    fn close(&mut self) {
-        self.half.close();
+    fn closer(&self) -> std::io::Result<Box<dyn super::outbox::Closer>> {
+        self.half.closer()
     }
 }
 
@@ -3630,7 +3815,13 @@ enum Ask {
 /// letters.
 type Outcome = (RunStatus, Vec<crate::Verdict>, Vec<String>);
 
-/// One run of a step with a 100 ms heartbeat window and no replacement
+/// The heartbeat window of the held requests, and three of them: wide
+/// enough that a thread which starts late on a busy machine is not taken
+/// for a silent one.
+const WINDOW: Duration = Duration::from_millis(500);
+const THREE_WINDOWS_MS: u64 = 1_500;
+
+/// One run of a step with a [`WINDOW`] to beat in and no replacement
 /// allowed, on an owner whose syncs take `sync_ms` once its worker is
 /// ready. The handler, on a connected worker, makes `ask`, then stays
 /// silent for `hang` and returns. Fails if the request failed or the worker
@@ -3661,7 +3852,7 @@ fn held_request(
         Pipeline::new("p").on("p.in").step(
             Step::new("h")
                 .effect(effect)
-                .heartbeat_timeout(Duration::from_millis(100))
+                .heartbeat_timeout(WINDOW)
                 .max_replacements(0),
         ),
     )?;
@@ -3732,7 +3923,7 @@ fn held_request(
 /// A request whose answer waits three heartbeat windows for a sync: the
 /// time is the engine's, so the task completes with no verdict.
 fn held_three_windows(ask: Ask) -> R {
-    let (end, verdicts, dead) = held_request(ask, 300, Duration::ZERO)?;
+    let (end, verdicts, dead) = held_request(ask, THREE_WINDOWS_MS, Duration::ZERO)?;
     assert_eq!(
         (end, verdicts.as_slice(), dead.as_slice()),
         (RunStatus::Completed, &[][..], &[][..]),
@@ -3765,7 +3956,7 @@ fn test_a_sub_task_lookup_held_for_a_slow_sync_does_not_count_against_the_window
 /// frozen: the window runs again from the answer.
 #[test]
 fn test_a_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
-    let (end, verdicts, _) = held_request(Ask::Mark, 300, Duration::from_secs(2))?;
+    let (end, verdicts, _) = held_request(Ask::Mark, THREE_WINDOWS_MS, 8 * WINDOW)?;
     assert_eq!(end, RunStatus::DeadLettered, "{verdicts:?}");
     assert_eq!(
         verdicts.first(),
@@ -4710,4 +4901,246 @@ fn test_a_connected_shutdown_leaves_a_hanging_handler_at_its_deadline() -> R {
     drop(go);
     owner.shutdown(Duration::from_secs(1))?;
     Ok(())
+}
+
+/// Handlers registered by several threads at once are all served: the last
+/// list the engine is told of is the whole one.
+#[test]
+fn test_handlers_registered_at_once_are_all_served() -> R {
+    const THREADS: usize = 6;
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    for round in 0..60 {
+        let w = worker(&owner, 1)?;
+        let gate = std::sync::Barrier::new(THREADS);
+        let registered = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    let (w, gate) = (&w, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        w.handler(&format!("h{n}"), |_| Ok(())).is_ok()
+                    })
+                })
+                .collect();
+            threads.into_iter().all(|t| t.join().unwrap_or(false))
+        });
+        assert!(registered);
+        wait(&format!("all handlers of round {round}"), || {
+            owner
+                .monitor()
+                .snapshot()
+                .is_ok_and(|s| s.remote_workers.iter().any(|w| w.handlers.len() == THREADS))
+        })?;
+        w.shutdown(Duration::from_secs(1))?;
+        wait("the worker to leave", || {
+            owner
+                .monitor()
+                .snapshot()
+                .is_ok_and(|s| s.remote_workers.is_empty())
+        })?;
+    }
+    Ok(())
+}
+
+/// The longest deadline there is means "however long it takes", on both
+/// kinds of engine.
+#[test]
+fn test_a_shutdown_takes_the_longest_deadline() -> R {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    let (w, run, go) = slow_worker(&owner, 1)?;
+    let stop = std::thread::spawn(move || w.shutdown(Duration::MAX).map(|r| r.busy_workers));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!stop.is_finished());
+    go.send(())?;
+    assert_eq!(stop.join().map_err(|_| "the shutdown panicked")??, 0);
+    assert_eq!(ended(&owner, run)?, RunStatus::Completed);
+    assert_eq!(owner.shutdown(Duration::MAX)?.busy_workers, 0);
+    Ok(())
+}
+
+// ------------------------------------------- a slow link with much to send
+
+/// What a healthy handler does while the link is slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    /// Beats on time.
+    Beats,
+    /// Waits for a checkpoint, behind all that is queued.
+    Checkpoint,
+    /// Returned: its result is behind all that is queued.
+    Returns,
+}
+
+/// A worker on a link that takes 0.1 s for each write, and events emitted
+/// from its process that take about 5 s to go. Slow by the link and not by
+/// the bytes: a build that is not optimised can take a second to seal and
+/// open 1 MiB on a slow machine, and the heartbeats would then wait for the
+/// engine to read.
+struct Slow {
+    sim: Arc<Sim>,
+    worker: Arc<Engine>,
+    emitting: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Slow {
+    fn new(owner: &Engine, log: &Arc<SecurityLog>) -> Result<Self, Box<dyn std::error::Error>> {
+        let sim = Arc::new(Sim::new(sim_host(owner, log), Script::default()));
+        let worker = Arc::new(sim_worker(&sim)?);
+        Ok(Self {
+            sim,
+            worker,
+            emitting: Vec::new(),
+        })
+    }
+
+    /// Fills the queue; it takes longer to send than any window here.
+    fn fill(&mut self) {
+        self.sim.pace(100);
+        // Two of them make a write of two pieces.
+        for _ in 0..48 {
+            let w = Arc::clone(&self.worker);
+            self.emitting.push(std::thread::spawn(move || {
+                let _ = w.emit("noise", &vec![3; 33 * 1024]);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn end(self) -> R {
+        self.sim.pace(0);
+        for t in self.emitting {
+            t.join().map_err(|_| "an emitting thread panicked")?;
+        }
+        let worker = Arc::into_inner(self.worker).ok_or("the worker is still held")?;
+        worker.shutdown(Duration::from_secs(5))?;
+        Ok(())
+    }
+}
+
+/// A healthy task keeps its worker while megabytes wait for a slow link: its
+/// heartbeats do not wait behind them, and a handler that waits for the
+/// engine is no silent one.
+#[test]
+fn test_a_healthy_task_on_a_slow_link_with_much_to_send_keeps_its_worker() -> R {
+    for busy in [Busy::Beats, Busy::Checkpoint, Busy::Returns] {
+        let log = Arc::new(SecurityLog::new());
+        let owner = owner(&log, worker_key)?;
+        owner.pipeline(
+            Pipeline::new("p").on("p.in").step(
+                Step::new("work")
+                    .heartbeat_timeout(Duration::from_secs(3))
+                    .max_replacements(0),
+            ),
+        )?;
+        let mut slow = Slow::new(&owner, &log)?;
+        let (inside, full) = (flag(), flag());
+        let (i, f) = (Arc::clone(&inside), Arc::clone(&full));
+        slow.worker.handler("work", move |ctx| {
+            use std::sync::atomic::Ordering::SeqCst;
+            i.store(true, SeqCst);
+            while !f.load(SeqCst) {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            while busy == Busy::Beats && start.elapsed() < Duration::from_secs(4) {
+                ctx.heartbeat()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if busy == Busy::Checkpoint {
+                ctx.checkpoint(b"half")?;
+            }
+            Ok(())
+        })?;
+        let run = owner.emit("p.in", b"")?.runs[0];
+        wait("the handler", || {
+            inside.load(std::sync::atomic::Ordering::SeqCst)
+        })?;
+        slow.fill();
+        full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let end = ended(&owner, run)?;
+        let d = owner.monitor().run(run)?.ok_or("no run")?;
+        assert_eq!(end, RunStatus::Completed, "{busy:?}: {d:?}");
+        assert_eq!(d.steps[0].attempts, 1, "{busy:?}: {d:?}");
+        slow.end()?;
+        owner.shutdown(Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+/// The engine asks what a worker runs, for a task that went silent, and the
+/// answer comes too late over a slow link: the connection is closed, and the
+/// healthy task beside the silent one goes on over the next.
+#[test]
+fn test_a_probe_answer_late_on_a_slow_link_costs_no_healthy_task() -> R {
+    let log = Arc::new(SecurityLog::new());
+    // Less than one write takes on the slow link: every answer is late.
+    let owner = owner_probing(&log, worker_key, Duration::from_millis(5))?;
+    for (name, replacements) in [("silent", 3), ("healthy", 0)] {
+        owner.pipeline(
+            Pipeline::new(name).on(&format!("{name}.in")).step(
+                Step::new(name)
+                    .heartbeat_timeout(Duration::from_secs(3))
+                    .max_replacements(replacements),
+            ),
+        )?;
+    }
+    let mut slow = Slow::new(&owner, &log)?;
+    let go = flag();
+    let _open = Open(Arc::clone(&go));
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let g = Arc::clone(&go);
+    slow.worker.handler("silent", move |_| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hangs = first.swap(false, SeqCst);
+        while hangs && !g.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    })?;
+    let (inside, over) = (flag(), flag());
+    let (i, o) = (Arc::clone(&inside), Arc::clone(&over));
+    slow.worker.handler("healthy", move |ctx| {
+        i.store(true, std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            ctx.heartbeat()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        o.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })?;
+    let silent = owner.emit("silent.in", b"")?.runs[0];
+    let healthy = owner.emit("healthy.in", b"")?.runs[0];
+    wait("the healthy handler", || {
+        inside.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    slow.fill();
+    wait("the healthy handler's end", || {
+        over.load(std::sync::atomic::Ordering::SeqCst)
+    })?;
+    slow.sim.pace(0);
+    let end = ended(&owner, healthy)?;
+    let d = owner.monitor().run(healthy)?.ok_or("no run")?;
+    assert_eq!(end, RunStatus::Completed, "{d:?}");
+    assert_eq!(d.steps[0].attempts, 1, "{d:?}");
+    let d = owner.monitor().run(silent)?.ok_or("no run")?;
+    assert_eq!(d.steps[0].verdicts.first(), Some(&crate::Verdict::Dead));
+    assert!(slow.sim.dials() > 1, "the connection was not closed");
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ended(&owner, silent)?, RunStatus::Completed);
+    slow.end()?;
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// Lets a handler go when the test is over, however it ends.
+struct Open(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }

@@ -693,6 +693,31 @@ fn test_the_watchdog_restarts_a_failed_monitor() -> R {
     Ok(())
 }
 
+/// A monitor that was held up and the one the watchdog started in its place
+/// can fill the pool at the same moment: together they start what is
+/// missing, and not a worker more, which would never leave.
+#[test]
+fn test_two_monitors_that_fill_the_pool_at_once_start_no_worker_too_many() -> R {
+    const PAIR: usize = 2;
+    let engine = fast(1).memory().build()?;
+    let inner = engine.inner();
+    let gate = std::sync::Barrier::new(PAIR);
+    for n in 2..=60 {
+        inner.want_workers(n);
+        std::thread::scope(|s| {
+            for _ in 0..PAIR {
+                s.spawn(|| {
+                    gate.wait();
+                    inner.top_up();
+                });
+            }
+        });
+        assert_eq!(engine.monitor().snapshot()?.workers.len(), n);
+    }
+    engine.shutdown(Duration::from_secs(20))?;
+    Ok(())
+}
+
 /// The monitor hangs while the only task's handler is silent, and the only
 /// other reader of the clock is an operator reading the monitor less often
 /// than the gap the judging clock leaves out (D-085). Each read's gap is
@@ -977,7 +1002,13 @@ enum Ask {
     SubtaskDone,
 }
 
-/// One run of a step with a 100 ms heartbeat window and no replacement
+/// The heartbeat window of the held requests, and three of them: wide
+/// enough that a thread which starts late on a busy machine is not taken
+/// for a silent one.
+const WINDOW: Duration = Duration::from_millis(500);
+const THREE_WINDOWS_MS: u64 = 1_500;
+
+/// One run of a step with a [`WINDOW`] to beat in and no replacement
 /// allowed, on an engine whose syncs take `sync_ms` once it is ready. The
 /// handler makes `ask`, then stays silent for `hang` and returns. How the
 /// run ended and its verdicts; fails if the request failed or the task was
@@ -1024,7 +1055,7 @@ fn held_locally(
         &engine,
         Step::new("h")
             .effect(effect)
-            .heartbeat_timeout(100 * MS)
+            .heartbeat_timeout(WINDOW)
             .max_replacements(0),
     )?;
     std::thread::sleep(100 * MS);
@@ -1051,7 +1082,7 @@ fn held_locally(
 /// A request whose answer waits three heartbeat windows for a sync: the
 /// time is the engine's, so the task completes with no verdict.
 fn held_locally_three_windows(ask: Ask) -> R {
-    let (end, v) = held_locally(ask, 300, Duration::ZERO)?;
+    let (end, v) = held_locally(ask, THREE_WINDOWS_MS, Duration::ZERO)?;
     assert_eq!(
         (end, v.as_slice()),
         (RunStatus::Completed, &[][..]),
@@ -1079,7 +1110,7 @@ fn test_a_local_sub_task_record_held_for_a_slow_sync_does_not_count_against_the_
 /// frozen: the window runs again from the answer.
 #[test]
 fn test_a_local_handler_frozen_after_its_slow_mark_is_judged_frozen() -> R {
-    let (end, v) = held_locally(Ask::Mark, 300, Duration::from_secs(2))?;
+    let (end, v) = held_locally(Ask::Mark, THREE_WINDOWS_MS, 8 * WINDOW)?;
     assert_eq!(end, RunStatus::DeadLettered, "{v:?}");
     assert_eq!(v.first(), Some(&Verdict::Frozen), "{v:?}");
     Ok(())

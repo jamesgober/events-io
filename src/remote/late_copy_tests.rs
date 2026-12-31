@@ -19,6 +19,7 @@ use crypt_io::Zeroizing;
 use super::{
     client::{Client, ClientConfig, Dialer, Halves, ReadHalf, Reply, Served, Tcp, WriteHalf},
     keys::{PeerKey, Rights},
+    outbox::Closer,
     wire::{Msg, Status, TaskRef},
 };
 use crate::{
@@ -51,7 +52,7 @@ impl Late {
         let (half, bytes) = kept.ok_or("nothing was delayed")?;
         half.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_all(&bytes)?;
+            .write_all(&bytes, Duration::from_secs(5))?;
         Ok(())
     }
 }
@@ -101,7 +102,7 @@ impl ReadHalf for Read {
 }
 
 impl WriteHalf for Write {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> io::Result<()> {
         if self.1.bad.load(SeqCst) {
             let mut kept = self.1.kept.lock().unwrap_or_else(PoisonError::into_inner);
             kept.get_or_insert_with(|| (Arc::clone(&self.0), Vec::new()))
@@ -112,10 +113,18 @@ impl WriteHalf for Write {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_all(bytes)
+            .write_all(bytes, limit)
     }
-    /// The engine hears of the end after the delayed bytes, if at all.
-    fn close(&mut self) {}
+    fn closer(&self) -> io::Result<Box<dyn Closer>> {
+        Ok(Box::new(Unheard))
+    }
+}
+
+/// The engine hears of the end after the delayed bytes, if at all.
+struct Unheard;
+
+impl Closer for Unheard {
+    fn close(&self) {}
 }
 
 #[derive(Default)]

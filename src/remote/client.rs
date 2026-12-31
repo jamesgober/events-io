@@ -1,14 +1,18 @@
 //! The connecting side of a link (D-069): one reader thread per client,
 //! which dials the engine's addresses in turn, runs the handshake, reads
-//! the replies and keeps the link alive with pings; callers seal and write
-//! their own requests under one writer lock, so a request goes out at once.
+//! the replies and keeps the link alive with pings. It never writes on a
+//! link that is up, nor waits for a write: what is to go out is queued, and
+//! written by a second thread the connection has, or, a small request with
+//! nothing before it, by its caller (see [`outbox`](super::outbox)). So a
+//! link full in both directions goes on: the engine is read, and then reads.
 //!
 //! Every request stays pending until its reply arrives. After a reconnect
 //! the pending ones are sent again, byte for byte: an emit carries the
 //! same dedupe key (the caller's, or one generated for it once), so the
 //! engine records it once however often it arrives. A request with no
-//! reply within the client's timeout fails as unavailable; nothing is
-//! buffered past it. An operation (a cancel, a replay, a discard) carries
+//! reply within the client's timeout fails as unavailable, or, when the
+//! link had no room for it all that time, as full; nothing is buffered past
+//! it, and what was not written by then is not written any more. An operation (a cancel, a replay, a discard) carries
 //! a key unique to it, so the engine does it once however many copies
 //! arrive, and the epoch of the connection it was first sent on (D-070).
 //!
@@ -40,13 +44,14 @@ use super::{
     channel::{Dialing, Opener, PSK_LEN, Sealer},
     errors::WireError,
     host::MAX_REQUESTS,
+    outbox::{Closer, Item, Kind, Outbox},
     view,
     wire::{self, MAX_FRAME, Msg, Operation, Query, Status},
 };
 use crate::{
     MonitorEvent,
     core::GENERATED_KEY,
-    engine::monitor::Health,
+    engine::{monitor::Health, sinks::Waiting},
     id::{EventId, RunId},
     pipeline::Policy,
 };
@@ -63,11 +68,26 @@ pub(crate) trait ReadHalf: Send {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
 }
 
+/// The most bytes given to a connection at once. Each piece has the whole
+/// limit, and each one of a larger write that is taken says that the other
+/// side is there, so a slow link that moves is not taken for a stuck one.
+const PIECE: usize = 64 * 1024;
+
+/// How many bytes of messages the writing thread seals into one write, more
+/// only for a larger message.
+const BATCH: usize = 64 * 1024;
+
+/// How long closing a client waits for what is still to be written, its
+/// goodbye the last of it.
+const CLOSE_WAIT: Duration = Duration::from_millis(200);
+
 /// The writing half of a connection.
 pub(crate) trait WriteHalf: Send {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
-    /// Closes both directions.
-    fn close(&mut self);
+    /// Writes `bytes`, all of them. An error if the other side takes
+    /// nothing for `limit`: the connection is of no more use then.
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> io::Result<()>;
+    /// What ends the connection from another thread.
+    fn closer(&self) -> io::Result<Box<dyn Closer>>;
 }
 
 /// The halves of one connection.
@@ -97,13 +117,33 @@ impl ReadHalf for TcpRead {
     }
 }
 
-impl WriteHalf for TcpStream {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        io::Write::write_all(self, bytes)
+struct TcpWrite {
+    stream: TcpStream,
+    limit: Option<Duration>,
+}
+
+impl WriteHalf for TcpWrite {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration) -> io::Result<()> {
+        // On Windows a write under way does not end when the socket is shut
+        // down, only by this limit.
+        let t = Some(limit.max(Duration::from_millis(1)));
+        if self.limit != t {
+            self.stream.set_write_timeout(t)?;
+            self.limit = t;
+        }
+        io::Write::write_all(&mut self.stream, bytes)
     }
 
-    fn close(&mut self) {
-        let _ = self.shutdown(std::net::Shutdown::Both);
+    fn closer(&self) -> io::Result<Box<dyn Closer>> {
+        Ok(Box::new(TcpClose(self.stream.try_clone()?)))
+    }
+}
+
+struct TcpClose(TcpStream);
+
+impl Closer for TcpClose {
+    fn close(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -120,7 +160,10 @@ impl Dialer for Tcp {
                             stream: s,
                             timeout: None,
                         }),
-                        Box::new(w),
+                        Box::new(TcpWrite {
+                            stream: w,
+                            limit: None,
+                        }),
                     ));
                 }
                 Err(e) => last = e,
@@ -205,6 +248,9 @@ impl Serving {
 pub(crate) enum ClientError {
     /// No reply within the client's timeout.
     Unavailable { after: Duration },
+    /// The link was up and had no room for the request within the client's
+    /// timeout: it was never sent.
+    Full { after: Duration },
     /// The client is closed.
     Closed,
     /// The request could not be encoded.
@@ -223,8 +269,13 @@ pub(crate) struct ClientConfig {
 }
 
 struct Pending {
-    /// The encoded request, sent again after a reconnect.
-    request: Vec<u8>,
+    /// The encoded request, sent again after a reconnect. Shared with the
+    /// thread that writes it.
+    request: Arc<Vec<u8>>,
+    /// Whether it was given out to be written, on any connection.
+    sent: bool,
+    /// Where it ended among what was written on this connection.
+    at: u64,
     /// An operation's request, encoded again for each send: its key, and
     /// the epoch of the connection it was first sent on (0 until then).
     op: Option<(Operation, RunId, [u8; 16], u32)>,
@@ -242,10 +293,12 @@ impl Pending {
         }
     }
 
-    /// An operation's bytes, for request `req`, on a connection welcomed
-    /// with `epoch`; `None` for any other request, sent as it was encoded.
-    fn bytes(&mut self, req: u64, epoch: u32) -> Option<Vec<u8>> {
-        let (op, run, key, first) = self.op.as_mut()?;
+    /// The bytes to write for request `req` on a connection welcomed with
+    /// `epoch`: an operation's are encoded for it.
+    fn bytes(&mut self, req: u64, epoch: u32) -> Arc<Vec<u8>> {
+        let Some((op, run, key, first)) = self.op.as_mut() else {
+            return Arc::clone(&self.request);
+        };
         let first_epoch = *first;
         if *first == 0 {
             *first = epoch;
@@ -259,14 +312,46 @@ impl Pending {
             first_epoch,
         };
         let _ = msg.encode(&mut out);
-        Some(out)
+        Arc::new(out)
+    }
+}
+
+/// Where a watch's events go: a bounded channel, and the count of those on
+/// their way through it.
+#[derive(Clone)]
+pub(crate) struct Events {
+    to: SyncSender<MonitorEvent>,
+    waiting: Waiting,
+}
+
+impl Events {
+    pub(crate) fn new(to: SyncSender<MonitorEvent>, waiting: Waiting) -> Self {
+        Self { to, waiting }
+    }
+
+    /// Puts `event` in the channel, or says why not: the event is gone then.
+    pub(crate) fn try_send(&self, event: MonitorEvent) -> Result<(), TrySendError<()>> {
+        self.waiting.queued();
+        self.to.try_send(event).map_err(|e| {
+            self.waiting.done();
+            match e {
+                TrySendError::Full(_) => TrySendError::Full(()),
+                TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+            }
+        })
+    }
+}
+
+impl From<SyncSender<MonitorEvent>> for Events {
+    fn from(to: SyncSender<MonitorEvent>) -> Self {
+        Self::new(to, Waiting::default())
     }
 }
 
 /// The watch on the link: its request and where its events go.
 struct Watching {
     req: u64,
-    to: SyncSender<MonitorEvent>,
+    to: Events,
     /// Events the channel had no room for since the last one it took.
     dropped: u64,
     /// Sent again on a new connection and not answered yet: its answer
@@ -302,10 +387,10 @@ impl Watching {
 }
 
 struct State {
+    /// The requests in flight, or queued for it.
     pending: BTreeMap<u64, Pending>,
-    /// Requests waiting for room under the in-flight limit, or registered.
-    held: usize,
-    next_req: u64,
+    /// What is to be written, and the connection that is up.
+    out: Outbox<Writer>,
     welcome: Option<(u32, u32, Policy)>,
     watch: Option<Watching>,
     serving: Option<Serving>,
@@ -314,21 +399,67 @@ struct State {
     connections: u64,
 }
 
-struct Writer {
+impl State {
+    /// The next messages to write, about [`BATCH`] bytes of them.
+    fn batch(&mut self) -> Vec<Arc<Vec<u8>>> {
+        let epoch = self.welcome.map_or(0, |(e, _, _)| e);
+        let mut batch = Vec::new();
+        let mut size = 0;
+        while size < BATCH
+            && let Some(item) = self.out.next()
+        {
+            let req = match &item {
+                Item::Request { req, .. } => Some(*req),
+                _ => None,
+            };
+            let bytes = match item {
+                Item::Serve => match &self.serving {
+                    Some(s) => Arc::new(s.message()),
+                    None => continue,
+                },
+                Item::Message { bytes, .. } => Arc::new(bytes),
+                Item::Request { req, .. } => match self.pending.get_mut(&req) {
+                    Some(p) => p.bytes(req, epoch),
+                    None => continue,
+                },
+            };
+            let at = self.out.written(bytes.len());
+            if let Some(p) = req.and_then(|req| self.pending.get_mut(&req)) {
+                p.sent = true;
+                p.at = at;
+            }
+            size += bytes.len();
+            batch.push(bytes);
+        }
+        batch
+    }
+}
+
+pub(crate) struct Writer {
     sealer: Sealer,
     half: Box<dyn WriteHalf>,
     out: Vec<u8>,
-    last: Instant,
+    /// How long the engine may take none of a write.
+    limit: Duration,
 }
 
 impl Writer {
-    fn send(&mut self, msg: &[u8]) -> io::Result<()> {
+    /// Writes `batch`; `moved` is called after each piece of a write of more
+    /// than one. A single piece says nothing: the buffers take it, whether
+    /// anybody reads or not.
+    fn send(&mut self, batch: &[Arc<Vec<u8>>], moved: impl Fn()) -> io::Result<()> {
         self.out.clear();
-        self.sealer
-            .seal(msg, &mut self.out)
-            .map_err(|e| io::Error::other(e.describe()))?;
-        self.half.write_all(&self.out)?;
-        self.last = Instant::now();
+        for msg in batch {
+            self.sealer
+                .seal(msg, &mut self.out)
+                .map_err(|e| io::Error::other(e.describe()))?;
+        }
+        for piece in self.out.chunks(PIECE) {
+            self.half.write_all(piece, self.limit)?;
+            if self.out.len() > PIECE {
+                moved();
+            }
+        }
         Ok(())
     }
 }
@@ -336,11 +467,19 @@ impl Writer {
 struct Shared {
     config: ClientConfig,
     dialer: Arc<dyn Dialer>,
-    /// Lock order: `writer`, then `state`.
-    writer: Mutex<Option<Writer>>,
+    /// Held for work in memory alone, never over a read or a write: the
+    /// thread that reads the link takes it.
     state: Mutex<State>,
+    /// A reply came, there is room, or the link or the client changed.
     changed: Condvar,
+    /// There is something to write, or the connection is over.
+    work: Condvar,
     prefix: [u8; 8],
+    next_req: AtomicU64,
+    start: Instant,
+    /// The client's age when the engine's side last took a piece of a large
+    /// write, in milliseconds.
+    moved: AtomicU64,
     count: AtomicU64,
 }
 
@@ -362,11 +501,9 @@ impl Client {
         let shared = Arc::new(Shared {
             config,
             dialer,
-            writer: Mutex::new(None),
             state: Mutex::new(State {
                 pending: BTreeMap::new(),
-                held: 0,
-                next_req: 1,
+                out: Outbox::new(),
                 welcome: None,
                 watch: None,
                 serving: None,
@@ -374,7 +511,11 @@ impl Client {
                 connections: 0,
             }),
             changed: Condvar::new(),
+            work: Condvar::new(),
             prefix,
+            next_req: AtomicU64::new(1),
+            start: Instant::now(),
+            moved: AtomicU64::new(0),
             count: AtomicU64::new(0),
         });
         let s = Arc::clone(&shared);
@@ -430,6 +571,12 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn connections(&self) -> u64 {
         lock(&self.shared.state).connections
+    }
+
+    /// What `f` says of the queue of what is still to be written.
+    #[cfg(test)]
+    pub(crate) fn out<R>(&self, f: impl FnOnce(&Outbox<Writer>) -> R) -> R {
+        f(&lock(&self.shared.state).out)
     }
 
     /// Emits; `key` is the caller's or a generated one.
@@ -495,7 +642,8 @@ impl Client {
 
     /// Watches the engine's monitor events into `to`, replacing any watch
     /// already on; `Done` once the engine started it.
-    pub(crate) fn watch(&self, to: SyncSender<MonitorEvent>) -> Result<Reply, ClientError> {
+    pub(crate) fn watch(&self, to: impl Into<Events>) -> Result<Reply, ClientError> {
+        let to = to.into();
         let reply = self.send_request(|req, out| Msg::Watch { req }.encode(out), None, Some(to));
         if !matches!(reply, Ok(Reply::Done)) {
             lock(&self.shared.state).watch = None;
@@ -506,21 +654,9 @@ impl Client {
     /// Stops the watch. Nothing waits for the engine: events still on
     /// their way are dropped here.
     pub(crate) fn unwatch(&self) {
-        let w = lock(&self.shared.writer);
         let watching = lock(&self.shared.state).watch.take();
-        drop(w);
         if let Some(watching) = watching {
-            let mut msg = Vec::new();
-            let unwatch = Msg::Unwatch { req: watching.req };
-            if unwatch.encode(&mut msg).is_ok() {
-                let mut w = lock(&self.shared.writer);
-                if let Some(writer) = w.as_mut()
-                    && writer.send(&msg).is_err()
-                {
-                    writer.half.close();
-                    *w = None;
-                }
-            }
+            let _ = self.send_now(&Msg::Unwatch { req: watching.req });
         }
     }
 
@@ -539,73 +675,78 @@ impl Client {
         &self,
         encode: impl FnOnce(u64, &mut Vec<u8>) -> Result<(), crate::ledger::codec::EncodeError>,
         op: Option<(Operation, RunId, [u8; 16])>,
-        watch: Option<SyncSender<MonitorEvent>>,
+        watch: Option<Events>,
     ) -> Result<Reply, ClientError> {
         let s = &self.shared;
         let start = Instant::now();
         let timeout = s.config.timeout;
-        let unavailable = || ClientError::Unavailable {
-            after: start.elapsed(),
-        };
-        // Room under the engine's in-flight limit.
-        {
-            let mut st = lock(&s.state);
-            while st.held >= MAX_REQUESTS && !st.stopped {
-                let left = timeout.saturating_sub(start.elapsed());
-                if left.is_zero() {
-                    return Err(unavailable());
-                }
-                st = s
-                    .changed
-                    .wait_timeout(st, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
+        let req = s.next_req.fetch_add(1, Ordering::Relaxed);
+        let mut request = Vec::new();
+        encode(req, &mut request).map_err(|e| ClientError::Invalid(e.reason))?;
+        let len = request.len();
+        let mut st = lock(&s.state);
+        // Room, under the engine's limit of requests in flight and this
+        // client's of bytes to write.
+        loop {
             if st.stopped {
+                st.out.leave_line(req);
                 return Err(ClientError::Closed);
             }
-            st.held += 1;
-        }
-        // Registered and sent under the writer lock, so a reconnect sends
-        // it either before (with the others) or not at all.
-        let req = {
-            let mut w = lock(&s.writer);
-            let mut st = lock(&s.state);
-            let req = st.next_req;
-            let mut request = Vec::new();
-            if let Err(e) = encode(req, &mut request) {
-                st.held -= 1;
+            let few = st.pending.len() < MAX_REQUESTS;
+            if few && st.out.admits(req, len) {
+                break;
+            }
+            st.out.line_up(req);
+            let after = start.elapsed();
+            let left = timeout.saturating_sub(after);
+            if left.is_zero() {
+                let full = few && st.out.up();
+                st.out.leave_line(req);
                 drop(st);
                 s.changed.notify_all();
-                return Err(ClientError::Invalid(e.reason));
-            }
-            st.next_req += 1;
-            if let Some(to) = watch {
-                st.watch = Some(Watching {
-                    req,
-                    to,
-                    dropped: 0,
-                    again: false,
+                return Err(if full {
+                    ClientError::Full { after }
+                } else {
+                    ClientError::Unavailable { after }
                 });
             }
-            let mut pending = Pending {
-                request,
+            st = s
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        st.out.leave_line(req);
+        if st.out.waited_for() {
+            // The next in line may have its room too.
+            s.changed.notify_all();
+        }
+        if let Some(to) = watch {
+            st.watch = Some(Watching {
+                req,
+                to,
+                dropped: 0,
+                again: false,
+            });
+        }
+        // Registered and queued in one: a reconnect sends it with the
+        // others, and no thread sends it before its caller waits for it.
+        st.pending.insert(
+            req,
+            Pending {
+                request: Arc::new(request),
+                sent: false,
+                at: 0,
                 op: op.map(|(op, run, key)| (op, run, key, 0)),
                 reply: None,
-            };
-            if let Some(writer) = w.as_mut() {
-                let epoch = st.welcome.map_or(0, |(e, _, _)| e);
-                let bytes = pending.bytes(req, epoch);
-                let bytes = bytes.as_deref().unwrap_or(&pending.request);
-                if writer.send(bytes).is_err() {
-                    writer.half.close();
-                    *w = None;
-                }
-            }
-            st.pending.insert(req, pending);
-            req
-        };
-        let mut st = lock(&s.state);
+            },
+        );
+        st.out.request(req, len);
+        if st.out.direct(len) {
+            st = s.write_next(st).0;
+        } else {
+            s.wake_writer(&st);
+        }
         let result = loop {
             if let Some(reply) = st.pending.get_mut(&req).and_then(|p| p.reply.take()) {
                 break Ok(reply);
@@ -613,9 +754,17 @@ impl Client {
             if st.stopped {
                 break Err(ClientError::Closed);
             }
-            let left = timeout.saturating_sub(start.elapsed());
+            let after = start.elapsed();
+            let left = timeout.saturating_sub(after);
             if left.is_zero() {
-                break Err(unavailable());
+                // Never sent on a link that is up: the link is full. Sent
+                // on an earlier one, it may have been done.
+                let sent = st.pending.get(&req).is_none_or(|p| p.sent);
+                break Err(if sent || !st.out.up() {
+                    ClientError::Unavailable { after }
+                } else {
+                    ClientError::Full { after }
+                });
             }
             st = s
                 .changed
@@ -624,9 +773,13 @@ impl Client {
                 .0;
         };
         st.pending.remove(&req);
-        st.held -= 1;
+        // Nobody waits for it any more: it is not written if it was not yet.
+        let _ = st.out.withdraw(req);
+        let waited_for = st.out.waited_for() || st.stopped;
         drop(st);
-        s.changed.notify_all();
+        if waited_for {
+            s.changed.notify_all();
+        }
         result
     }
 
@@ -646,40 +799,51 @@ impl Client {
         instance: Option<String>,
         to: Arc<dyn Served>,
     ) {
-        let mut w = lock(&self.shared.writer);
         let mut st = lock(&self.shared.state);
-        let serving = Serving {
+        st.serving = Some(Serving {
             capacity,
             handlers,
             instance,
             to,
-        };
-        if let Some(writer) = w.as_mut()
-            && writer.send(&serving.message()).is_err()
-        {
-            writer.half.close();
-            *w = None;
-        }
-        st.serving = Some(serving);
+        });
+        st.out.serve();
+        self.shared.wake_writer(&st);
     }
 
-    /// Sends a message that has no reply now, if the link is up; `false`
-    /// if it is not (nothing is kept to send later).
+    /// Queues a message that has no reply, if the link is up; `false` if it
+    /// is not (nothing is kept to send later). It waits for nothing. What a
+    /// worker says of its running tasks goes before the requests that wait,
+    /// and a heartbeat, or an answer to a probe, that was not written yet
+    /// gives way to the new one.
     pub(crate) fn send_now(&self, msg: &Msg<'_>) -> bool {
-        let mut bytes = Vec::new();
-        if msg.encode(&mut bytes).is_err() {
-            return false;
+        self.send_all_now(std::slice::from_ref(msg))
+    }
+
+    /// As [`send_now`](Self::send_now), for messages that belong together:
+    /// all of them are queued on one connection, or none is. A ping says
+    /// that the heartbeats before it arrived, so it is not to go out on a
+    /// connection they were not sent on.
+    pub(crate) fn send_all_now(&self, msgs: &[Msg<'_>]) -> bool {
+        let mut items = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            let mut bytes = Vec::new();
+            if msg.encode(&mut bytes).is_err() {
+                return false;
+            }
+            let kind = match msg {
+                Msg::Heartbeat { task, .. } => Some(Kind::Heartbeat(task.token.get())),
+                Msg::ProbeReply { .. } => Some(Kind::ProbeReply),
+                Msg::Ping { nonce } if nonce & WORKER_PING != 0 => Some(Kind::Beaten),
+                _ => None,
+            };
+            items.push((kind, bytes));
         }
-        let mut w = lock(&self.shared.writer);
-        let Some(writer) = w.as_mut() else {
-            return false;
-        };
-        if writer.send(&bytes).is_err() {
-            writer.half.close();
-            *w = None;
-            return false;
+        let mut st = lock(&self.shared.state);
+        let queued = !st.stopped && st.out.messages(items);
+        if queued {
+            self.shared.wake_writer(&st);
         }
-        true
+        queued
     }
 
     /// Sends a worker's request about a task and waits for its answer, as
@@ -692,20 +856,37 @@ impl Client {
     }
 
     /// Closes the link and stops the reader; pending requests fail as
-    /// closed.
+    /// closed. What is queued is written first, for [`CLOSE_WAIT`] at most.
     pub(crate) fn close(&self) {
+        let s = &self.shared;
         {
-            let mut w = lock(&self.shared.writer);
-            if let Some(writer) = w.as_mut() {
+            let mut st = lock(&s.state);
+            if !st.stopped {
+                st.stopped = true;
                 let mut bye = Vec::new();
                 let _ = Msg::Bye { reason: "closing" }.encode(&mut bye);
-                let _ = writer.send(&bye);
-                writer.half.close();
+                let _ = st.out.message(None, bye);
+                s.wake_writer(&st);
+                s.changed.notify_all();
             }
-            *w = None;
-            lock(&self.shared.state).stopped = true;
+            let start = Instant::now();
+            while st.out.up() && !st.out.idle() {
+                let left = CLOSE_WAIT.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                st = s
+                    .changed
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            // A thread stuck in its write is left behind: it ends by the
+            // write's limit, and touches nothing then.
+            st.out.cut();
         }
-        self.shared.changed.notify_all();
+        s.work.notify_all();
+        s.changed.notify_all();
         if let Some(t) = lock(&self.reader).take() {
             let _ = t.join();
         }
@@ -759,21 +940,89 @@ fn timed_out(e: &io::Error) -> bool {
     )
 }
 
+/// A connection that is up, for the thread that reads it.
+struct Up {
+    number: u64,
+    reader: Box<dyn ReadHalf>,
+    opener: Opener,
+    buf: Vec<u8>,
+    heartbeat: Duration,
+}
+
 impl Shared {
+    fn age(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn stopped(&self) -> bool {
         lock(&self.state).stopped
     }
 
-    fn run(&self) {
+    /// Tells the connection's writing thread that there is something to
+    /// write, unless somebody writes: whoever does looks again.
+    fn wake_writer(&self, st: &State) {
+        if st.out.wants_writer() {
+            self.work.notify_all();
+        }
+    }
+
+    /// Writes the next messages, without the lock, unless nothing is to be
+    /// written or another thread writes; whether it did.
+    fn write_next<'a>(&'a self, mut st: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, bool) {
+        let Some((number, mut writer)) = st.out.begin() else {
+            return (st, false);
+        };
+        let batch = st.batch();
+        if st.out.waited_for() {
+            self.changed.notify_all();
+        }
+        drop(st);
+        let moved = || self.moved.store(self.age(), Ordering::Relaxed);
+        let wrote = writer.send(&batch, moved).is_ok();
+        let mut st = lock(&self.state);
+        let more = st.out.end(number, writer, wrote, Instant::now());
+        if more || !wrote {
+            self.work.notify_all();
+        }
+        if st.stopped {
+            // The one that closes the client waits for this.
+            self.changed.notify_all();
+        }
+        (st, true)
+    }
+
+    /// Writes what is queued on connection `number` for as long as it is up.
+    fn write_loop(&self, number: u64) {
+        let mut st = lock(&self.state);
+        while st.out.is_up(number) {
+            let wrote;
+            (st, wrote) = self.write_next(st);
+            if !wrote {
+                st = self.work.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Ends connection `number`, if it is still up.
+    fn cut(&self, number: u64) {
+        let mut st = lock(&self.state);
+        if st.out.is_up(number) {
+            st.out.cut();
+        }
+        drop(st);
+        self.work.notify_all();
+    }
+
+    fn run(self: &Arc<Self>) {
         let mut backoff = Duration::from_millis(10);
         let mut at = 0usize;
         while !self.stopped() {
             let addr = &self.config.addrs[at % self.config.addrs.len().max(1)];
             at = at.wrapping_add(1);
             match self.connect(addr) {
-                Ok((reader, opener, buf, heartbeat)) => {
+                Ok(up) => {
                     backoff = Duration::from_millis(10);
-                    self.serve(reader, opener, buf, heartbeat);
+                    self.serve(up);
                 }
                 Err(_) => {
                     let st = lock(&self.state);
@@ -790,18 +1039,20 @@ impl Shared {
         }
     }
 
-    /// Dials, runs the handshake, reads the welcome, then installs the
-    /// writer and sends every pending request again.
-    #[allow(clippy::type_complexity)]
-    fn connect(&self, addr: &str) -> io::Result<(Box<dyn ReadHalf>, Opener, Vec<u8>, Duration)> {
+    /// Dials, runs the handshake, reads the welcome, then queues every
+    /// pending request again and starts the thread that writes them. This
+    /// one goes back to reading: an engine with much to say may not read
+    /// before it is read.
+    fn connect(self: &Arc<Self>, addr: &str) -> io::Result<Up> {
         let c = &self.config;
         let (mut reader, mut half) = self.dialer.dial(addr, c.connect_timeout)?;
+        let closer = half.closer()?;
         let deadline = Instant::now() + c.connect_timeout;
         let (dialing, hello) =
             Dialing::start(c.key_id).map_err(|e| io::Error::other(e.describe()))?;
         let mut out = Vec::new();
         wire::frame(&hello, &mut out).map_err(|e| io::Error::other(e.reason))?;
-        half.write_all(&out)?;
+        half.write_all(&out, c.connect_timeout)?;
         let mut buf = Vec::new();
         let (_, reply) = read_frame(&mut *reader, &mut buf, REPLY_LEN, deadline)?;
         let channel = dialing
@@ -816,7 +1067,7 @@ impl Shared {
         sealer
             .seal(&ping, &mut out)
             .map_err(|e| io::Error::other(e.describe()))?;
-        half.write_all(&out)?;
+        half.write_all(&out, c.connect_timeout)?;
         let mut opener = channel.opener;
         let (h, body) = read_frame(&mut *reader, &mut buf, MAX_FRAME, deadline)?;
         let opened = opener
@@ -828,73 +1079,87 @@ impl Shared {
             policy,
         }) = Msg::decode(&opened)
         else {
-            half.close();
+            closer.close();
             return Err(io::Error::other("the first message is not a welcome"));
         };
         let heartbeat = Duration::from_millis(u64::from(heartbeat_ms.max(1)));
-        {
-            let mut w = lock(&self.writer);
+        let number = {
             let mut st = lock(&self.state);
             if st.stopped {
-                half.close();
+                closer.close();
                 return Err(io::Error::other("closed"));
             }
-            let mut writer = Writer {
-                sealer,
-                half,
-                out: Vec::new(),
-                last: Instant::now(),
-            };
-            // Serving first, so the results resent below arrive on a
+            let mut items = Vec::new();
+            // Serving first, so the results sent again below arrive on a
             // connection that serves (their leases move to it).
-            if let Some(serving) = &st.serving
-                && let Err(e) = writer.send(&serving.message())
-            {
-                writer.half.close();
-                return Err(e);
+            if st.serving.is_some() {
+                items.push(Item::Serve);
             }
             for (req, p) in st.pending.iter_mut().filter(|(_, p)| p.reply.is_none()) {
-                let bytes = p.bytes(*req, epoch);
-                if let Err(e) = writer.send(bytes.as_deref().unwrap_or(&p.request)) {
-                    writer.half.close();
-                    return Err(e);
-                }
+                p.at = 0;
+                items.push(Item::Request {
+                    req: *req,
+                    len: p.request.len(),
+                });
             }
             // The watch again, once it was answered; its Done is for no
             // pending request. A watch still waiting for its first answer
-            // was just resent with the pending requests, and a second copy
+            // is sent again with the pending requests, and a second copy
             // on one connection would be refused as a second watch.
             let again = st.connections > 0;
             let unanswered = |req: u64| st.pending.get(&req).is_some_and(|p| p.reply.is_none());
             let resend = st.watch.as_ref().is_some_and(|w| !unanswered(w.req));
             if let Some(watching) = st.watch.as_mut().filter(|_| resend) {
-                let mut msg = Vec::new();
-                let _ = Msg::Watch { req: watching.req }.encode(&mut msg);
-                if let Err(e) = writer.send(&msg) {
-                    writer.half.close();
-                    return Err(e);
-                }
+                let mut bytes = Vec::new();
+                let _ = Msg::Watch { req: watching.req }.encode(&mut bytes);
+                items.push(Item::Message { kind: None, bytes });
                 // Reported back up on the engine's answer: until the engine
                 // has the watch again, its events are still missed.
                 watching.again = again;
             }
             st.welcome = Some((epoch, heartbeat_ms, policy));
             st.connections += 1;
-            *w = Some(writer);
+            let number = st.connections;
+            // An engine that takes nothing for as long as it may be silent
+            // is given up on, as a silent one is.
+            let writer = Writer {
+                sealer,
+                half,
+                out: Vec::new(),
+                limit: heartbeat * 3,
+            };
+            st.out
+                .connected(number, writer, closer, items, Instant::now());
+            number
+        };
+        let s = Arc::clone(self);
+        let writes = std::thread::Builder::new()
+            .name("events-io-send".to_owned())
+            .spawn(move || s.write_loop(number));
+        if let Err(e) = writes {
+            self.cut(number);
+            return Err(e);
         }
         self.changed.notify_all();
-        Ok((reader, opener, buf, heartbeat))
+        Ok(Up {
+            number,
+            reader,
+            opener,
+            buf,
+            heartbeat,
+        })
     }
 
     /// Reads replies until the link fails or goes quiet for three
     /// heartbeats, pinging whenever nothing was sent for one.
-    fn serve(
-        &self,
-        mut reader: Box<dyn ReadHalf>,
-        mut opener: Opener,
-        mut buf: Vec<u8>,
-        heartbeat: Duration,
-    ) {
+    fn serve(&self, up: Up) {
+        let Up {
+            number,
+            mut reader,
+            mut opener,
+            mut buf,
+            heartbeat,
+        } = up;
         let mut last_heard = Instant::now();
         let mut chunk = vec![0u8; 64 * 1024];
         let mut nonce = 0u64;
@@ -924,24 +1189,27 @@ impl Shared {
                     Err(_) => break 'link,
                 }
             }
-            if self.stopped() {
-                break;
-            }
-            if last_heard.elapsed() > heartbeat * 3 {
+            // While a large write moves, the engine answers nothing sent
+            // behind it, and is there all the same.
+            let still = self
+                .age()
+                .saturating_sub(self.moved.load(Ordering::Relaxed));
+            let silent = last_heard.elapsed().min(Duration::from_millis(still));
+            if silent > heartbeat * 3 {
                 break;
             }
             {
-                let mut w = lock(&self.writer);
-                let Some(writer) = w.as_mut() else {
+                let mut st = lock(&self.state);
+                // Over: a write failed, or the client was closed.
+                if !st.out.is_up(number) {
                     break;
-                };
-                if writer.last.elapsed() >= heartbeat {
+                }
+                if st.out.quiet_for(heartbeat, Instant::now()) {
                     nonce += 1;
                     let mut ping = Vec::new();
                     let _ = Msg::Ping { nonce }.encode(&mut ping);
-                    if writer.send(&ping).is_err() {
-                        break;
-                    }
+                    let _ = st.out.message(None, ping);
+                    self.wake_writer(&st);
                 }
             }
             match reader.read(&mut chunk, heartbeat / 2) {
@@ -951,11 +1219,7 @@ impl Shared {
                 Err(_) => break,
             }
         }
-        let mut w = lock(&self.writer);
-        if let Some(writer) = w.as_mut() {
-            writer.half.close();
-        }
-        *w = None;
+        self.cut(number);
         let mut st = lock(&self.state);
         if !st.stopped
             && let Some(watching) = st.watch.as_mut()
@@ -1093,6 +1357,8 @@ impl Shared {
         }
         if let Some(p) = st.pending.get_mut(&req) {
             p.answer(reply);
+            let at = p.at;
+            st.out.read(at);
             drop(st);
             self.changed.notify_all();
         }
@@ -1102,12 +1368,14 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pending, Reply, WireError};
+    use super::{Arc, Pending, Reply, WireError};
 
     #[test]
     fn test_the_first_answer_to_a_request_is_its_answer() {
         let mut p = Pending {
-            request: Vec::new(),
+            request: Arc::default(),
+            sent: true,
+            at: 0,
             op: None,
             reply: None,
         };

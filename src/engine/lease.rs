@@ -132,6 +132,10 @@ pub(crate) struct Slot<L> {
     /// handler: set under the task's shard lock, with the fence, so a dead
     /// letter written there sees it at once (`abandoned` comes after).
     pub(crate) left_inside: AtomicBool,
+    /// The token of the task whose condition or handler the thread is in, or
+    /// [`IDLE`]: set after `token`, and back to [`IDLE`] before a result of
+    /// the task is recorded and before its effect record is flushed.
+    inside: AtomicU64,
     /// The thread has ended.
     pub(crate) ended: AtomicBool,
     /// Attempts this worker failed that later succeeded on another worker,
@@ -166,6 +170,7 @@ impl<L: Clone> Slot<L> {
             retired: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             left_inside: AtomicBool::new(false),
+            inside: AtomicU64::new(IDLE),
             ended: AtomicBool::new(false),
             suspect: AtomicU32::new(0),
             done: AtomicU64::new(0),
@@ -243,8 +248,29 @@ impl<L: Clone> Slot<L> {
         true
     }
 
+    /// The thread goes into the condition or the handler of the task holding
+    /// `token`.
+    pub(crate) fn enter(&self, token: u64) {
+        self.inside.store(token, Ordering::Release);
+    }
+
+    /// It came out, by returning or by a panic.
+    pub(crate) fn leave(&self) {
+        self.inside.store(IDLE, Ordering::Release);
+    }
+
+    /// Whether the thread is in the condition or the handler of the task
+    /// holding `token`. Asked under the lock of the task's shard, which a
+    /// result is recorded under after [`leave`](Self::leave), a yes says
+    /// that no result of the task is recorded.
+    pub(crate) fn is_inside(&self, token: u64) -> bool {
+        token != IDLE && self.inside.load(Ordering::Acquire) == token
+    }
+
     /// The monitor takes the task away. Called under the lock of the task's
-    /// shard, after checking the step still runs under `token`.
+    /// shard, after checking the step still runs under `token`, or that the
+    /// thread [is inside](Self::is_inside) a task the ledger has nothing
+    /// more to say of.
     pub(crate) fn fence(&self, token: u64) -> bool {
         token != IDLE
             && self
@@ -700,6 +726,21 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn test_a_slot_knows_whose_handler_its_thread_is_in() {
+        let s: Slot<()> = Slot::new(1);
+        assert!(!s.is_inside(4) && !s.is_inside(super::IDLE));
+        s.take(4, (), 0, 0);
+        assert!(!s.is_inside(4), "taken, and not started");
+        s.enter(4);
+        assert!(s.is_inside(4) && !s.is_inside(5));
+        // Taken away inside: the thread is where it was.
+        assert!(s.fence(4) && s.is_inside(4));
+        s.leave();
+        s.take(5, (), 0, 0);
+        assert!(!s.is_inside(4) && !s.is_inside(5));
+    }
 
     #[test]
     fn test_heartbeats_and_progress_stop_at_a_fence() {
