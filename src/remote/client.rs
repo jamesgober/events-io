@@ -645,8 +645,16 @@ impl Client {
     pub(crate) fn watch(&self, to: impl Into<Events>) -> Result<Reply, ClientError> {
         let to = to.into();
         let reply = self.send_request(|req, out| Msg::Watch { req }.encode(out), None, Some(to));
-        if !matches!(reply, Ok(Reply::Done)) {
-            lock(&self.shared.state).watch = None;
+        match &reply {
+            Ok(Reply::Done) => {}
+            // Refused, or never sent: the engine has no watch of this
+            // request.
+            Ok(_) | Err(ClientError::Full { .. }) => {
+                lock(&self.shared.state).watch = None;
+            }
+            // The engine may have it all the same, and holds one watch for
+            // a connection: ended there too, or it would refuse the next.
+            Err(_) => self.unwatch(),
         }
         reply
     }

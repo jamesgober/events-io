@@ -21,7 +21,7 @@ use super::{
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
     outbox::{MAX_UNSENT, Outbox},
-    sim::{Script, Sim},
+    sim::{Fault, Script, Sim},
     wire::{Msg, TaskRef},
 };
 use crate::{Engine, MAX_PAYLOAD, MonitorEvent, Pipeline, RemoteKey, RunStatus, SecurityLog, Step};
@@ -40,14 +40,30 @@ struct Net {
     engine: Engine,
     sim: Arc<Sim>,
     client: Arc<Client>,
+    log: Arc<SecurityLog>,
 }
 
 fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
+    let rights = Rights::EMIT | Rights::MONITOR | Rights::SERVE;
+    net_with(rights, Script::default(), heartbeat, timeout)
+}
+
+/// The client's settings, for an engine called `addr`.
+fn config(addr: &str, timeout: Duration) -> ClientConfig {
+    ClientConfig {
+        addrs: vec![addr.to_owned()],
+        key_id: 1,
+        secret: Zeroizing::new(SECRET),
+        timeout,
+        connect_timeout: Duration::from_secs(5),
+    }
+}
+
+fn net_with(rights: Rights, script: Script, heartbeat: Duration, timeout: Duration) -> Res<Net> {
     let engine = Engine::builder().inline().build()?;
     engine.handler("pack", |_| Ok(()))?;
     engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("pack")))?;
-    let rights = Rights::EMIT | Rights::MONITOR | Rights::SERVE;
-    let config = Config {
+    let listens = Config {
         addr: "127.0.0.1:0".to_owned(),
         keys: vec![Arc::new(PeerKey::new("web", 1, &SECRET).rights(rights))],
         define: true,
@@ -57,20 +73,15 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
         hello_timeout: Duration::from_secs(5),
         resend: Duration::from_secs(60),
     };
+    let log = Arc::new(SecurityLog::new());
     let host = Arc::new(Hosted::new(
         Arc::downgrade(engine.inner()),
-        &config,
-        Arc::new(SecurityLog::new()),
+        &listens,
+        log.clone(),
     ));
-    let sim = Arc::new(Sim::new(host, Script::default()));
+    let sim = Arc::new(Sim::new(host, script));
     let client = Arc::new(Client::start(
-        ClientConfig {
-            addrs: vec!["engine".to_owned()],
-            key_id: 1,
-            secret: Zeroizing::new(SECRET),
-            timeout,
-            connect_timeout: Duration::from_secs(5),
-        },
+        config("engine", timeout),
         Arc::clone(&sim) as Arc<dyn Dialer>,
     )?);
     client.policy().map_err(|e| format!("{e:?}"))?;
@@ -78,6 +89,7 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
         engine,
         sim,
         client,
+        log,
     })
 }
 
@@ -516,5 +528,64 @@ fn test_a_link_full_in_both_directions_goes_on() -> Res<()> {
     assert_eq!(joined.load(SeqCst), 1, "connections");
     worker.shutdown(Duration::from_secs(5))?;
     owner.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+// ----------------------------------------------- a watch with no answer
+
+/// A watch the engine answers too late is on there all the same. It is
+/// ended, so the next one on the connection is taken and gets the events.
+#[test]
+fn test_a_watch_after_one_answered_too_late_gets_the_events() -> Res<()> {
+    let slow = Duration::from_secs(3);
+    let n = net_with(
+        Rights::EMIT | Rights::MONITOR,
+        Script::new([Fault::Slow(slow)]),
+        Duration::from_secs(20),
+        Duration::from_secs(1),
+    )?;
+    let asked = Instant::now();
+    let (late, _first) = mpsc::sync_channel(64);
+    let answer = n.client.watch(late);
+    assert!(
+        matches!(answer, Err(ClientError::Unavailable { .. })),
+        "{answer:?}"
+    );
+    // The engine starts the first watch now.
+    std::thread::sleep((slow + Duration::from_millis(300)).saturating_sub(asked.elapsed()));
+    let (to, events) = mpsc::sync_channel(64);
+    assert_eq!(n.client.watch(to), Ok(Reply::Done));
+    let key = n.client.generate_key();
+    n.client
+        .emit("p.in", b"", &key, &[], true)
+        .map_err(|e| format!("{e:?}"))?;
+    n.engine.run_until_idle()?;
+    let event = events.recv_timeout(HANG)?;
+    assert!(!matches!(event, MonitorEvent::Health { .. }), "{event:?}");
+    assert_eq!(n.sim.dials(), 1, "on the same connection");
+    n.client.close();
+    Ok(())
+}
+
+/// A watch the engine refuses is not on there: nothing more is sent about
+/// it, and the refusal is reported once.
+#[test]
+fn test_a_refused_watch_is_refused_once() -> Res<()> {
+    let n = net_with(
+        Rights::EMIT,
+        Script::default(),
+        Duration::from_secs(20),
+        HANG,
+    )?;
+    let (to, _events) = mpsc::sync_channel(64);
+    let answer = n.client.watch(to);
+    assert!(matches!(answer, Ok(Reply::Error(_))), "{answer:?}");
+    // Answered after whatever was sent before it.
+    let key = n.client.generate_key();
+    n.client
+        .emit("p.in", b"", &key, &[], true)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(n.log.signals().len(), 1, "{:?}", n.log.signals());
+    n.client.close();
     Ok(())
 }
