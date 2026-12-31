@@ -4,10 +4,11 @@
 //! run has died meanwhile. The copy must not record the step as not run: its
 //! handler runs.
 
+use crate::locks::Mutex;
 use std::{
     io,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
         mpsc,
     },

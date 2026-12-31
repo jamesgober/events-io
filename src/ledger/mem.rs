@@ -8,10 +8,8 @@
 //! keeps its position for life, as `WalStore` requires) and frees every
 //! byte below the cut.
 
-use std::{
-    io,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use crate::locks::{Mutex, MutexGuard};
+use std::{io, sync::PoisonError};
 
 use wal_db::{WalError, WalStore};
 

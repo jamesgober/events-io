@@ -161,7 +161,7 @@ fn killer_child() -> R {
 fn stopper_child() -> R {
     let engine = child_engine()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let tx = std::sync::Mutex::new(tx);
+    let tx = crate::locks::Mutex::new(tx);
     engine.handler("h", move |_| {
         let _ = tx
             .lock()

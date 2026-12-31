@@ -853,7 +853,7 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
         }
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let lines = std::sync::Mutex::new(Vec::<(String, Res2)>::new());
+    let lines = crate::locks::Mutex::new(Vec::<(String, Res2)>::new());
     type Res2 = Result<(Back, String), String>;
     std::thread::scope(|s| {
         for _ in 0..6 {
@@ -1067,7 +1067,7 @@ fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_
     }
     type Case = (String, Result<(Back, Vec<Life>), String>);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let cases = std::sync::Mutex::new(Vec::<Case>::new());
+    let cases = crate::locks::Mutex::new(Vec::<Case>::new());
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {

@@ -410,6 +410,28 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings --cfg events_io_loom"
 
+  lock-order:
+    # Every lock notes which others its thread holds when it is taken, and
+    # the library suite ends at the first two orders that could leave two
+    # threads waiting for each other, met in time or not (src/locks.rs).
+    name: Lock order
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (lock order)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_lock_order"
+      - name: Library suite
+        run: cargo test --all-features --lib
+        env:
+          RUSTFLAGS: "-D warnings --cfg events_io_lock_order"
+
   measure:
     # Measurements that count rather than time, so a shared runner does not
     # change them: idle wake-ups (I-1, which reads /proc, so Linux only),

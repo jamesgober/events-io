@@ -5,9 +5,10 @@
 //! clock it runs on. The tests that end real processes are in
 //! `process_tests`.
 
+use crate::locks::{Condvar, Mutex};
 use std::{
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },

@@ -6,10 +6,10 @@
 //! Under `--cfg events_io_loom` the locks are loom's, for the models at the
 //! end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{Mutex, MutexGuard};
-#[cfg(not(all(test, events_io_loom)))]
-use std::sync::{Mutex, MutexGuard};
 
 use std::sync::Arc;
 
@@ -117,7 +117,7 @@ mod tests {
         let a = w.add('a', &link).0.id();
         let b = w.add('b', &link).0.id();
         assert_eq!(link.starts.load(Ordering::Relaxed), 1);
-        let seen = std::sync::Mutex::new(String::new());
+        let seen = crate::locks::Mutex::new(String::new());
         w.deliver(&[()], |s, ()| super::lock(&seen).push(*s), || ());
         assert_eq!(*super::lock(&seen), "ab");
         assert!(w.remove(a, &link).is_some());

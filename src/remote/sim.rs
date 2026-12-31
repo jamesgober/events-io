@@ -9,12 +9,13 @@
 //! and put a new engine behind it ([`Sim::host`], which cuts every open
 //! connection, as a restart does).
 
+use crate::locks::{Condvar, Mutex, MutexGuard};
 use std::{
     collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},

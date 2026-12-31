@@ -2,9 +2,10 @@
 //! handler runs and no result comes. Whatever else happens to the run,
 //! something settles the step and frees its room.
 
+use crate::locks::Mutex;
 use std::{
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::{Duration, Instant},

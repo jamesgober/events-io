@@ -1916,7 +1916,8 @@ impl Shard {
 /// began to end explains it, or more than one compensation of a run in
 /// flight.
 #[cfg(test)]
-static WALK_FAULTS: std::sync::Mutex<Vec<(RunId, String)>> = std::sync::Mutex::new(Vec::new());
+static WALK_FAULTS: crate::locks::Mutex<Vec<(RunId, String)>> =
+    crate::locks::Mutex::new(Vec::new());
 
 /// The faults of the walk check (see [`WALK_FAULTS`]) in runs `runs`. The
 /// loom build leaves out the tests that read them.

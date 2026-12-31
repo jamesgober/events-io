@@ -2,10 +2,11 @@
 //! applied through the application's `Database` with the step's
 //! idempotency key.
 
+use crate::locks::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    sync::{Mutex, PoisonError},
+    sync::PoisonError,
 };
 
 use super::ValueError;
@@ -415,7 +416,7 @@ impl MemoryDatabase {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Memory> {
+    fn lock(&self) -> crate::locks::MutexGuard<'_, Memory> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

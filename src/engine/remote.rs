@@ -865,8 +865,9 @@ impl Drop for Holding<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::locks::Mutex;
     use std::{
-        sync::{Arc, Mutex, PoisonError},
+        sync::{Arc, PoisonError},
         time::Duration,
     };
 

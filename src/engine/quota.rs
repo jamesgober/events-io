@@ -7,10 +7,8 @@
 //! count reaches zero, so the map holds at most one entry per tenant with
 //! runs in flight.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, PoisonError},
-};
+use crate::locks::Mutex;
+use std::{collections::HashMap, sync::PoisonError};
 
 /// The header that names an event's tenant.
 pub(crate) const TENANT_HEADER: &str = "tenant";
@@ -60,7 +58,7 @@ impl Quotas {
         self.overrides.get(tenant).copied().unwrap_or(self.default)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Box<[u8]>, usize>> {
+    fn lock(&self) -> crate::locks::MutexGuard<'_, HashMap<Box<[u8]>, usize>> {
         // Nothing panics while holding it, and each change is one step.
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }

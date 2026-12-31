@@ -3,10 +3,11 @@
 //! letters say while the process lives must be true, and the next life
 //! must say the same.
 
+use crate::locks::Mutex;
 use std::{
     collections::HashSet,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     time::Duration,
