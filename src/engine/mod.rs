@@ -2560,7 +2560,9 @@ impl Engine {
     /// closes the ledger. Steps that did not finish resume at the next open.
     /// In a connected process (feature `remote`), stops taking tasks, waits
     /// up to `deadline` for the running ones and closes the link; the
-    /// engine sends a task that did not finish again.
+    /// engine sends a task that did not finish again. A connection being
+    /// made at that moment is not waited for: its thread ends by itself, up
+    /// to about 10 seconds later, or once the system's name lookup returns.
     ///
     /// Shut the engine down (or drop it) before the process exits. A
     /// durable engine notes then that it stopped cleanly, and counts
