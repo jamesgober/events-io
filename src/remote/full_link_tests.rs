@@ -592,7 +592,8 @@ fn test_a_refused_watch_is_refused_once() -> Res<()> {
 
 // --------------------------------------------- closed while it connects
 
-/// Dials that take until the test lets them go, and then connect.
+/// Dials that take until the test lets them go, or [`HANG`], and then
+/// connect.
 struct Stuck {
     sim: Arc<Sim>,
     dials: AtomicUsize,
@@ -602,7 +603,8 @@ struct Stuck {
 impl Dialer for Stuck {
     fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
         self.dials.fetch_add(1, SeqCst);
-        while !self.go.load(SeqCst) {
+        let start = Instant::now();
+        while !self.go.load(SeqCst) && start.elapsed() < HANG {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.sim.dial(addr, timeout)
