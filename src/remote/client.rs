@@ -947,12 +947,10 @@ impl Client {
             // So is one that is connecting: it may be for seconds, and ends
             // without a connection once that is over.
             if st.connecting && !st.left {
-                st.left = s
-                    .all_left
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                        (n < MAX_LEFT).then_some(n + 1)
-                    })
-                    .is_ok();
+                st.left = s.all_left.fetch_add(1, Ordering::AcqRel) < MAX_LEFT;
+                if !st.left {
+                    s.all_left.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             st.left
         };
