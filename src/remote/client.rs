@@ -31,7 +31,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
     thread::JoinHandle,
@@ -80,6 +80,13 @@ const BATCH: usize = 64 * 1024;
 /// How long closing a client waits for what is still to be written, its
 /// goodbye the last of it.
 const CLOSE_WAIT: Duration = Duration::from_millis(200);
+
+/// The most threads of closed clients that may still be connecting, in the
+/// whole process. Past it, closing a client waits for its thread.
+pub(crate) const MAX_LEFT: usize = 8;
+
+/// How many there are.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
 
 /// The writing half of a connection.
 pub(crate) trait WriteHalf: Send {
@@ -395,6 +402,12 @@ struct State {
     watch: Option<Watching>,
     serving: Option<Serving>,
     stopped: bool,
+    /// The reading thread is making a connection. It looks at `stopped`
+    /// before it puts the connection in place.
+    connecting: bool,
+    /// The client was closed meanwhile and did not wait for the thread,
+    /// which counts among those left until it ends.
+    left: bool,
     /// Connections made, for the tests.
     connections: u64,
 }
@@ -481,6 +494,8 @@ struct Shared {
     /// write, in milliseconds.
     moved: AtomicU64,
     count: AtomicU64,
+    /// The threads left connecting: [`LEFT`], or a test's own.
+    all_left: &'static AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -496,6 +511,16 @@ pub(crate) struct Client {
 impl Client {
     /// Starts the client; it connects in the background.
     pub(crate) fn start(config: ClientConfig, dialer: Arc<dyn Dialer>) -> io::Result<Self> {
+        Self::start_counted(config, dialer, &LEFT)
+    }
+
+    /// As [`start`](Self::start), counted in `all_left` if it is closed
+    /// while it connects.
+    pub(crate) fn start_counted(
+        config: ClientConfig,
+        dialer: Arc<dyn Dialer>,
+        all_left: &'static AtomicUsize,
+    ) -> io::Result<Self> {
         let mut prefix = [0u8; 8];
         mod_rand::tier3::fill_bytes(&mut prefix)?;
         let shared = Arc::new(Shared {
@@ -508,6 +533,8 @@ impl Client {
                 watch: None,
                 serving: None,
                 stopped: false,
+                connecting: false,
+                left: false,
                 connections: 0,
             }),
             changed: Condvar::new(),
@@ -517,11 +544,17 @@ impl Client {
             start: Instant::now(),
             moved: AtomicU64::new(0),
             count: AtomicU64::new(0),
+            all_left,
         });
         let s = Arc::clone(&shared);
         let reader = std::thread::Builder::new()
             .name("events-io-client".to_owned())
-            .spawn(move || s.run())?;
+            .spawn(move || {
+                s.run();
+                if lock(&s.state).left {
+                    s.all_left.fetch_sub(1, Ordering::AcqRel);
+                }
+            })?;
         Ok(Self {
             shared,
             reader: Mutex::new(Some(reader)),
@@ -865,9 +898,11 @@ impl Client {
 
     /// Closes the link and stops the reader; pending requests fail as
     /// closed. What is queued is written first, for [`CLOSE_WAIT`] at most.
+    /// A reader that is making a connection is not waited for, unless
+    /// [`MAX_LEFT`] are left that way already.
     pub(crate) fn close(&self) {
         let s = &self.shared;
-        {
+        let left = {
             let mut st = lock(&s.state);
             if !st.stopped {
                 st.stopped = true;
@@ -892,10 +927,23 @@ impl Client {
             // A thread stuck in its write is left behind: it ends by the
             // write's limit, and touches nothing then.
             st.out.cut();
-        }
+            // So is one that is connecting: it may be for seconds, and ends
+            // without a connection once that is over.
+            if st.connecting && !st.left {
+                st.left = s
+                    .all_left
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < MAX_LEFT).then_some(n + 1)
+                    })
+                    .is_ok();
+            }
+            st.left
+        };
         s.work.notify_all();
         s.changed.notify_all();
-        if let Some(t) = lock(&self.reader).take() {
+        if let Some(t) = lock(&self.reader).take()
+            && !left
+        {
             let _ = t.join();
         }
     }
@@ -962,8 +1010,12 @@ impl Shared {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn stopped(&self) -> bool {
-        lock(&self.state).stopped
+    /// The reading thread is about to connect; `false` once the client is
+    /// closed.
+    fn begins_connecting(&self) -> bool {
+        let mut st = lock(&self.state);
+        st.connecting = !st.stopped;
+        st.connecting
     }
 
     /// Tells the connection's writing thread that there is something to
@@ -1024,7 +1076,7 @@ impl Shared {
     fn run(self: &Arc<Self>) {
         let mut backoff = Duration::from_millis(10);
         let mut at = 0usize;
-        while !self.stopped() {
+        while self.begins_connecting() {
             let addr = &self.config.addrs[at % self.config.addrs.len().max(1)];
             at = at.wrapping_add(1);
             match self.connect(addr) {
@@ -1033,7 +1085,8 @@ impl Shared {
                     self.serve(up);
                 }
                 Err(_) => {
-                    let st = lock(&self.state);
+                    let mut st = lock(&self.state);
+                    st.connecting = false;
                     if st.stopped {
                         return;
                     }
@@ -1126,6 +1179,7 @@ impl Shared {
                 watching.again = again;
             }
             st.welcome = Some((epoch, heartbeat_ms, policy));
+            st.connecting = false;
             st.connections += 1;
             let number = st.connections;
             // An engine that takes nothing for as long as it may be silent

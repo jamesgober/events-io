@@ -16,7 +16,7 @@ use std::{
 use crypt_io::Zeroizing;
 
 use super::{
-    client::{Client, ClientConfig, ClientError, Dialer, Reply, Served, Tcp},
+    client::{Client, ClientConfig, ClientError, Dialer, Halves, MAX_LEFT, Reply, Served, Tcp},
     door::DoorConfig,
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
@@ -587,5 +587,122 @@ fn test_a_refused_watch_is_refused_once() -> Res<()> {
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(n.log.signals().len(), 1, "{:?}", n.log.signals());
     n.client.close();
+    Ok(())
+}
+
+// --------------------------------------------- closed while it connects
+
+/// Dials that take until the test lets them go, and then connect.
+struct Stuck {
+    sim: Arc<Sim>,
+    dials: AtomicUsize,
+    go: AtomicBool,
+}
+
+impl Dialer for Stuck {
+    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
+        self.dials.fetch_add(1, SeqCst);
+        while !self.go.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.sim.dial(addr, timeout)
+    }
+}
+
+/// Clients that connect for as long as the test wants, counted in `left`.
+fn stuck_dials(
+    n: &Net,
+    count: usize,
+    left: &'static AtomicUsize,
+) -> Res<(Arc<Stuck>, Vec<Client>)> {
+    let dialer = Arc::new(Stuck {
+        sim: Arc::clone(&n.sim),
+        dials: AtomicUsize::new(0),
+        go: AtomicBool::new(false),
+    });
+    let mut clients = Vec::new();
+    for _ in 0..count {
+        let d = Arc::clone(&dialer) as Arc<dyn Dialer>;
+        clients.push(Client::start_counted(config("engine", HANG), d, left)?);
+    }
+    until("the dials", || dialer.dials.load(SeqCst) == count)?;
+    Ok((dialer, clients))
+}
+
+fn until(what: &str, is: impl Fn() -> bool) -> Res<()> {
+    let start = Instant::now();
+    while !is() {
+        if start.elapsed() > HANG {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Closing a client does not wait for the connection it is making. The
+/// thread that makes it ends once the dial does, with nothing connected.
+#[test]
+fn test_closing_a_client_does_not_wait_for_a_dial() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let n = net(Duration::from_secs(20), HANG)?;
+    let (dialer, clients) = stuck_dials(&n, 1, &LEFT)?;
+    let start = Instant::now();
+    clients[0].close();
+    assert!(start.elapsed() < HANG / 4, "{:?}", start.elapsed());
+    assert_eq!(LEFT.load(SeqCst), 1);
+    // Closed again as its handle goes: counted once.
+    drop(clients);
+    assert_eq!(LEFT.load(SeqCst), 1);
+    dialer.go.store(true, SeqCst);
+    until("the thread to end", || LEFT.load(SeqCst) == 0)?;
+    assert_eq!(dialer.dials.load(SeqCst), 1, "it dialled again");
+    n.client.close();
+    Ok(())
+}
+
+/// Clients closed again and again while they connect leave [`MAX_LEFT`]
+/// threads at most: the next close waits for its own.
+#[test]
+fn test_closed_clients_leave_so_many_threads_at_most() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let n = net(Duration::from_secs(20), HANG)?;
+    let (dialer, mut clients) = stuck_dials(&n, MAX_LEFT + 1, &LEFT)?;
+    let last = clients.pop().ok_or("no client")?;
+    drop(clients);
+    assert_eq!(LEFT.load(SeqCst), MAX_LEFT);
+    let (tx, closed) = mpsc::channel();
+    let waits = std::thread::spawn(move || {
+        last.close();
+        let _ = tx.send(());
+    });
+    let early = closed.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "one more thread was left");
+    assert_eq!(LEFT.load(SeqCst), MAX_LEFT);
+    dialer.go.store(true, SeqCst);
+    closed.recv_timeout(HANG)?;
+    waits.join().map_err(|_| "the close panicked")?;
+    until("the threads to end", || LEFT.load(SeqCst) == 0)?;
+    n.client.close();
+    Ok(())
+}
+
+/// The same for an engine that takes the connection and says nothing.
+#[test]
+fn test_closing_a_client_does_not_wait_for_a_handshake() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let engine = TcpListener::bind("127.0.0.1:0")?;
+    let addr = engine.local_addr()?.to_string();
+    let client = Client::start_counted(config(&addr, HANG), Arc::new(Tcp), &LEFT)?;
+    let _silent = engine.accept()?;
+    let start = Instant::now();
+    client.close();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(LEFT.load(SeqCst), 1);
+    until("the thread to end", || LEFT.load(SeqCst) == 0)?;
     Ok(())
 }
