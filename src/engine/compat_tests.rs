@@ -1,4 +1,4 @@
-//! This version beside 0.7.0 to 0.7.3, for the letter of an
+//! This version beside 0.7.0 to 0.7.4, for the letter of an
 //! at-most-once effect left unsettled by a cancel or a compensation, and
 //! for the snapshot that says what is running:
 //!
@@ -26,7 +26,7 @@
 //!
 //! Ignored unless asked for: the CI job `compat` runs them with
 //! `EVENTS_IO_COMPAT_BIN` naming the directory of the `compat-v070`,
-//! `compat-v071`, `compat-v072`, `compat-v073` and `compat-new` binaries.
+//! `compat-v071`, `compat-v072`, `compat-v073`, `compat-v074` and `compat-new` binaries.
 
 use std::{
     path::{Path, PathBuf},
@@ -214,12 +214,16 @@ fn check(
         copy_dir(from, &dir)?;
         let ours = look(&bins, "new", &dir, &runs)?;
         println!("this version, {name} the records:\n{ours}");
-        for version in ["v070", "v071", "v072", "v073"] {
+        for version in ["v070", "v071", "v072", "v073", "v074"] {
             let dir = root.path().join(format!("{version}-{name}"));
             copy_dir(from, &dir)?;
             let said = look(&bins, version, &dir, &runs)?;
             println!("{version}, {name} the records:\n{said}");
-            let want = if version == "v073" { &ours } else { &want };
+            let want = if matches!(version, "v073" | "v074") {
+                &ours
+            } else {
+                &want
+            };
             assert_eq!(&said, want, "{version}, {name} the records");
             // And it leaves this version's records as they were.
             let again = look(&bins, "new", &dir, &runs)?;
@@ -314,7 +318,7 @@ fn compat_older_versions_take_a_verdict_in_a_dead_run() -> Res<()> {
     let ours = look(&bins, "new", &copy, &runs)?;
     println!("this version:\n{ours}");
     assert!(ours.contains("step \"hang\" runs at most once and may have run"));
-    for version in ["v070", "v071", "v072", "v073"] {
+    for version in ["v070", "v071", "v072", "v073", "v074"] {
         for compact in [false, true] {
             let what = format!("{version}, compact {compact}");
             let mut tries = 0;
@@ -502,7 +506,7 @@ fn unsettled_runs(dir: &Path) -> Res<[RunId; 3]> {
 /// version. 0.7.2 and older keep such a run only in their history, and drop
 /// what this version recorded after its end: the late success, the clean
 /// failure and the discard. Back on this version, each run's letter says
-/// its step may have run. 0.7.3 keeps all of it.
+/// its step may have run. 0.7.3 and later keep all of it.
 #[test]
 #[ignore = "needs the compat binaries: see the module doc"]
 fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_run() -> Res<()> {
@@ -523,7 +527,7 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
         )),
         "{ours}"
     );
-    for version in ["v070", "v071", "v072", "v073"] {
+    for version in ["v070", "v071", "v072", "v073", "v074"] {
         let dir = root.path().join(version);
         copy_dir(&built, &dir)?;
         let exe = bins.join(format!("compat-{version}{}", std::env::consts::EXE_SUFFIX));
@@ -535,7 +539,7 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
         );
         let said = look(&bins, "new", &dir, &named)?;
         println!("this version after a compaction by {version}:\n{said}");
-        if version == "v073" {
+        if matches!(version, "v073" | "v074") {
             assert_eq!(said, ours);
             continue;
         }
@@ -561,7 +565,7 @@ fn compat_a_compaction_by_an_older_version_leaves_each_letter_saying_may_have_ru
 /// A run cancelled while it pays, whose payment succeeds while the seat is
 /// being released, and whose process ends there: `compat trip`, with a
 /// compaction of this version before the end or none. All agree: this
-/// version, and 0.7.0 to 0.7.3, opening it next, take the payment made
+/// version, and 0.7.0 to 0.7.4, opening it next, take the payment made
 /// after the cancel as the step done, from the log or from the snapshot
 /// alike, release the seat again and then refund the payment, once, with
 /// the charge it recorded, and say nothing. Nothing runs the payment again.
@@ -595,7 +599,7 @@ fn compat_every_version_refunds_a_payment_made_while_a_cancelled_run_compensates
             compact,
             "the compaction, or none"
         );
-        for version in ["v070", "v071", "v072", "v073", "new"] {
+        for version in ["v070", "v071", "v072", "v073", "v074", "new"] {
             let dir = root
                 .path()
                 .join(format!("{}-{version}", if compact { "c" } else { "p" }));
@@ -648,7 +652,7 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
         let [addr, cancelled, running] = text.split(' ').collect::<Vec<_>>()[..] else {
             return Err(format!("{text:?}").into());
         };
-        for v in ["v070", "v071", "v072", "v073", "new"] {
+        for v in ["v070", "v071", "v072", "v073", "v074", "new"] {
             let out = Command::new(exe(v))
                 .args(["ask", addr, cancelled, running])
                 .output()?;
@@ -661,7 +665,7 @@ fn compat_an_older_connected_process_reads_a_refused_replay_and_goes_on() -> Res
                 said.contains(&format!("letter {cancelled} EffectUnknown")),
                 "{v}: {said}"
             );
-            let knows = matches!(v, "v073" | "new");
+            let knows = matches!(v, "v073" | "v074" | "new");
             let (ended, still) = if knows {
                 (
                     format!("replay {cancelled} EndedByIntent {{"),
@@ -834,7 +838,7 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
     // this version's, compacted at the point or not, by each older version
     // and this one; each older version's, compacted at the point, by this
     // one.
-    let olds = ["v070", "v071", "v072", "v073"];
+    let olds = ["v070", "v071", "v072", "v073", "v074"];
     let mut writes = Vec::new();
     for (kind, points) in BACK_POINTS {
         for point in *points {
@@ -844,7 +848,7 @@ fn compat_going_back_and_forth_at_every_point_of_a_compensating_run_undoes_each_
                     *point,
                     "new",
                     how,
-                    vec!["v070", "v071", "v072", "v073", "new"],
+                    vec!["v070", "v071", "v072", "v073", "v074", "new"],
                 ));
             }
             for old in olds {
@@ -1050,7 +1054,7 @@ fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_
     for (kind, points) in BACK_POINTS {
         for point in *points {
             for how in ["compact", "plain"] {
-                for old in ["v070", "v071", "v072", "v073"] {
+                for old in ["v070", "v071", "v072", "v073", "v074"] {
                     writes.push(((*kind, *point, old, how), vec![vec!["new", old, "new"]]));
                 }
                 writes.push((
@@ -1060,6 +1064,7 @@ fn compat_lives_of_an_older_version_and_this_one_in_turn_never_run_two_undos_at_
                         vec!["v071", "new"],
                         vec!["v072", "new"],
                         vec!["v073", "new"],
+                        vec!["v074", "new"],
                     ],
                 ));
             }

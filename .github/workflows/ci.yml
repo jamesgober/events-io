@@ -151,7 +151,7 @@ jobs:
       - name: Test (no default features)
         run: cargo test --no-default-features
 
-  # 0.7.0 to 0.7.3 open a ledger directory that this version left
+  # 0.7.0 to 0.7.4 open a ledger directory that this version left
   # with its `slots` file (D-088), and this version opens it again after
   # them. The
   # checks are `tests/compat/compat.rs` and `tests/compat/poison.rs`, built
@@ -171,9 +171,10 @@ jobs:
             tests/compat/v071 -> ../../../target
             tests/compat/v072 -> ../../../target
             tests/compat/v073 -> ../../../target
-      - name: Build the checks against this checkout and v0.7.0 to 0.7.3
+            tests/compat/v074 -> ../../../target
+      - name: Build the checks against this checkout and v0.7.0 to 0.7.4
         run: |
-          for v in new v070 v071 v072 v073; do
+          for v in new v070 v071 v072 v073 v074; do
             cargo build --release --manifest-path tests/compat/$v/Cargo.toml --target-dir target
           done
       # Records this version writes that the older versions never wrote (a
@@ -218,13 +219,15 @@ jobs:
           abort
           target/release/compat-v073 finish "$dir" "$RUNNER_TEMP/compat/after-0.7.3"
           abort
+          target/release/compat-v074 finish "$dir" "$RUNNER_TEMP/compat/after-0.7.4"
+          abort
           target/release/compat-new finish "$dir" "$RUNNER_TEMP/compat/after-this"
       # This version dead-letters a step that aborts its process, with
       # max_replacements(0), and its writes slowed so the abort comes before
       # the step's start is written: lives 1 and 2 each give a suspicion,
       # life 3 runs it alone and is counted, and life 4 finds it in the dead
       # letters. So lives 1 to 3 end by SIGABRT (exit status 134) and life 4
-      # with success, exactly. 0.7.0 to 0.7.3 then list it with its
+      # with success, exactly. 0.7.0 to 0.7.4 then list it with its
       # crashed verdict and replay it, each on a copy.
       - name: A step dead-lettered for aborting, listed and replayed by each older version
         run: |
@@ -240,7 +243,7 @@ jobs:
               echo "life 4 ended with status $status: the step was not dead-lettered after 3 deaths"; exit 1
             fi
           done
-          for v in v070 v071 v072 v073; do
+          for v in v070 v071 v072 v073 v074; do
             cp -r "$dir" "$RUNNER_TEMP/poison/$v"
             target/release/poison-$v list "$RUNNER_TEMP/poison/$v"
             target/release/poison-$v replay "$RUNNER_TEMP/poison/$v"
