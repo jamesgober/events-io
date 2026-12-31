@@ -62,8 +62,8 @@ struct Read(Box<dyn ReadHalf>, Arc<Late>);
 struct Write(Half, Arc<Late>);
 
 impl Dialer for Dial {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
-        let (r, w) = Tcp.dial(addr, timeout)?;
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves> {
+        let (r, w) = Tcp.dial(addr, timeout, wanted)?;
         if self.0.dialled.swap(true, SeqCst) {
             return Ok((r, w));
         }

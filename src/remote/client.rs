@@ -28,7 +28,7 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::{TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -102,7 +102,9 @@ pub(crate) type Halves = (Box<dyn ReadHalf>, Box<dyn WriteHalf>);
 
 /// Opens connections.
 pub(crate) trait Dialer: Send + Sync + 'static {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves>;
+    /// Connects to `addr`, for as long as the connection is `wanted`: asked
+    /// before each address of a name, of which each may take `timeout`.
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves>;
 }
 
 /// TCP, with Nagle's algorithm off.
@@ -155,29 +157,44 @@ impl Closer for TcpClose {
 }
 
 impl Dialer for Tcp {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "the address resolves to nothing");
-        for a in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&a, timeout) {
-                Ok(s) => {
-                    s.set_nodelay(true)?;
-                    let w = s.try_clone()?;
-                    return Ok((
-                        Box::new(TcpRead {
-                            stream: s,
-                            timeout: None,
-                        }),
-                        Box::new(TcpWrite {
-                            stream: w,
-                            limit: None,
-                        }),
-                    ));
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves> {
+        let s = first_of(addr.to_socket_addrs()?, timeout, wanted)?;
+        s.set_nodelay(true)?;
+        let w = s.try_clone()?;
+        Ok((
+            Box::new(TcpRead {
+                stream: s,
+                timeout: None,
+            }),
+            Box::new(TcpWrite {
+                stream: w,
+                limit: None,
+            }),
+        ))
     }
+}
+
+/// Connects to the first of `addrs` that takes it, while it is `wanted`.
+pub(crate) fn first_of(
+    addrs: impl Iterator<Item = SocketAddr>,
+    timeout: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the address resolves to nothing");
+    for a in addrs {
+        if !wanted() {
+            return Err(closed());
+        }
+        match TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the client is closed")
 }
 
 /// A request's reply.
@@ -1010,6 +1027,10 @@ impl Shared {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn stopped(&self) -> bool {
+        lock(&self.state).stopped
+    }
+
     /// The reading thread is about to connect; `false` once the client is
     /// closed.
     fn begins_connecting(&self) -> bool {
@@ -1106,7 +1127,12 @@ impl Shared {
     /// before it is read.
     fn connect(self: &Arc<Self>, addr: &str) -> io::Result<Up> {
         let c = &self.config;
-        let (mut reader, mut half) = self.dialer.dial(addr, c.connect_timeout)?;
+        let (mut reader, mut half) = self
+            .dialer
+            .dial(addr, c.connect_timeout, &|| !self.stopped())?;
+        if self.stopped() {
+            return Err(closed());
+        }
         let closer = half.closer()?;
         let deadline = Instant::now() + c.connect_timeout;
         let (dialing, hello) =

@@ -16,7 +16,9 @@ use std::{
 use crypt_io::Zeroizing;
 
 use super::{
-    client::{Client, ClientConfig, ClientError, Dialer, Halves, MAX_LEFT, Reply, Served, Tcp},
+    client::{
+        Client, ClientConfig, ClientError, Dialer, Halves, MAX_LEFT, Reply, Served, Tcp, first_of,
+    },
     door::DoorConfig,
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
@@ -427,7 +429,7 @@ fn test_a_link_that_takes_nothing_is_given_up_on() -> Res<()> {
 fn test_a_write_to_a_socket_nobody_reads_ends_by_its_limit() -> Res<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?.to_string();
-    let (_r, mut w) = Tcp.dial(&addr, Duration::from_secs(5))?;
+    let (_r, mut w) = Tcp.dial(&addr, Duration::from_secs(5), &|| true)?;
     let (_peer, _) = listener.accept()?;
     let limit = Duration::from_millis(500);
     w.write_all(b"a little", limit)?;
@@ -601,13 +603,13 @@ struct Stuck {
 }
 
 impl Dialer for Stuck {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves> {
         self.dials.fetch_add(1, SeqCst);
         let start = Instant::now();
         while !self.go.load(SeqCst) && start.elapsed() < HANG {
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.sim.dial(addr, timeout)
+        self.sim.dial(addr, timeout, wanted)
     }
 }
 
@@ -689,7 +691,26 @@ fn test_closed_clients_leave_so_many_threads_at_most() -> Res<()> {
     Ok(())
 }
 
-/// The same for an engine that takes the connection and says nothing.
+/// A name can have several addresses, each of which can take the whole
+/// timeout: once the client is closed no other is tried.
+#[test]
+fn test_no_other_address_is_tried_once_the_client_is_closed() -> Res<()> {
+    let engine = TcpListener::bind("127.0.0.1:0")?;
+    let nobody = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let addrs = [nobody, engine.local_addr()?];
+    let limit = Duration::from_secs(5);
+    assert!(first_of(addrs.into_iter(), limit, &|| true).is_ok());
+    let asked = AtomicUsize::new(0);
+    let tried = first_of(addrs.into_iter(), limit, &|| {
+        asked.fetch_add(1, SeqCst) == 0
+    });
+    let e = tried.err().ok_or("it went on to the next address")?;
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+    Ok(())
+}
+
+/// Nor for the handshake, with an engine that takes the connection and says
+/// nothing.
 #[test]
 fn test_closing_a_client_does_not_wait_for_a_handshake() -> Res<()> {
     static LEFT: AtomicUsize = AtomicUsize::new(0);

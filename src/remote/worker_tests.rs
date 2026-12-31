@@ -2951,8 +2951,13 @@ struct FreezeDial {
 }
 
 impl super::client::Dialer for FreezeDial {
-    fn dial(&self, _: &str, timeout: Duration) -> std::io::Result<super::client::Halves> {
-        let (r, w) = super::client::Dialer::dial(&Tcp, &self.addr, timeout)?;
+    fn dial(
+        &self,
+        _: &str,
+        timeout: Duration,
+        wanted: &dyn Fn() -> bool,
+    ) -> std::io::Result<super::client::Halves> {
+        let (r, w) = super::client::Dialer::dial(&Tcp, &self.addr, timeout, wanted)?;
         let on = &self.freezer.on;
         Ok((
             Box::new(Frozen {
