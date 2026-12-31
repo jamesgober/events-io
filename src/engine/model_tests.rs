@@ -2329,8 +2329,8 @@ mod far {
         }
         barrier(&c)?;
         // Mostly the worker asked to hold it first, as a worker does. One
-        // it never asked for, lost or dead, is taken back: no fence, and
-        // the step is sent again.
+        // it never asked for never ran, and is taken back: no fence, and the
+        // step is sent again.
         let started = (n / 24).is_multiple_of(2);
         if started {
             hold(&c, p.task)?;
@@ -2383,7 +2383,7 @@ mod far {
         if inner.serving.task(token).is_some() {
             return Err(fail(format!("a task judged {verdict} kept its lease")));
         }
-        let taken_back = !started && verdict != Verdict::Frozen;
+        let taken_back = !started;
         if taken_back {
             if fences() != before {
                 return Err(fail(format!("a task never asked for was fenced {verdict}")));

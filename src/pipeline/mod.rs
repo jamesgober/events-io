@@ -434,8 +434,8 @@ impl Policy {
     /// sends the run to the dead-letter queue at the first verdict.
     ///
     /// Only attempts that may have run count. A remote task whose worker
-    /// never asked to hold it never ran its handler: judged lost or dead, it
-    /// is sent again under a new token, and counts nothing.
+    /// never asked to hold it never ran its handler: taken away, it is sent
+    /// again under a new token, and counts nothing.
     ///
     /// A handler or condition that ends a durable engine's own process (an
     /// abort, `std::process::exit`, a fault in native code) is counted too,
