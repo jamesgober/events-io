@@ -31,7 +31,7 @@
         <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime: workers are threads, and remote links run on net-io. No third-party runtime dependencies in events-io's own code; the durable log is wal-db, and every cipher comes from crypt-io.
     </p>
     <blockquote>
-        <strong>Status: optimisation and benchmarks (<code>0.7.4</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
+        <strong>Status: optimisation and benchmarks (<code>0.7.5</code>, pre-release).</strong> The local engine (emit, pipelines in code, retries, the outbox, dedupe keys, dead letters), the task monitor (heartbeats, checkpoints and sub-tasks, verdicts, fencing, replacement and resume, the monitoring API), pipeline files, conditions, sagas, cancel, durable delays, cron triggers, effect policies, the built-in steps, sealing at rest and per-tenant quotas, with remote mode: engines that listen, processes that connect to emit or serve handlers, a supervisor for worker processes and a standby engine, and a ledger whose commit path scales with the threads emitting. Hardening comes in <code>0.8.0</code>. The design is in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a>, the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>, and the API in <a href="./docs/API.md"><code>docs/API.md</code></a>.
     </blockquote>
 </div>
 
@@ -121,7 +121,11 @@ CMake is needed only for a FIPS build of aws-lc, which events-io does not use. C
 
 <br>
 
-## What ships in 0.7.4
+## What ships in 0.7.5
+
+- **Three faults of connected engines fixed:** a watch that got no answer in time no longer blocks the next one, `shutdown` no longer waits for a connection being made, and a remote task whose handler never ran no longer counts against its step. See the [0.7.5 release notes](./docs/release/v0.7.5.md).
+
+## What shipped in 0.7.4
 
 - **A handler that hangs past its step's timeout gives its worker back whatever has become of its run:** in the dead letters, discarded or cancelled, not only while it is live. The [0.7.4 release notes](./docs/release/v0.7.4.md) say what works differently.
 - **A run whose remote worker was lost while it was in the dead letters** says so in its letter without a restart, and goes on at once when it is replayed.

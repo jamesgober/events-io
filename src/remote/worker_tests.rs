@@ -1092,6 +1092,82 @@ fn test_an_at_most_once_task_found_running_after_its_mark_is_dead_lettered_as_un
     Ok(())
 }
 
+/// One run of a step with no replacement left. Its worker lists the task
+/// when it is probed, and `asked` to hold it before or not. How the run
+/// ended, the step's verdicts, and how often the task was sent.
+fn listed_when_probed(
+    asked: bool,
+) -> Result<(RunStatus, Vec<crate::Verdict>, usize), Box<dyn std::error::Error>> {
+    let log = Arc::new(SecurityLog::new());
+    let owner = owner(&log, worker_key)?;
+    owner.pipeline(
+        Pipeline::new("p").on("p.in").step(
+            Step::new("h")
+                .heartbeat_timeout(Duration::from_secs(1))
+                .max_replacements(0),
+        ),
+    )?;
+    let c = raw(&owner, 1)?;
+    let catch = Arc::new(Catch::default());
+    c.serve(1, vec!["h".to_owned()], catch.clone());
+    let run = owner.emit("p.in", b"")?.runs[0];
+    wait("the task", || !catch.got().is_empty())?;
+    let first = catch.got()[0];
+    if asked {
+        assert!(hold(&c, first)?);
+    }
+    let answered = std::cell::Cell::new(catch.probes().len());
+    wait("the verdict", || {
+        let told = catch.cancels().contains(&first);
+        let probes = catch.probes();
+        for nonce in &probes[answered.get()..] {
+            let tokens = if told { Vec::new() } else { vec![first.token] };
+            let _ = c.send_now(&Msg::ProbeReply {
+                nonce: *nonce,
+                tokens,
+            });
+        }
+        answered.set(probes.len());
+        let ended = owner.monitor().run(run).ok().flatten();
+        catch.got().len() > 1 || ended.is_some_and(|d| d.status != RunStatus::Running)
+    })?;
+    // Its request to hold it comes now, and its handler never runs.
+    assert!(!hold(&c, first)?, "the engine let it run after all");
+    if let Some(next) = catch.got().get(1) {
+        assert!(hold(&c, *next)?);
+        assert_eq!(status(complete(&c, *next))?, Status::Recorded);
+    }
+    let end = ended(&owner, run)?;
+    let d = owner.monitor().run(run)?.ok_or("no run")?;
+    let sent = catch.got().len();
+    c.close();
+    owner.shutdown(Duration::from_secs(1))?;
+    Ok((end, d.steps[0].verdicts.clone(), sent))
+}
+
+/// A task listed by its worker before the worker asked to hold it never
+/// ran: it is sent again and counts nothing, so a step with no replacement
+/// left completes.
+#[test]
+fn test_a_task_listed_before_its_worker_asked_for_it_counts_nothing() -> R {
+    assert_eq!(
+        listed_when_probed(false)?,
+        (RunStatus::Completed, Vec::new(), 2)
+    );
+    Ok(())
+}
+
+/// A task its worker did ask for, and that says nothing, is frozen: it
+/// counts, as before.
+#[test]
+fn test_a_task_listed_after_its_worker_asked_for_it_is_frozen() -> R {
+    assert_eq!(
+        listed_when_probed(true)?,
+        (RunStatus::DeadLettered, vec![crate::Verdict::Frozen], 1)
+    );
+    Ok(())
+}
+
 // --------------------------------------------- an engine restart
 
 /// A durable owner in `dir`, listening, with a `p` pipeline for `h`.
@@ -2876,8 +2952,13 @@ struct FreezeDial {
 }
 
 impl super::client::Dialer for FreezeDial {
-    fn dial(&self, _: &str, timeout: Duration) -> std::io::Result<super::client::Halves> {
-        let (r, w) = super::client::Dialer::dial(&Tcp, &self.addr, timeout)?;
+    fn dial(
+        &self,
+        _: &str,
+        timeout: Duration,
+        wanted: &dyn Fn() -> bool,
+    ) -> std::io::Result<super::client::Halves> {
+        let (r, w) = super::client::Dialer::dial(&Tcp, &self.addr, timeout, wanted)?;
         let on = &self.freezer.on;
         Ok((
             Box::new(Frozen {

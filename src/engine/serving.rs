@@ -39,9 +39,13 @@
 //! answer holds room for the tasks its worker still runs from an earlier
 //! connection or an engine since restarted, and moves a lease of the same
 //! key from a closed connection. A lease notes when its worker asks to hold
-//! the task (`started`); a task judged `Lost` or `Dead` that never asked is
-//! not started (`Judged::started`), and the engine takes it back without
-//! counting (D-086).
+//! the task (`started`), which it does before the task's handler runs, and
+//! waits for the answer. So a task whose worker never asked never ran, and
+//! taking it away counts nothing against its step: judged `Lost`, `Dead`,
+//! `TimedOut` or `Frozen` it is not started (`Judged::started`), and the
+//! engine takes it back, up to [`MAX_TAKEN_BACK`] times in a row (D-086).
+//! `Frozen` is one that started as the probe's answer was written: the
+//! answer goes before the request to hold it.
 //!
 //! A frozen or stalled task's connection is suspect for one heartbeat
 //! window: it is given no tasks, and so is one that lost a task it never
@@ -297,7 +301,7 @@ pub(crate) struct Lease {
     /// Asked about by the probe out, and not renewed since.
     probed: bool,
     /// Its worker asked to hold it: its handler may have run. One that never
-    /// asked and is not running is taken back without counting.
+    /// asked is taken back without counting.
     started: bool,
     /// A probe's answer about it, for the next sweep.
     verdict: Option<Verdict>,
@@ -348,9 +352,9 @@ pub(crate) struct Limits {
 pub(crate) struct Judged {
     pub(crate) task: Arc<Task>,
     pub(crate) verdict: Verdict,
-    /// Its handler may have run. `false` only for a task judged `Lost` or
-    /// `Dead` whose worker never asked to hold it: the engine takes it back
-    /// and sends it again, counting nothing.
+    /// Its handler may have run. `false` only for a task whose worker never
+    /// asked to hold it: the engine takes it back and sends it again,
+    /// counting nothing.
     pub(crate) started: bool,
     /// Where to send its `Cancel`, if its connection is open and alive.
     pub(crate) cancel: Option<Cancel>,
@@ -1090,7 +1094,10 @@ impl Serving {
             }
             let started = !given_back
                 && (l.started
-                    || !matches!(verdict, Verdict::Lost | Verdict::Dead | Verdict::TimedOut)
+                    || !matches!(
+                        verdict,
+                        Verdict::Lost | Verdict::Dead | Verdict::TimedOut | Verdict::Frozen
+                    )
                     || t.take_back(&l.task) > MAX_TAKEN_BACK);
             out.judged.push(Judged {
                 task: l.task,
@@ -1779,6 +1786,26 @@ mod tests {
         let sw = s.sweep(210);
         assert!(sw.reopened);
         assert_eq!(s.pump(210, || Some(13), |_| LIMITS).len(), 1);
+        Ok(())
+    }
+
+    /// A task that starts as the probe's answer is written is listed there
+    /// before its worker's request to hold it arrives. It never ran: the
+    /// request is refused now, and nothing counts against its step. One
+    /// whose worker asked in time counts.
+    #[test]
+    fn test_a_frozen_task_counts_only_if_its_worker_asked_for_it() -> R {
+        for asked in [false, true] {
+            let (s, a, nonce) = probed_at_100()?;
+            if asked {
+                assert!(s.started(1, 11));
+            }
+            assert!(s.probed(a, nonce, &[1], 0).judged);
+            let sw = s.sweep(110);
+            assert_eq!(verdicts(&sw), vec![(1, Verdict::Frozen, true)]);
+            assert_eq!(sw.judged[0].started, asked);
+            assert!(!s.started(1, 11), "too late to start");
+        }
         Ok(())
     }
 

@@ -929,7 +929,7 @@ mod held_tests {
     struct Nobody;
 
     impl Dialer for Nobody {
-        fn dial(&self, _: &str, _: Duration) -> io::Result<Halves> {
+        fn dial(&self, _: &str, _: Duration, _: &dyn Fn() -> bool) -> io::Result<Halves> {
             Err(io::ErrorKind::ConnectionRefused.into())
         }
     }

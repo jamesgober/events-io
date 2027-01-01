@@ -310,7 +310,7 @@ impl Sim {
 }
 
 impl Dialer for Sim {
-    fn dial(&self, _addr: &str, _timeout: Duration) -> io::Result<Halves> {
+    fn dial(&self, _: &str, _: Duration, _: &dyn Fn() -> bool) -> io::Result<Halves> {
         self.dials.fetch_add(1, Ordering::AcqRel);
         let fault = self.script.next();
         if fault == Fault::Refuse || self.split.load(Ordering::Acquire) {

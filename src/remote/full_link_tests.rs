@@ -16,12 +16,14 @@ use std::{
 use crypt_io::Zeroizing;
 
 use super::{
-    client::{Client, ClientConfig, ClientError, Dialer, Reply, Served, Tcp},
+    client::{
+        Client, ClientConfig, ClientError, Dialer, Halves, MAX_LEFT, Reply, Served, Tcp, first_of,
+    },
     door::DoorConfig,
     keys::{PeerKey, Rights},
     listen::{Config, Hosted},
     outbox::{MAX_UNSENT, Outbox},
-    sim::{Script, Sim},
+    sim::{Fault, Script, Sim},
     wire::{Msg, TaskRef},
 };
 use crate::{Engine, MAX_PAYLOAD, MonitorEvent, Pipeline, RemoteKey, RunStatus, SecurityLog, Step};
@@ -40,14 +42,30 @@ struct Net {
     engine: Engine,
     sim: Arc<Sim>,
     client: Arc<Client>,
+    log: Arc<SecurityLog>,
 }
 
 fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
+    let rights = Rights::EMIT | Rights::MONITOR | Rights::SERVE;
+    net_with(rights, Script::default(), heartbeat, timeout)
+}
+
+/// The client's settings, for an engine called `addr`.
+fn config(addr: &str, timeout: Duration) -> ClientConfig {
+    ClientConfig {
+        addrs: vec![addr.to_owned()],
+        key_id: 1,
+        secret: Zeroizing::new(SECRET),
+        timeout,
+        connect_timeout: Duration::from_secs(5),
+    }
+}
+
+fn net_with(rights: Rights, script: Script, heartbeat: Duration, timeout: Duration) -> Res<Net> {
     let engine = Engine::builder().inline().build()?;
     engine.handler("pack", |_| Ok(()))?;
     engine.pipeline(Pipeline::new("p").on("p.in").step(Step::new("pack")))?;
-    let rights = Rights::EMIT | Rights::MONITOR | Rights::SERVE;
-    let config = Config {
+    let listens = Config {
         addr: "127.0.0.1:0".to_owned(),
         keys: vec![Arc::new(PeerKey::new("web", 1, &SECRET).rights(rights))],
         define: true,
@@ -57,20 +75,15 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
         hello_timeout: Duration::from_secs(5),
         resend: Duration::from_secs(60),
     };
+    let log = Arc::new(SecurityLog::new());
     let host = Arc::new(Hosted::new(
         Arc::downgrade(engine.inner()),
-        &config,
-        Arc::new(SecurityLog::new()),
+        &listens,
+        log.clone(),
     ));
-    let sim = Arc::new(Sim::new(host, Script::default()));
+    let sim = Arc::new(Sim::new(host, script));
     let client = Arc::new(Client::start(
-        ClientConfig {
-            addrs: vec!["engine".to_owned()],
-            key_id: 1,
-            secret: Zeroizing::new(SECRET),
-            timeout,
-            connect_timeout: Duration::from_secs(5),
-        },
+        config("engine", timeout),
         Arc::clone(&sim) as Arc<dyn Dialer>,
     )?);
     client.policy().map_err(|e| format!("{e:?}"))?;
@@ -78,6 +91,7 @@ fn net(heartbeat: Duration, timeout: Duration) -> Res<Net> {
         engine,
         sim,
         client,
+        log,
     })
 }
 
@@ -415,7 +429,7 @@ fn test_a_link_that_takes_nothing_is_given_up_on() -> Res<()> {
 fn test_a_write_to_a_socket_nobody_reads_ends_by_its_limit() -> Res<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?.to_string();
-    let (_r, mut w) = Tcp.dial(&addr, Duration::from_secs(5))?;
+    let (_r, mut w) = Tcp.dial(&addr, Duration::from_secs(5), &|| true)?;
     let (_peer, _) = listener.accept()?;
     let limit = Duration::from_millis(500);
     w.write_all(b"a little", limit)?;
@@ -516,5 +530,202 @@ fn test_a_link_full_in_both_directions_goes_on() -> Res<()> {
     assert_eq!(joined.load(SeqCst), 1, "connections");
     worker.shutdown(Duration::from_secs(5))?;
     owner.shutdown(Duration::from_secs(5))?;
+    Ok(())
+}
+
+// ----------------------------------------------- a watch with no answer
+
+/// A watch the engine answers too late is on there all the same. It is
+/// ended, so the next one on the connection is taken and gets the events.
+#[test]
+fn test_a_watch_after_one_answered_too_late_gets_the_events() -> Res<()> {
+    let slow = Duration::from_secs(3);
+    let n = net_with(
+        Rights::EMIT | Rights::MONITOR,
+        Script::new([Fault::Slow(slow)]),
+        Duration::from_secs(20),
+        Duration::from_secs(1),
+    )?;
+    let asked = Instant::now();
+    let (late, _first) = mpsc::sync_channel(64);
+    let answer = n.client.watch(late);
+    assert!(
+        matches!(answer, Err(ClientError::Unavailable { .. })),
+        "{answer:?}"
+    );
+    // The engine starts the first watch now.
+    std::thread::sleep((slow + Duration::from_millis(300)).saturating_sub(asked.elapsed()));
+    let (to, events) = mpsc::sync_channel(64);
+    assert_eq!(n.client.watch(to), Ok(Reply::Done));
+    let key = n.client.generate_key();
+    n.client
+        .emit("p.in", b"", &key, &[], true)
+        .map_err(|e| format!("{e:?}"))?;
+    n.engine.run_until_idle()?;
+    let event = events.recv_timeout(HANG)?;
+    assert!(!matches!(event, MonitorEvent::Health { .. }), "{event:?}");
+    assert_eq!(n.sim.dials(), 1, "on the same connection");
+    n.client.close();
+    Ok(())
+}
+
+/// A watch the engine refuses is not on there: nothing more is sent about
+/// it, and the refusal is reported once.
+#[test]
+fn test_a_refused_watch_is_refused_once() -> Res<()> {
+    let n = net_with(
+        Rights::EMIT,
+        Script::default(),
+        Duration::from_secs(20),
+        HANG,
+    )?;
+    let (to, _events) = mpsc::sync_channel(64);
+    let answer = n.client.watch(to);
+    assert!(matches!(answer, Ok(Reply::Error(_))), "{answer:?}");
+    // Answered after whatever was sent before it.
+    let key = n.client.generate_key();
+    n.client
+        .emit("p.in", b"", &key, &[], true)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(n.log.signals().len(), 1, "{:?}", n.log.signals());
+    n.client.close();
+    Ok(())
+}
+
+// --------------------------------------------- closed while it connects
+
+/// Dials that take until the test lets them go, or [`HANG`], and then
+/// connect.
+struct Stuck {
+    sim: Arc<Sim>,
+    dials: AtomicUsize,
+    go: AtomicBool,
+}
+
+impl Dialer for Stuck {
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves> {
+        self.dials.fetch_add(1, SeqCst);
+        let start = Instant::now();
+        while !self.go.load(SeqCst) && start.elapsed() < HANG {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.sim.dial(addr, timeout, wanted)
+    }
+}
+
+/// Clients that connect for as long as the test wants, counted in `left`.
+fn stuck_dials(
+    n: &Net,
+    count: usize,
+    left: &'static AtomicUsize,
+) -> Res<(Arc<Stuck>, Vec<Client>)> {
+    let dialer = Arc::new(Stuck {
+        sim: Arc::clone(&n.sim),
+        dials: AtomicUsize::new(0),
+        go: AtomicBool::new(false),
+    });
+    let mut clients = Vec::new();
+    for _ in 0..count {
+        let d = Arc::clone(&dialer) as Arc<dyn Dialer>;
+        clients.push(Client::start_counted(config("engine", HANG), d, left)?);
+    }
+    until("the dials", || dialer.dials.load(SeqCst) == count)?;
+    Ok((dialer, clients))
+}
+
+fn until(what: &str, is: impl Fn() -> bool) -> Res<()> {
+    let start = Instant::now();
+    while !is() {
+        if start.elapsed() > HANG {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Closing a client does not wait for the connection it is making. The
+/// thread that makes it ends once the dial does, with nothing connected.
+#[test]
+fn test_closing_a_client_does_not_wait_for_a_dial() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let n = net(Duration::from_secs(20), HANG)?;
+    let (dialer, clients) = stuck_dials(&n, 1, &LEFT)?;
+    let start = Instant::now();
+    clients[0].close();
+    assert!(start.elapsed() < HANG / 4, "{:?}", start.elapsed());
+    assert_eq!(LEFT.load(SeqCst), 1);
+    // Closed again as its handle goes: counted once.
+    drop(clients);
+    assert_eq!(LEFT.load(SeqCst), 1);
+    dialer.go.store(true, SeqCst);
+    until("the thread to end", || LEFT.load(SeqCst) == 0)?;
+    assert_eq!(dialer.dials.load(SeqCst), 1, "it dialled again");
+    n.client.close();
+    Ok(())
+}
+
+/// Clients closed again and again while they connect leave [`MAX_LEFT`]
+/// threads at most: the next close waits for its own.
+#[test]
+fn test_closed_clients_leave_so_many_threads_at_most() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let n = net(Duration::from_secs(20), HANG)?;
+    let (dialer, mut clients) = stuck_dials(&n, MAX_LEFT + 1, &LEFT)?;
+    let last = clients.pop().ok_or("no client")?;
+    drop(clients);
+    assert_eq!(LEFT.load(SeqCst), MAX_LEFT);
+    let (tx, closed) = mpsc::channel();
+    let waits = std::thread::spawn(move || {
+        last.close();
+        let _ = tx.send(());
+    });
+    let early = closed.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "one more thread was left");
+    assert_eq!(LEFT.load(SeqCst), MAX_LEFT);
+    dialer.go.store(true, SeqCst);
+    closed.recv_timeout(HANG)?;
+    waits.join().map_err(|_| "the close panicked")?;
+    until("the threads to end", || LEFT.load(SeqCst) == 0)?;
+    n.client.close();
+    Ok(())
+}
+
+/// A name can have several addresses, each of which can take the whole
+/// timeout: once the client is closed no other is tried.
+#[test]
+fn test_no_other_address_is_tried_once_the_client_is_closed() -> Res<()> {
+    let engine = TcpListener::bind("127.0.0.1:0")?;
+    let nobody = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let addrs = [nobody, engine.local_addr()?];
+    let limit = Duration::from_secs(5);
+    assert!(first_of(addrs.into_iter(), limit, &|| true).is_ok());
+    let asked = AtomicUsize::new(0);
+    let tried = first_of(addrs.into_iter(), limit, &|| {
+        asked.fetch_add(1, SeqCst) == 0
+    });
+    let e = tried.err().ok_or("it went on to the next address")?;
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+    Ok(())
+}
+
+/// Nor for the handshake, with an engine that takes the connection and says
+/// nothing.
+#[test]
+fn test_closing_a_client_does_not_wait_for_a_handshake() -> Res<()> {
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let engine = TcpListener::bind("127.0.0.1:0")?;
+    let addr = engine.local_addr()?.to_string();
+    let client = Client::start_counted(config(&addr, HANG), Arc::new(Tcp), &LEFT)?;
+    let _silent = engine.accept()?;
+    let start = Instant::now();
+    client.close();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(LEFT.load(SeqCst), 1);
+    until("the thread to end", || LEFT.load(SeqCst) == 0)?;
     Ok(())
 }

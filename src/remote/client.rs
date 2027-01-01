@@ -29,10 +29,10 @@ use crate::locks::{Condvar, Mutex, MutexGuard};
 use std::{
     collections::BTreeMap,
     io,
-    net::{TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
     thread::JoinHandle,
@@ -82,6 +82,13 @@ const BATCH: usize = 64 * 1024;
 /// goodbye the last of it.
 const CLOSE_WAIT: Duration = Duration::from_millis(200);
 
+/// The most threads of closed clients that may still be connecting, in the
+/// whole process. Past it, closing a client waits for its thread.
+pub(crate) const MAX_LEFT: usize = 8;
+
+/// How many there are.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
 /// The writing half of a connection.
 pub(crate) trait WriteHalf: Send {
     /// Writes `bytes`, all of them. An error if the other side takes
@@ -96,7 +103,9 @@ pub(crate) type Halves = (Box<dyn ReadHalf>, Box<dyn WriteHalf>);
 
 /// Opens connections.
 pub(crate) trait Dialer: Send + Sync + 'static {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves>;
+    /// Connects to `addr`, for as long as the connection is `wanted`: asked
+    /// before each address of a name, of which each may take `timeout`.
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves>;
 }
 
 /// TCP, with Nagle's algorithm off.
@@ -149,29 +158,44 @@ impl Closer for TcpClose {
 }
 
 impl Dialer for Tcp {
-    fn dial(&self, addr: &str, timeout: Duration) -> io::Result<Halves> {
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "the address resolves to nothing");
-        for a in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&a, timeout) {
-                Ok(s) => {
-                    s.set_nodelay(true)?;
-                    let w = s.try_clone()?;
-                    return Ok((
-                        Box::new(TcpRead {
-                            stream: s,
-                            timeout: None,
-                        }),
-                        Box::new(TcpWrite {
-                            stream: w,
-                            limit: None,
-                        }),
-                    ));
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+    fn dial(&self, addr: &str, timeout: Duration, wanted: &dyn Fn() -> bool) -> io::Result<Halves> {
+        let s = first_of(addr.to_socket_addrs()?, timeout, wanted)?;
+        s.set_nodelay(true)?;
+        let w = s.try_clone()?;
+        Ok((
+            Box::new(TcpRead {
+                stream: s,
+                timeout: None,
+            }),
+            Box::new(TcpWrite {
+                stream: w,
+                limit: None,
+            }),
+        ))
     }
+}
+
+/// Connects to the first of `addrs` that takes it, while it is `wanted`.
+pub(crate) fn first_of(
+    addrs: impl Iterator<Item = SocketAddr>,
+    timeout: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the address resolves to nothing");
+    for a in addrs {
+        if !wanted() {
+            return Err(closed());
+        }
+        match TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the client is closed")
 }
 
 /// A request's reply.
@@ -396,6 +420,12 @@ struct State {
     watch: Option<Watching>,
     serving: Option<Serving>,
     stopped: bool,
+    /// The reading thread is making a connection. It looks at `stopped`
+    /// before it puts the connection in place.
+    connecting: bool,
+    /// The client was closed meanwhile and did not wait for the thread,
+    /// which counts among those left until it ends.
+    left: bool,
     /// Connections made, for the tests.
     connections: u64,
 }
@@ -482,6 +512,8 @@ struct Shared {
     /// write, in milliseconds.
     moved: AtomicU64,
     count: AtomicU64,
+    /// The threads left connecting: [`LEFT`], or a test's own.
+    all_left: &'static AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -497,6 +529,16 @@ pub(crate) struct Client {
 impl Client {
     /// Starts the client; it connects in the background.
     pub(crate) fn start(config: ClientConfig, dialer: Arc<dyn Dialer>) -> io::Result<Self> {
+        Self::start_counted(config, dialer, &LEFT)
+    }
+
+    /// As [`start`](Self::start), counted in `all_left` if it is closed
+    /// while it connects.
+    pub(crate) fn start_counted(
+        config: ClientConfig,
+        dialer: Arc<dyn Dialer>,
+        all_left: &'static AtomicUsize,
+    ) -> io::Result<Self> {
         let mut prefix = [0u8; 8];
         mod_rand::tier3::fill_bytes(&mut prefix)?;
         let shared = Arc::new(Shared {
@@ -509,6 +551,8 @@ impl Client {
                 watch: None,
                 serving: None,
                 stopped: false,
+                connecting: false,
+                left: false,
                 connections: 0,
             }),
             changed: Condvar::new(),
@@ -518,11 +562,17 @@ impl Client {
             start: Instant::now(),
             moved: AtomicU64::new(0),
             count: AtomicU64::new(0),
+            all_left,
         });
         let s = Arc::clone(&shared);
         let reader = std::thread::Builder::new()
             .name("events-io-client".to_owned())
-            .spawn(move || s.run())?;
+            .spawn(move || {
+                s.run();
+                if lock(&s.state).left {
+                    s.all_left.fetch_sub(1, Ordering::AcqRel);
+                }
+            })?;
         Ok(Self {
             shared,
             reader: Mutex::new(Some(reader)),
@@ -646,8 +696,16 @@ impl Client {
     pub(crate) fn watch(&self, to: impl Into<Events>) -> Result<Reply, ClientError> {
         let to = to.into();
         let reply = self.send_request(|req, out| Msg::Watch { req }.encode(out), None, Some(to));
-        if !matches!(reply, Ok(Reply::Done)) {
-            lock(&self.shared.state).watch = None;
+        match &reply {
+            Ok(Reply::Done) => {}
+            // Refused, or never sent: the engine has no watch of this
+            // request.
+            Ok(_) | Err(ClientError::Full { .. }) => {
+                lock(&self.shared.state).watch = None;
+            }
+            // The engine may have it all the same, and holds one watch for
+            // a connection: ended there too, or it would refuse the next.
+            Err(_) => self.unwatch(),
         }
         reply
     }
@@ -858,9 +916,11 @@ impl Client {
 
     /// Closes the link and stops the reader; pending requests fail as
     /// closed. What is queued is written first, for [`CLOSE_WAIT`] at most.
+    /// A reader that is making a connection is not waited for, unless
+    /// [`MAX_LEFT`] are left that way already.
     pub(crate) fn close(&self) {
         let s = &self.shared;
-        {
+        let left = {
             let mut st = lock(&s.state);
             if !st.stopped {
                 st.stopped = true;
@@ -885,10 +945,21 @@ impl Client {
             // A thread stuck in its write is left behind: it ends by the
             // write's limit, and touches nothing then.
             st.out.cut();
-        }
+            // So is one that is connecting: it may be for seconds, and ends
+            // without a connection once that is over.
+            if st.connecting && !st.left {
+                st.left = s.all_left.fetch_add(1, Ordering::AcqRel) < MAX_LEFT;
+                if !st.left {
+                    s.all_left.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            st.left
+        };
         s.work.notify_all();
         s.changed.notify_all();
-        if let Some(t) = lock(&self.reader).take() {
+        if let Some(t) = lock(&self.reader).take()
+            && !left
+        {
             let _ = t.join();
         }
     }
@@ -959,6 +1030,14 @@ impl Shared {
         lock(&self.state).stopped
     }
 
+    /// The reading thread is about to connect; `false` once the client is
+    /// closed.
+    fn begins_connecting(&self) -> bool {
+        let mut st = lock(&self.state);
+        st.connecting = !st.stopped;
+        st.connecting
+    }
+
     /// Tells the connection's writing thread that there is something to
     /// write, unless somebody writes: whoever does looks again.
     fn wake_writer(&self, st: &State) {
@@ -1017,7 +1096,7 @@ impl Shared {
     fn run(self: &Arc<Self>) {
         let mut backoff = Duration::from_millis(10);
         let mut at = 0usize;
-        while !self.stopped() {
+        while self.begins_connecting() {
             let addr = &self.config.addrs[at % self.config.addrs.len().max(1)];
             at = at.wrapping_add(1);
             match self.connect(addr) {
@@ -1026,7 +1105,8 @@ impl Shared {
                     self.serve(up);
                 }
                 Err(_) => {
-                    let st = lock(&self.state);
+                    let mut st = lock(&self.state);
+                    st.connecting = false;
                     if st.stopped {
                         return;
                     }
@@ -1046,7 +1126,12 @@ impl Shared {
     /// before it is read.
     fn connect(self: &Arc<Self>, addr: &str) -> io::Result<Up> {
         let c = &self.config;
-        let (mut reader, mut half) = self.dialer.dial(addr, c.connect_timeout)?;
+        let (mut reader, mut half) = self
+            .dialer
+            .dial(addr, c.connect_timeout, &|| !self.stopped())?;
+        if self.stopped() {
+            return Err(closed());
+        }
         let closer = half.closer()?;
         let deadline = Instant::now() + c.connect_timeout;
         let (dialing, hello) =
@@ -1119,6 +1204,7 @@ impl Shared {
                 watching.again = again;
             }
             st.welcome = Some((epoch, heartbeat_ms, policy));
+            st.connecting = false;
             st.connections += 1;
             let number = st.connections;
             // An engine that takes nothing for as long as it may be silent

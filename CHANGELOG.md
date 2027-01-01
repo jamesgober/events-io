@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+## [0.7.5] - 2027-01-01
+
+### Fixed
+
+- After a watch on a connected engine got no answer within `remote_timeout`, every later watch on that connection was refused with "a connection holds one watch": the engine had started the first one all the same. It is now ended there too, so the next one is taken. Since 0.6.0.
+- `Engine::shutdown`, or a drop, of a connected engine waited for a connection it was making, whatever its deadline: about 5 s for an engine that takes the connection and says nothing, and longer for an address that does not answer or a name with several addresses. It now leaves that thread behind, and no other address is tried. The thread and its socket can outlive the call by up to about 10 s, or by as long as the system's name lookup takes. At most eight are left like that in a process; past that a close waits for its own, as before. Since 0.6.0.
+- A task that started on a remote worker just as the worker answered the engine's question which tasks it runs could be judged `Frozen` and count against the step's `max_replacements`, although its handler had not run and never did. A task whose worker has not asked to hold it now counts nothing when it is taken away, and is sent again, as one judged `Lost`, `Dead` or `TimedOut` already was. The limit on how often in a row that may happen covers it too. A handler that did start and then froze counts as before. Since 0.6.0.
+
 ## [0.7.4] - 2026-12-31
 
 ### Added
@@ -482,7 +490,8 @@ Delays and retries wait differently from 0.7.0. They wait on the monotonic clock
   smoke run; `cargo audit`, `cargo deny`, and a check that every runtime
   dependency is a first-party crate.
 
-[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/jamesgober/events-io/compare/v0.7.5...HEAD
+[0.7.5]: https://github.com/jamesgober/events-io/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/jamesgober/events-io/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/jamesgober/events-io/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/jamesgober/events-io/compare/v0.7.1...v0.7.2
