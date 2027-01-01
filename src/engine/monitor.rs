@@ -18,11 +18,12 @@
 //! on its own) and a new worker starts; the step is dispatched again and
 //! resumes from its last checkpoint, with its finished sub-tasks kept.
 
+use crate::locks::{Condvar, Mutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, io,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::Sender,
     },

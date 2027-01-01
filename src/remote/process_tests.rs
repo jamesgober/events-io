@@ -6,6 +6,7 @@
 //! remote::process_tests::child`), with `EVENTS_IO_TEST_ROLE` choosing
 //! what it does, as in the supervisor's tests.
 
+use crate::locks::Mutex;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},

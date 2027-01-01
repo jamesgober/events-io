@@ -58,11 +58,12 @@
 //! handler, and the effect is never done twice. It runs 15 cases for each
 //! 8 of `EVENTS_IO_KILL_CASES`, and at least 15.
 
+use crate::locks::{Mutex, MutexGuard};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, Instant},

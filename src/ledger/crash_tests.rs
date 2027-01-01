@@ -39,9 +39,9 @@ const SEGMENT: u64 = 256;
 
 /// The failpoint test arms a process-wide point, which would count the syncs
 /// of crash tests running beside it; every crash test takes this lock.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: crate::locks::Mutex<()> = crate::locks::Mutex::new(());
 
-pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> crate::locks::MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -367,7 +367,7 @@ const PER_THREAD: u8 = 10;
 fn many_writers(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     let (ledger, rec, _) = open(dir)?;
     acks.push(Ack::Epoch(rec.epoch));
-    let acks = std::sync::Mutex::new(acks);
+    let acks = crate::locks::Mutex::new(acks);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..THREADS)
             .map(|t| {
@@ -521,7 +521,7 @@ fn handed_over(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
 
     let (ledger, rec, _) = open(dir)?;
     acks.push(Ack::Epoch(rec.epoch));
-    let acks = std::sync::Mutex::new(acks);
+    let acks = crate::locks::Mutex::new(acks);
     let (to_b, from_a) = mpsc::channel::<()>();
     let (to_a, from_b) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -827,7 +827,8 @@ mod standby {
     /// The old owner commits while the taker is between appending its term
     /// and measuring the old log: the order that makes the bound safe.
     fn racing_takeover(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
-        use std::sync::{Arc, Mutex};
+        use crate::locks::Mutex;
+        use std::sync::Arc;
         let a = Arc::new(start(dir, acks)?);
         let acked = Arc::new(Mutex::new(false));
         let (a2, acked2) = (Arc::clone(&a), Arc::clone(&acked));

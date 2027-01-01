@@ -44,12 +44,13 @@ mod waiters;
 #[cfg(all(test, outage))]
 pub(crate) mod crash_tests;
 
+use crate::locks::{Condvar, Mutex, MutexGuard};
 use std::{
     cell::RefCell,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -1724,8 +1725,9 @@ fn write_batch<S: WalStore>(
 /// paused across a takeover.
 #[cfg(test)]
 pub(crate) mod hold {
+    use crate::locks::{Condvar, Mutex, MutexGuard};
     use std::{
-        sync::{Condvar, Mutex, MutexGuard, PoisonError},
+        sync::PoisonError,
         time::{Duration, Instant},
     };
 

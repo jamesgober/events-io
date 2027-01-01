@@ -320,7 +320,8 @@ fn test_standby_an_unreadable_fenced_log_with_no_later_snapshot_is_refused() -> 
 
 #[test]
 fn test_standby_an_owner_writing_during_a_takeover_is_fenced_or_replayed() -> R {
-    use std::sync::{Arc, Mutex};
+    use crate::locks::Mutex;
+    use std::sync::Arc;
     let dir = TempDir::new("standby-race");
     let (a, _, _) = standby(dir.path())?;
     a.commit(&[run_started(1)])?;

@@ -1,8 +1,8 @@
 //! Security events (PLAN-0.5 D-h): what events-io reports when it refuses
 //! something for a security reason, and the seam that carries it out.
 
+use crate::locks::Mutex;
 use std::net::IpAddr;
-use std::sync::Mutex;
 
 use crate::id::RunId;
 

@@ -22,6 +22,8 @@
 //! Under `--cfg events_io_loom` the atomics and locks of [`Running`] are
 //! loom's, for the model at the end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::Mutex;
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
     Mutex,
@@ -29,10 +31,7 @@ use loom::sync::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(all(test, events_io_loom)))]
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering, fence},
-};
+use std::sync::atomic::{AtomicU64 as RunAtomic, Ordering as RunOrdering, fence};
 
 /// How old a suspend count may be when a wait is checked, in milliseconds.
 /// A wait that begins always reads a fresh count of its own

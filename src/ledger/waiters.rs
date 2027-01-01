@@ -20,6 +20,8 @@
 //! Under `--cfg events_io_loom` it runs on loom's primitives, for the models
 //! at the end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::{
     sync::{
@@ -31,7 +33,7 @@ use loom::{
 #[cfg(not(all(test, events_io_loom)))]
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, Thread},
@@ -244,6 +246,8 @@ impl Waiters {
     }
 
     fn wait_as<const COUNTED: bool>(&self, ticket: u64) -> Woke {
+        #[cfg(all(test, events_io_lock_order))]
+        crate::locks::waits("the ledger");
         if COUNTED && self.counts.load(Ordering::Relaxed) {
             self.count_back(ticket);
         }
@@ -744,7 +748,7 @@ mod tests {
         // a stray waker unparks every waiter over and over while tickets
         // are published one at a time.
         let w = Arc::new(Waiters::new());
-        let handles: Arc<std::sync::Mutex<Vec<Thread>>> = Arc::default();
+        let handles: Arc<crate::locks::Mutex<Vec<Thread>>> = Arc::default();
         let threads: Vec<_> = (0..16u64)
             .map(|i| {
                 let w = Arc::clone(&w);

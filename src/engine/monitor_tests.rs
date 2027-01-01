@@ -2,9 +2,10 @@
 //! sub-tasks, poison tasks, the zombie cap, the watchdog, the watch, the
 //! run detail and the history.
 
+use crate::locks::Mutex;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
@@ -22,6 +23,34 @@ type R = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const MS: Duration = Duration::from_millis(1);
+
+/// The shard of a run, held until it is dropped by a thread of its own: the
+/// test may take other shards meanwhile, in any order.
+struct HeldShard(Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+
+impl HeldShard {
+    fn of(inner: &Arc<Inner>, run: RunId) -> Result<Self, mpsc::RecvError> {
+        let (held, is_held) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
+        let inner = Arc::clone(inner);
+        let holder = std::thread::spawn(move || {
+            let _shard = inner.shard(&run);
+            let _ = held.send(());
+            let _ = stopped.recv();
+        });
+        is_held.recv()?;
+        Ok(Self(Some((stop, holder))))
+    }
+}
+
+impl Drop for HeldShard {
+    fn drop(&mut self) {
+        if let Some((stop, holder)) = self.0.take() {
+            drop(stop);
+            let _ = holder.join();
+        }
+    }
+}
 
 /// Waits up to 20 seconds for `cond`.
 fn wait_for(what: &str, mut cond: impl FnMut() -> bool) -> R {
@@ -1594,7 +1623,7 @@ fn test_an_old_act_starts_no_step_of_a_replay_not_on_the_disk() -> R {
     // It may have started `y` already; a second hold on the lock is what
     // matters: every act for `o`'s shard waits.
     let inner = Arc::clone(engine.inner());
-    let stop = inner.shard(&o);
+    let stop = HeldShard::of(&inner, o)?;
     // An act for that shard, ahead of `a`'s.
     inner.acts.push(Act {
         ticket: inner.ledger.submit(&[])?,
@@ -1663,7 +1692,7 @@ fn test_run_finished_events_of_one_run_come_in_order() -> R {
             break r;
         }
     };
-    let stop = inner.shard(&o);
+    let stop = HeldShard::of(&inner, o)?;
     inner.after(Act {
         ticket: inner.ledger.submit(&[])?,
         run: o,

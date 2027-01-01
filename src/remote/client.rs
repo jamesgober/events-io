@@ -25,12 +25,13 @@
 //! connection, before the pending requests, and the tasks the engine pushes
 //! go to the worker as they arrive.
 
+use crate::locks::{Condvar, Mutex, MutexGuard};
 use std::{
     collections::BTreeMap,
     io,
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError},
     },

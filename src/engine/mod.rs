@@ -35,12 +35,13 @@ mod watches;
 #[cfg(feature = "remote")]
 mod worker;
 
+use crate::locks::{Mutex, MutexGuard, RwLock};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        Arc, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,

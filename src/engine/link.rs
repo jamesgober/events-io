@@ -334,7 +334,7 @@ pub(super) fn asking<T>(core: &dyn ToCore, slot: &WorkerSlot, f: impl FnOnce() -
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::sync::Mutex;
+    use crate::locks::Mutex;
 
     use super::*;
     use crate::{Condition, Engine, Pipeline, Step};

@@ -6,10 +6,10 @@
 //! the end of this file.
 
 // loom is a dev-dependency: only the test build of the models uses it.
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Condvar, Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{Condvar, Mutex, MutexGuard};
-#[cfg(not(all(test, events_io_loom)))]
-use std::sync::{Condvar, Mutex, MutexGuard};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},

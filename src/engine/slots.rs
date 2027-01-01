@@ -33,6 +33,7 @@
 //! or version is treated as no file, and a file that cannot be read or
 //! written turns counting off.
 
+use crate::locks::Mutex;
 #[cfg(all(test, outage))]
 use outage::fs;
 #[cfg(not(all(test, outage)))]
@@ -42,7 +43,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        Mutex, PoisonError,
+        PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };

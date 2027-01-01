@@ -18,6 +18,7 @@
 //! reaps it. A thread blocked in `Child::wait` would hold the child, and
 //! the control thread could not kill it.
 
+use crate::locks::Mutex;
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -25,7 +26,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -61,7 +62,7 @@ pub(crate) fn instance_of_env() -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= MAX_INSTANCE)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> crate::locks::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

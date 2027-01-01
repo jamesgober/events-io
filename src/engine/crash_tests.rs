@@ -40,12 +40,8 @@
 //!   left replays as the whole log does, run by run (`compaction_check`),
 //!   in this suite and in each one below.
 
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use crate::locks::Mutex;
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use outage::{
     Acks, Budget, Model, Outage,
@@ -1093,11 +1089,12 @@ fn test_crash_engine_a_repeated_cancel_after_a_failed_sync_fails_too() {
 ///   stuck.
 #[cfg(feature = "email")]
 mod email {
+    use crate::locks::Mutex;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpStream,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex, OnceLock, PoisonError},
+        sync::{Arc, OnceLock, PoisonError},
         time::Duration,
     };
 
@@ -1417,11 +1414,12 @@ mod email {
 /// The HTTP step through a power cut at every operation (D-059).
 #[cfg(feature = "http")]
 mod http {
+    use crate::locks::Mutex;
     use std::{
         io::{Read, Write},
         net::{IpAddr, Ipv4Addr, TcpStream},
         path::{Path, PathBuf},
-        sync::{Arc, Mutex, OnceLock, PoisonError},
+        sync::{Arc, OnceLock, PoisonError},
         time::Duration,
     };
 
@@ -2320,9 +2318,10 @@ mod remote {
 ///   carries the result of the attempt that completed it.
 #[cfg(feature = "remote")]
 mod remote_workers {
+    use crate::locks::Mutex;
     use std::{
         path::Path,
-        sync::{Arc, Mutex},
+        sync::Arc,
         time::{Duration, Instant},
     };
 

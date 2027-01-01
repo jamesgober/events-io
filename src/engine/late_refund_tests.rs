@@ -7,10 +7,11 @@
 //! recorded as done, or, before the payment's result reached the disk, a
 //! letter that says it may have run.
 
+use crate::locks::Mutex;
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     time::Duration,
@@ -138,7 +139,7 @@ impl Shop {
     }
 }
 
-fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lk<T>(m: &Mutex<T>) -> crate::locks::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
