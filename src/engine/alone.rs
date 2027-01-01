@@ -39,16 +39,15 @@
 //! positioned write. Under `--cfg events_io_loom` the hold runs on loom's
 //! primitives, for the models at the end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 #[cfg(not(all(test, events_io_loom)))]
-use std::sync::{
-    Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     path::Path,
@@ -421,9 +420,10 @@ pub(crate) fn shared<W>(list: &[Member<W>], group: u64, key: usize) -> bool {
 
 /// The open durable engines that keep a slot file. Taken before any lock
 /// of an engine, never while one is held.
-static COUNTING: std::sync::Mutex<Vec<Member<Weak<Inner>>>> = std::sync::Mutex::new(Vec::new());
+static COUNTING: crate::locks::Mutex<Vec<Member<Weak<Inner>>>> =
+    crate::locks::Mutex::new(Vec::new());
 
-fn counting() -> std::sync::MutexGuard<'static, Vec<Member<Weak<Inner>>>> {
+fn counting() -> crate::locks::MutexGuard<'static, Vec<Member<Weak<Inner>>>> {
     let mut list = COUNTING.lock().unwrap_or_else(PoisonError::into_inner);
     list.retain(|m| m.core.strong_count() > 0);
     list

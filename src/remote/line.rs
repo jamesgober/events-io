@@ -13,16 +13,15 @@
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc};
 
 // loom is a dev-dependency: only the test build of the models uses it.
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::Mutex;
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(not(all(test, events_io_loom)))]
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crypt_io::Zeroizing;
 
@@ -704,10 +703,8 @@ impl Line {
 
 #[cfg(all(test, not(events_io_loom)))]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+    use crate::locks::Mutex;
+    use std::{collections::HashMap, sync::Arc};
 
     use super::*;
     use crate::{

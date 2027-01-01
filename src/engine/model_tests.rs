@@ -78,9 +78,10 @@
 //! which is a takeover from the live engine, and every reopen takes the
 //! next term and replays the fenced logs.
 
+use crate::locks::Mutex;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, PoisonError},
     time::Duration,
 };
 
@@ -1809,8 +1810,9 @@ fn test_a_reply_cut_behind_a_heartbeat_is_resent_and_answered_as_a_duplicate()
 /// network (D-072).
 #[cfg(feature = "remote")]
 mod far {
+    use crate::locks::Mutex;
     use std::{
-        sync::{Arc, Mutex, PoisonError},
+        sync::{Arc, PoisonError},
         time::{Duration, Instant},
     };
 

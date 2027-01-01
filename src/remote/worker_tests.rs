@@ -2,8 +2,9 @@
 //! to an engine over TCP, and raw serving clients for the refusals and the
 //! leases.
 
+use crate::locks::Mutex;
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -1223,7 +1224,7 @@ fn test_a_worker_keeps_its_result_across_an_engine_restart_and_drops_it_when_ref
     let _dials = Dials(Arc::clone(&sim));
     let w = sim_worker(&sim)?;
     let runs = Arc::new(Mutex::new(0u32));
-    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate = Arc::new((Mutex::new(false), crate::locks::Condvar::new()));
     let (n, g) = (Arc::clone(&runs), Arc::clone(&gate));
     w.handler("h", move |ctx| {
         let first = {

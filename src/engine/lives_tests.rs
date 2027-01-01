@@ -9,11 +9,12 @@
 //! Only the public API is used, so the same file runs against older
 //! versions to compare. Each test takes minutes: CI runs them on Linux.
 
+use crate::locks::Mutex;
 use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 

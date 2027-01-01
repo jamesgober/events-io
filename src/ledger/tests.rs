@@ -1,10 +1,11 @@
 //! Ledger tests on memory stores and real directories. The crash tests are in
 //! `crash_tests.rs`, under `cfg(outage)`.
 
+use crate::locks::Mutex;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -42,7 +43,7 @@ impl SharedMem {
         self.fail_sync.store(true, Ordering::Relaxed);
     }
 
-    fn bytes(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+    fn bytes(&self) -> crate::locks::MutexGuard<'_, Vec<u8>> {
         self.bytes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

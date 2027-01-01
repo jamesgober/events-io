@@ -22,7 +22,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -37,6 +37,7 @@ use super::{
     queue::Queue,
     rounds::Rounds,
 };
+use crate::locks::{Mutex, MutexGuard};
 use crate::{
     Emitted, IdempotencyKey, StepError,
     core::Event,

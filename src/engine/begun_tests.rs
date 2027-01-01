@@ -8,9 +8,10 @@
 //! The older version's records are written into the log as it writes them,
 //! with tokens of the life after this one, and the life then ends as a
 //! dead process does.
+use crate::locks::Mutex;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     time::Duration,

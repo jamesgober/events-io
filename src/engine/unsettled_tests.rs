@@ -4,9 +4,10 @@
 //! `EffectUnsettled` says what may have happened, once the step settles.
 //! The run is kept until then, and holds nothing up.
 
+use crate::locks::Mutex;
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     time::{Duration, Instant},

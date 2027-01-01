@@ -37,6 +37,7 @@ mod engine;
 mod error;
 mod id;
 mod ledger;
+mod locks;
 mod pipeline;
 #[cfg(feature = "remote")]
 mod remote;

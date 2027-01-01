@@ -53,9 +53,10 @@
 //! it, so it is only ever the last of the engine's locks a thread takes: a
 //! dispatch looks a handler up in it with a shard held.
 
+use crate::locks::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use super::{ctx::Task, lease::Arrivals, lock};
@@ -1594,7 +1595,7 @@ impl Servable {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use crate::locks::Mutex;
 
     use super::*;
     use crate::{

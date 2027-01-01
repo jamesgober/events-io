@@ -5,10 +5,11 @@
 //! The host holds the engine weakly, so a listener never keeps an engine
 //! alive; the engine stops the listener first when it shuts down.
 
+use crate::locks::{Condvar, Mutex};
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    sync::{Arc, PoisonError, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
 };

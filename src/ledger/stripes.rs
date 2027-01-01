@@ -31,6 +31,8 @@
 //! Under `--cfg events_io_loom` it runs on loom's primitives, for the models
 //! at the end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Condvar, Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::{
     sync::{
@@ -42,7 +44,7 @@ use loom::{
 #[cfg(not(all(test, events_io_loom)))]
 use std::{
     sync::{
-        Condvar, Mutex, MutexGuard, OnceLock,
+        OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, Thread},

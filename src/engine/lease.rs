@@ -11,16 +11,15 @@
 //! Under `--cfg events_io_loom` the atomics and locks are loom's, for the
 //! models at the end of this file.
 
+#[cfg(not(all(test, events_io_loom)))]
+use crate::locks::{Condvar, Mutex, MutexGuard};
 #[cfg(all(test, events_io_loom))]
 use loom::sync::{
     Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 #[cfg(not(all(test, events_io_loom)))]
-use std::sync::{
-    Condvar, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::{sync::PoisonError, time::Duration};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

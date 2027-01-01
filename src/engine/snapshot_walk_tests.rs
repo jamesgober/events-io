@@ -14,9 +14,10 @@
 //! such a snapshot: one compensation at a time, `b`'s first where the log
 //! says it started.
 
+use crate::locks::Mutex;
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::Duration,

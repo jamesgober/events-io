@@ -4,8 +4,9 @@
 //! replay of the run then finds the step settled, wherever it comes, and is
 //! never ended by a step that did not run, nor waits for one nobody has.
 
+use crate::locks::Mutex;
 use std::sync::{
-    Arc, Mutex, PoisonError,
+    Arc, PoisonError,
     atomic::{AtomicU32, Ordering::SeqCst},
     mpsc,
 };

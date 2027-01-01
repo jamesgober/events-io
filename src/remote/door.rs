@@ -451,7 +451,7 @@ impl Gate for Door {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use crate::locks::Mutex;
 
     use super::*;
 
